@@ -717,6 +717,11 @@ fn run(
     }
     let vertex_limit = page_vertex_limit();
     let cache_key = crate::world_page_cache::identity(&element, &ornaments, &order, vertex_limit);
+    // Shared counters serve both warm-cache and freshly built pages.
+    let mut atlas_compressed_bytes = 0usize;
+    let mut atlas_fallback_bytes = 0usize;
+    let mut atlas_bc1_pages = 0usize;
+    let mut atlas_bc3_pages = 0usize;
     if let Some(key) = cache_key {
         if let Some(mut reader) = crate::world_page_cache::Reader::open(&key) {
             let mut metadata = Vec::with_capacity(reader.page_count());
@@ -837,10 +842,6 @@ fn run(
     let mut pages = 0usize;
     let mut atlas_pages = 0usize;
     let mut atlas_bytes = 0usize;
-    let mut atlas_compressed_bytes = 0usize;
-    let mut atlas_fallback_bytes = 0usize;
-    let mut atlas_bc1_pages = 0usize;
-    let mut atlas_bc3_pages = 0usize;
     let fallback = crate::objects::Texture {
         width: 1,
         height: 1,

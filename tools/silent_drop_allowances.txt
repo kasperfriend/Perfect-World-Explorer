@@ -39,12 +39,12 @@ src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver m
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
 src/world_objects.rs:702 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:727 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:736 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:763 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:773 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:779 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:1035 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:732 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:741 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:768 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:778 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:784 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1036 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down

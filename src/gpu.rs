@@ -1526,6 +1526,7 @@ fn build(
                     // rebuilt these from scratch, so zero-filling all 64 MiB
                     // per page per rebuild was pure memory traffic.
                     atlas: Vec::new(),
+                    compressed_atlas: None,
                     processed: 0,
                     used_height: 0,
                     mips: Vec::new(),
