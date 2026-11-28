@@ -640,6 +640,42 @@ fn upload_dds(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn odd_sized_base_generates_a_complete_mip_chain() {
+        let base = vec![255u8; 9 * 5 * 4];
+        let chain = rgba_mip_chain(9, 5, &base);
+        let dimensions: Vec<(u32, u32)> =
+            chain.iter().map(|(width, height, _)| (*width, *height)).collect();
+        assert_eq!(dimensions, [(9, 5), (4, 2), (2, 1), (1, 1)]);
+        assert_eq!(chain[0].2, base);
+        assert_eq!(chain.last().unwrap().2.len(), 4);
+    }
+
+    #[test]
+    fn generated_mips_encode_to_valid_bc_block_counts() {
+        let mut base = vec![0u8; 9 * 5 * 4];
+        for (i, pixel) in base.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[
+                (i * 11) as u8,
+                (i * 7) as u8,
+                (255usize.saturating_sub(i * 5)) as u8,
+                if i % 4 == 0 { 0 } else { 255 },
+            ]);
+        }
+        let chain = rgba_mip_chain(9, 5, &base);
+        for format in [Format::Dxt1, Format::Dxt3, Format::Dxt5] {
+            for (width, height, rgba) in chain.iter().skip(1) {
+                let encoded = encode_dxt_mip(format, *width, *height, rgba);
+                let bytes_per_block = if format == Format::Dxt1 { 8 } else { 16 };
+                let expected = ((width + 3) / 4) as usize
+                    * ((height + 3) / 4) as usize
+                    * bytes_per_block;
+                assert_eq!(encoded.len(), expected, "{format:?} {width}x{height}");
+            }
+        }
+    }
+
     use super::*;
 
     fn tga(bits: u8, pixels: &[u8]) -> Vec<u8> {
