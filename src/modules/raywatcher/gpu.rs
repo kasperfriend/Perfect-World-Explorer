@@ -3282,11 +3282,45 @@ struct Pipelines {
 
 impl Pipelines {
     fn new(device: &wgpu::Device) -> Self {
-        let gbuf_prep_module = super::shader_cache::create_shader_module(
-            device,
-            "raywatcher gbuf prep",
-            GBUF_PREP_SHADER,
-        );
+        // Naga's SPIR-V output is a cache optimization, not a requirement for
+        // Raywatcher. Some adapters/backends accept the WGSL path but reject
+        // otherwise valid SPIR-V modules or their generated pipelines. Keep
+        // the whole cache-backed construction inside a validation scope and
+        // retry the original WGSL route before giving up on the renderer.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cached = Self::build(device, true);
+        device.poll(wgpu::Maintain::Wait);
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            eprintln!(
+                "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
+            );
+            drop(cached);
+
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let fallback = Self::build(device, false);
+            device.poll(wgpu::Maintain::Wait);
+            if let Some(fallback_error) = pollster::block_on(device.pop_error_scope()) {
+                panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
+            }
+            fallback
+        } else {
+            cached
+        }
+    }
+
+    fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
+        let create_shader_module = |label, source| {
+            if use_spirv_cache {
+                super::shader_cache::create_shader_module(device, label, source)
+            } else {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            }
+        };
+        let gbuf_prep_module =
+            create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -3322,12 +3356,9 @@ impl Pipelines {
             module: &gbuf_prep_module,
             entry_point: "gbuf_prep",
         });
-        let trace_module =
-            super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER);
-        let denoise_module =
-            super::shader_cache::create_shader_module(device, "raywatcher denoise", DENOISE_SHADER);
-        let screen_raster_copy_module = super::shader_cache::create_shader_module(
-            device,
+        let trace_module = create_shader_module("raywatcher trace", RAY_SHADER);
+        let denoise_module = create_shader_module("raywatcher denoise", DENOISE_SHADER);
+        let screen_raster_copy_module = create_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
         );
@@ -3508,11 +3539,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: super::shader_cache::create_shader_module(
-                device,
-                "raywatcher blit",
-                BLIT_SHADER,
-            ),
+            blit_module: create_shader_module("raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -3540,11 +3567,7 @@ impl Pipelines {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            composite_module: super::shader_cache::create_shader_module(
-                device,
-                "raywatcher composite",
-                COMPOSITE_SHADER,
-            ),
+            composite_module: create_shader_module("raywatcher composite", COMPOSITE_SHADER),
             composite_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher composite"),
                 entries: &[
