@@ -48,6 +48,38 @@ fn fixture(tag: &[u8; 4], transparent: bool) -> Vec<u8> {
     }
     bytes
 }
+
+fn base_only_fixture(tag: &[u8; 4]) -> Vec<u8> {
+    let mut bytes = fixture(tag, false);
+    bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+    let block_bytes = if tag == b"DXT1" { 8 } else { 16 };
+    bytes.truncate(128 + 4 * block_bytes);
+    bytes
+}
+
+fn odd_base_fixture(tag: &[u8; 4]) -> Vec<u8> {
+    let mut bytes = vec![0; 128];
+    bytes[..4].copy_from_slice(b"DDS ");
+    for (o, v) in [
+        (4, 124u32),
+        (8, 0xa1007),
+        (12, 5),
+        (16, 9),
+        (28, 1),
+        (76, 32),
+        (80, 4),
+        (108, 0x1000),
+    ] {
+        bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    bytes[84..88].copy_from_slice(tag);
+    let block_bytes = if tag == b"DXT1" { 8 } else { 16 };
+    // 9x5 occupies 3x2 blocks. Zeroed BC blocks make a deterministic,
+    // edge-aligned upload fixture; the uploader generates its remaining mips.
+    bytes.resize(128 + 6 * block_bytes, 0);
+    bytes
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|p| {
         eprintln!("::error::{}", p.to_string().replace('\n', "%0A"))
@@ -160,6 +192,28 @@ fn main() {
             read.unmap();
         }
     }
+    for (tag, expected) in [
+        (b"DXT1", wgpu::TextureFormat::Bc1RgbaUnorm),
+        (b"DXT3", wgpu::TextureFormat::Bc2RgbaUnorm),
+        (b"DXT5", wgpu::TextureFormat::Bc3RgbaUnorm),
+    ] {
+        for bytes in [base_only_fixture(tag), odd_base_fixture(tag)] {
+            for mode in [
+                model_texture_gpu::UploadMode::Auto,
+                model_texture_gpu::UploadMode::Decoded,
+            ] {
+                let texture = model_texture_gpu::upload(&device, &queue, &bytes, mode).unwrap();
+                assert_eq!(texture.mip_level_count(), 4);
+                if matches!(mode, model_texture_gpu::UploadMode::Auto)
+                    && features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                {
+                    assert_eq!(texture.format(), expected, "{tag:?}");
+                } else {
+                    assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+                }
+            }
+        }
+    }
     let mut tga = vec![0; 18];
     tga[2] = 2;
     tga[12..14].copy_from_slice(&1u16.to_le_bytes());
@@ -178,6 +232,21 @@ fn main() {
     assert_eq!((texture.width(), texture.height()), (1, 1));
     assert_eq!(texture.mip_level_count(), 1);
     assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    let mut larger_tga = vec![0; 18];
+    larger_tga[2] = 2;
+    larger_tga[12..14].copy_from_slice(&4u16.to_le_bytes());
+    larger_tga[14..16].copy_from_slice(&4u16.to_le_bytes());
+    larger_tga[16] = 32;
+    larger_tga[17] = 8;
+    larger_tga.extend_from_slice(&[3, 2, 1, 255].repeat(16));
+    let (image_texture, _) = model_texture_gpu::upload_with_alpha(
+        &device,
+        &queue,
+        &larger_tga,
+        model_texture_gpu::UploadMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(image_texture.mip_level_count(), 3, "4x4 TGA mip chain");
     println!(
         "{comparisons} model texture mip RGBA checks plus TGA upload passed; native BC enabled: {}",
         !features.is_empty()
