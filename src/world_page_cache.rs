@@ -14,7 +14,7 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
-const FORMAT: u64 = 10;
+const FORMAT: u64 = 11;
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
@@ -176,6 +176,21 @@ impl Writer {
         for mip in &page.mips {
             write_u64(file, &mut hash, mip.len() as u64)?;
             write_hashed(file, &mut hash, mip)?;
+        }
+        let compressed_tag = match page.compressed_atlas.as_ref().map(|c| c.format) {
+            None => 0,
+            Some(crate::scenery_bc::AtlasFormat::Bc1) => 1,
+            Some(crate::scenery_bc::AtlasFormat::Bc3) => 2,
+        };
+        write_hashed(file, &mut hash, &[compressed_tag])?;
+        if let Some(compressed) = &page.compressed_atlas {
+            write_u64(file, &mut hash, compressed.levels.len() as u64)?;
+            for level in &compressed.levels {
+                write_u64(file, &mut hash, level.len() as u64)?;
+                write_hashed(file, &mut hash, level)?;
+            }
+        } else {
+            write_u64(file, &mut hash, 0)?;
         }
         for placement in &page.placements {
             write_u32(file, &mut hash, placement.start)?;
@@ -372,6 +387,42 @@ impl Reader {
             }
             mips.push(read_byte_vec(file, &mut hash, len)?);
         }
+        let mut compressed_tag = [0u8; 1];
+        read_hashed(file, &mut hash, &mut compressed_tag)?;
+        let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
+        let compressed_atlas = match compressed_tag[0] {
+            0 if compressed_count == 0 => None,
+            1 | 2 if compressed_count == 8 => {
+                let format = if compressed_tag[0] == 1 {
+                    crate::scenery_bc::AtlasFormat::Bc1
+                } else {
+                    crate::scenery_bc::AtlasFormat::Bc3
+                };
+                let block_bytes = format.bytes_per_block();
+                let mut levels = Vec::with_capacity(8);
+                let mut total_bytes = 0usize;
+                for level in 0..8u32 {
+                    let width = (crate::world_objects::SIDE as u32 >> level).max(1);
+                    let height = (used_height as u32 >> level).max(1);
+                    let expected = width.div_ceil(4) as usize
+                        * height.div_ceil(4) as usize
+                        * block_bytes;
+                    let len = checked_count(read_u64(file, &mut hash)?, expected)?;
+                    if len != expected {
+                        return Err("invalid cached compressed atlas mip size".into());
+                    }
+                    total_bytes = total_bytes.checked_add(len)
+                        .ok_or("cached compressed atlas size overflow")?;
+                    levels.push(read_byte_vec(file, &mut hash, len)?);
+                }
+                Some(crate::scenery_bc::CompressedAtlas {
+                    format,
+                    levels,
+                    total_bytes,
+                })
+            }
+            _ => return Err("invalid cached compressed atlas marker/level count".into()),
+        };
         let mut placements = Vec::with_capacity(placement_count);
         for _ in 0..placement_count {
             let start = read_u32(file, &mut hash)?;
@@ -430,6 +481,7 @@ impl Reader {
             vertices,
             indices,
             atlas,
+            compressed_atlas,
             shared_atlas,
             processed,
             used_height,
@@ -529,6 +581,7 @@ mod tests {
             }],
             indices: vec![0],
             atlas: vec![0; crate::world_objects::SIDE * 128 * 4],
+            compressed_atlas: None,
             shared_atlas: None,
             processed: 5,
             used_height: 128,
@@ -549,6 +602,8 @@ mod tests {
             page_has_sdr: false,
         }
         .finish();
+        let mut page = page;
+        page.prepare_compressed_atlas().unwrap();
         let mut writer = Writer::new(key).unwrap();
         writer.write_page(&page).unwrap();
         writer.finish(5, 0, 0, 0).unwrap();
@@ -558,6 +613,10 @@ mod tests {
         assert_eq!(restored.vertices[0].pos, page.vertices[0].pos);
         assert_eq!(restored.placements[0].order, 12);
         assert_eq!(restored.placements[0].visibility.reflect, true);
+        assert_eq!(
+            restored.compressed_atlas.as_ref().unwrap().format,
+            crate::scenery_bc::AtlasFormat::Bc1
+        );
         reader.invalidate();
     }
 }

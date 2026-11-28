@@ -17,6 +17,8 @@ mod pck;
 mod scene;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
+#[path = "../scenery_bc.rs"]
+mod scenery_bc;
 #[path = "../texture_atlas.rs"]
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
@@ -86,9 +88,24 @@ fn main() {
                     stats.resolver.nrf_derived, stats.resolver.nrf_derived_present, stats.resolver.nrf_default_fallback,
                     stats.resolver.shader_registry_file_backed, stats.unresolved_rows, stats.pages
                 );
+                let compressed_total = stats.atlas_compressed_bytes
+                    .saturating_add(stats.atlas_fallback_bytes);
+                let saved = stats.atlas_bytes.saturating_sub(compressed_total);
+                let saved_pct = if stats.atlas_bytes == 0 {
+                    0.0
+                } else {
+                    saved as f64 * 100.0 / stats.atlas_bytes as f64
+                };
                 println!(
-                    "Unique GPU atlases: {}, exact bytes including mips: {}",
-                    stats.atlas_pages, stats.atlas_bytes
+                    "Unique GPU atlases: {} | RGBA+mips: {:.1} MiB | BC payload: {:.1} MiB (BC1 pages {}, BC3 pages {}) | fallback RGBA: {:.1} MiB | estimated atlas VRAM saved: {:.1} MiB ({:.1}%)",
+                    stats.atlas_pages,
+                    stats.atlas_bytes as f64 / 1048576.0,
+                    stats.atlas_compressed_bytes as f64 / 1048576.0,
+                    stats.atlas_bc1_pages,
+                    stats.atlas_bc3_pages,
+                    stats.atlas_fallback_bytes as f64 / 1048576.0,
+                    saved as f64 / 1048576.0,
+                    saved_pct,
                 );
                 println!(
                     "unavailable scenery models: {}{}",

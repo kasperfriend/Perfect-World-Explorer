@@ -8582,10 +8582,40 @@ pub fn run(
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
-                                let load_detail = if stats.cache_hit {
-                                    format!("warm page cache, {} MiB atlas data", stats.atlas_bytes >> 20)
+                                let bc_supported = renderer.device.features()
+                                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+                                let atlas_gpu_bytes = if bc_supported {
+                                    stats.atlas_compressed_bytes
+                                        .saturating_add(stats.atlas_fallback_bytes)
                                 } else {
-                                    format!("peak decoded-texture residency {} MiB / {} MiB, {} evictions",
+                                    stats.atlas_bytes
+                                };
+                                let atlas_saved_percent = if stats.atlas_bytes > 0 {
+                                    (1.0 - atlas_gpu_bytes as f64 / stats.atlas_bytes as f64) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let atlas_detail = if bc_supported {
+                                    format!(
+                                        "scenery atlas {} MiB BC1/BC3 + {} MiB RGBA fallback ({} MiB before; {:.1}% saved; {} BC1 / {} BC3 pages)",
+                                        stats.atlas_compressed_bytes >> 20,
+                                        stats.atlas_fallback_bytes >> 20,
+                                        stats.atlas_bytes >> 20,
+                                        atlas_saved_percent,
+                                        stats.atlas_bc1_pages,
+                                        stats.atlas_bc3_pages,
+                                    )
+                                } else {
+                                    format!(
+                                        "scenery atlas {} MiB RGBA (adapter has no BC support; {} MiB compressed candidate)",
+                                        stats.atlas_bytes >> 20,
+                                        stats.atlas_compressed_bytes >> 20,
+                                    )
+                                };
+                                let load_detail = if stats.cache_hit {
+                                    format!("warm page cache; {atlas_detail}")
+                                } else {
+                                    format!("{atlas_detail}; peak decoded-texture residency {} MiB / {} MiB, {} evictions",
                                         stats.residency.peak_resident_bytes >> 20,
                                         stats.residency.budget_bytes >> 20,
                                         stats.residency.evictions)

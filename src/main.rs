@@ -139,6 +139,7 @@ mod scene;
 #[allow(dead_code)]
 mod scene_lights;
 mod scenery_visibility;
+mod scenery_bc;
 mod shore_gpu;
 mod simple_water_gpu;
 mod skeleton;
