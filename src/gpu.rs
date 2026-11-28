@@ -513,6 +513,16 @@ impl MenuPage {
     fn is_open(self) -> bool {
         self != Self::Closed
     }
+
+    fn right_click(self, cursor_captured: bool) -> Self {
+        if cursor_captured {
+            Self::Main
+        } else if self.is_open() {
+            self.escape()
+        } else {
+            Self::Closed
+        }
+    }
 }
 /// The terrain the recovered rules select: the camera block window (`0x77ecf0`)
 /// and the level of every block inside it (`0x77e360`). Comparing it with the
@@ -1962,6 +1972,11 @@ struct Renderer {
     /// Newer harvested scenes are applied to its result instead of abandoning it.
     raywatcher_gpu_init_scene:
         Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
+    /// Last failed first-use setup, scoped to the scene snapshot and backend
+    /// that failed so a permanent initialization error is not retried every frame.
+    raywatcher_gpu_init_failed_scene:
+        Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
+    raywatcher_gpu_init_failed_hardware: bool,
     /// The geometry the current `raywatcher_gpu` was built from, so a world
     /// change can drop the tree instead of tracing stale geometry.
     raywatcher_scene: Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
@@ -2775,6 +2790,8 @@ impl Renderer {
             raywatcher_gpu: None,
             raywatcher_gpu_init: None,
             raywatcher_gpu_init_scene: None,
+            raywatcher_gpu_init_failed_scene: None,
+            raywatcher_gpu_init_failed_hardware: false,
             raywatcher_scene: None,
             raywatcher_harvest: crate::modules::raywatcher::harvest::Harvester::new(),
             raywatcher_worst_frame_ms: 0.0,
@@ -4151,6 +4168,11 @@ impl Renderer {
                 self.raywatcher_gpu = None;
             }
             self.raywatcher_scene = None;
+            self.raywatcher_gpu_init_failed_scene = None;
+            self.raywatcher_gpu_init_failed_hardware = false;
+            self.modules
+                .raywatcher_mut()
+                .set_gpu_init_error(None);
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
@@ -4487,6 +4509,19 @@ impl Renderer {
             // the untouched 1:1 raster world visible until it finishes.
             return;
         };
+        if let Some(failed_scene) = self.raywatcher_gpu_init_failed_scene.as_ref() {
+            let same_failed_scene = std::sync::Arc::ptr_eq(failed_scene, &scene);
+            if same_failed_scene && self.raywatcher_gpu_init_failed_hardware == hardware_mode {
+                // Keep the failure visible and stable. The user can toggle
+                // Raywatcher off/on, change backend, or load another world to retry.
+                self.modules.raywatcher_mut().set_hardware_initializing(false);
+                return;
+            }
+            // A new scene or backend gets one fresh initialization attempt.
+            self.raywatcher_gpu_init_failed_scene = None;
+            self.raywatcher_scene = None;
+            self.modules.raywatcher_mut().set_gpu_init_error(None);
+        }
         let same_world = self
             .raywatcher_scene
             .as_ref()
@@ -4515,6 +4550,7 @@ impl Renderer {
                 // the first traced frame instead of being compiled on that frame.
                 let worker_output_format = destination.format();
                 let worker_hardware = hardware_mode;
+                self.modules.raywatcher_mut().set_gpu_init_error(None);
                 let triangle_count = worker_scene.triangles.len();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let spawn = std::thread::Builder::new()
@@ -4534,7 +4570,14 @@ impl Renderer {
                             }
                             gpu
                         }))
-                        .map_err(|_| "Raywatcher GPU initialization panicked".to_string());
+                        .map_err(|payload| {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown panic");
+                            format!("Raywatcher GPU initialization panicked: {detail}")
+                        });
                         eprintln!(
                             "[Raywatcher] First-use GPU setup took {:.1}s ({} triangles, hardware_requested={}, success={})",
                             started.elapsed().as_secs_f32(),
@@ -4555,7 +4598,12 @@ impl Renderer {
                     }
                     Err(err) => {
                         self.raywatcher_gpu_init_scene = None;
-                        self.raywatcher_scene = None;
+                        self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                        self.raywatcher_gpu_init_failed_hardware = worker_hardware;
+                        self.raywatcher_scene = Some(scene.clone());
+                        self.modules
+                            .raywatcher_mut()
+                            .set_gpu_init_error(Some(format!("Could not start GPU initialization worker: {err}")));
                         self.modules
                             .raywatcher_mut()
                             .set_hardware_initializing(false);
@@ -4584,6 +4632,9 @@ impl Renderer {
                     let still_initializing = gpu.hardware_initializing();
                     self.raywatcher_gpu = Some(gpu);
                     self.raywatcher_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed_scene = None;
+                    self.raywatcher_gpu_init_failed_hardware = false;
+                    self.modules.raywatcher_mut().set_gpu_init_error(None);
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(still_initializing);
@@ -4591,7 +4642,12 @@ impl Renderer {
                 Some(Ok(Err(err))) => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_scene = None;
+                    self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed_hardware = hardware_mode;
+                    self.raywatcher_scene = Some(scene.clone());
+                    self.modules
+                        .raywatcher_mut()
+                        .set_gpu_init_error(Some(err.clone()));
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
@@ -4607,7 +4663,12 @@ impl Renderer {
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_scene = None;
+                    self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed_hardware = hardware_mode;
+                    self.raywatcher_scene = Some(scene.clone());
+                    self.modules
+                        .raywatcher_mut()
+                        .set_gpu_init_error(Some("GPU initialization worker disconnected before returning a result".into()));
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
@@ -7677,6 +7738,26 @@ pub fn run(
                     keys.clear();
                     return;
                 }
+                if let WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } = &event
+                {
+                    if window_focused && !world_loading_active {
+                        menu_page = menu_page.right_click(captured);
+                        keys.clear();
+                        if captured {
+                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            window.set_cursor_visible(true);
+                            captured = false;
+                        }
+                        if input_debug() {
+                            eprintln!("Right-click menu: {:?}", menu_page);
+                        }
+                    }
+                    return;
+                }
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
                     if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state == ElementState::Pressed && !event.repeat && !world_loading_active {
                         menu_page=menu_page.escape();keys.clear();
@@ -10388,6 +10469,16 @@ mod water_batch_tests {
         assert_eq!(MenuPage::Closed.escape(), MenuPage::Main);
         assert_eq!(MenuPage::Settings.escape(), MenuPage::Main);
         assert_eq!(MenuPage::Main.escape(), MenuPage::Closed);
+    }
+
+    #[test]
+    fn right_click_opens_main_menu_from_camera_capture_and_goes_back_in_menus() {
+        assert_eq!(MenuPage::Closed.right_click(true), MenuPage::Main);
+        assert_eq!(MenuPage::Settings.right_click(false), MenuPage::Main);
+        assert_eq!(MenuPage::Teleports.right_click(false), MenuPage::Main);
+        assert_eq!(MenuPage::Main.right_click(false), MenuPage::Closed);
+        assert_eq!(MenuPage::Closed.right_click(false), MenuPage::Closed);
+        assert_eq!(MenuPage::WorldMap.right_click(false), MenuPage::Closed);
     }
     #[test]
     fn north_camera_east_is_right_and_turning_left_points_west() {
