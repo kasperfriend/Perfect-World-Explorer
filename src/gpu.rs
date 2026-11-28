@@ -524,6 +524,14 @@ impl MenuPage {
         }
     }
 }
+
+fn raywatcher_gpu_retry_suppressed(
+    failed: bool,
+    failed_hardware: bool,
+    hardware_mode: bool,
+) -> bool {
+    failed && failed_hardware == hardware_mode
+}
 /// The terrain the recovered rules select: the camera block window (`0x77ecf0`)
 /// and the level of every block inside it (`0x77e360`). Comparing it with the
 /// mesh being drawn is what decides whether that mesh is stale.
@@ -1972,10 +1980,10 @@ struct Renderer {
     /// Newer harvested scenes are applied to its result instead of abandoning it.
     raywatcher_gpu_init_scene:
         Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
-    /// Last failed first-use setup, scoped to the scene snapshot and backend
-    /// that failed so a permanent initialization error is not retried every frame.
-    raywatcher_gpu_init_failed_scene:
-        Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
+    /// A failed first-use setup is not retried each frame (scene snapshots can
+    /// change continuously while flying). Retry requires toggling Raywatcher or
+    /// changing its backend, which also gives the user a stable diagnostic.
+    raywatcher_gpu_init_failed: bool,
     raywatcher_gpu_init_failed_hardware: bool,
     /// The geometry the current `raywatcher_gpu` was built from, so a world
     /// change can drop the tree instead of tracing stale geometry.
@@ -2790,7 +2798,7 @@ impl Renderer {
             raywatcher_gpu: None,
             raywatcher_gpu_init: None,
             raywatcher_gpu_init_scene: None,
-            raywatcher_gpu_init_failed_scene: None,
+            raywatcher_gpu_init_failed: false,
             raywatcher_gpu_init_failed_hardware: false,
             raywatcher_scene: None,
             raywatcher_harvest: crate::modules::raywatcher::harvest::Harvester::new(),
@@ -4168,7 +4176,7 @@ impl Renderer {
                 self.raywatcher_gpu = None;
             }
             self.raywatcher_scene = None;
-            self.raywatcher_gpu_init_failed_scene = None;
+            self.raywatcher_gpu_init_failed = false;
             self.raywatcher_gpu_init_failed_hardware = false;
             self.modules
                 .raywatcher_mut()
@@ -4509,16 +4517,19 @@ impl Renderer {
             // the untouched 1:1 raster world visible until it finishes.
             return;
         };
-        if let Some(failed_scene) = self.raywatcher_gpu_init_failed_scene.as_ref() {
-            let same_failed_scene = std::sync::Arc::ptr_eq(failed_scene, &scene);
-            if same_failed_scene && self.raywatcher_gpu_init_failed_hardware == hardware_mode {
-                // Keep the failure visible and stable. The user can toggle
-                // Raywatcher off/on, change backend, or load another world to retry.
-                self.modules.raywatcher_mut().set_hardware_initializing(false);
-                return;
-            }
-            // A new scene or backend gets one fresh initialization attempt.
-            self.raywatcher_gpu_init_failed_scene = None;
+        if raywatcher_gpu_retry_suppressed(
+            self.raywatcher_gpu_init_failed,
+            self.raywatcher_gpu_init_failed_hardware,
+            hardware_mode,
+        ) {
+            // Do not restart a failed shader/PSO setup for every new scene
+            // snapshot while the camera moves. Toggle Raywatcher off/on or
+            // change backend to explicitly retry the same device setup.
+            self.modules.raywatcher_mut().set_hardware_initializing(false);
+            return;
+        }
+        if self.raywatcher_gpu_init_failed {
+            self.raywatcher_gpu_init_failed = false;
             self.raywatcher_scene = None;
             self.modules.raywatcher_mut().set_gpu_init_error(None);
         }
@@ -4628,7 +4639,7 @@ impl Renderer {
                     }
                     Err(err) => {
                         self.raywatcher_gpu_init_scene = None;
-                        self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                        self.raywatcher_gpu_init_failed = true;
                         self.raywatcher_gpu_init_failed_hardware = worker_hardware;
                         self.raywatcher_scene = Some(scene.clone());
                         self.modules
@@ -4662,7 +4673,7 @@ impl Renderer {
                     let still_initializing = gpu.hardware_initializing();
                     self.raywatcher_gpu = Some(gpu);
                     self.raywatcher_scene = Some(scene.clone());
-                    self.raywatcher_gpu_init_failed_scene = None;
+                    self.raywatcher_gpu_init_failed = false;
                     self.raywatcher_gpu_init_failed_hardware = false;
                     self.modules.raywatcher_mut().set_gpu_init_error(None);
                     self.modules
@@ -10509,6 +10520,14 @@ mod water_batch_tests {
         assert_eq!(MenuPage::Main.right_click(false), MenuPage::Closed);
         assert_eq!(MenuPage::Closed.right_click(false), MenuPage::Closed);
         assert_eq!(MenuPage::WorldMap.right_click(false), MenuPage::Closed);
+    }
+
+    #[test]
+    fn raywatcher_failed_initialization_stays_suppressed_until_backend_changes() {
+        assert!(raywatcher_gpu_retry_suppressed(true, true, true));
+        assert!(raywatcher_gpu_retry_suppressed(true, false, false));
+        assert!(!raywatcher_gpu_retry_suppressed(true, true, false));
+        assert!(!raywatcher_gpu_retry_suppressed(false, true, true));
     }
     #[test]
     fn north_camera_east_is_right_and_turning_left_points_west() {
