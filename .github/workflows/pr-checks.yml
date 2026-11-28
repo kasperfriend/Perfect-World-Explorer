@@ -230,14 +230,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          cargo fmt --all
-          python3 tools/audit-silent-drops.py || true
-          git diff --binary -- '*.rs' > /tmp/rustfmt.patch
-          cp docs/silent-drops.md /tmp/silent-drops.md
           git fetch origin "$BRANCH"
           git checkout -B "$BRANCH" "origin/$BRANCH"
-          if [ -s /tmp/rustfmt.patch ]; then git apply /tmp/rustfmt.patch; fi
-          cp /tmp/silent-drops.md docs/silent-drops.md
+          cargo fmt --all
+          python3 tools/audit-silent-drops.py || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/silent-drops.md
@@ -402,6 +398,15 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          args=()
+          for d in /tmp/clients/*/; do
+            [ -d "$d" ] || continue
+            args+=("$(basename "$d")=$d")
+          done
+          if [ ${#args[@]} -eq 0 ]; then
+            echo "::notice::no external client measurements to publish; skipping ci-results branch update"
+            exit 0
+          fi
           # The measure step above is what writes this; if it failed before
           # creating the directory we still publish a record of that, because
           # "no measurements" is a result and a missing directory is not.
