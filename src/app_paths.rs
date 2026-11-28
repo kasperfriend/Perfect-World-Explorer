@@ -12,7 +12,30 @@ use std::{
 };
 
 pub(crate) fn root_dir() -> PathBuf {
-    crate::diagnostics::explorer_root()
+    std::env::current_exe()
+        .ok()
+        .map(|exe| root_from_executable(&exe))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn root_from_executable(exe: &Path) -> PathBuf {
+    let Some(dir) = exe.parent() else {
+        return PathBuf::from(".");
+    };
+    let cargo = matches!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some("debug") | Some("release")
+    ) && dir
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some("target");
+    if cargo {
+        if let Some(root) = dir.parent().and_then(|target| target.parent()) {
+            return root.to_path_buf();
+        }
+    }
+    dir.to_path_buf()
 }
 
 pub(crate) fn settings_dir() -> PathBuf {
