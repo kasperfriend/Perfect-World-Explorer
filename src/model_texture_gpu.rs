@@ -1,7 +1,8 @@
 //! Upload authored model textures without applying an sRGB sampling conversion.
-//! DDS keeps every authored mip; ordinary images such as TGA upload their one
-//! decoded RGBA level. Material multiplication still operates in encoded color
-//! space. This is a texture stage, not a complete model material shader.
+//! DDS keeps every supplied mip and fills missing tail levels; generated DXT
+//! levels remain BC-compressed. Ordinary images such as TGA get a full RGBA8
+//! mip chain. Material multiplication still operates in encoded color space.
+//! This is a texture stage, not a complete model material shader.
 use crate::model_dds::{Dds, Format};
 use wgpu::util::DeviceExt;
 #[derive(Clone, Copy)]
