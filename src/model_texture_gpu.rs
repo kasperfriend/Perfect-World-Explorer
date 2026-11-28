@@ -137,6 +137,49 @@ fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool), String> {
 /// Build a complete mip chain from an RGBA8 base level. Odd dimensions are
 /// filtered over their complete source footprint instead of dropping the last
 /// row or column. RGB is averaged in premultiplied-alpha space to avoid fringes.
+fn rgba_mip_next(
+    src_width: u32,
+    src_height: u32,
+    src: &[u8],
+) -> (u32, u32, Vec<u8>) {
+    let dst_width = (src_width / 2).max(1);
+    let dst_height = (src_height / 2).max(1);
+    let mut dst = vec![0u8; dst_width as usize * dst_height as usize * 4];
+    for y in 0..dst_height {
+        let y0 = (y * src_height) / dst_height;
+        let y1 = (((y + 1) * src_height) / dst_height).max(y0 + 1);
+        for x in 0..dst_width {
+            let x0 = (x * src_width) / dst_width;
+            let x1 = (((x + 1) * src_width) / dst_width).max(x0 + 1);
+            let mut alpha_sum = 0u64;
+            let mut premultiplied = [0u64; 3];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let offset = ((sy * src_width + sx) * 4) as usize;
+                    let alpha = src[offset + 3] as u64;
+                    alpha_sum += alpha;
+                    for channel in 0..3 {
+                        premultiplied[channel] += src[offset + channel] as u64 * alpha;
+                    }
+                    count += 1;
+                }
+            }
+            let offset = ((y * dst_width + x) * 4) as usize;
+            if alpha_sum != 0 {
+                for channel in 0..3 {
+                    dst[offset + channel] =
+                        ((premultiplied[channel] + alpha_sum / 2) / alpha_sum) as u8;
+                }
+            }
+            dst[offset + 3] = ((alpha_sum + count / 2) / count) as u8;
+        }
+    }
+    (dst_width, dst_height, dst)
+}
+
+/// Complete-chain helper retained for tests. Production uploads stream one
+/// level at a time to avoid keeping the full chain.
 fn rgba_mip_chain(
     width: u32,
     height: u32,
@@ -145,44 +188,85 @@ fn rgba_mip_chain(
     let mut chain = vec![(width, height, base.to_vec())];
     let (mut src_width, mut src_height) = (width, height);
     while src_width > 1 || src_height > 1 {
-        let src = &chain.last().unwrap().2;
-        let dst_width = (src_width / 2).max(1);
-        let dst_height = (src_height / 2).max(1);
-        let mut dst = vec![0u8; dst_width as usize * dst_height as usize * 4];
-        for y in 0..dst_height {
-            let y0 = (y * src_height) / dst_height;
-            let y1 = (((y + 1) * src_height) / dst_height).max(y0 + 1);
-            for x in 0..dst_width {
-                let x0 = (x * src_width) / dst_width;
-                let x1 = (((x + 1) * src_width) / dst_width).max(x0 + 1);
-                let mut alpha_sum = 0u64;
-                let mut premultiplied = [0u64; 3];
-                let mut count = 0u64;
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
-                        let offset = ((sy * src_width + sx) * 4) as usize;
-                        let alpha = src[offset + 3] as u64;
-                        alpha_sum += alpha;
-                        for channel in 0..3 {
-                            premultiplied[channel] += src[offset + channel] as u64 * alpha;
-                        }
-                        count += 1;
-                    }
-                }
-                let offset = ((y * dst_width + x) * 4) as usize;
-                if alpha_sum != 0 {
-                    for channel in 0..3 {
-                        dst[offset + channel] =
-                            ((premultiplied[channel] + alpha_sum / 2) / alpha_sum) as u8;
-                    }
-                }
-                dst[offset + 3] = ((alpha_sum + count / 2) / count) as u8;
-            }
-        }
+        let (dst_width, dst_height, dst) =
+            rgba_mip_next(src_width, src_height, &chain.last().unwrap().2);
         chain.push((dst_width, dst_height, dst));
         (src_width, src_height) = (dst_width, dst_height);
     }
     chain
+}
+
+fn write_rgba_mip(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture,
+            mip_level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn bc_block_bytes(format: Format) -> u32 {
+    match format {
+        Format::Dxt1 => 8,
+        Format::Dxt3 | Format::Dxt5 => 16,
+        Format::Uncompressed(_) => unreachable!("uncompressed DDS has no BC block size"),
+    }
+}
+
+/// Upload one compressed mip directly from the source/encoder buffer. Match
+/// the viewer terrain BC uploader: rows are block rows, and even 1x1/2x2
+/// levels use a physical 4x4 block extent.
+fn write_bc_mip(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    mip_level: u32,
+    width: u32,
+    height: u32,
+    format: Format,
+    blocks: &[u8],
+) {
+    let blocks_x = width.div_ceil(4);
+    let blocks_y = height.div_ceil(4);
+    let bytes_per_row = blocks_x * bc_block_bytes(format);
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture,
+            mip_level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        blocks,
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(blocks_y),
+        },
+        wgpu::Extent3d {
+            width: blocks_x * 4,
+            height: blocks_y * 4,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 #[inline]
@@ -415,27 +499,41 @@ fn upload_image(
     if width.max(height) > device.limits().max_texture_dimension_2d {
         return Err("model image exceeds device texture dimensions".into());
     }
-    let levels = rgba_mip_chain(width, height, image.as_raw());
-    let data: Vec<u8> = levels.iter().flat_map(|(_, _, level)| level.iter().copied()).collect();
-    let texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("model image with generated mip chain"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+    let mip_count = full_mip_count(width, height);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("model image with generated mip chain"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
         },
-        wgpu::util::TextureDataOrder::MipMajor,
-        &data,
-    );
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    // Move, do not clone, the decoded base level. Each next level replaces
+    // its parent only after the queue has consumed the parent's bytes.
+    let mut current = image.into_raw();
+    write_rgba_mip(queue, &texture, 0, width, height, &current);
+    let (mut mip_width, mut mip_height) = (width, height);
+    for mip_level in 1..mip_count {
+        let (next_width, next_height, next) =
+            rgba_mip_next(mip_width, mip_height, &current);
+        write_rgba_mip(
+            queue,
+            &texture,
+            mip_level,
+            next_width,
+            next_height,
+            &next,
+        );
+        current = next;
+        (mip_width, mip_height) = (next_width, next_height);
+    }
     Ok((texture, alpha_texture))
 }
 
@@ -560,10 +658,19 @@ fn upload_dds(
         return Err("model DDS exceeds device texture dimensions".into());
     }
     let target_mips = full_mip_count(first.width, first.height) as usize;
-    // DXT1/3/5 are uploaded as their authored BC blocks whenever the device
-    // supports BC compression. Partial edge blocks are valid for textures
-    // whose dimensions are not multiples of four, so do not expand those DDS
-    // images to RGBA8 just because the base extent is odd.
+    if d.mips.len() > target_mips {
+        return Err(format!(
+            "model DDS declares {} mip levels for a {}x{} texture (maximum {})",
+            d.mips.len(),
+            first.width,
+            first.height,
+            target_mips,
+        ));
+    }
+
+    // DXT1/3/5 stay in their authored BC family on capable adapters. Upload
+    // each borrowed mip slice directly rather than concatenating a second copy
+    // of the complete DDS payload in host memory.
     let native = matches!(mode, UploadMode::Auto)
         && !matches!(d.format, Format::Uncompressed(_))
         && device
@@ -580,67 +687,131 @@ fn upload_dds(
         wgpu::TextureFormat::Rgba8Unorm
     };
 
-    let mip_count = d.mips.len().max(1);
-    let mut data = Vec::new();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(if native {
+            "authored BC DDS mip chain"
+        } else {
+            "decoded DDS mip chain"
+        }),
+        size: wgpu::Extent3d {
+            width: first.width,
+            height: first.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: target_mips as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
     if native {
-        // Keep original blocks byte-for-byte. Ignore non-image trailing data
-        // accepted by the DDS parser (some client files carry a stray tail).
-        let authored_bytes: usize = d.mips.iter().map(|m| m.bytes.len()).sum();
-        data.extend_from_slice(&bytes[128..128 + authored_bytes]);
-        if mip_count < target_mips {
+        for (mip_level, mip) in d.mips.iter().enumerate() {
+            write_bc_mip(
+                queue,
+                &texture,
+                mip_level as u32,
+                mip.width,
+                mip.height,
+                d.format,
+                mip.bytes,
+            );
+        }
+
+        // Decode only the last authored mip. Generate, encode and upload each
+        // missing level before releasing its parent; no full-chain staging
+        // vector is retained.
+        if d.mips.len() < target_mips {
             let last = d.mips.last().unwrap();
-            let mut decoded_last = Vec::new();
-            append_mip(bytes, d.format, last, &mut decoded_last)?;
-            let generated = rgba_mip_chain(last.width, last.height, &decoded_last);
-            for (width, height, rgba) in generated.iter().skip(1) {
-                data.extend_from_slice(&encode_dxt_mip(d.format, *width, *height, rgba));
+            let mut current = Vec::new();
+            append_mip(bytes, d.format, last, &mut current)?;
+            let (mut width, mut height) = (last.width, last.height);
+            for mip_level in d.mips.len()..target_mips {
+                let (next_width, next_height, next_rgba) =
+                    rgba_mip_next(width, height, &current);
+                let encoded = encode_dxt_mip(d.format, next_width, next_height, &next_rgba);
+                write_bc_mip(
+                    queue,
+                    &texture,
+                    mip_level as u32,
+                    next_width,
+                    next_height,
+                    d.format,
+                    &encoded,
+                );
+                current = next_rgba;
+                (width, height) = (next_width, next_height);
             }
         }
     } else {
-        // The fallback path still preserves every authored level. Only levels
-        // absent from the DDS are generated from its final authored mip.
-        for mip in &d.mips {
-            append_mip(bytes, d.format, mip, &mut data)?;
+        // Decode and upload one authored mip at a time. Preserve the decoded
+        // final level only when more mips must be generated from it.
+        let needs_generated_mips = d.mips.len() < target_mips;
+        let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        for (mip_level, mip) in d.mips.iter().enumerate() {
+            let mut rgba = Vec::with_capacity(
+                mip.width as usize * mip.height as usize * 4,
+            );
+            append_mip(bytes, d.format, mip, &mut rgba)?;
+            write_rgba_mip(
+                queue,
+                &texture,
+                mip_level as u32,
+                mip.width,
+                mip.height,
+                &rgba,
+            );
+            if needs_generated_mips && mip_level + 1 == d.mips.len() {
+                last_rgba = Some((mip.width, mip.height, rgba));
+            }
         }
-        if mip_count < target_mips {
-            let last = d.mips.last().unwrap();
-            let mut decoded_last = Vec::new();
-            append_mip(bytes, d.format, last, &mut decoded_last)?;
-            let generated = rgba_mip_chain(last.width, last.height, &decoded_last);
-            for (_, _, rgba) in generated.iter().skip(1) {
-                data.extend_from_slice(rgba);
+
+        if let Some((mut width, mut height, mut current)) = last_rgba {
+            for mip_level in d.mips.len()..target_mips {
+                let (next_width, next_height, next) =
+                    rgba_mip_next(width, height, &current);
+                write_rgba_mip(
+                    queue,
+                    &texture,
+                    mip_level as u32,
+                    next_width,
+                    next_height,
+                    &next,
+                );
+                current = next;
+                (width, height) = (next_width, next_height);
             }
         }
     }
-
-    let texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some(if native {
-                "authored BC DDS mip chain"
-            } else {
-                "decoded DDS mip chain"
-            }),
-            size: wgpu::Extent3d {
-                width: first.width,
-                height: first.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: target_mips as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::MipMajor,
-        &data,
-    );
     Ok((texture, d.format.alpha_texture()))
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn streamed_mips_match_the_full_chain_byte_for_byte() {
+        let mut base = vec![0u8; 9 * 5 * 4];
+        for (i, pixel) in base.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[
+                (i * 11) as u8,
+                (i * 7) as u8,
+                (255usize.saturating_sub(i * 5)) as u8,
+                if i % 4 == 0 { 0 } else { 255 },
+            ]);
+        }
+        let full = rgba_mip_chain(9, 5, &base);
+        let (mut width, mut height) = (9, 5);
+        let mut current = base;
+        for (expected_width, expected_height, expected) in full.iter().skip(1) {
+            let (next_width, next_height, next) = rgba_mip_next(width, height, &current);
+            assert_eq!((next_width, next_height), (*expected_width, *expected_height));
+            assert_eq!(&next, expected);
+            current = next;
+            (width, height) = (next_width, next_height);
+        }
+    }
 
     #[test]
     fn odd_sized_base_generates_a_complete_mip_chain() {
