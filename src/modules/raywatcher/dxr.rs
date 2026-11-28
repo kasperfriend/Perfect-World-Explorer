@@ -494,9 +494,18 @@ mod imp {
         postbuild: &PostbuildInfoDesc,
     ) {
         let vtbl = *(cmdlist4 as *const *const usize);
-        let f: unsafe extern "system" fn(*mut c_void, *const BuildAsDesc, UINT, *const PostbuildInfoDesc) =
-            std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
-        f(cmdlist4, desc as *const BuildAsDesc, 1, postbuild as *const PostbuildInfoDesc);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const BuildAsDesc,
+            UINT,
+            *const PostbuildInfoDesc,
+        ) = std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
+        f(
+            cmdlist4,
+            desc as *const BuildAsDesc,
+            1,
+            postbuild as *const PostbuildInfoDesc,
+        );
     }
 
     #[inline]
@@ -687,7 +696,9 @@ mod imp {
             let mut mapped: *mut c_void = null_mut();
             let hr = (*self.resource).Map(0, &read_range, &mut mapped);
             if hr < 0 || mapped.is_null() {
-                return Err(format!("DXR compacted-size readback Map failed (0x{hr:08x})"));
+                return Err(format!(
+                    "DXR compacted-size readback Map failed (0x{hr:08x})"
+                ));
             }
             let value = std::ptr::read_unaligned(mapped as *const u64);
             let no_writes = d12::D3D12_RANGE { Begin: 0, End: 0 };
@@ -1579,7 +1590,13 @@ mod imp {
                 )
                 .map_err(|hr| format!("ID3D12GraphicsCommandList4 unavailable (0x{hr:08x})"))?;
 
-                (*size_list_ptr).CopyBufferRegion(tris.resource, 0, staging[1].resource, 0, tris_bytes);
+                (*size_list_ptr).CopyBufferRegion(
+                    tris.resource,
+                    0,
+                    staging[1].resource,
+                    0,
+                    tris_bytes,
+                );
                 (*size_list_ptr).CopyBufferRegion(
                     materials.resource,
                     0,
@@ -1627,30 +1644,31 @@ mod imp {
                 }
                 let compacted_size = compacted_size_readback.readback_u64()?;
 
-                let (blas_for_scene, compacted_from) =
-                    if compacted_size > 0 && compacted_size < blas.size {
-                        let compacted = RawBuffer::create(
-                            dev_ptr,
-                            align256(compacted_size),
-                            d12::D3D12_HEAP_TYPE_DEFAULT,
-                            d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                        )?;
-                        eprintln!(
-                            "[Raywatcher] Static BLAS compaction: {} -> {} bytes ({:.1}% smaller)",
-                            blas.size,
-                            compacted.size,
-                            (1.0 - compacted.size as f64 / blas.size as f64) * 100.0,
-                        );
-                        (compacted, Some(blas))
-                    } else {
-                        eprintln!(
-                            "[Raywatcher] Static BLAS compaction skipped (reported {} bytes for {}-byte source)",
-                            compacted_size,
-                            blas.size,
-                        );
-                        (blas, None)
-                    };
+                let (blas_for_scene, compacted_from) = if compacted_size > 0
+                    && compacted_size < blas.size
+                {
+                    let compacted = RawBuffer::create(
+                        dev_ptr,
+                        align256(compacted_size),
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    )?;
+                    eprintln!(
+                        "[Raywatcher] Static BLAS compaction: {} -> {} bytes ({:.1}% smaller)",
+                        blas.size,
+                        compacted.size,
+                        (1.0 - compacted.size as f64 / blas.size as f64) * 100.0,
+                    );
+                    (compacted, Some(blas))
+                } else {
+                    eprintln!(
+                        "[Raywatcher] Static BLAS compaction skipped (reported {} bytes for {}-byte source)",
+                        compacted_size,
+                        blas.size,
+                    );
+                    (blas, None)
+                };
                 drop(compacted_size_readback);
                 drop(compacted_size_buffer);
 
