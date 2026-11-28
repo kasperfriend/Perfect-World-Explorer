@@ -648,7 +648,7 @@ mod tests {
         let chain = rgba_mip_chain(9, 5, &base);
         let dimensions: Vec<(u32, u32)> =
             chain.iter().map(|(width, height, _)| (*width, *height)).collect();
-        assert_eq!(dimensions, [(9, 5), (4, 2), (2, 1), (1, 1)]);
+        assert_eq!(dimensions, vec![(9, 5), (4, 2), (2, 1), (1, 1)]);
         assert_eq!(chain[0].2, base);
         assert_eq!(chain.last().unwrap().2.len(), 4);
     }
@@ -669,8 +669,8 @@ mod tests {
             for (width, height, rgba) in chain.iter().skip(1) {
                 let encoded = encode_dxt_mip(format, *width, *height, rgba);
                 let bytes_per_block = if format == Format::Dxt1 { 8 } else { 16 };
-                let expected = ((width + 3) / 4) as usize
-                    * ((height + 3) / 4) as usize
+                let expected = ((*width + 3) / 4) as usize
+                    * ((*height + 3) / 4) as usize
                     * bytes_per_block;
                 assert_eq!(encoded.len(), expected, "{format:?} {width}x{height}");
             }
