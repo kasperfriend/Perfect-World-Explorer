@@ -265,6 +265,7 @@ mod imp {
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 0;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION: u32 = 0x2;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD: u32 = 0x8;
@@ -324,6 +325,11 @@ mod imp {
     // Exact COM vtable indices verified against Microsoft DirectX-Headers `d3d12.h`.
     const DEVICE5_SLOT_GET_PREBUILD_INFO: usize = 63;
     const CMDLIST4_SLOT_BUILD_AS: usize = 72;
+    // ID3D12GraphicsCommandList4 appends EmitPostbuildInfo at slot 73 and
+    // CopyRaytracingAccelerationStructure at slot 74.
+    const CMDLIST4_SLOT_COPY_AS: usize = 74;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: u32 = 0;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT: u32 = 1;
 
     #[repr(C)]
     #[derive(Default)]
@@ -396,6 +402,13 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct PostbuildInfoDesc {
+        dest_buffer: u64,
+        info_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct InstanceDesc {
         transform: [[f32; 4]; 3],
         instance_id_and_mask: u32,
@@ -416,6 +429,7 @@ mod imp {
         assert!(size_of::<RawSrvDesc>() == size_of::<d12::D3D12_SHADER_RESOURCE_VIEW_DESC>());
         assert!(size_of::<InstanceDesc>() == 64);
         assert!(size_of::<PrebuildInfo>() == 24);
+        assert!(size_of::<PostbuildInfoDesc>() == 16);
     };
 
     #[cfg(pwe_dxr_shader)]
@@ -467,6 +481,34 @@ mod imp {
         let f: unsafe extern "system" fn(*mut c_void, *const BuildAsDesc, UINT, *const c_void) =
             std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
         f(cmdlist4, desc as *const BuildAsDesc, 0, null());
+    }
+
+    /// Build an AS and ask DXR to write its compacted byte count immediately
+    /// after the build. Supplying postbuild info to the build itself avoids an
+    /// extra barrier between the AS build and its size query.
+    #[inline]
+    unsafe fn cmdlist4_build_as_with_postbuild(
+        cmdlist4: *mut c_void,
+        desc: &BuildAsDesc,
+        postbuild: &PostbuildInfoDesc,
+    ) {
+        let vtbl = *(cmdlist4 as *const *const usize);
+        let f: unsafe extern "system" fn(*mut c_void, *const BuildAsDesc, UINT, *const PostbuildInfoDesc) =
+            std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
+        f(cmdlist4, desc as *const BuildAsDesc, 1, postbuild as *const PostbuildInfoDesc);
+    }
+
+    #[inline]
+    unsafe fn cmdlist4_copy_as(cmdlist4: *mut c_void, dest: u64, src: u64) {
+        let vtbl = *(cmdlist4 as *const *const usize);
+        let f: unsafe extern "system" fn(*mut c_void, u64, u64, u32) =
+            std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_COPY_AS));
+        f(
+            cmdlist4,
+            dest,
+            src,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+        );
     }
 
     pub fn probe_hardware_rt(device: &wgpu::Device) -> (bool, Option<String>) {
@@ -636,6 +678,20 @@ mod imp {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len());
             (*self.resource).Unmap(0, null());
             Ok(())
+        }
+
+        /// Read the compacted-size UINT64 from a completed D3D12 readback buffer.
+        unsafe fn readback_u64(&self) -> Result<u64, String> {
+            let read_range = d12::D3D12_RANGE { Begin: 0, End: 8 };
+            let mut mapped: *mut c_void = null_mut();
+            let hr = (*self.resource).Map(0, &read_range, &mut mapped);
+            if hr < 0 || mapped.is_null() {
+                return Err(format!("DXR compacted-size readback Map failed (0x{hr:08x})"));
+            }
+            let value = std::ptr::read_unaligned(mapped as *const u64);
+            let no_writes = d12::D3D12_RANGE { Begin: 0, End: 0 };
+            (*self.resource).Unmap(0, &no_writes);
+            Ok(value)
         }
     }
 
