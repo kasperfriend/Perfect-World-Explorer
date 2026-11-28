@@ -8813,6 +8813,11 @@ pub fn run(
                             // stay sharp regardless of the 3D resolution scale.
                             let composed_view=if whole_frame_gamma {Some(display_gamma.as_ref().unwrap().view())} else if let Some(encode)=present_encode.as_ref() {Some(encode.view())} else {None};
                             let scene_view=composed_view.as_ref().unwrap_or(final_view);
+                            // The scaled render target is deliberately lazy. Allocate it
+                            // only once a frame is actually being rendered, before either
+                            // sRGB or raw views (and any later upscaler/Raywatcher texture)
+                            // can access it. `resize` preserves None until this point.
+                            render_scale.ensure_frame(&renderer.device);
                             // Draw the world into the scaled offscreen target, then bilinearly
                             // present it into `scene_view` before the UI pass loads that result.
                             let world_view = render_scale.view();
