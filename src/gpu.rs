@@ -4558,13 +4558,43 @@ impl Renderer {
                     .spawn(move || {
                         let started = std::time::Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            // Validate the entire first-use setup, including
+                            // the output-format render pipelines created after
+                            // Pipelines::new. If any cached SPIR-V module is rejected,
+                            // rebuild every Raywatcher resource from the original WGSL.
+                            worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new(
                                 std::sync::Arc::clone(&worker_device),
-                                worker_scene,
+                                worker_scene.clone(),
                                 worker_extent,
                                 worker_grid,
                                 worker_output_format,
                             );
+                            worker_device.poll(wgpu::Maintain::Wait);
+                            if let Some(error) =
+                                pollster::block_on(worker_device.pop_error_scope())
+                            {
+                                eprintln!(
+                                    "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
+                                );
+                                drop(gpu);
+                                worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_wgsl(
+                                    std::sync::Arc::clone(&worker_device),
+                                    worker_scene,
+                                    worker_extent,
+                                    worker_grid,
+                                    worker_output_format,
+                                );
+                                worker_device.poll(wgpu::Maintain::Wait);
+                                if let Some(fallback_error) =
+                                    pollster::block_on(worker_device.pop_error_scope())
+                                {
+                                    panic!(
+                                        "Raywatcher WGSL GPU setup failed validation: {fallback_error}"
+                                    );
+                                }
+                            }
                             if worker_hardware {
                                 gpu.initialize_hardware();
                             }
