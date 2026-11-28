@@ -3,6 +3,7 @@
 //! EventType-100 roots, including hook-attached ones) and the receiving queues
 //! they publish into.
 //! Never sends baked terrain/BMD/tree vertices through receiving-model lighting.
+use sha2::Digest;
 use crate::{
     gfx_effect_gpu, gfx_owner, model_attachment,
     model_draw_gpu::{Draw, Frame},
