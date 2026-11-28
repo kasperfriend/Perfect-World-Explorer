@@ -269,6 +269,9 @@ pub struct World {
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: HashMap<String, (std::sync::Arc<wgpu::Texture>, bool)>,
+    /// Weak content index lets different archive paths share an identical GPU
+    /// texture without extending its residency beyond the owning draws/cache.
+    content_textures: HashMap<[u8; 32], (std::sync::Weak<wgpu::Texture>, bool)>,
     receivers: crate::model_draw_gpu::ReceiverCache,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
@@ -400,6 +403,7 @@ impl World {
             slots,
             read: Box::new(read),
             textures: HashMap::new(),
+            content_textures: HashMap::new(),
             receivers: Default::default(),
             sampler,
             format: format.remove_srgb_suffix(),
@@ -802,6 +806,8 @@ impl World {
             // texture and pipeline ever visited after its last draw is evicted.
             self.textures
                 .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
+            self.content_textures
+                .retain(|_, (texture, _)| texture.strong_count() > 0);
             self.receivers.trim_unreferenced();
         }
     }
@@ -1573,6 +1579,7 @@ impl World {
             slots,
             read,
             textures,
+            content_textures,
             receivers,
             sampler,
             format,
@@ -1620,6 +1627,7 @@ impl World {
                 *format,
                 read,
                 textures,
+                content_textures,
                 receivers,
             );
             if let Err(e) = outcome {
@@ -1938,6 +1946,7 @@ fn draw_one(
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: &mut HashMap<String, (std::sync::Arc<wgpu::Texture>, bool)>,
+    content_textures: &mut HashMap<[u8; 32], (std::sync::Weak<wgpu::Texture>, bool)>,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
@@ -1992,6 +2001,17 @@ fn draw_one(
                 return Ok(texture.clone());
             }
             let data = read(path)?;
+            // Exact source bytes imply the same GPU format, mip contents and
+            // alpha metadata. Share an existing live allocation across alias
+            // paths rather than uploading an identical texture a second time.
+            // The weak index does not pin memory when the last draw goes away.
+            let digest: [u8; 32] = sha2::Sha256::digest(&data).into();
+            if let Some((cached, alpha)) = content_textures.get(&digest) {
+                if let Some(texture) = cached.upgrade() {
+                    textures.insert(path.into(), (texture.clone(), *alpha));
+                    return Ok((texture, *alpha));
+                }
+            }
             let (texture, alpha) = crate::model_texture_gpu::upload_with_alpha(
                 device,
                 queue,
@@ -1999,6 +2019,7 @@ fn draw_one(
                 crate::model_texture_gpu::UploadMode::Auto,
             )?;
             let texture = std::sync::Arc::new(texture);
+            content_textures.insert(digest, (std::sync::Arc::downgrade(&texture), alpha));
             textures.insert(path.into(), (texture.clone(), alpha));
             Ok((texture, alpha))
         },
@@ -2027,6 +2048,18 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_digest_aliases_only_identical_source_bytes() {
+        let dds = b"DDS \x01\x02\x03";
+        let alias = b"DDS \x01\x02\x03";
+        let distinct = b"DDS \x01\x02\x04";
+        let digest = |bytes: &[u8]| -> [u8; 32] {
+            sha2::Sha256::digest(bytes).into()
+        };
+        assert_eq!(digest(dds), digest(alias));
+        assert_ne!(digest(dds), digest(distinct));
+    }
 
     #[test]
     fn normalized_frustum_planes_preserve_sphere_visibility() {
