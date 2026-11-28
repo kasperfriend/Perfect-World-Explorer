@@ -3,7 +3,6 @@
 //! EventType-100 roots, including hook-attached ones) and the receiving queues
 //! they publish into.
 //! Never sends baked terrain/BMD/tree vertices through receiving-model lighting.
-use sha2::Digest;
 use crate::{
     gfx_effect_gpu, gfx_owner, model_attachment,
     model_draw_gpu::{Draw, Frame},
@@ -11,6 +10,7 @@ use crate::{
     scene_lights::{DynamicLight, LightPublications, SceneLights, StaticGrid},
     world_models::Assets,
 };
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -2055,9 +2055,7 @@ mod tests {
         let dds = b"DDS \x01\x02\x03";
         let alias = b"DDS \x01\x02\x03";
         let distinct = b"DDS \x01\x02\x04";
-        let digest = |bytes: &[u8]| -> [u8; 32] {
-            sha2::Sha256::digest(bytes).into()
-        };
+        let digest = |bytes: &[u8]| -> [u8; 32] { sha2::Sha256::digest(bytes).into() };
         assert_eq!(digest(dds), digest(alias));
         assert_ne!(digest(dds), digest(distinct));
     }
