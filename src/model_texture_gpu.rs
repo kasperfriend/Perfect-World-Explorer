@@ -651,6 +651,10 @@ fn upload_dds(
     // of the complete DDS payload in host memory.
     let native = matches!(mode, UploadMode::Auto)
         && !matches!(d.format, Format::Uncompressed(_))
+        // wgpu 0.19 requires the base extent of a BC texture to be block-aligned.
+        // Odd-sized client DDS files therefore use the decoded fallback.
+        && first.width % 4 == 0
+        && first.height % 4 == 0
         && device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
