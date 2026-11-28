@@ -266,6 +266,7 @@ mod imp {
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION: u32 = 0x2;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY: u32 = 0x10;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD: u32 = 0x8;
@@ -1458,7 +1459,8 @@ mod imp {
                     // the compaction metadata so the post-build copy can strip
                     // unused BVH allocation without changing traversal results.
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
-                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: geoms.len() as UINT,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -1495,7 +1497,8 @@ mod imp {
                 let instance_desc_ref = reusable_instance_desc.as_ref().unwrap();
                 let tlas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -1551,7 +1554,9 @@ mod imp {
                     if let Some((_, old_scratch)) = reusable_scratch.take() {
                         staging.push(old_scratch);
                     }
-                    let new_cap = align256(scratch_size + (scratch_size / 4));
+                    // scratch_size is already 256-byte aligned; avoid keeping
+                    // an unused growth cushion in this long-lived GPU allocation.
+                    let new_cap = scratch_size;
                     let buf = RawBuffer::create(
                         dev_ptr,
                         new_cap,
@@ -2086,7 +2091,10 @@ mod imp {
                     if let Some((_, old)) = self.dyn_verts[s].take() {
                         retired_now.push(old);
                     }
-                    let cap = align256((vbytes + vbytes / 4).max(32 * 1024));
+                    // The character's vertex count is normally stable. Grow
+                    // exactly when it changes instead of reserving 25% slack in
+                    // each of the three upload buffers.
+                    let cap = align256(vbytes.max(32 * 1024));
                     let mut buf = RawBuffer::create(
                         dev_ptr,
                         cap,
@@ -2122,7 +2130,8 @@ mod imp {
                 let mut blas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -2146,7 +2155,8 @@ mod imp {
                     if let Some((_, old)) = self.dyn_blas[s].take() {
                         retired_now.push(old);
                     }
-                    let cap = align256(bsize + bsize / 4);
+                    // bsize is already aligned; avoid retaining unused growth slack.
+                    let cap = bsize;
                     let buf = RawBuffer::create(
                         dev_ptr,
                         cap,
@@ -2197,7 +2207,8 @@ mod imp {
                 let mut tlas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 2,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -2221,7 +2232,8 @@ mod imp {
                     if let Some((_, old)) = self.reusable_scratch.take() {
                         retired_now.push(old);
                     }
-                    let cap = align256(scratch_needed + scratch_needed / 4);
+                    // scratch_needed is already aligned to the DXR requirement.
+                    let cap = scratch_needed;
                     let buf = RawBuffer::create(
                         dev_ptr,
                         cap,
@@ -2244,7 +2256,8 @@ mod imp {
                     if let Some((_, old)) = self.dyn_tlas[s].take() {
                         retired_now.push(old);
                     }
-                    let cap = align256(tsize + tsize / 4);
+                    // tsize is already aligned; avoid retaining unused growth slack.
+                    let cap = tsize;
                     let buf = RawBuffer::create(
                         dev_ptr,
                         cap,
