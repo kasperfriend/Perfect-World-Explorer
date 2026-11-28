@@ -41,6 +41,9 @@ pub mod plan;
 pub mod shade;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) mod shader_cache;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reconstruct;

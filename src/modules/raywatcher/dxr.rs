@@ -188,8 +188,7 @@ mod imp {
     };
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
-        crate::diagnostics::explorer_root()
-            .join("cache")
+        crate::app_paths::cache_root()
             .join("raywatcher")
             .join(format!("dxr-pso-v1-{key:016x}.bin"))
     }

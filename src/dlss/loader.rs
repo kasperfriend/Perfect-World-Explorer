@@ -1543,27 +1543,28 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
 }
 
 fn ngx_app_dir() -> String {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let root = crate::app_paths::ngx_logs_dir();
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local)
-                .join("PerfectWorldExplorer")
-                .join("NGX"),
-        );
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ngx-logs"));
+        let legacy = PathBuf::from(local)
+            .join("PerfectWorldExplorer")
+            .join("NGX");
+        if let Err(error) = crate::app_paths::migrate_legacy_directory(&legacy, &root) {
+            super::diag(&format!("[NGX] could not migrate old logs from {}: {error}", legacy.display()));
         }
     }
-    candidates.push(std::env::temp_dir().join("PerfectWorldExplorer-NGX"));
-    for candidate in candidates {
-        if std::fs::create_dir_all(&candidate).is_err() {
-            continue;
-        }
-        if is_writable(&candidate) {
-            return candidate.to_string_lossy().into_owned();
-        }
+    if !crate::diagnostics::inside_client(&root)
+        && std::fs::create_dir_all(&root).is_ok()
+        && is_writable(&root)
+    {
+        return root.to_string_lossy().into_owned();
+    }
+
+    // Keep the portable root as the primary location; use temp only if it is
+    // genuinely unwritable or the executable itself is inside the game client.
+    let fallback = std::env::temp_dir().join("PerfectWorldExplorer-NGX");
+    if std::fs::create_dir_all(&fallback).is_ok() && is_writable(&fallback) {
+        return fallback.to_string_lossy().into_owned();
     }
     ".".to_string()
 }

@@ -1781,6 +1781,7 @@ dependencies = [
  "goblin",
  "image",
  "minifb",
+ "naga",
  "png 0.17.16",
  "pollster",
  "raw-window-handle",

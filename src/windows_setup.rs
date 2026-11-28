@@ -224,11 +224,9 @@ pub fn prepare_trees_for_scene(
             scene_path.display()
         ));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA is not set")?
-        .join("PerfectWorldViewer")
-        .join("tree-cache");
+    let base = crate::app_paths::cache_root().join("tree-cache");
+    crate::app_paths::migrate_legacy_viewer_directory("tree-cache", &base)
+        .map_err(|e| format!("Cannot migrate existing SpeedTree cache: {e}"))?;
     fs::create_dir_all(&base).map_err(|e| format!("Cannot create tree cache: {e}"))?;
     let key = cache_key(element, scene_path, tree_type_count)?;
     let final_dir = base.join(format!("pwt09-{key:016x}"));
@@ -1531,9 +1529,9 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
     }
 }
 fn settings_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("PerfectWorldViewer").join("client-folder.utf16"))
+    let path = crate::app_paths::settings_file("client-folder.utf16");
+    crate::app_paths::migrate_legacy_viewer_file("client-folder.utf16", &path);
+    Some(path)
 }
 fn remembered() -> Option<PathBuf> {
     let data = fs::read(settings_file()?).ok()?;
@@ -1547,7 +1545,7 @@ fn remembered() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&v)))
 }
 fn remember(path: &Path) -> Result<(), String> {
-    let file = settings_file().ok_or("LOCALAPPDATA is not set")?;
+    let file = settings_file().ok_or("application settings path is unavailable")?;
     fs::create_dir_all(file.parent().ok_or("Invalid settings path")?).map_err(|e| e.to_string())?;
     let bytes: Vec<u8> = path
         .as_os_str()

@@ -1,0 +1,221 @@
+//! Persistent Raywatcher shader intermediate cache.
+//!
+//! WGSL is parsed, validated and emitted as SPIR-V on a cold cache entry. The
+//! SPIR-V artifact is then reused on later launches. wgpu still creates a
+//! device-specific ShaderModule and backend pipelines for each adapter/session;
+//! DXR's driver-specific PSO cache remains separate in dxr.rs.
+
+use naga::{back::spv, front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const MAGIC: &[u8; 8] = b"PWERSPV1";
+const FORMAT_VERSION: u32 = 1;
+const HEADER_BYTES: usize = 8 + 4 + 32 + 4;
+const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024;
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn cache_key(source: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"Perfect-World-Explorer/Raywatcher/WGSL-to-SPIRV");
+    hash.update(FORMAT_VERSION.to_le_bytes());
+    hash.update(b"naga-0.19.2/spv-1.0");
+    hash.update((source.len() as u64).to_le_bytes());
+    hash.update(source.as_bytes());
+    hash.finalize().into()
+}
+
+fn cache_path(key: &[u8; 32]) -> PathBuf {
+    crate::app_paths::cache_root()
+        .join("raywatcher")
+        .join("shaders-v1")
+        .join(format!("{}.spvbin", hex(key)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+fn encode(key: &[u8; 32], words: &[u32]) -> Option<Vec<u8>> {
+    let payload_bytes = words.len().checked_mul(4)?;
+    if words.first().copied() != Some(SPIRV_MAGIC) || payload_bytes > MAX_SPIRV_BYTES {
+        return None;
+    }
+    let word_count = u32::try_from(words.len()).ok()?;
+    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload_bytes);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&word_count.to_le_bytes());
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+fn decode(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() < HEADER_BYTES
+        || &bytes[..8] != MAGIC
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION
+        || &bytes[12..44] != key
+    {
+        return None;
+    }
+    let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
+    let payload_bytes = words.checked_mul(4)?;
+    if payload_bytes > MAX_SPIRV_BYTES || bytes.len() != HEADER_BYTES.checked_add(payload_bytes)? {
+        return None;
+    }
+    let mut output = Vec::with_capacity(words);
+    for chunk in bytes[HEADER_BYTES..].chunks_exact(4) {
+        output.push(u32::from_le_bytes(chunk.try_into().ok()?));
+    }
+    (output.first().copied() == Some(SPIRV_MAGIC)).then_some(output)
+}
+
+pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
+    let module = wgsl::parse_str(source).map_err(|error| format!("WGSL parse: {error:?}"))?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|error| format!("WGSL validation: {error:?}"))?;
+    let options = spv::Options::default();
+    spv::write_vec(&module, &info, &options, None)
+        .map_err(|error| format!("SPIR-V emit: {error:?}"))
+}
+
+fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
+    let path = cache_path(key);
+    let metadata = fs::metadata(&path).ok()?;
+    if metadata.len() > (HEADER_BYTES + MAX_SPIRV_BYTES) as u64 || metadata.len() < HEADER_BYTES as u64 {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
+    match decode(key, &bytes) {
+        Some(words) => Some(words),
+        None => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
+}
+
+fn store(key: &[u8; 32], words: &[u32]) {
+    let Some(bytes) = encode(key, words) else { return; };
+    let path = cache_path(key);
+    let Some(parent) = path.parent() else { return; };
+    if let Err(error) = fs::create_dir_all(parent) {
+        eprintln!("[Raywatcher] could not create shader-cache folder {}: {error}", parent.display());
+        return;
+    }
+
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return; };
+    let temp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match fs::rename(&temp, &path) {
+            Ok(()) => Ok(()),
+            Err(_error) if path.is_file() => {
+                let _ = fs::remove_file(&temp);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        eprintln!("[Raywatcher] could not write shader cache {}: {error}", path.display());
+    }
+}
+
+pub(super) fn create_shader_module(
+    device: &wgpu::Device,
+    label: &'static str,
+    source: &'static str,
+) -> wgpu::ShaderModule {
+    let key = cache_key(source);
+    let (words, hit) = match load(&key) {
+        Some(words) => (words, true),
+        None => match compile_wgsl_to_spirv(source) {
+            Ok(words) => {
+                store(&key, &words);
+                (words, false)
+            }
+            Err(error) => {
+                eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
+                return device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+                });
+            }
+        },
+    };
+    eprintln!(
+        "[Raywatcher] shader {}: {} ({})",
+        if hit { "cache hit" } else { "compiled and cached" },
+        label,
+        cache_path(&key).display()
+    );
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_cache_envelope_round_trips_and_binds_the_source_key() {
+        let key = cache_key("@compute @workgroup_size(1) fn main() {}");
+        let words = vec![SPIRV_MAGIC, 0x0001_0000, 0, 1, 0];
+        let bytes = encode(&key, &words).unwrap();
+        assert_eq!(decode(&key, &bytes), Some(words));
+        assert_eq!(decode(&cache_key("different source"), &bytes), None);
+    }
+
+    #[test]
+    fn shader_cache_rejects_corrupt_headers_and_lengths() {
+        let key = cache_key("source");
+        let bytes = encode(&key, &[SPIRV_MAGIC, 1, 2, 3, 4]).unwrap();
+        let mut corrupt_magic = bytes.clone();
+        corrupt_magic[0] ^= 0xff;
+        assert_eq!(decode(&key, &corrupt_magic), None);
+        let mut corrupt_length = bytes;
+        corrupt_length[44..48].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(decode(&key, &corrupt_length), None);
+    }
+
+    #[test]
+    fn naga_compiles_wgsl_to_spirv() {
+        let words = compile_wgsl_to_spirv("@compute @workgroup_size(1) fn main() {}").unwrap();
+        assert_eq!(words.first().copied(), Some(SPIRV_MAGIC));
+    }
+}

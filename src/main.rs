@@ -26,6 +26,7 @@ fn read_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
         .map_err(|e| format!("invalid string: {e}"))
 }
 mod angelica_pck;
+mod app_paths;
 mod animation;
 mod bmd;
 mod bmd_baked;
@@ -677,10 +678,7 @@ fn terrain(
     for _ in 0..count {
         names.push(read_string(&t, &mut pos)?)
     }
-    let cache_root = std::env::var_os("PW_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cache"))
-        .join("terrain-v1");
+    let cache_root = crate::app_paths::cache_root().join("terrain-v1");
     // Residency choice, made before a single block is read:
     //
     // * All to VRAM keeps the decoded grid in memory and never writes a cache.

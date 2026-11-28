@@ -141,7 +141,8 @@ pass in the source that this table does not cover.
 
 ## 4. Settings keys (persisted, `view_settings.rs` — unchanged by this work unless listed)
 
-Version 1 text file (`%LOCALAPPDATA%\PerfectWorldViewer\viewer-settings.txt`).
+Version 1 text file (`<viewer root>\settings\viewer-settings.txt`); the old
+`%LOCALAPPDATA%\PerfectWorldViewer` file is migrated on first access.
 Keys parsed today: `radius, terrain_cutoff, tree_lod_scale, scenery_quality,
 camera_speed, boost, sensitivity, far, time_of_day, time_pass_enabled,
 time_pass_speed, all_to_vram, whole_world, water_reflections, world_effects,

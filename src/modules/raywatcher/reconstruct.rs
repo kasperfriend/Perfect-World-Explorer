@@ -427,10 +427,11 @@ fn fs(i: VOut) -> FOut {
 
     impl PrepPipeline {
         fn new(device: &wgpu::Device) -> Self {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                source: wgpu::ShaderSource::Wgsl(PREP_SHADER.into()),
-            });
+            let module = super::shader_cache::create_shader_module(
+                device,
+                "raywatcher dlss-rr prep",
+                PREP_SHADER,
+            );
             let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1493,5 +1494,16 @@ mod ffi_tests {
             ],
             [1, 2, 4, 8, 16, 32, 64]
         );
+    }
+}
+
+
+#[cfg(test)]
+mod persistent_shader_cache_tests {
+    #[test]
+    fn dlss_ray_reconstruction_prep_emits_spirv() {
+        let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
+            .expect("DLSS Ray Reconstruction prep shader should compile to SPIR-V");
+        assert_eq!(words.first().copied(), Some(0x0723_0203));
     }
 }

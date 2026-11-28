@@ -3282,10 +3282,7 @@ struct Pipelines {
 
 impl Pipelines {
     fn new(device: &wgpu::Device) -> Self {
-        let gbuf_prep_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher gbuf prep"),
-            source: wgpu::ShaderSource::Wgsl(GBUF_PREP_SHADER.into()),
-        });
+        let gbuf_prep_module = super::shader_cache::create_shader_module(device, "raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -3321,18 +3318,9 @@ impl Pipelines {
             module: &gbuf_prep_module,
             entry_point: "gbuf_prep",
         });
-        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher trace"),
-            source: wgpu::ShaderSource::Wgsl(RAY_SHADER.into()),
-        });
-        let denoise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher denoise"),
-            source: wgpu::ShaderSource::Wgsl(DENOISE_SHADER.into()),
-        });
-        let screen_raster_copy_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher full-resolution raster copy"),
-            source: wgpu::ShaderSource::Wgsl(SCREEN_RASTER_COPY_SHADER.into()),
-        });
+        let trace_module = super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER);
+        let denoise_module = super::shader_cache::create_shader_module(device, "raywatcher denoise", DENOISE_SHADER);
+        let screen_raster_copy_module = super::shader_cache::create_shader_module(device, "raywatcher full-resolution raster copy", SCREEN_RASTER_COPY_SHADER);
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher scene"),
             entries: &[
@@ -3510,10 +3498,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher blit"),
-                source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
-            }),
+            blit_module: super::shader_cache::create_shader_module(device, "raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -3541,10 +3526,7 @@ impl Pipelines {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            composite_module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher composite"),
-                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-            }),
+            composite_module: super::shader_cache::create_shader_module(device, "raywatcher composite", COMPOSITE_SHADER),
             composite_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher composite"),
                 entries: &[
@@ -7217,5 +7199,27 @@ mod reflection_sampling_regression_tests {
     #[test]
     fn steep_terrain_depth_gradients_are_not_rejected_as_discontinuities() {
         assert!(GBUF_PREP_SHADER.contains("let max_rel_dz = 0.18;"));
+    }
+}
+
+
+#[cfg(test)]
+mod persistent_shader_cache_tests {
+    use super::*;
+
+    #[test]
+    fn all_raywatcher_compute_and_fullscreen_shaders_emit_spirv() {
+        for (label, source) in [
+            ("gbuf prep", GBUF_PREP_SHADER),
+            ("trace", RAY_SHADER),
+            ("denoiser", DENOISE_SHADER),
+            ("raster copy", SCREEN_RASTER_COPY_SHADER),
+            ("blit", BLIT_SHADER),
+            ("composite", COMPOSITE_SHADER),
+        ] {
+            let words = super::super::shader_cache::compile_wgsl_to_spirv(source)
+                .unwrap_or_else(|error| panic!("{label} shader did not compile to SPIR-V: {error}"));
+            assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
+        }
     }
 }

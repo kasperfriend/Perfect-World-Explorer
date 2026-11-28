@@ -49,7 +49,7 @@ The executable resolves `Modules` relative to its own location, not the current 
 
 **Populator** draws the world population the client itself ships. It reads the selected client's `element/data/task_npc.data` — 1,572 task-NPC records of which 515 carry a real position and 1,057 are marked `0,0` for the server to place — resolves each placed record to its `NPC_ESSENCE` template in `elements.data`, and draws that template's real rig from `models.pck` at the authored world position and height. The settings window reports how many placements are in range and offers **Go to the nearest placement**, because the client's own placements cluster in towns. Each actor carries the template's own name overhead the way the client draws it: the family and height come from the client's own `Configs\fonts.txt` (`"Arial Unicode MS" 12 0 0`, the row that file labels 玩家和NPC头顶称谓文字 — player and NPC overhead names), the labels are fixed-size screen text and a label the camera cannot see is dropped, so no name shows through a building or a hill. Each actor plays its rig's own idle — the client's `站立` combined action, which the client itself falls back from to `休闲`, else the ordinary clip that names, else the rig's own `待机`/`站立`/`休闲`/`idle` clip — and the settings line reports how many drawn actors are actually moving, because a pose is fingerprinted each frame instead of assuming the schedule works. The 515 placements resolve to 92 distinct rigs, 86 of which ship an idle clip of 1.6–2.3 s (24–36 frames at the skeletons' 15 fps) with 100–478 rotation keys in the skeleton; the other six are scenery — chests, rocks, a furnace, a tree, an altar — that ship no idle action at all and correctly hold their authored pose. `tools/npc_idle_report.py` regenerates that per-rig table into `Findings/npc-idle-evidence.md` straight from `models.pck`, `elements.data` and `task_npc.data`. Each actor also stands on the client's own building floors — bridge decks, platforms and interior floors — or on the upward-facing top of the model it was authored onto when that model ships no collision hull, because `task_npc.data` stores no height for most placements and the terrain under a bridge is the river bed. A placement can also be *inside* a wall at the right height, which no height query fixes: the actor's own box is tested against the same hulls, and a placement authored into geometry either drops to the ground under a solid plate it was lifted onto or moves to the nearest free spot within 2.5 units that keeps its height, while one with nowhere to go keeps its authored column and is counted under `in walls` rather than being moved invisibly. Spawn distance defaults to the client's own 420-unit scene window and is adjustable together with the number of simultaneously drawn actors, the name distance and building-floor support; the settings window sits beside the Walker panel. The per-frame cost is bounded rather than proportional to the crowd the host renders the add-ons once per pass (main, reflection, refraction) and the module poses each actor once per frame and re-uploads vertices only when the pose actually changed, skips actors no pass can see, updates a retained rig's vertices without re-running the draw validation, re-skins distant actors every second or third frame, tests overhead-name occlusion a few times a second instead of every frame, reconciles the streamed set by index instead of a quadratic scan, caches the placement search until the camera moves, and stops decompressing rigs once a frame has spent 4 ms on them. Mobs load the real 4,208 `MONSTER_ESSENCE` templates but stay unspawned, because mob placement lives in the server's `gamedata/npcgen.data`, which the client does not ship; for the same reason actors move only along real navigation paths and therefore stand still without server route data. Nothing is invented to fill those gaps, and there is no combat, dialogue or other interaction.
 
-**Security:** The application executes the 32-bit `speedtreert.dll` from the selected client through an embedded helper. Only use a client you trust. Settings and the selected path are stored under `%LOCALAPPDATA%\PerfectWorldViewer`; derived tree geometry is cached in its `tree-cache` subfolder. The installation itself is not modified. Do not upload client data or the derived cache.
+**Security:** The application executes the 32-bit `speedtreert.dll` from the selected client through an embedded helper. Only use a client you trust. Portable settings and the selected path are stored under `<viewer root>/settings`; derived renderer and SpeedTree caches live under `<viewer root>/cache`, and diagnostics are written under `<viewer root>/pwe-logs`. Existing `%LOCALAPPDATA%/PerfectWorldViewer` settings, remembered client path and SpeedTree cache are migrated into the portable folders on first use. Keep the viewer root writable and separate from the game client installation. The installation itself is not modified. Do not upload client data or the derived cache.
 
 ### Loading screen
 
@@ -351,6 +351,10 @@ not applicable to the client's existing PCK encoding. No DirectStorage hardware
 benchmark has been run here; use the normal build unless you have the
 SDK/runtime and can measure on the target machine.
 
+### Raywatcher shader cache
+
+Raywatcher translates each WGSL shader to a validated SPIR-V intermediate on a cold cache entry and stores it under `<viewer root>/cache/raywatcher/shaders-v1/`. The artifact key includes the shader source, cache format and pinned Naga compiler version, so an edited shader or compiler/cache-version change produces a fresh entry. Warm launches load the stored SPIR-V instead of rerunning the WGSL front end. wgpu still creates device-specific shader modules and render/compute pipelines for the active adapter; the DXR driver-specific PSO cache remains separately stored under `cache/raywatcher/`. Corrupt or stale artifacts are discarded and rebuilt. These files are derived local cache data and are not part of a portable release.
+
 ### Whole-world scenery upload pacing
 
 Enabling **Render whole world** still requires the viewer to build the whole
@@ -362,8 +366,8 @@ uses integer nearest-neighbor blits instead of per-pixel floating-point
 sampling, and small mip levels avoid repeatedly spawning worker teams. Geometry
 batches default to 2 million vertices (from 1 million) to reduce GPU buffer/page
 bookkeeping; `PW_WORLD_PAGE_VERTICES=1000000..8000000` tunes that tradeoff.
-Finished CPU pages are persisted under `cache/world-pages-v1/` (or beneath
-`PW_CACHE_DIR`) and reused on later runs, including with **All to VRAM** enabled.
+Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v1/` (or beneath
+`PW_CACHE_DIR`, resolved relative to the viewer root when it is not absolute) and reused on later runs, including with **All to VRAM** enabled.
 The cache is keyed from the world placements and source archive metadata, has
 per-page checksums, and is published atomically only after a complete build.
 It skips PCK indexing, model/texture reads and decoding, geometry/atlas/mip
@@ -426,15 +430,16 @@ world-page cache to force a rebuild.
 ### RAM-first lossless terrain cache
 
 The viewer now writes validated terrain heights/normals directly into
-`cache/terrain-v1/` beneath its working directory, one source block at a time.
+`<viewer root>/cache/terrain-v1/`, one source block at a time.
 It does **not** allocate complete height/normal grids in RAM. Row-local XOR
 byte planes plus zlib preserve every original float/normal bit; a shared LRU
 keeps a **2 MiB decoded hot set** for terrain and map navigation. There is also
 small block-index metadata and one pinned block per active reader. This is a
 CPU terrain-data budget, not a whole-program or GPU-memory limit.
 
-- `PW_CACHE_DIR` changes the cache root (the `terrain-v1` namespace is appended).
-  Choose a writable local disk with free space. No client files are modified.
+- `PW_CACHE_DIR` changes the cache root (the `terrain-v1` namespace is appended);
+  relative values are resolved from the viewer root. Choose a writable local disk
+  with free space. No client files are modified.
 - `PW_TERRAIN_RAM_MIB=1` minimizes the terrain hot set; larger values up to 256
   trade RAM for fewer page reads. Default: 2. More disk reads are an intentional
   RAM/latency tradeoff; slow disks can cause streaming stalls.
