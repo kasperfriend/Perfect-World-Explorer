@@ -133,15 +133,10 @@ fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool), String> {
     Ok((image.into_rgba8(), alpha_texture))
 }
 
-
 /// Build a complete mip chain from an RGBA8 base level. Odd dimensions are
 /// filtered over their complete source footprint instead of dropping the last
 /// row or column. RGB is averaged in premultiplied-alpha space to avoid fringes.
-fn rgba_mip_next(
-    src_width: u32,
-    src_height: u32,
-    src: &[u8],
-) -> (u32, u32, Vec<u8>) {
+fn rgba_mip_next(src_width: u32, src_height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
     let dst_width = (src_width / 2).max(1);
     let dst_height = (src_height / 2).max(1);
     let mut dst = vec![0u8; dst_width as usize * dst_height as usize * 4];
@@ -180,11 +175,7 @@ fn rgba_mip_next(
 
 /// Complete-chain helper retained for tests. Production uploads stream one
 /// level at a time to avoid keeping the full chain.
-fn rgba_mip_chain(
-    width: u32,
-    height: u32,
-    base: &[u8],
-) -> Vec<(u32, u32, Vec<u8>)> {
+fn rgba_mip_chain(width: u32, height: u32, base: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
     let mut chain = vec![(width, height, base.to_vec())];
     let (mut src_width, mut src_height) = (width, height);
     while src_width > 1 || src_height > 1 {
@@ -353,10 +344,8 @@ fn encode_bc_colour_block(pixels: &[[u8; 4]; 16], allow_transparency: bool) -> [
         palette[3] = [0; 3];
     } else {
         for channel in 0..3 {
-            palette[2][channel] =
-                ((2 * p0[channel] as u16 + p1[channel] as u16) / 3) as u8;
-            palette[3][channel] =
-                ((p0[channel] as u16 + 2 * p1[channel] as u16) / 3) as u8;
+            palette[2][channel] = ((2 * p0[channel] as u16 + p1[channel] as u16) / 3) as u8;
+            palette[3][channel] = ((p0[channel] as u16 + 2 * p1[channel] as u16) / 3) as u8;
         }
     }
 
@@ -398,8 +387,7 @@ fn block_pixels(rgba: &[u8], width: u32, height: u32, bx: u32, by: u32) -> [[u8;
             let sx = (bx * 4 + x).min(width - 1);
             let sy = (by * 4 + y).min(height - 1);
             let offset = ((sy * width + sx) * 4) as usize;
-            pixels[(y * 4 + x) as usize]
-                .copy_from_slice(&rgba[offset..offset + 4]);
+            pixels[(y * 4 + x) as usize].copy_from_slice(&rgba[offset..offset + 4]);
         }
     }
     pixels
@@ -413,13 +401,11 @@ fn encode_bc_alpha_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
     palette[1] = a1;
     if a0 > a1 {
         for i in 1..7 {
-            palette[i + 1] =
-                (((7 - i) as u16 * a0 as u16 + i as u16 * a1 as u16) / 7) as u8;
+            palette[i + 1] = (((7 - i) as u16 * a0 as u16 + i as u16 * a1 as u16) / 7) as u8;
         }
     } else {
         for i in 1..5 {
-            palette[i + 1] =
-                (((5 - i) as u16 * a0 as u16 + i as u16 * a1 as u16) / 5) as u8;
+            palette[i + 1] = (((5 - i) as u16 * a0 as u16 + i as u16 * a1 as u16) / 5) as u8;
         }
         palette[6] = 0;
         palette[7] = 255;
@@ -521,16 +507,8 @@ fn upload_image(
     write_rgba_mip(queue, &texture, 0, width, height, &current);
     let (mut mip_width, mut mip_height) = (width, height);
     for mip_level in 1..mip_count {
-        let (next_width, next_height, next) =
-            rgba_mip_next(mip_width, mip_height, &current);
-        write_rgba_mip(
-            queue,
-            &texture,
-            mip_level,
-            next_width,
-            next_height,
-            &next,
-        );
+        let (next_width, next_height, next) = rgba_mip_next(mip_width, mip_height, &current);
+        write_rgba_mip(queue, &texture, mip_level, next_width, next_height, &next);
         current = next;
         (mip_width, mip_height) = (next_width, next_height);
     }
@@ -728,8 +706,7 @@ fn upload_dds(
             append_mip(bytes, d.format, last, &mut current)?;
             let (mut width, mut height) = (last.width, last.height);
             for mip_level in d.mips.len()..target_mips {
-                let (next_width, next_height, next_rgba) =
-                    rgba_mip_next(width, height, &current);
+                let (next_width, next_height, next_rgba) = rgba_mip_next(width, height, &current);
                 let encoded = encode_dxt_mip(d.format, next_width, next_height, &next_rgba);
                 write_bc_mip(
                     queue,
@@ -750,9 +727,7 @@ fn upload_dds(
         let needs_generated_mips = d.mips.len() < target_mips;
         let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
         for (mip_level, mip) in d.mips.iter().enumerate() {
-            let mut rgba = Vec::with_capacity(
-                mip.width as usize * mip.height as usize * 4,
-            );
+            let mut rgba = Vec::with_capacity(mip.width as usize * mip.height as usize * 4);
             append_mip(bytes, d.format, mip, &mut rgba)?;
             write_rgba_mip(
                 queue,
@@ -769,8 +744,7 @@ fn upload_dds(
 
         if let Some((mut width, mut height, mut current)) = last_rgba {
             for mip_level in d.mips.len()..target_mips {
-                let (next_width, next_height, next) =
-                    rgba_mip_next(width, height, &current);
+                let (next_width, next_height, next) = rgba_mip_next(width, height, &current);
                 write_rgba_mip(
                     queue,
                     &texture,
@@ -806,7 +780,10 @@ mod tests {
         let mut current = base;
         for (expected_width, expected_height, expected) in full.iter().skip(1) {
             let (next_width, next_height, next) = rgba_mip_next(width, height, &current);
-            assert_eq!((next_width, next_height), (*expected_width, *expected_height));
+            assert_eq!(
+                (next_width, next_height),
+                (*expected_width, *expected_height)
+            );
             assert_eq!(&next, expected);
             current = next;
             (width, height) = (next_width, next_height);
@@ -817,8 +794,10 @@ mod tests {
     fn odd_sized_base_generates_a_complete_mip_chain() {
         let base = vec![255u8; 9 * 5 * 4];
         let chain = rgba_mip_chain(9, 5, &base);
-        let dimensions: Vec<(u32, u32)> =
-            chain.iter().map(|(width, height, _)| (*width, *height)).collect();
+        let dimensions: Vec<(u32, u32)> = chain
+            .iter()
+            .map(|(width, height, _)| (*width, *height))
+            .collect();
         assert_eq!(dimensions, vec![(9, 5), (4, 2), (2, 1), (1, 1)]);
         assert_eq!(chain[0].2, base);
         assert_eq!(chain.last().unwrap().2.len(), 4);
@@ -840,9 +819,8 @@ mod tests {
             for (width, height, rgba) in chain.iter().skip(1) {
                 let encoded = encode_dxt_mip(format, *width, *height, rgba);
                 let bytes_per_block = if format == Format::Dxt1 { 8 } else { 16 };
-                let expected = ((*width + 3) / 4) as usize
-                    * ((*height + 3) / 4) as usize
-                    * bytes_per_block;
+                let expected =
+                    ((*width + 3) / 4) as usize * ((*height + 3) / 4) as usize * bytes_per_block;
                 assert_eq!(encoded.len(), expected, "{format:?} {width}x{height}");
             }
         }
