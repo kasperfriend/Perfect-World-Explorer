@@ -17,7 +17,7 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"PWERSPV1";
 const FORMAT_VERSION: u32 = 1;
-const HEADER_BYTES: usize = 8 + 4 + 32 + 4;
+const HEADER_BYTES: usize = 8 + 4 + 32 + 4 + 32;
 const MAX_SPIRV_BYTES: usize = 16 * 1024 * 1024;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -60,9 +60,12 @@ fn encode(key: &[u8; 32], words: &[u32]) -> Option<Vec<u8>> {
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(&word_count.to_le_bytes());
+    let mut payload = Vec::with_capacity(payload_bytes);
     for word in words {
-        bytes.extend_from_slice(&word.to_le_bytes());
+        payload.extend_from_slice(&word.to_le_bytes());
     }
+    bytes.extend_from_slice(&Sha256::digest(&payload));
+    bytes.extend_from_slice(&payload);
     Some(bytes)
 }
 
@@ -77,6 +80,9 @@ fn decode(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u32>> {
     let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
     let payload_bytes = words.checked_mul(4)?;
     if payload_bytes > MAX_SPIRV_BYTES || bytes.len() != HEADER_BYTES.checked_add(payload_bytes)? {
+        return None;
+    }
+    if Sha256::digest(&bytes[HEADER_BYTES..]).as_slice() != &bytes[48..80] {
         return None;
     }
     let mut output = Vec::with_capacity(words);
@@ -208,9 +214,12 @@ mod tests {
         let mut corrupt_magic = bytes.clone();
         corrupt_magic[0] ^= 0xff;
         assert_eq!(decode(&key, &corrupt_magic), None);
-        let mut corrupt_length = bytes;
+        let mut corrupt_length = bytes.clone();
         corrupt_length[44..48].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(decode(&key, &corrupt_length), None);
+        let mut corrupt_payload = bytes;
+        *corrupt_payload.last_mut().unwrap() ^= 0xff;
+        assert_eq!(decode(&key, &corrupt_payload), None);
     }
 
     #[test]

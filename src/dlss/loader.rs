@@ -1444,7 +1444,8 @@ fn feature_search_paths(sdk_dir: &str) -> Vec<String> {
 ///
 /// It has to be writable: NGX answers `FAIL_PlatformError` when it cannot open
 /// its log there, which is what happens when the viewer runs from `Program
-/// Files`. `%LOCALAPPDATA%` is the first choice for that reason.
+/// Files`. The portable application root is preferred; a temporary folder is
+/// used only when the root is read-only or inside the selected game client.
 /// Append whatever NGX wrote to its own log files to `session.log`.
 ///
 /// The logging callback in `NVSDK_NGX_FeatureCommonInfo` only reaches an
