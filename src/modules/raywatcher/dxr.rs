@@ -1730,7 +1730,7 @@ mod imp {
                     DxrScene {
                         tris,
                         materials,
-                        _blas: blas,
+                        _blas: blas_for_scene,
                         tlas,
                         tri_count,
                         opaque_tri_count,
