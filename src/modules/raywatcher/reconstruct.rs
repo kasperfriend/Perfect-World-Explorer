@@ -1502,7 +1502,7 @@ mod ffi_tests {
 mod persistent_shader_cache_tests {
     #[test]
     fn dlss_ray_reconstruction_prep_emits_spirv() {
-        let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
+        let words = super::super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
             .expect("DLSS Ray Reconstruction prep shader should compile to SPIR-V");
         assert_eq!(words.first().copied(), Some(0x0723_0203));
     }

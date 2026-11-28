@@ -12,6 +12,10 @@ use std::{
 };
 
 pub(crate) fn root_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("PW_TEST_APP_ROOT") {
+        return PathBuf::from(root);
+    }
     std::env::current_exe()
         .ok()
         .map(|exe| root_from_executable(&exe))

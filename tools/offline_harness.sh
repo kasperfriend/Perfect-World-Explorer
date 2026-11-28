@@ -1486,6 +1486,8 @@ pub mod gfx_player {
         }
     }
 }
+#[path = "$REPO/src/app_paths.rs"]
+pub mod app_paths;
 #[path = "$REPO/src/view_settings.rs"]
 pub mod view_settings;
 EOF
@@ -1577,6 +1579,7 @@ EOF
         mkdir -p "$OUT/launcher"
         sed -e '/#\[link(name = "user32")\]/d' -e '/#\[link(name = "gdi32")\]/d' \
             "$REPO/src/launcher_ui.rs" > "$OUT/launcher/launcher_ui.rs"
+        printf '\n#[path = "%s/src/app_paths.rs"]\nmod app_paths;\n' "$REPO" >> "$OUT/launcher/launcher_ui.rs"
         # The artwork path is relative to `src/`, so it has to be re-anchored.
         sed -i "s|include_bytes!(\"../tools/launcher-art.jpg\")|include_bytes!(\"$REPO/tools/launcher-art.jpg\")|" \
             "$OUT/launcher/launcher_ui.rs"
