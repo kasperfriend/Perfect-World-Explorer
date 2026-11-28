@@ -204,9 +204,13 @@ fn main() {
             ] {
                 let texture = model_texture_gpu::upload(&device, &queue, &bytes, mode).unwrap();
                 assert_eq!(texture.mip_level_count(), 4);
-                if matches!(mode, model_texture_gpu::UploadMode::Auto)
+                let width = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                let height = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                let base_extent_is_bc_aligned = width % 4 == 0 && height % 4 == 0;
+                let expected_native = matches!(mode, model_texture_gpu::UploadMode::Auto)
                     && features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                {
+                    && base_extent_is_bc_aligned;
+                if expected_native {
                     assert_eq!(texture.format(), expected, "{tag:?}");
                 } else {
                     assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
