@@ -107,6 +107,8 @@ pub struct Raywatcher {
     scene_building: bool,
     /// True while Raywatcher's GPU pipelines or DXR acceleration structures initialize off-thread.
     hardware_initializing: bool,
+    /// Last first-use GPU setup error, shown in the Raywatcher settings tab.
+    gpu_init_error: Option<String>,
     /// Optional note when `PW_UPSCALER_SDK_DIR` lacked `nvngx_dlssd.dll` and fell back to `<exe>/sdk`.
     sdk_fallback_note: Option<String>,
     /// Last runtime NGX DLSS Ray Reconstruction error reported by the GPU runner.
@@ -129,6 +131,7 @@ impl Default for Raywatcher {
             hardware_probing: false,
             scene_building: false,
             hardware_initializing: false,
+            gpu_init_error: None,
             sdk_fallback_note: None,
             dlss_rr_error: None,
             last: Status::inactive(None),
@@ -189,6 +192,10 @@ impl Raywatcher {
 
     pub fn set_hardware_initializing(&mut self, initializing: bool) {
         self.hardware_initializing = initializing;
+    }
+
+    pub fn set_gpu_init_error(&mut self, error: Option<String>) {
+        self.gpu_init_error = error;
     }
 
     /// Record or clear the runtime DLSS Ray Reconstruction failure diagnostic
@@ -602,6 +609,9 @@ impl Raywatcher {
                 egui::Color32::YELLOW,
                 "Preparing Raywatcher GPU pipelines and hardware acceleration structures in the background…",
             );
+        }
+        if let Some(error) = &self.gpu_init_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, format!("Raywatcher GPU initialization failed: {error}"));
         }
         if let Some(note) = &self.hardware_note {
             ui.colored_label(egui::Color32::YELLOW, note);
