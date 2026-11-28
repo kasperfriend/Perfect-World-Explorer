@@ -10,7 +10,7 @@
 # failure the audit exists to find. `let _ =` on a *content* read is not
 # allowed here: it would be a Fix.
 
-src/model_dds.rs:191 unreachable bytes past the declared mip chain are ignored on purpose; a short file is refused above, so nothing is lost
+src/model_dds.rs:192 unreachable bytes past the declared mip chain are ignored on purpose; a short file is refused above, so nothing is lost
 src/gfx_light.rs:366 unreachable the version gate was removed deliberately; `version` is kept only to document what used to gate the layout
 src/direct_storage.rs:195 unreachable the non-DirectStorage build's stub; there is no result to lose when the feature is compiled out
 src/latency.rs:309 unreachable an end-of-frame latency marker's return code is a driver status, not content; no loader category owns it
