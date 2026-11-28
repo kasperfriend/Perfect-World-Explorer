@@ -4683,7 +4683,7 @@ impl Renderer {
                 Some(Ok(Err(err))) => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed = true;
                     self.raywatcher_gpu_init_failed_hardware = hardware_mode;
                     self.raywatcher_scene = Some(scene.clone());
                     self.modules
@@ -4704,7 +4704,7 @@ impl Renderer {
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_gpu_init_failed_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed = true;
                     self.raywatcher_gpu_init_failed_hardware = hardware_mode;
                     self.raywatcher_scene = Some(scene.clone());
                     self.modules
