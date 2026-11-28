@@ -442,7 +442,10 @@ pub fn loading_progress(message: String) {
     if let Some(path) = std::env::var_os("PWE_WORLD_HANDOFF_STATUS_FILE") {
         let path = std::path::PathBuf::from(path);
         if let Err(error) = std::fs::write(&path, message.as_bytes()) {
-            eprintln!("Could not write world-handoff status file {}: {error}", path.display());
+            eprintln!(
+                "Could not write world-handoff status file {}: {error}",
+                path.display()
+            );
         }
     }
     if let Some(lock) = LOADING_SENDER.get() {

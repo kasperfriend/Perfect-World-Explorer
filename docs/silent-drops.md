@@ -138,12 +138,12 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/weather_gpu.rs` | 76 | `unwrap_or_default` | **unreachable** | `snow.speed_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 313 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
 | `src/windows_setup.rs` | 123 | `ok-question` | **probe** | `.ok()?` |
-| `src/windows_setup.rs` | 451 | `let-underscore` | **unreachable** | `let _ = tx.send(message);` |
-| `src/windows_setup.rs` | 1300 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
-| `src/windows_setup.rs` | 1331 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
-| `src/windows_setup.rs` | 1431 | `let-underscore` | **unreachable** | `let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));` |
-| `src/windows_setup.rs` | 1447 | `let-underscore` | **unreachable** | `let _ = thread.join();` |
-| `src/windows_setup.rs` | 1540 | `ok-question` | **probe** | `let data = fs::read(settings_file()?).ok()?;` |
+| `src/windows_setup.rs` | 454 | `let-underscore` | **unreachable** | `let _ = tx.send(message);` |
+| `src/windows_setup.rs` | 1303 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
+| `src/windows_setup.rs` | 1334 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
+| `src/windows_setup.rs` | 1434 | `let-underscore` | **unreachable** | `let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));` |
+| `src/windows_setup.rs` | 1450 | `let-underscore` | **unreachable** | `let _ = thread.join();` |
+| `src/windows_setup.rs` | 1543 | `ok-question` | **probe** | `let data = fs::read(settings_file()?).ok()?;` |
 | `src/world_audio.rs` | 108 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/world_audio.rs` | 220 | `let-underscore` | **unreachable** | `let _ = self.tx.send(request);` |
 | `src/world_audio.rs` | 222 | `let-underscore` | **unreachable** | `let _ = request;` |

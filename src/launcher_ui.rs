@@ -365,7 +365,9 @@ mod tests {
     }
     #[test]
     fn every_written_value_reads_back_as_itself() {
-        for value in [true, false] { assert_eq!(decode(encode(value)), Some(value), "{value}"); }
+        for value in [true, false] {
+            assert_eq!(decode(encode(value)), Some(value), "{value}");
+        }
     }
     #[test]
     fn a_toggle_writes_the_new_value_and_updates_the_state() {
@@ -406,11 +408,16 @@ mod tests {
         let (root, file, old) = isolated_file();
         let old_local = std::env::var_os("LOCALAPPDATA");
         unsafe { std::env::remove_var("LOCALAPPDATA") };
-        assert_eq!(settings_file().unwrap(), root.join("settings").join("low-memory"));
+        assert_eq!(
+            settings_file().unwrap(),
+            root.join("settings").join("low-memory")
+        );
         save_low_memory(true).unwrap();
         assert_eq!(load_low_memory(), Some(true));
         assert!(file.is_file());
-        if let Some(value) = old_local { unsafe { std::env::set_var("LOCALAPPDATA", value) }; }
+        if let Some(value) = old_local {
+            unsafe { std::env::set_var("LOCALAPPDATA", value) };
+        }
         cleanup(&root, old);
     }
 }

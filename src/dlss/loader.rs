@@ -1551,7 +1551,10 @@ fn ngx_app_dir() -> String {
             .join("PerfectWorldExplorer")
             .join("NGX");
         if let Err(error) = crate::app_paths::migrate_legacy_directory(&legacy, &root) {
-            super::diag(&format!("[NGX] could not migrate old logs from {}: {error}", legacy.display()));
+            super::diag(&format!(
+                "[NGX] could not migrate old logs from {}: {error}",
+                legacy.display()
+            ));
         }
     }
     if !crate::diagnostics::inside_client(&root)

@@ -1798,16 +1798,29 @@ pub fn explorer_root() -> PathBuf {
 /// executable sits two levels below the checkout that built it, and logging into
 /// `target/debug/pwe-logs` would hide the files under a folder cargo deletes.
 fn explorer_root_from(exe: &Path) -> PathBuf {
-    let Some(dir) = exe.parent() else { return PathBuf::from("."); };
-    let profile = matches!(dir.file_name().and_then(|name| name.to_str()), Some("debug") | Some("release"));
+    let Some(dir) = exe.parent() else {
+        return PathBuf::from(".");
+    };
+    let profile = matches!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some("debug") | Some("release")
+    );
     if profile {
         let parent = dir.parent();
-        if parent.and_then(Path::file_name).and_then(|name| name.to_str()) == Some("target") {
-            if let Some(root) = parent.and_then(Path::parent) { return root.to_path_buf(); }
+        if parent
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("target")
+        {
+            if let Some(root) = parent.and_then(Path::parent) {
+                return root.to_path_buf();
+            }
         }
         if let Some(target) = parent.and_then(Path::parent) {
             if target.file_name().and_then(|name| name.to_str()) == Some("target") {
-                if let Some(root) = target.parent() { return root.to_path_buf(); }
+                if let Some(root) = target.parent() {
+                    return root.to_path_buf();
+                }
             }
         }
     }
@@ -2477,7 +2490,9 @@ mod tests {
         );
         // A shipped build: the executable's own folder is the root.
         assert_eq!(
-            explorer_root_from(Path::new("/opt/PWE/target/x86_64-pc-windows-msvc/release/pwe.exe")),
+            explorer_root_from(Path::new(
+                "/opt/PWE/target/x86_64-pc-windows-msvc/release/pwe.exe"
+            )),
             PathBuf::from("/opt/PWE")
         );
         assert_eq!(

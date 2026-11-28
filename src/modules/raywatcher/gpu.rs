@@ -3282,7 +3282,11 @@ struct Pipelines {
 
 impl Pipelines {
     fn new(device: &wgpu::Device) -> Self {
-        let gbuf_prep_module = super::shader_cache::create_shader_module(device, "raywatcher gbuf prep", GBUF_PREP_SHADER);
+        let gbuf_prep_module = super::shader_cache::create_shader_module(
+            device,
+            "raywatcher gbuf prep",
+            GBUF_PREP_SHADER,
+        );
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -3318,9 +3322,15 @@ impl Pipelines {
             module: &gbuf_prep_module,
             entry_point: "gbuf_prep",
         });
-        let trace_module = super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER);
-        let denoise_module = super::shader_cache::create_shader_module(device, "raywatcher denoise", DENOISE_SHADER);
-        let screen_raster_copy_module = super::shader_cache::create_shader_module(device, "raywatcher full-resolution raster copy", SCREEN_RASTER_COPY_SHADER);
+        let trace_module =
+            super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER);
+        let denoise_module =
+            super::shader_cache::create_shader_module(device, "raywatcher denoise", DENOISE_SHADER);
+        let screen_raster_copy_module = super::shader_cache::create_shader_module(
+            device,
+            "raywatcher full-resolution raster copy",
+            SCREEN_RASTER_COPY_SHADER,
+        );
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher scene"),
             entries: &[
@@ -3498,7 +3508,11 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: super::shader_cache::create_shader_module(device, "raywatcher blit", BLIT_SHADER),
+            blit_module: super::shader_cache::create_shader_module(
+                device,
+                "raywatcher blit",
+                BLIT_SHADER,
+            ),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -3526,7 +3540,11 @@ impl Pipelines {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            composite_module: super::shader_cache::create_shader_module(device, "raywatcher composite", COMPOSITE_SHADER),
+            composite_module: super::shader_cache::create_shader_module(
+                device,
+                "raywatcher composite",
+                COMPOSITE_SHADER,
+            ),
             composite_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher composite"),
                 entries: &[
@@ -7202,7 +7220,6 @@ mod reflection_sampling_regression_tests {
     }
 }
 
-
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     use super::*;
@@ -7217,8 +7234,10 @@ mod persistent_shader_cache_tests {
             ("blit", BLIT_SHADER),
             ("composite", COMPOSITE_SHADER),
         ] {
-            let words = super::super::shader_cache::compile_wgsl_to_spirv(source)
-                .unwrap_or_else(|error| panic!("{label} shader did not compile to SPIR-V: {error}"));
+            let words =
+                super::super::shader_cache::compile_wgsl_to_spirv(source).unwrap_or_else(|error| {
+                    panic!("{label} shader did not compile to SPIR-V: {error}")
+                });
             assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
         }
     }

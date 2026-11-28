@@ -26,8 +26,8 @@ fn read_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
         .map_err(|e| format!("invalid string: {e}"))
 }
 mod angelica_pck;
-mod app_paths;
 mod animation;
+mod app_paths;
 mod bmd;
 mod bmd_baked;
 // The folder scan is filesystem + byte reading only, so `--diagnose-client`

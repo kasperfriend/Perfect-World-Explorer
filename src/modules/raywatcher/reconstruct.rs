@@ -420,7 +420,6 @@ mod dlss_rr {
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
     /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
 
-
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
@@ -1499,7 +1498,6 @@ mod ffi_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod persistent_shader_cache_tests {

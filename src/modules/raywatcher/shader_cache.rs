@@ -5,7 +5,11 @@
 //! device-specific ShaderModule and backend pipelines for each adapter/session;
 //! DXR's driver-specific PSO cache remains separate in dxr.rs.
 
-use naga::{back::spv, front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+use naga::{
+    back::spv,
+    front::wgsl,
+    valid::{Capabilities, ValidationFlags, Validator},
+};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -105,7 +109,9 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
 fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
     let path = cache_path(key);
     let metadata = fs::metadata(&path).ok()?;
-    if metadata.len() > (HEADER_BYTES + MAX_SPIRV_BYTES) as u64 || metadata.len() < HEADER_BYTES as u64 {
+    if metadata.len() > (HEADER_BYTES + MAX_SPIRV_BYTES) as u64
+        || metadata.len() < HEADER_BYTES as u64
+    {
         let _ = fs::remove_file(&path);
         return None;
     }
@@ -126,22 +132,34 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
 }
 
 fn store(key: &[u8; 32], words: &[u32]) {
-    let Some(bytes) = encode(key, words) else { return; };
+    let Some(bytes) = encode(key, words) else {
+        return;
+    };
     let path = cache_path(key);
-    let Some(parent) = path.parent() else { return; };
+    let Some(parent) = path.parent() else {
+        return;
+    };
     if let Err(error) = fs::create_dir_all(parent) {
-        eprintln!("[Raywatcher] could not create shader-cache folder {}: {error}", parent.display());
+        eprintln!(
+            "[Raywatcher] could not create shader-cache folder {}: {error}",
+            parent.display()
+        );
         return;
     }
 
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return; };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
     let temp = parent.join(format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -156,7 +174,10 @@ fn store(key: &[u8; 32], words: &[u32]) {
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp);
-        eprintln!("[Raywatcher] could not write shader cache {}: {error}", path.display());
+        eprintln!(
+            "[Raywatcher] could not write shader cache {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -184,7 +205,11 @@ pub(super) fn create_shader_module(
     };
     eprintln!(
         "[Raywatcher] shader {}: {} ({})",
-        if hit { "cache hit" } else { "compiled and cached" },
+        if hit {
+            "cache hit"
+        } else {
+            "compiled and cached"
+        },
         label,
         cache_path(&key).display()
     );
