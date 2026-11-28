@@ -440,7 +440,10 @@ pub fn loading_progress(message: String) {
     // directly so the standalone Windows tree-setup diagnostic remains a
     // self-contained binary. No-op outside a world handoff.
     if let Some(path) = std::env::var_os("PWE_WORLD_HANDOFF_STATUS_FILE") {
-        let _ = std::fs::write(std::path::PathBuf::from(path), message.as_bytes());
+        let path = std::path::PathBuf::from(path);
+        if let Err(error) = std::fs::write(&path, message.as_bytes()) {
+            eprintln!("Could not write world-handoff status file {}: {error}", path.display());
+        }
     }
     if let Some(lock) = LOADING_SENDER.get() {
         if let Ok(guard) = lock.lock() {

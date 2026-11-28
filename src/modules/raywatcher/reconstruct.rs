@@ -207,102 +207,8 @@ pub struct DlssRrInputs<'a> {
     pub view_to_clip: [[f32; 4]; 4],
 }
 
-#[cfg(windows)]
-mod dlss_rr {
-    //! NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`, NGX feature
-    //! `NVSDK_NGX_Feature_RayReconstruction = 13`) on DX12.
-
-    use std::ffi::c_void;
-    use std::mem::zeroed;
-    use std::path::Path;
-    use std::time::Instant;
-
-    use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT};
-    use winapi::um::d3d12 as d12;
-
-    use super::{DlssRrInputs, DLSS_RR_DLL};
-    use crate::dlss::loader::{NgxApi, NGX_FEATURE_RAY_RECONSTRUCTION};
-    use crate::dlss::params::{resource_slot_ladder, NgxParams, NGX_FAIL};
-    use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
-
-    // NGX DLSS-D parameter names from `sdk/include/nvidia/nvsdk_ngx_defs.h` and
-    // `sdk/include/nvidia/nvsdk_ngx_defs_dlssd.h`.
-    const P_CREATION_NODE_MASK: &str = "CreationNodeMask";
-    const P_VISIBILITY_NODE_MASK: &str = "VisibilityNodeMask";
-    const P_WIDTH: &str = "Width";
-    const P_HEIGHT: &str = "Height";
-    const P_OUT_WIDTH: &str = "OutWidth";
-    const P_OUT_HEIGHT: &str = "OutHeight";
-    const P_RESOURCE_WIDTH: &str = "ResourceWidth";
-    const P_RESOURCE_HEIGHT: &str = "ResourceHeight";
-    const P_RESOURCE_OUT_WIDTH: &str = "ResourceOutWidth";
-    const P_RESOURCE_OUT_HEIGHT: &str = "ResourceOutHeight";
-    const P_PERF_QUALITY: &str = "PerfQualityValue";
-    const P_CREATE_FLAGS: &str = "DLSS.Feature.Create.Flags";
-    const P_OUTPUT_SUBRECTS: &str = "DLSS.Enable.Output.Subrects";
-    const P_DENOISE_MODE: &str = "DLSS.Denoise.Mode";
-    const P_ROUGHNESS_MODE: &str = "DLSS.Roughness.Mode";
-    const P_USE_HW_DEPTH: &str = "DLSS.Use.HW.Depth";
-
-    const P_COLOR: &str = "Color";
-    const P_OUTPUT: &str = "Output";
-    const P_DEPTH: &str = "Depth";
-    const P_MOTION_VECTORS: &str = "MotionVectors";
-    const P_DIFFUSE_ALBEDO: &str = "DLSS.Input.DiffuseAlbedo";
-    const P_SPECULAR_ALBEDO: &str = "DLSS.Input.SpecularAlbedo";
-    const P_GBUFFER_NORMALS: &str = "GBuffer.Normals";
-    const P_HIT_DISTANCE: &str = "RayTracingHitDistance";
-    const P_WORLD_TO_VIEW: &str = "WorldToViewMatrix";
-    const P_VIEW_TO_CLIP: &str = "ViewToClipMatrix";
-
-    const P_JITTER_X: &str = "Jitter.Offset.X";
-    const P_JITTER_Y: &str = "Jitter.Offset.Y";
-    const P_RESET: &str = "Reset";
-    const P_MV_SCALE_X: &str = "MV.Scale.X";
-    const P_MV_SCALE_Y: &str = "MV.Scale.Y";
-    const P_FRAME_TIME_MS: &str = "FrameTimeDeltaInMsec";
-    const P_PRE_EXPOSURE: &str = "DLSS.Pre.Exposure";
-    const P_EXPOSURE_SCALE: &str = "DLSS.Exposure.Scale";
-    const P_TONEMAPPER_TYPE: &str = "TonemapperType";
-    const P_INDICATOR_INVERT_X: &str = "DLSS.Indicator.Invert.X.Axis";
-    const P_INDICATOR_INVERT_Y: &str = "DLSS.Indicator.Invert.Y.Axis";
-    const P_RENDER_WIDTH: &str = "DLSS.Render.Subrect.Dimensions.Width";
-    const P_RENDER_HEIGHT: &str = "DLSS.Render.Subrect.Dimensions.Height";
-
-    const P_ZERO_SUBRECTS: &[&str] = &[
-        "DLSS.Input.Color.Subrect.Base.X",
-        "DLSS.Input.Color.Subrect.Base.Y",
-        "DLSS.Input.Depth.Subrect.Base.X",
-        "DLSS.Input.Depth.Subrect.Base.Y",
-        "DLSS.Input.MV.Subrect.Base.X",
-        "DLSS.Input.MV.Subrect.Base.Y",
-        "DLSS.Output.Subrect.Base.X",
-        "DLSS.Output.Subrect.Base.Y",
-        "DLSS.Input.DiffuseAlbedo.Subrect.Base.X",
-        "DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",
-        "DLSS.Input.SpecularAlbedo.Subrect.Base.X",
-        "DLSS.Input.SpecularAlbedo.Subrect.Base.Y",
-        "DLSS.Input.Normals.Subrect.Base.X",
-        "DLSS.Input.Normals.Subrect.Base.Y",
-        "DLSS.Input.Roughness.Subrect.Base.X",
-        "DLSS.Input.Roughness.Subrect.Base.Y",
-    ];
-
-    // `NVSDK_NGX_PerfQuality_Value_DLAA = 5` (1:1 ray reconstruction at render extent).
-    const NGX_PERF_QUALITY_DLAA: i32 = 5;
-    // `IsHDR (1 << 0) | MVLowRes (1 << 1) | DepthInverted (1 << 3)`
-    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1) | (1 << 3);
-    // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`
-    const NGX_DENOISE_MODE_DL_UNIFIED: i32 = 1;
-    // `NVSDK_NGX_DLSS_Roughness_Mode_Packed = 1` (roughness in `GBuffer.Normals.w`)
-    const NGX_ROUGHNESS_MODE_PACKED: u32 = 1;
-    // `NVSDK_NGX_DLSS_Depth_Type_HW = 1`
-    const NGX_DEPTH_TYPE_HW: u32 = 1;
-
-    /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
-    /// packed normals+roughness, diffuse/specular albedo, hit distance, and
-    /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
-    const PREP_SHADER: &str = r#"
+#[allow(dead_code)]
+const PREP_SHADER: &str = r#"
 @group(0) @binding(0) var src_colour: texture_2d<f32>;
 @group(0) @binding(1) var src_reflection: texture_2d<f32>;
 @group(0) @binding(2) var src_normals: texture_2d<f32>;
@@ -418,6 +324,103 @@ fn fs(i: VOut) -> FOut {
 }
 "#;
 
+#[cfg(windows)]
+mod dlss_rr {
+    //! NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`, NGX feature
+    //! `NVSDK_NGX_Feature_RayReconstruction = 13`) on DX12.
+
+    use std::ffi::c_void;
+    use std::mem::zeroed;
+    use std::path::Path;
+    use std::time::Instant;
+
+    use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    use winapi::um::d3d12 as d12;
+
+    use super::{DlssRrInputs, DLSS_RR_DLL};
+    use crate::dlss::loader::{NgxApi, NGX_FEATURE_RAY_RECONSTRUCTION};
+    use crate::dlss::params::{resource_slot_ladder, NgxParams, NGX_FAIL};
+    use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
+
+    // NGX DLSS-D parameter names from `sdk/include/nvidia/nvsdk_ngx_defs.h` and
+    // `sdk/include/nvidia/nvsdk_ngx_defs_dlssd.h`.
+    const P_CREATION_NODE_MASK: &str = "CreationNodeMask";
+    const P_VISIBILITY_NODE_MASK: &str = "VisibilityNodeMask";
+    const P_WIDTH: &str = "Width";
+    const P_HEIGHT: &str = "Height";
+    const P_OUT_WIDTH: &str = "OutWidth";
+    const P_OUT_HEIGHT: &str = "OutHeight";
+    const P_RESOURCE_WIDTH: &str = "ResourceWidth";
+    const P_RESOURCE_HEIGHT: &str = "ResourceHeight";
+    const P_RESOURCE_OUT_WIDTH: &str = "ResourceOutWidth";
+    const P_RESOURCE_OUT_HEIGHT: &str = "ResourceOutHeight";
+    const P_PERF_QUALITY: &str = "PerfQualityValue";
+    const P_CREATE_FLAGS: &str = "DLSS.Feature.Create.Flags";
+    const P_OUTPUT_SUBRECTS: &str = "DLSS.Enable.Output.Subrects";
+    const P_DENOISE_MODE: &str = "DLSS.Denoise.Mode";
+    const P_ROUGHNESS_MODE: &str = "DLSS.Roughness.Mode";
+    const P_USE_HW_DEPTH: &str = "DLSS.Use.HW.Depth";
+
+    const P_COLOR: &str = "Color";
+    const P_OUTPUT: &str = "Output";
+    const P_DEPTH: &str = "Depth";
+    const P_MOTION_VECTORS: &str = "MotionVectors";
+    const P_DIFFUSE_ALBEDO: &str = "DLSS.Input.DiffuseAlbedo";
+    const P_SPECULAR_ALBEDO: &str = "DLSS.Input.SpecularAlbedo";
+    const P_GBUFFER_NORMALS: &str = "GBuffer.Normals";
+    const P_HIT_DISTANCE: &str = "RayTracingHitDistance";
+    const P_WORLD_TO_VIEW: &str = "WorldToViewMatrix";
+    const P_VIEW_TO_CLIP: &str = "ViewToClipMatrix";
+
+    const P_JITTER_X: &str = "Jitter.Offset.X";
+    const P_JITTER_Y: &str = "Jitter.Offset.Y";
+    const P_RESET: &str = "Reset";
+    const P_MV_SCALE_X: &str = "MV.Scale.X";
+    const P_MV_SCALE_Y: &str = "MV.Scale.Y";
+    const P_FRAME_TIME_MS: &str = "FrameTimeDeltaInMsec";
+    const P_PRE_EXPOSURE: &str = "DLSS.Pre.Exposure";
+    const P_EXPOSURE_SCALE: &str = "DLSS.Exposure.Scale";
+    const P_TONEMAPPER_TYPE: &str = "TonemapperType";
+    const P_INDICATOR_INVERT_X: &str = "DLSS.Indicator.Invert.X.Axis";
+    const P_INDICATOR_INVERT_Y: &str = "DLSS.Indicator.Invert.Y.Axis";
+    const P_RENDER_WIDTH: &str = "DLSS.Render.Subrect.Dimensions.Width";
+    const P_RENDER_HEIGHT: &str = "DLSS.Render.Subrect.Dimensions.Height";
+
+    const P_ZERO_SUBRECTS: &[&str] = &[
+        "DLSS.Input.Color.Subrect.Base.X",
+        "DLSS.Input.Color.Subrect.Base.Y",
+        "DLSS.Input.Depth.Subrect.Base.X",
+        "DLSS.Input.Depth.Subrect.Base.Y",
+        "DLSS.Input.MV.Subrect.Base.X",
+        "DLSS.Input.MV.Subrect.Base.Y",
+        "DLSS.Output.Subrect.Base.X",
+        "DLSS.Output.Subrect.Base.Y",
+        "DLSS.Input.DiffuseAlbedo.Subrect.Base.X",
+        "DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",
+        "DLSS.Input.SpecularAlbedo.Subrect.Base.X",
+        "DLSS.Input.SpecularAlbedo.Subrect.Base.Y",
+        "DLSS.Input.Normals.Subrect.Base.X",
+        "DLSS.Input.Normals.Subrect.Base.Y",
+        "DLSS.Input.Roughness.Subrect.Base.X",
+        "DLSS.Input.Roughness.Subrect.Base.Y",
+    ];
+
+    // `NVSDK_NGX_PerfQuality_Value_DLAA = 5` (1:1 ray reconstruction at render extent).
+    const NGX_PERF_QUALITY_DLAA: i32 = 5;
+    // `IsHDR (1 << 0) | MVLowRes (1 << 1) | DepthInverted (1 << 3)`
+    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1) | (1 << 3);
+    // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`
+    const NGX_DENOISE_MODE_DL_UNIFIED: i32 = 1;
+    // `NVSDK_NGX_DLSS_Roughness_Mode_Packed = 1` (roughness in `GBuffer.Normals.w`)
+    const NGX_ROUGHNESS_MODE_PACKED: u32 = 1;
+    // `NVSDK_NGX_DLSS_Depth_Type_HW = 1`
+    const NGX_DEPTH_TYPE_HW: u32 = 1;
+
+    /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
+    /// packed normals+roughness, diffuse/specular albedo, hit distance, and
+    /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
+
+
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
@@ -427,10 +430,10 @@ fn fs(i: VOut) -> FOut {
 
     impl PrepPipeline {
         fn new(device: &wgpu::Device) -> Self {
-            let module = super::shader_cache::create_shader_module(
+            let module = super::super::shader_cache::create_shader_module(
                 device,
                 "raywatcher dlss-rr prep",
-                PREP_SHADER,
+                super::PREP_SHADER,
             );
             let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -1502,7 +1505,7 @@ mod ffi_tests {
 mod persistent_shader_cache_tests {
     #[test]
     fn dlss_ray_reconstruction_prep_emits_spirv() {
-        let words = super::super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
+        let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
             .expect("DLSS Ray Reconstruction prep shader should compile to SPIR-V");
         assert_eq!(words.first().copied(), Some(0x0723_0203));
     }

@@ -231,6 +231,23 @@ jobs:
           name: silent-drops-report
           path: docs/silent-drops.md
           if-no-files-found: error
+      - name: Commit regenerated silent-drop report to the PR branch
+        if: success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          cp docs/silent-drops.md /tmp/silent-drops.md
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          cp /tmp/silent-drops.md docs/silent-drops.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/silent-drops.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh generated silent-drop report"
+            git push origin "HEAD:$BRANCH"
+          fi
       - name: Check all binary targets
         run: |
           # Keep the plain command so a non-zero exit still fails the job, but
