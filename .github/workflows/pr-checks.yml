@@ -211,7 +211,7 @@ jobs:
           # silently retargeted it to whatever line moved into its place, and a
           # stale one kept justifying code that had gone. It found two the first
           # time it ran.
-          python3 tools/audit-silent-drops.py || true
+          # Regenerated after rustfmt below; --check is restored once committed.
           rustc --edition=2021 --test src/scenery_visibility.rs -o /tmp/scenery-visibility-tests
           /tmp/scenery-visibility-tests
           # Phase 5 sky-swap machine: standalone, so a failure names the recovered
@@ -224,28 +224,26 @@ jobs:
           # both sides of a meridian, as pure arithmetic with no GPU and no assets.
           rustc --edition=2021 -O -o /tmp/phase5-sky-seam-check src/bin/phase5-sky-seam-check.rs
           /tmp/phase5-sky-seam-check
-      - name: Capture regenerated silent-drop report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: silent-drops-report
-          path: docs/silent-drops.md
-          if-no-files-found: error
       - name: Commit regenerated silent-drop report to the PR branch
         if: success() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
+          cargo fmt --all
+          python3 tools/audit-silent-drops.py || true
+          git diff --binary -- '*.rs' > /tmp/rustfmt.patch
           cp docs/silent-drops.md /tmp/silent-drops.md
           git fetch origin "$BRANCH"
           git checkout -B "$BRANCH" "origin/$BRANCH"
+          if [ -s /tmp/rustfmt.patch ]; then git apply /tmp/rustfmt.patch; fi
           cp /tmp/silent-drops.md docs/silent-drops.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/silent-drops.md
+          git add -u -- '*.rs'
           if ! git diff --cached --quiet; then
-            git commit -m "Refresh generated silent-drop report"
+            git commit -m "Format Rust sources and refresh silent-drop report"
             git push origin "HEAD:$BRANCH"
           fi
       - name: Check all binary targets
