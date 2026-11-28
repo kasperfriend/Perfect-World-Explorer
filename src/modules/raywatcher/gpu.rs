@@ -4009,9 +4009,35 @@ impl RaywatcherGpu {
         grid_extent: (u32, u32),
         output_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_shader_cache(device, scene, render_extent, grid_extent, output_format, true)
+    }
+
+    /// Build with the original WGSL path when the adapter rejects cached SPIR-V.
+    pub fn new_wgsl(
+        device: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_with_shader_cache(device, scene, render_extent, grid_extent, output_format, false)
+    }
+
+    fn new_with_shader_cache(
+        device: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+        use_spirv_cache: bool,
+    ) -> Self {
         let device_handle = device;
         let device = device_handle.as_ref();
-        let pipelines = Pipelines::new(device);
+        let pipelines = if use_spirv_cache {
+            Pipelines::new(device)
+        } else {
+            Pipelines::build(device, false)
+        };
         // The terrain-map and sky-environment blits both target COLOUR_FORMAT.
         // Build this shared PSO during renderer construction so neither path
         // pays pipeline compilation on its first visible frame.
