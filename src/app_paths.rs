@@ -23,25 +23,21 @@ pub(crate) fn root_dir() -> PathBuf {
 }
 
 fn root_from_executable(exe: &Path) -> PathBuf {
-    let Some(dir) = exe.parent() else {
-        return PathBuf::from(".");
-    };
-    let cargo = matches!(
-        dir.file_name().and_then(|name| name.to_str()),
-        Some("debug") | Some("release")
-    ) && dir
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        == Some("target");
-    if cargo {
-        if let Some(root) = dir.parent().and_then(|target| target.parent()) {
-            return root.to_path_buf();
+    let Some(dir) = exe.parent() else { return PathBuf::from("."); };
+    let profile = matches!(dir.file_name().and_then(|name| name.to_str()), Some("debug") | Some("release"));
+    if profile {
+        let parent = dir.parent();
+        if parent.and_then(Path::file_name).and_then(|name| name.to_str()) == Some("target") {
+            if let Some(root) = parent.and_then(Path::parent) { return root.to_path_buf(); }
+        }
+        if let Some(target) = parent.and_then(Path::parent) {
+            if target.file_name().and_then(|name| name.to_str()) == Some("target") {
+                if let Some(root) = target.parent() { return root.to_path_buf(); }
+            }
         }
     }
     dir.to_path_buf()
 }
-
 pub(crate) fn settings_dir() -> PathBuf {
     root_dir().join("settings")
 }
@@ -200,6 +196,16 @@ mod tests {
     }
 
     #[test]
+    fn executable_root_handles_native_and_cross_target_cargo_layouts() {
+        let root = std::env::temp_dir().join("pwe-portable-root");
+        let native = root.join("target").join("release").join("viewer.exe");
+        let cross = root.join("target").join("x86_64-pc-windows-msvc").join("release").join("viewer.exe");
+        let portable = root.join("portable").join("viewer.exe");
+        assert_eq!(root_from_executable(&native), root);
+        assert_eq!(root_from_executable(&cross), root);
+        assert_eq!(root_from_executable(&portable), portable.parent().unwrap());
+    }
+    #[test]
     fn cache_root_is_portable_and_relative_overrides_use_the_app_root() {
         let root = Path::new("portable-viewer");
         assert_eq!(cache_root_from(root, None), root.join("cache"));
@@ -230,6 +236,7 @@ mod tests {
     #[test]
     fn file_migration_moves_settings_without_overwriting_portable_choice() {
         let root = temp_root("file");
+        fs::create_dir_all(&root).unwrap();
         let source = root.join("legacy-settings.txt");
         let destination = root.join("portable").join("settings.txt");
         fs::write(&source, b"legacy").unwrap();
