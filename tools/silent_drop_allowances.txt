@@ -38,13 +38,13 @@ src/world_handoff.rs:236 unreachable child.wait after kill; the exit status of a
 src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
-src/world_objects.rs:653 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:678 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:687 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:702 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:718 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:712 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:966 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:702 unreachable mpsc error to the UI: a closed receiver means the window is gone
+src/world_objects.rs:727 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:736 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:763 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:773 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:779 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1035 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
@@ -87,8 +87,8 @@ src/terrain_store.rs:676 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:689 unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O
 src/terrain_store.rs:859 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:861 unreachable a cleanup unlink of a temp file
-src/world_page_cache.rs:243 unreachable a cache eviction unlink; a failure is retried on the next write
-src/world_page_cache.rs:302 unreachable a cache eviction unlink; a failure is retried on the next write
+src/world_page_cache.rs:258 unreachable a cache eviction unlink; a failure is retried on the next write
+src/world_page_cache.rs:317 unreachable a cache eviction unlink; a failure is retried on the next write
 src/world_catalog.rs:90 unreachable an absent record set is the documented default: this instance simply has no list entry
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
 # `continuation_path` returns None when there is no such continuation, and that
