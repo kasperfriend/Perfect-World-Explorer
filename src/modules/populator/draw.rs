@@ -8,8 +8,8 @@ use crate::{
     model_asset::{ModelAsset, PosedMesh},
     model_draw_gpu, model_texture_gpu,
 };
-use std::{collections::HashMap, sync::Arc};
 use sha2::Digest;
+use std::{collections::HashMap, sync::Arc};
 
 pub struct Renderer {
     sampler: wgpu::Sampler,
@@ -97,10 +97,7 @@ impl Renderer {
                     ) {
                         Ok((texture, alpha)) => {
                             let texture = Arc::new(texture);
-                            content_textures.insert(
-                                digest,
-                                (Arc::downgrade(&texture), alpha),
-                            );
+                            content_textures.insert(digest, (Arc::downgrade(&texture), alpha));
                             uploaded = Some((texture, alpha));
                             break;
                         }
