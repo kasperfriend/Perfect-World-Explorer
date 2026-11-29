@@ -4261,9 +4261,35 @@ impl Pipelines {
                     },
                 ],
             });
+        let fog_froxel_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher 3D volumetric froxel history"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
-            bind_group_layouts: &[&trace_layout, &screen_raster_layout, &fog_history_layout],
+            bind_group_layouts: &[&trace_layout, &screen_raster_layout, &fog_history_layout, &fog_froxel_layout],
             push_constant_ranges: &[],
         });
         let denoise_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4298,6 +4324,7 @@ impl Pipelines {
             trace_layout,
             screen_raster_layout,
             fog_history_layout,
+            fog_froxel_layout,
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
@@ -4683,6 +4710,14 @@ pub struct RaywatcherGpu {
     grid_extent: (u32, u32),
     render_extent: (u32, u32),
     trace_bind_group: wgpu::BindGroup,
+    /// Separate immutable parameter snapshot selects the froxel-injection dispatch.
+    fog_pass_uniforms: wgpu::Buffer,
+    fog_pass_bind_group: wgpu::BindGroup,
+    fog_froxel_buffers: [wgpu::Buffer; 2],
+    fog_froxel_enabled: bool,
+    fog_froxel_grid: (u32, u32, u32),
+    fog_froxel_bind_group: wgpu::BindGroup,
+    previous_eye: Option<Vec3>,
     // Ping-pong planes: index 0 and 1 alternate as the filter advances.
     filter_colour: [wgpu::TextureView; 2],
     filter_moments: [wgpu::TextureView; 2],
@@ -5308,6 +5343,21 @@ impl RaywatcherGpu {
                     binding: 1,
                     resource: buffers[1].as_entire_binding(),
                 },
+            ],
+        })
+    }
+
+    fn fog_froxel_binding(
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        buffers: &[wgpu::Buffer; 2],
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher 3D volumetric froxel history"),
+            layout: &pipelines.fog_froxel_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffers[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: buffers[1].as_entire_binding() },
             ],
         })
     }
