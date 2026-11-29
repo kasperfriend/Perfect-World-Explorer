@@ -2393,6 +2393,23 @@ mod imp {
                 }
                 (*list).ResourceBarrier(pre_count as UINT, pre_barriers.as_ptr());
 
+                // D3D12 default-heap buffers are not implicitly zeroed. Clear
+                // both parity records whenever temporal reprojection is invalid
+                // so the first valid frame cannot consume uninitialised metadata.
+                if dxr_params.frame[3] <= 0.5 {
+                    let clear_values: [UINT; 4] = [0; 4];
+                    for parity in 0..2 {
+                        (*list).ClearUnorderedAccessViewUint(
+                            self.gpu_handle(16 + parity as u32),
+                            self.cpu_handle(16 + parity as u32),
+                            self.fog_history[parity].resource,
+                            clear_values.as_ptr(),
+                            0,
+                            null_mut(),
+                        );
+                    }
+                }
+
                 let mut heaps = [self.desc_heap];
                 (*list).SetDescriptorHeaps(1, heaps.as_mut_ptr());
                 (*list).SetComputeRootSignature(self.root_sig);
