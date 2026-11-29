@@ -116,8 +116,6 @@ src/windows_setup.rs unreachable the worker result is delivered through the chan
 src/world_page_cache.rs unreachable a clock before the Unix epoch yields zero; the nonce also carries a counter; code: .unwrap_or_default()
 src/world_page_cache.rs unreachable removing an incomplete temporary cache is best-effort cleanup; code: let _ = fs::remove_dir_all(&self.temp);
 src/world_page_cache.rs unreachable removing an evicted cache directory is best-effort; a failed removal is retried on the next write; code: let _ = fs::remove_dir_all(&self.dir);
-src/dlss/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = queue;
-src/dlss/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");
 src/fsr/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = queue;
 src/fsr/fg.rs unreachable an absent SDK option is the documented default value; code: .unwrap_or_default()
 src/xess/fg.rs unreachable an SDK marker call's status: a marker is not content; code: let _ = unsafe {
