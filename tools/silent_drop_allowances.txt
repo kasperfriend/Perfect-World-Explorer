@@ -20,10 +20,9 @@ src/gfx_player.rs:1748 unreachable `root_path` is intentionally unread at this c
 src/gfx_player.rs:3349 unreachable let-else on a control that is not a Fractal: this loop asks for the Fractal, so another kind is not a loss
 src/xess/imp.rs:323 unreachable `queue` is kept alive past the call; no result
 src/xess/fg.rs:506 unreachable `queue` is kept alive past the call; no result
-src/windows_setup.rs:450 unreachable mpsc send to the UI: a closed receiver means the window is gone, and the work is moot
-src/windows_setup.rs:1299 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
-src/windows_setup.rs:1430 unreachable recv_timeout on a ready signal is advisory: the timeout is the point
-src/windows_setup.rs:1446 unreachable thread.join on a worker whose result is read through the channel above
+src/windows_setup.rs:1303 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
+src/windows_setup.rs:1434 unreachable recv_timeout on a ready signal is advisory: the timeout is the point
+src/windows_setup.rs:1450 unreachable thread.join on a worker whose result is read through the channel above
 src/world_audio.rs:220 unreachable mpsc send to the mixer: a closed receiver means audio is shutting down
 src/world_audio.rs:222 unreachable `request` is dropped after a failed send, which is the same as the receiver being gone
 src/world_audio.rs:290 unreachable mpsc status to the UI: a closed receiver means the window is gone
@@ -75,7 +74,7 @@ src/weather_gpu.rs:76 unreachable an absent count is the documented default of a
 src/weather_gpu.rs:313 unreachable an absent field is the documented default of a uniform
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
-src/world_page_cache.rs:130 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter
+src/world_page_cache.rs:127 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter
 src/dlss/imp.rs:912 unreachable an absent SDK frame-generation option is the documented default value
 src/fsr/fg.rs:568 unreachable an absent SDK option is the documented default value
 src/fsr/fg.rs:578 unreachable an absent SDK option is the documented default value
@@ -87,8 +86,8 @@ src/terrain_store.rs:676 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:689 unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O
 src/terrain_store.rs:859 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:861 unreachable a cleanup unlink of a temp file
-src/world_page_cache.rs:258 unreachable a cache eviction unlink; a failure is retried on the next write
-src/world_page_cache.rs:317 unreachable a cache eviction unlink; a failure is retried on the next write
+src/world_page_cache.rs:255 unreachable a cache eviction unlink; a failure is retried on the next write
+src/world_page_cache.rs:314 unreachable a cache eviction unlink; a failure is retried on the next write
 src/world_catalog.rs:90 unreachable an absent record set is the documented default: this instance simply has no list entry
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
 # `continuation_path` returns None when there is no such continuation, and that
@@ -97,10 +96,10 @@ src/grass_random.rs:144 unreachable else-continue over a hash seed selection; ev
 # because a package rejected every path without a file stem when it opened.
 src/pck.rs unreachable caller already range-checked n; the stem exists because Package::open rejects a path without one; code: let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
 
-src/windows_setup.rs:1330 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
+src/windows_setup.rs:1334 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
 src/world_handoff.rs:205 unreachable mpsc window-shown signal to the UI: a closed receiver means the window is gone
 src/loading_screen.rs:714 unreachable pre-epoch system clock falls back to zero duration for random seed
-src/windows_setup.rs:445 unreachable mpsc progress send to the UI: a closed receiver means the window is gone
+src/windows_setup.rs:454 unreachable mpsc progress send to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:117 unreachable an absent optional field is the documented default of the handoff request
 src/world_handoff.rs:127 unreachable an unlink of a stale marker
 src/world_handoff.rs:128 unreachable an unlink of a stale marker
