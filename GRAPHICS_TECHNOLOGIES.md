@@ -369,10 +369,14 @@ once-per-second reports:
   4 ms slice per redraw by default; `PW_WORLD_UPLOAD_BUDGET_MS` (1–250) trades
   frame pacing for faster preload when explicitly raised. The reported redraw
   rate is the application-rendered rate; frame generation may display
-  additional frames. When FG is active, the log warns if its input falls
-  below 40 FPS for XeSS-FG or 30 FPS for FSR/DLSS-FG. Intel recommends 40 FPS
-  minimum and 60 FPS for best XeSS-FG latency; AMD's FSR guidance also warns that
-  low input rates can produce poor pacing/artifacts.
+  additional frames. These are advisory warnings, not automatic feature
+  switches. For XeSS-FG, the log warns below Intel's 60 FPS recommended target
+  and identifies the 40 FPS minimum separately. For FSR-FG, it warns below
+  AMD's 60 FPS target and marks sub-30 FPS as a level to absolutely avoid.
+  DLSS-FG retains a conservative viewer-side warning below 30 FPS; that is not
+  presented as an NVIDIA-published minimum. The vendor targets are documented
+  in Intel's [XeSS-FG Developer Guide](https://www.intel.com/content/www/us/en/developer/articles/technical/xess-fg-developer-guide.html)
+  and AMD's [FSR Frame Generation guidance](https://gpuopen.com/amd-fsr-framegeneration/).
 
 D3D12 native command-ring fence waits above 1 ms are also logged with
 their subsystem tag. Vendor calls exceeding 5 ms are identified separately too:
