@@ -1097,8 +1097,9 @@ fn volumetric_god_rays(
     // penumbrae instead of turning one visibility ray into a binary beam.
     let step_count = select(12u, 20u, march_distance > 120.0);
     let step_length = march_distance / f32(step_count);
-    let pixel_hash = fract(sin(dot(vec2<f32>(pixel), vec2<f32>(127.1, 311.7))) * 43758.5453);
-    let rotation = pixel_hash * 6.28318530718;
+    // A fixed rotated disc pattern is temporally stable and avoids per-pixel
+    // random rotations that would show up as grain in the additive light lane.
+    let rotation = 0.78539816339;
     let disc_offsets = array<vec2<f32>, 4>(
         vec2<f32>(0.35355339, 0.0),
         vec2<f32>(-0.35355339, 0.0),
@@ -1127,7 +1128,7 @@ fn volumetric_god_rays(
                 light_sample_dir,
                 0.08,
                 min(params.lens.y, 2048.0),
-                (pixel.x * 0x9e3779b9u) ^ (pixel.y * 0x85ebca6bu) ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
+                seed ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
             );
             visible_fraction += select(1.0, 0.0, blocked) * 0.25;
         }
@@ -7325,8 +7326,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("disc_index < 4u"));
         assert!(RAY_SHADER.contains("visible_fraction"));
         assert!(dxr.contains("visible_fraction"));
-        assert!(!RAY_SHADER.contains("u32(params.frame.x),"));
-        assert!(!dxr.contains("^ uint(params.frame.x);"));
+        assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
+        assert!(dxr.contains("float rotation = 0.78539816339;"));
         assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
