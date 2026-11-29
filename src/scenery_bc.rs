@@ -242,6 +242,80 @@ fn encode_block(
         }
     }
 }
+/// Encode both supported atlas formats with one parallel block-row worker
+/// team. Tile dedup needs both hashes, so launching a second team per mip only
+/// adds scheduling overhead without exposing more parallel work.
+fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("scenery atlas mip size overflow")?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "invalid scenery atlas mip {}x{} ({} bytes, expected {expected})",
+            width,
+            height,
+            rgba.len()
+        ));
+    }
+
+    let blocks_x = (width as usize).div_ceil(4);
+    let blocks_y = (height as usize).div_ceil(4);
+    let row_bytes_bc1 = blocks_x * AtlasFormat::Bc1.bytes_per_block();
+    let row_bytes_bc3 = blocks_x * AtlasFormat::Bc3.bytes_per_block();
+    let mut bc1 = vec![0u8; row_bytes_bc1 * blocks_y];
+    let mut bc3 = vec![0u8; row_bytes_bc3 * blocks_y];
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16)
+        .min(blocks_y.max(1));
+    let rows_per_worker = blocks_y.div_ceil(workers);
+
+    std::thread::scope(|scope| {
+        let bc1_chunks = bc1.chunks_mut(row_bytes_bc1 * rows_per_worker);
+        let bc3_chunks = bc3.chunks_mut(row_bytes_bc3 * rows_per_worker);
+        for (chunk_index, (bc1_chunk, bc3_chunk)) in
+            bc1_chunks.zip(bc3_chunks).enumerate()
+        {
+            let first_row = chunk_index * rows_per_worker;
+            scope.spawn(move || {
+                for (local_row, (bc1_row, bc3_row)) in bc1_chunk
+                    .chunks_mut(row_bytes_bc1)
+                    .zip(bc3_chunk.chunks_mut(row_bytes_bc3))
+                    .enumerate()
+                {
+                    let by = first_row + local_row;
+                    for bx in 0..blocks_x {
+                        let bc1_start = bx * AtlasFormat::Bc1.bytes_per_block();
+                        let bc3_start = bx * AtlasFormat::Bc3.bytes_per_block();
+                        encode_block(
+                            rgba,
+                            width as usize,
+                            height as usize,
+                            bx,
+                            by,
+                            AtlasFormat::Bc1,
+                            &mut bc1_row[bc1_start..bc1_start + 8],
+                        );
+                        encode_block(
+                            rgba,
+                            width as usize,
+                            height as usize,
+                            bx,
+                            by,
+                            AtlasFormat::Bc3,
+                            &mut bc3_row[bc3_start..bc3_start + 16],
+                        );
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((bc1, bc3))
+}
+
 fn encode_level(
     width: u32,
     height: u32,
@@ -382,8 +456,7 @@ pub fn encoded_tile_hashes(
     for level in 0..8 {
         let pixels = owned_mip.as_deref().unwrap_or(rgba);
         let (level_width, level_height) = (mip_width as u32, mip_height as u32);
-        let bc1 = encode_level(level_width, level_height, pixels, AtlasFormat::Bc1)?;
-        let bc3 = encode_level(level_width, level_height, pixels, AtlasFormat::Bc3)?;
+        let (bc1, bc3) = encode_level_pair(level_width, level_height, pixels)?;
         for (hash, encoded) in [(&mut bc1_hash, bc1), (&mut bc3_hash, bc3)] {
             hash.update(level_width.to_le_bytes());
             hash.update(level_height.to_le_bytes());
