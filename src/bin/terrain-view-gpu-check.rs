@@ -875,18 +875,8 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         return;
     }
     for (fourcc, format, source_block, upload_block) in [
-        (
-            b"DXT1",
-            wgpu::TextureFormat::Bc1RgbaUnorm,
-            8usize,
-            8usize,
-        ),
-        (
-            b"DXT3",
-            wgpu::TextureFormat::Bc1RgbaUnorm,
-            16usize,
-            8usize,
-        ),
+        (b"DXT1", wgpu::TextureFormat::Bc1RgbaUnorm, 8usize, 8usize),
+        (b"DXT3", wgpu::TextureFormat::Bc1RgbaUnorm, 16usize, 8usize),
     ] {
         let mut source = vec![0u8; 128];
         source[..4].copy_from_slice(b"DDS ");
