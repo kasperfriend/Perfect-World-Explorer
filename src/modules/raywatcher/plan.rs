@@ -637,7 +637,8 @@ impl Plan {
             volumetric_fog_half_resolution: settings.volumetric_fog_half_resolution,
             volumetric_fog_density_milli: (settings.volumetric_fog_density * 1000.0).round() as u32,
             volumetric_fog_max_range: settings.volumetric_fog_max_range.round() as u32,
-            volumetric_fog_wind_speed_centi: (settings.volumetric_fog_wind_speed * 100.0).round() as u32,
+            volumetric_fog_wind_speed_centi: (settings.volumetric_fog_wind_speed * 100.0).round()
+                as u32,
             volumetric_fog_weather: settings.volumetric_fog_weather,
             volumetric_fog_regions: settings.volumetric_fog_regions,
             reconstruction,
@@ -865,7 +866,6 @@ mod tests {
         assert_eq!(plan.ray_scale, 1, "Hardware traces full 1080p");
         assert_eq!(plan.grid, (1920, 1080));
     }
-
 
     #[test]
     fn volumetric_fog_defaults_to_half_grid_and_can_request_full_resolution() {
