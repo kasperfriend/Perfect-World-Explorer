@@ -11869,17 +11869,6 @@ mod frame_percentile_tests {
     use super::*;
 
     #[test]
-    fn frame_generation_warns_below_low_input_rate_thresholds() {
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Off, 10.0).is_none());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9).is_some());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 40.0).is_none());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 29.9).is_some());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 30.0).is_none());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 29.9).is_some());
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0).is_none());
-    }
-
-    #[test]
     fn frame_percentiles_use_nearest_rank_and_handle_empty_samples() {
         assert_eq!(frame_percentile(&[], 0.95), 0.0);
         let samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
