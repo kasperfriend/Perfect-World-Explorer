@@ -5,7 +5,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | category | sites |
 |---|---|
 | named | 8 |
-| unreachable | 114 |
+| unreachable | 112 |
 | fix | 0 |
 | ? | 0 |
 
