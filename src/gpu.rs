@@ -10822,7 +10822,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 fg_prepare_cpu_ms,
                                 surface_acquire_cpu_ms,
                                 present_cpu_ms,
-                                frame_started.elapsed().as_secs_f64() * 1000.0,
+                                elapsed_ms(frame_started),
                                 timing_enabled,
                             );
                             let active_frame_generation = if framegen.is_some() {
@@ -12356,6 +12356,12 @@ mod frame_pacing_budget_tests {
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![16.0]);
         assert_eq!(budget.totals_ms[0] / budget.valid_intervals as f64, 16.0);
+    }
+
+    #[test]
+    fn optional_timing_instants_are_zero_cost_when_disabled() {
+        assert_eq!(elapsed_ms(None), 0.0);
+        assert!(elapsed_ms(Some(Instant::now())) >= 0.0);
     }
 
     #[test]
