@@ -205,7 +205,7 @@ fn move_file_if_missing(source: &Path, destination: &Path) -> io::Result<bool> {
             Ok(false)
         }
         Err(error) => {
-            let _ = fs::remove_file(&staging);
+            remove_file_best_effort(&staging, "handling a failed staging rename");
             Err(error)
         }
     }

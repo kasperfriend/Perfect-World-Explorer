@@ -3333,7 +3333,13 @@ fn parse_diagnose_args(args: &[String]) -> Result<DiagnoseArgs, i32> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--sdk-dir" => sdk_dir = iter.next().cloned().unwrap_or_default(),
+            "--sdk-dir" => {
+                let Some(path) = iter.next() else {
+                    eprintln!("--sdk-dir requires a path");
+                    return Err(2);
+                };
+                sdk_dir = path.clone();
+            },
             "--require-sdk" => require_sdk = true,
             "--require-gpu" => require_gpu = true,
             "--help" | "-h" => return Err(0),
@@ -3347,6 +3353,31 @@ fn parse_diagnose_args(args: &[String]) -> Result<DiagnoseArgs, i32> {
         require_sdk,
         require_gpu,
     })
+}
+
+#[cfg(test)]
+mod diagnose_args_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_dir_requires_a_following_path() {
+        let args = vec!["--sdk-dir".to_string()];
+        assert!(matches!(parse_diagnose_args(&args), Err(2)));
+    }
+
+    #[test]
+    fn sdk_dir_accepts_a_path_and_other_flags() {
+        let args = vec![
+            "--sdk-dir".to_string(),
+            "C:\\SDK".to_string(),
+            "--require-sdk".to_string(),
+            "--require-gpu".to_string(),
+        ];
+        let parsed = parse_diagnose_args(&args).unwrap();
+        assert_eq!(parsed.sdk_dir, "C:\\SDK");
+        assert!(parsed.require_sdk);
+        assert!(parsed.require_gpu);
+    }
 }
 
 /// Scan one client folder and print its versions. No GPU, no window, no world
