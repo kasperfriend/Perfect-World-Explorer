@@ -1561,6 +1561,10 @@ fn restir_reuse_history(
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) { return; }
     let previous_pixel = vec2<i32>(uv * vec2<f32>(extent));
+    let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);
+    if dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
+        return;
+    }
     let linear = u32(previous_pixel.y) * extent.x + u32(previous_pixel.x);
     restir_reuse_one(
         reservoir, restir_reservoirs[previous_base + linear],
@@ -7040,6 +7044,23 @@ mod shader_optimization_regression_tests {
             "if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
         ));
         assert!(shader.contains("out.source_delta = source_delta;"));
+    }
+
+    #[test]
+    fn restir_reuse_rejects_large_screen_space_history_carryover_in_both_backends() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(RAY_SHADER.contains(
+            "let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);"
+        ));
+        assert!(dxr.contains(
+            "float2 reprojection_delta = float2(previous_pixel) - float2(pixel);"
+        ));
+        assert!(RAY_SHADER.contains(
+            "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
+        ));
+        assert!(dxr.contains(
+            "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
+        ));
     }
 
     #[test]
