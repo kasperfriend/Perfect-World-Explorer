@@ -951,10 +951,13 @@ impl GpuFrameProfiler {
     /// Submit an initial queue timestamp. Returns its slot for the matching
     /// end marker, or None when sampling is disabled / all readbacks are busy.
     fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<usize> {
-        self.poll(device);
+        // Do not even poll the device when diagnostics are off: the profiler is
+        // optional instrumentation and must not add per-frame driver work to
+        // ordinary viewing sessions.
         if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             return None;
         }
+        self.poll(device);
         self.sample_counter = self.sample_counter.wrapping_add(1);
         if self.sample_counter % Self::SAMPLE_EVERY != 0 {
             return None;
