@@ -1165,6 +1165,82 @@ fn volumetric_god_rays(
     return min(scattered, vec3<f32>(2.5));
 }
 
+
+// World-space receiver scattering for geometry pixels. Unlike the sky march,
+// this traces the active light from the visible world position, not from the
+// camera. It therefore keeps the same illumination pattern when the camera
+// looks across a forest/building and the sun or moon is outside the viewport.
+fn world_space_surface_shafts(point: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let light_dir = normalize(params.sun_dir.xyz);
+    let light_luma = luminance(params.sun_colour.xyz);
+    if (light_luma < 0.018 || light_dir.y < 0.015) {
+        return vec3<f32>(0.0);
+    }
+
+    let light_basis = orthonormal_basis(light_dir);
+    let angular_radius = tan(clamp(params.lens.z * 2.0, 0.008726646, 0.08726646));
+    let rotation = 0.78539816339;
+    let rotation_cos = cos(rotation);
+    let rotation_sin = sin(rotation);
+    let disc_offsets = array<vec2<f32>, 4>(
+        vec2<f32>(0.65, 0.0),
+        vec2<f32>(-0.65, 0.0),
+        vec2<f32>(0.0, 0.65),
+        vec2<f32>(0.0, -0.65)
+    );
+    let disc_directions = array<vec3<f32>, 4>(
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[0].x * rotation_cos - disc_offsets[0].y * rotation_sin,
+                      disc_offsets[0].x * rotation_sin + disc_offsets[0].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[1].x * rotation_cos - disc_offsets[1].y * rotation_sin,
+                      disc_offsets[1].x * rotation_sin + disc_offsets[1].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[2].x * rotation_cos - disc_offsets[2].y * rotation_sin,
+                      disc_offsets[2].x * rotation_sin + disc_offsets[2].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[3].x * rotation_cos - disc_offsets[3].y * rotation_sin,
+                      disc_offsets[3].x * rotation_sin + disc_offsets[3].y * rotation_cos) * angular_radius, 0.0))
+    );
+
+    let max_light_distance = max(min(params.lens.y, 2048.0), 2.0);
+    var visible_fraction = 0.0;
+    for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
+        // Constant-index selection keeps this valid under Naga while every
+        // tap shares the same world-space receiver and deterministic alpha test.
+        var light_sample_dir = disc_directions[0];
+        switch disc_index {
+            case 0u: { light_sample_dir = disc_directions[0]; }
+            case 1u: { light_sample_dir = disc_directions[1]; }
+            case 2u: { light_sample_dir = disc_directions[2]; }
+            default: { light_sample_dir = disc_directions[3]; }
+        }
+        let blocked = occluded(
+            point + light_sample_dir * 0.35,
+            light_sample_dir,
+            0.08,
+            max_light_distance,
+            0u
+        );
+        visible_fraction += select(1.0, 0.0, blocked) * 0.25;
+    }
+
+    // Partial source-disc coverage is the shaft/penumbra signal: it is
+    // strongest where sunlight slips through foliage and around silhouettes,
+    // rather than applying a broad brightness wash to every fully lit pixel.
+    let partial_coverage = clamp(4.0 * visible_fraction * (1.0 - visible_fraction), 0.0, 1.0);
+    let shaft_strength = visible_fraction * (0.10 + 1.75 * partial_coverage);
+    let height_density = exp(-max(point.y, 0.0) * 0.00105);
+    let density = 0.0024 * height_density;
+    let integrated_medium = 1.0 - exp(-density * 360.0);
+    // Keep a modest wrapped response so side-facing foliage and architecture
+    // still receive the shaft contribution without pretending to be emissive.
+    let receiver_wrap = 0.68 + 0.32 * max(dot(normal, light_dir), 0.0);
+    let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
+    let radiance = params.sun_colour.xyz * (integrated_medium * shaft_strength * receiver_wrap * 0.72 * moon_boost);
+    return min(radiance, vec3<f32>(1.75));
+}
+
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -1787,13 +1863,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let debug_mode_early = u32(round(params.counts.w));
     var god_ray_scattering = vec3<f32>(0.0);
     if (bits_god_rays && debug_mode_early == 0u) {
-        god_ray_scattering = volumetric_god_rays(
-            params.eye.xyz,
-            view_dir,
-            min(dist, 420.0),
-            id.xy,
-            id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu,
-        );
+        god_ray_scattering = world_space_surface_shafts(point, normal);
     }
     let trace_water_reflection = bits_reflections
         && u32(round(params.counts.w)) == 0u;
@@ -7387,6 +7457,14 @@ mod shader_optimization_regression_tests {
         assert!(COMPOSITE_SHADER.contains("rt.rgb + additive"));
         assert!(RAY_SHADER.contains("let fog_additive_scattering"));
         assert!(dxr.contains("fog_additive_scattering"));
+        assert!(RAY_SHADER.contains("world_space_surface_shafts(point: vec3<f32>, normal: vec3<f32>)"));
+        assert!(dxr.contains("world_space_surface_shafts(float3 world_pos, float3 normal)"));
+        assert!(RAY_SHADER.contains("world_space_surface_shafts(point, normal)"));
+        assert!(dxr.contains("world_space_surface_shafts(world_pos, normal)"));
+        assert!(RAY_SHADER.contains("partial_coverage = clamp(4.0 * visible_fraction"));
+        assert!(dxr.contains("partial_coverage = saturate(4.0 * visible_fraction"));
+        assert!(!RAY_SHADER.contains("god_ray_scattering = volumetric_god_rays(\n            params.eye.xyz,\n            view_dir"));
+        assert!(!dxr.contains("god_ray_scattering = volumetric_god_rays(\n            params.eye.xyz,\n            view_dir"));
         assert!(RAY_SHADER.contains("point_light_halos"));
         assert!(dxr.contains("point_light_halos"));
 
