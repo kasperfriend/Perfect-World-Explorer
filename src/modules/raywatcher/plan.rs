@@ -707,15 +707,31 @@ impl Plan {
                 as u32,
             volumetric_fog_weather: settings.volumetric_fog_weather,
             volumetric_fog_regions: settings.volumetric_fog_regions,
-            volumetric_fog_anisotropy_milli: (settings.volumetric_fog_anisotropy * 1000.0).round() as u32,
-            volumetric_fog_albedo_milli: (settings.volumetric_fog_scattering_albedo * 1000.0).round() as u32,
-            volumetric_fog_ambient_milli: (settings.volumetric_fog_ambient_strength * 1000.0).round() as u32,
-            volumetric_fog_multiple_scattering_milli: (settings.volumetric_fog_multiple_scattering * 1000.0).round() as u32,
-            volumetric_fog_absorption_tint_milli: settings.volumetric_fog_absorption_tint.map(|v| (v * 1000.0).round() as u32),
-            volumetric_fog_emission_colour_milli: settings.volumetric_fog_emission_colour.map(|v| (v * 1000.0).round() as u32),
-            volumetric_fog_emission_strength_milli: (settings.volumetric_fog_emission_strength * 1000.0).round() as u32,
-            volumetric_fog_light_radius_scale_milli: (settings.volumetric_fog_light_radius_scale * 1000.0).round() as u32,
-            volumetric_fog_local_light_strength_milli: (settings.volumetric_fog_local_light_strength * 1000.0).round() as u32,
+            volumetric_fog_anisotropy_milli: (settings.volumetric_fog_anisotropy * 1000.0).round()
+                as u32,
+            volumetric_fog_albedo_milli: (settings.volumetric_fog_scattering_albedo * 1000.0)
+                .round() as u32,
+            volumetric_fog_ambient_milli: (settings.volumetric_fog_ambient_strength * 1000.0)
+                .round() as u32,
+            volumetric_fog_multiple_scattering_milli: (settings.volumetric_fog_multiple_scattering
+                * 1000.0)
+                .round() as u32,
+            volumetric_fog_absorption_tint_milli: settings
+                .volumetric_fog_absorption_tint
+                .map(|v| (v * 1000.0).round() as u32),
+            volumetric_fog_emission_colour_milli: settings
+                .volumetric_fog_emission_colour
+                .map(|v| (v * 1000.0).round() as u32),
+            volumetric_fog_emission_strength_milli: (settings.volumetric_fog_emission_strength
+                * 1000.0)
+                .round() as u32,
+            volumetric_fog_light_radius_scale_milli: (settings.volumetric_fog_light_radius_scale
+                * 1000.0)
+                .round() as u32,
+            volumetric_fog_local_light_strength_milli: (settings
+                .volumetric_fog_local_light_strength
+                * 1000.0)
+                .round() as u32,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,

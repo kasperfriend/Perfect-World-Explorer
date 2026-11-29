@@ -601,7 +601,9 @@ fn create_fog_froxel_buffers(
     // Each parity stores three float4 records per cell: incoming scattering,
     // RGB extinction/density confidence, and independent lighting moments.
     // Both ping-pong parities share one buffer to stay within binding limits.
-    let required = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL).saturating_mul(2);
+    let required = cells
+        .saturating_mul(FOG_FROXEL_BYTES_PER_CELL)
+        .saturating_mul(2);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
@@ -4543,23 +4545,27 @@ impl Pipelines {
                     count: None,
                 }],
             });
-        let fog_froxel_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher two-parity 3D froxel history"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let fog_froxel_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raywatcher two-parity 3D froxel history"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
-            bind_group_layouts: &[&trace_layout, &screen_raster_layout, &fog_history_layout, &fog_froxel_layout],
+            bind_group_layouts: &[
+                &trace_layout,
+                &screen_raster_layout,
+                &fog_history_layout,
+                &fog_froxel_layout,
+            ],
             push_constant_ranges: &[],
         });
         let denoise_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -6512,7 +6518,11 @@ impl RaywatcherGpu {
             .prev_view_projection
             .unwrap_or(unjittered_vp)
             .to_cols_array_2d();
-        packed.prev_eye = self.previous_eye.unwrap_or(params.eye).extend(0.0).to_array();
+        packed.prev_eye = self
+            .previous_eye
+            .unwrap_or(params.eye)
+            .extend(0.0)
+            .to_array();
         packed.fog_froxel_meta = [
             self.fog_froxel_grid.0 as f32,
             self.fog_froxel_grid.1 as f32,
@@ -6680,7 +6690,9 @@ impl RaywatcherGpu {
                 );
                 let (fw, fh, slices) = self.fog_froxel_grid;
                 let mut injection = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher logarithmic froxel injection and temporal reprojection"),
+                    label: Some(
+                        "raywatcher logarithmic froxel injection and temporal reprojection",
+                    ),
                     timestamp_writes: None,
                 });
                 injection.set_pipeline(&self.pipelines.trace);
@@ -7869,9 +7881,15 @@ mod phase_r1_tests {
 
     #[test]
     fn froxel_grid_scales_independently_of_the_ray_grid() {
-        assert_eq!(fog_froxel_extent((3440, 1440)), (215, 90, FOG_FROXEL_SLICES));
+        assert_eq!(
+            fog_froxel_extent((3440, 1440)),
+            (215, 90, FOG_FROXEL_SLICES)
+        );
         assert_eq!(fog_froxel_extent((1, 1)), (1, 1, FOG_FROXEL_SLICES));
-        assert_eq!(fog_froxel_extent((1920, 1080)), (120, 68, FOG_FROXEL_SLICES));
+        assert_eq!(
+            fog_froxel_extent((1920, 1080)),
+            (120, 68, FOG_FROXEL_SLICES)
+        );
     }
 
     #[test]
@@ -7943,10 +7961,22 @@ mod phase_r1_tests {
             &lights,
         );
         assert_eq!(packed.point_light_meta[0], 4.0);
-        assert_eq!(packed.point_lights_axis_shape[0][3], VolumetricLightShape::Spot as u32 as f32);
-        assert_eq!(packed.point_lights_axis_shape[1][3], VolumetricLightShape::Area as u32 as f32);
-        assert_eq!(packed.point_lights_axis_shape[2][3], VolumetricLightShape::Emissive as u32 as f32);
-        assert_eq!(packed.point_lights_axis_shape[3][3], VolumetricLightShape::Particle as u32 as f32);
+        assert_eq!(
+            packed.point_lights_axis_shape[0][3],
+            VolumetricLightShape::Spot as u32 as f32
+        );
+        assert_eq!(
+            packed.point_lights_axis_shape[1][3],
+            VolumetricLightShape::Area as u32 as f32
+        );
+        assert_eq!(
+            packed.point_lights_axis_shape[2][3],
+            VolumetricLightShape::Emissive as u32 as f32
+        );
+        assert_eq!(
+            packed.point_lights_axis_shape[3][3],
+            VolumetricLightShape::Particle as u32 as f32
+        );
         assert!((packed.point_lights_source_data[0][1] - 0.82).abs() < 1e-6);
         assert!((packed.point_lights_source_data[0][2] - 0.55).abs() < 1e-6);
         assert_eq!(packed.point_lights_source_data[0][3], 1.0);
@@ -7959,12 +7989,14 @@ mod phase_r1_tests {
     #[test]
     fn restir_di_packs_up_to_128_point_and_effect_lights() {
         let lights: Vec<super::super::frame::PointLight> = (0..150)
-            .map(|i| super::super::frame::PointLight::point(
-                glam::Vec3::new(i as f32, 2.0, 0.0),
-                20.0,
-                glam::Vec3::new(1.0, 0.5, 0.2),
-                3.0,
-            ))
+            .map(|i| {
+                super::super::frame::PointLight::point(
+                    glam::Vec3::new(i as f32, 2.0, 0.0),
+                    20.0,
+                    glam::Vec3::new(1.0, 0.5, 0.2),
+                    3.0,
+                )
+            })
             .collect();
         let settings = super::super::plan::Settings::default();
         let plan = super::super::plan::Plan::decide(&settings, (640, 360), false, |_| false);
@@ -8210,13 +8242,22 @@ mod phase_r1_tests {
         };
         let lights = vec![
             super::super::frame::PointLight::point(
-                glam::Vec3::new(1000.0, 0.0, 0.0), 10.0, glam::Vec3::ONE, 1.0,
+                glam::Vec3::new(1000.0, 0.0, 0.0),
+                10.0,
+                glam::Vec3::ONE,
+                1.0,
             ),
             super::super::frame::PointLight::point(
-                glam::Vec3::new(50.0, 0.0, 0.0), 5.0, glam::Vec3::ONE, 2.0,
+                glam::Vec3::new(50.0, 0.0, 0.0),
+                5.0,
+                glam::Vec3::ONE,
+                2.0,
             ),
             super::super::frame::PointLight::point(
-                glam::Vec3::new(108.0, 0.0, 0.0), 10.0, glam::Vec3::ONE, 3.0,
+                glam::Vec3::new(108.0, 0.0, 0.0),
+                10.0,
+                glam::Vec3::ONE,
+                3.0,
             ),
         ];
         let plan = super::super::plan::Plan::decide(
@@ -8565,7 +8606,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("fog_soft_point_visibility"));
         assert!(RAY_SHADER.contains("fog_temporal_accumulate"));
         assert!(dxr.contains("fog_temporal_accumulate"));
-        assert!(RAY_SHADER.contains("@group(2) @binding(0) var<storage, read_write> fog_history: array<u32>;"));
+        assert!(RAY_SHADER
+            .contains("@group(2) @binding(0) var<storage, read_write> fog_history: array<u32>;"));
         assert!(dxr.contains("fog_history_a : register(u7)"));
         assert!(RAY_SHADER.contains("FOG_HISTORY_WORDS_PER_PIXEL: u32 = 6u"));
         assert!(dxr.contains("FOG_HISTORY_WORDS_PER_PIXEL = 6u"));
@@ -8850,8 +8892,14 @@ mod persistent_shader_cache_tests {
             "source.w > 0.5",
             "shadow_selected_source_radius",
         ] {
-            assert!(RAY_SHADER.contains(token), "software shader lacks light support {token}");
-            assert!(dxr.contains(token), "DXR shader lacks light support {token}");
+            assert!(
+                RAY_SHADER.contains(token),
+                "software shader lacks light support {token}"
+            );
+            assert!(
+                dxr.contains(token),
+                "DXR shader lacks light support {token}"
+            );
         }
     }
 

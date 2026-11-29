@@ -1057,7 +1057,9 @@ mod imp {
                 },
                 unsafe {
                     RawBuffer::create(
-                        dev_ptr, froxel_allocation, d12::D3D12_HEAP_TYPE_DEFAULT,
+                        dev_ptr,
+                        froxel_allocation,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )?
@@ -2385,7 +2387,8 @@ mod imp {
                             d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )?,
                         RawBuffer::create(
-                            self.raw_device.as_mut_ptr(), allocation,
+                            self.raw_device.as_mut_ptr(),
+                            allocation,
                             d12::D3D12_HEAP_TYPE_DEFAULT,
                             d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                             d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2439,7 +2442,11 @@ mod imp {
                     self.fog_froxel_extent.0 as f32,
                     self.fog_froxel_extent.1 as f32,
                     self.fog_froxel_extent.2 as f32,
-                    if self.fog_froxel_enabled && (params.effects[1] as u32 & 8192) != 0 { 1.0 } else { 0.0 },
+                    if self.fog_froxel_enabled && (params.effects[1] as u32 & 8192) != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
                 ];
                 let mut injection_params = dxr_params;
                 injection_params.fog_history_meta[3] = dxr_params.fog_froxel_meta[3];
