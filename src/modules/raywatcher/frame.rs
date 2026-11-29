@@ -244,19 +244,37 @@ impl PointLight {
 
     pub fn spot(position: Vec3, direction: Vec3, radius: f32, colour: Vec3,
         intensity: f32, inner_cone_cos: f32, outer_cone_cos: f32) -> Self {
-        Self { shape: VolumetricLightShape::Spot,
-            direction: direction.normalize_or_zero(), radius, colour, intensity,
-            casts_shadow: true, source_radius: 0.0,
-            inner_cone_cos: inner_cone_cos.clamp(-1.0, 1.0),
-            outer_cone_cos: outer_cone_cos.clamp(-1.0, 1.0) }
+        let inner = inner_cone_cos.clamp(-1.0, 1.0);
+        let outer = outer_cone_cos.clamp(-1.0, 1.0);
+        let axis = direction.normalize_or_zero();
+        Self {
+            shape: VolumetricLightShape::Spot,
+            direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
+            radius,
+            colour,
+            intensity,
+            casts_shadow: true,
+            source_radius: 0.0,
+            // Inner cone must be narrower (larger cosine) than outer cone.
+            inner_cone_cos: inner.max(outer),
+            outer_cone_cos: inner.min(outer),
+        }
     }
 
     pub fn area(position: Vec3, direction: Vec3, radius: f32, source_radius: f32,
         colour: Vec3, intensity: f32) -> Self {
-        Self { shape: VolumetricLightShape::Area,
-            direction: direction.normalize_or_zero(), source_radius: source_radius.max(0.0),
-            radius, colour, intensity, casts_shadow: true,
-            inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+        let axis = direction.normalize_or_zero();
+        Self {
+            shape: VolumetricLightShape::Area,
+            direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
+            source_radius: source_radius.max(0.0),
+            radius,
+            colour,
+            intensity,
+            casts_shadow: true,
+            inner_cone_cos: 1.0,
+            outer_cone_cos: -1.0,
+        }
     }
 
     pub fn emissive(position: Vec3, radius: f32, source_radius: f32,
@@ -1355,6 +1373,41 @@ mod tests {
         assert!(occluded_mod < 1.0 && occluded_mod >= 0.5);
         assert!((base * occluded_mod).x < base.x);
         assert_eq!(point_light_shadow_modulation(0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn volumetric_light_shapes_have_safe_axes_and_spot_cones() {
+        let colour = Vec3::ONE;
+        let spot = PointLight::spot(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            24.0,
+            colour,
+            3.0,
+            0.55,
+            0.82,
+        );
+        assert_eq!(spot.shape, VolumetricLightShape::Spot);
+        assert!(spot.direction.length_squared() > 0.99);
+        assert!(spot.inner_cone_cos >= spot.outer_cone_cos);
+
+        let area = PointLight::area(
+            Vec3::ZERO,
+            Vec3::Y,
+            18.0,
+            1.25,
+            colour,
+            2.0,
+        );
+        assert_eq!(area.shape, VolumetricLightShape::Area);
+        assert!((area.direction.length() - 1.0).abs() < 1e-5);
+        assert!((area.source_radius - 1.25).abs() < 1e-6);
+
+        let emissive = PointLight::emissive(Vec3::ZERO, 12.0, 0.4, colour, 1.5);
+        let particle = PointLight::particle(Vec3::ZERO, 8.0, 0.2, colour, 2.5);
+        assert_eq!(emissive.shape, VolumetricLightShape::Emissive);
+        assert_eq!(particle.shape, VolumetricLightShape::Particle);
+        assert!(!emissive.casts_shadow && !particle.casts_shadow);
     }
 
     #[test]
