@@ -7934,14 +7934,20 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("step_index < volume_steps"));
         assert!(RAY_SHADER.contains("celestial_dir_len2 > 1e-8"));
         assert!(dxr.contains("celestial_dir_len2 > 1e-8"));
-        assert!(!RAY_SHADER.contains("transmittance < 0.015"));
-        assert!(!dxr.contains("transmittance < 0.015"));
+        assert!(RAY_SHADER.contains("if (transmittance < 0.015) { break; }"));
+        assert!(dxr.contains("if (transmittance < 0.015) break;"));
         assert!(RAY_SHADER.contains("0.9 / reference_span"));
         assert!(dxr.contains("0.9 / reference_span"));
-        assert!(RAY_SHADER.contains("(march_end - fog_start) > 140.0 || pl_count > 0u"));
-        assert!(dxr.contains("(march_end - fog_start) > 140.0 || pl_count > 0u"));
-        assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
-        assert!(dxr.contains("ign(pixel, step_index * 13u)"));
+        assert!(RAY_SHADER.contains("var volume_steps = 8u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 16u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 24u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 32u;"));
+        assert!(dxr.contains("uint volume_steps = 8u;"));
+        assert!(dxr.contains("volume_steps = 16u;"));
+        assert!(dxr.contains("volume_steps = 24u;"));
+        assert!(dxr.contains("volume_steps = 32u;"));
+        assert!(RAY_SHADER.contains("step_index * 13u + frame_seed * 7u"));
+        assert!(dxr.contains("step_index * 13u + frame_seed * 7u"));
         assert!(RAY_SHADER
             .contains("let camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
         assert!(
@@ -7951,8 +7957,12 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float march_end = min(max_distance, volume_end)"));
         assert!(RAY_SHADER.contains("range_fade_start, volume_end, sample_distance"));
         assert!(dxr.contains("range_fade_start, volume_end, sample_distance"));
-        assert!(RAY_SHADER.contains("exp(-altitude * 0.0022), 0.12, 1.0"));
-        assert!(dxr.contains("exp(-altitude * 0.0022), 0.12, 1.0"));
+        assert!(RAY_SHADER.contains("fn fog_noise(position: vec3<f32>)"));
+        assert!(dxr.contains("float fog_noise(float3 position)"));
+        assert!(RAY_SHADER.contains("fn fog_density(position: vec3<f32>)"));
+        assert!(dxr.contains("float fog_density(float3 position)"));
+        assert!(RAY_SHADER.contains("ground_mist"));
+        assert!(dxr.contains("ground_mist"));
         assert!(RAY_SHADER.contains("celestial_radiance.w, 0.0, 1.0"));
         assert!(dxr.contains("celestial_radiance.w"));
         assert!(RAY_SHADER.contains("hg_phase(dot(celestial_dir, ray_direction), 0.35)"));
@@ -7963,6 +7973,16 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("sampled_directional_visibility"));
         assert!(RAY_SHADER.contains("sampled_local_radiance"));
         assert!(dxr.contains("sampled_local_radiance"));
+        assert!(RAY_SHADER.contains("fog_soft_sun_visibility"));
+        assert!(dxr.contains("fog_soft_sun_visibility"));
+        assert!(RAY_SHADER.contains("fog_soft_point_visibility"));
+        assert!(dxr.contains("fog_soft_point_visibility"));
+        assert!(RAY_SHADER.contains("fog_temporal_accumulate"));
+        assert!(dxr.contains("fog_temporal_accumulate"));
+        assert!(RAY_SHADER.contains("fog_history_a: array<u32>"));
+        assert!(dxr.contains("fog_history_a : register(u7)"));
+        assert!(RAY_SHADER.contains("FOG_HISTORY_WORDS_PER_PIXEL: u32 = 6u"));
+        assert!(dxr.contains("FOG_HISTORY_WORDS_PER_PIXEL = 6u"));
         assert!(RAY_SHADER.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(dxr.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
@@ -8186,13 +8206,17 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("all_radiance += contribution"));
         assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
         assert!(DXR_SHADER_SOURCE.contains("radiance -= best_radiance * (1.0 - visibility)"));
-        assert!(RAY_SHADER.contains("select(8u, 12u"));
+        assert!(RAY_SHADER.contains("volume_steps = 8u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 16u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 24u;"));
+        assert!(RAY_SHADER.contains("volume_steps = 32u;"));
         assert!(RAY_SHADER.contains("mix(previous_local_radiance, sampled_local_radiance, 0.75)"));
         assert!(DXR_SHADER_SOURCE
             .contains("lerp(previous_local_radiance, sampled_local_radiance, 0.75)"));
-        assert!(DXR_SHADER_SOURCE.contains("? 12u : 8u"));
-        assert!(!RAY_SHADER.contains("transmittance < 0.015"));
-        assert!(!DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
+        assert!(DXR_SHADER_SOURCE.contains("volume_steps = 8u;"));
+        assert!(DXR_SHADER_SOURCE.contains("volume_steps = 32u;"));
+        assert!(RAY_SHADER.contains("transmittance < 0.015"));
+        assert!(DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
     }
 
     #[test]
