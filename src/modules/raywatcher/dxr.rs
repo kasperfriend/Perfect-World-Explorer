@@ -1573,7 +1573,12 @@ mod imp {
                         .max(tlas_info.scratch_data_size_in_bytes),
                 );
                 let mut staging = vec![vertices, tris_upload, mats_upload];
-                // Opt #22: Reuse grow-only persistent scratch buffer across rebuilds (zero WDDM alloc).
+                // The dynamic character/NPC path also uses this allocation. Keep
+                // one grow-only buffer sized for the largest static/dynamic build.
+                let scratch_before_bytes = reusable_scratch
+                    .as_ref()
+                    .map(|(cap, _)| *cap)
+                    .unwrap_or(0);
                 let need_new_scratch = reusable_scratch
                     .as_ref()
                     .is_none_or(|(cap, _)| *cap < scratch_size);
@@ -1594,6 +1599,13 @@ mod imp {
                 )?;
                     *reusable_scratch = Some((new_cap, buf));
                 }
+                let scratch_after_bytes = reusable_scratch.as_ref().unwrap().0;
+                eprintln!(
+                    "[MEM] DXR reusable_scratch static before={:.1} MiB after={:.1} MiB required={:.1} MiB",
+                    scratch_before_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_after_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_size as f64 / (1024.0 * 1024.0),
+                );
                 let scratch_gpu_va = reusable_scratch.as_ref().unwrap().1.gpu_va;
 
                 // First submit: upload scene buffers, build the BLAS, and emit
@@ -2262,6 +2274,11 @@ mod imp {
                         .scratch_data_size_in_bytes
                         .max(tlas_info.update_scratch_data_size_in_bytes),
                 ));
+                let scratch_before_bytes = self
+                    .reusable_scratch
+                    .as_ref()
+                    .map(|(cap, _)| *cap)
+                    .unwrap_or(0);
                 if self
                     .reusable_scratch
                     .as_ref()
@@ -2272,15 +2289,23 @@ mod imp {
                     }
                     // scratch_needed is already aligned to the DXR requirement.
                     let cap = scratch_needed;
-                    let buf = RawBuffer::create(
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        Category::Dynamic,
                     )?;
                     self.reusable_scratch = Some((cap, buf));
                 }
+                let scratch_after_bytes = self.reusable_scratch.as_ref().unwrap().0;
+                eprintln!(
+                    "[MEM] DXR reusable_scratch dynamic before={:.1} MiB after={:.1} MiB required={:.1} MiB",
+                    scratch_before_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_after_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_needed as f64 / (1024.0 * 1024.0),
+                );
                 let tsize = align256(tlas_info.result_data_max_size_in_bytes);
                 let update_tlas = update_blas
                     && self.dyn_tlas[s]
