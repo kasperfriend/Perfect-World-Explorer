@@ -7887,6 +7887,19 @@ pub fn run(
         renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("selected-world overhead map"),
             size: wgpu::Extent3d {
+                width: full_map_width,
+                height: full_map_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let full_map_view = full_map_texture.create_view(&Default::default());
     let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
     let full_map_depth = full_depth_tex.create_view(&Default::default());
