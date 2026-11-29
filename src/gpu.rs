@@ -5176,7 +5176,7 @@ impl Renderer {
                 let eff_slots = 128usize.saturating_sub(point_lights.len());
                 if eff_slots > 0 {
                     if let Some(models) = &self.models {
-                        // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
+                        // Cluster value: position/bounds/weighted colour/radius/luminance, then mesh and particle counts.
                         let mut grid: std::collections::HashMap<
                             (i32, i32, i32),
                             (
