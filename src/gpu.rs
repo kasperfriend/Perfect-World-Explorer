@@ -602,6 +602,16 @@ struct FrameBudget {
 /// complete redraw transaction, including vendor upscalers, FG preparation,
 /// queue waits and the final present call. It deliberately does not claim to
 /// measure GPU execution; those timings require timestamp-query support.
+/// Whole-world page uploads happen on the redraw thread. Keep their default
+/// budget small enough not to consume several refresh intervals; users can
+/// raise it explicitly when faster preload matters more than frame pacing.
+fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.clamp(1, 250))
+        .unwrap_or(4)
+}
+
 struct FramePacingBudget {
     since: Option<Instant>,
     last_redraw: Option<Instant>,
@@ -7839,11 +7849,9 @@ pub fn run(
     let mut world_status = String::from("Off");
     let mut world_last_log_at = std::time::Instant::now();
     let mut world_last_logged_pages = 0usize;
-    let world_upload_budget_ms = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.clamp(1, 250))
-        .unwrap_or(40);
+    let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();
+    let world_upload_budget_ms =
+        parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
     let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
@@ -8892,10 +8900,10 @@ pub fn run(
                     }
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
-                    // preload, but retain a frame-time ceiling so uploads cannot
-                    // monopolize the event loop indefinitely. Raise this via
-                    // PW_WORLD_UPLOAD_BUDGET_MS on machines willing to trade
-                    // frame pacing for faster scenery readiness.
+                    // preload, but keep the default upload slice to 4 ms so
+                    // streaming cannot consume multiple display intervals.
+                    // The first page is always allowed to make progress; raise
+                    // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(world_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
@@ -11641,6 +11649,15 @@ mod raywatcher_camera_cut_tests {
 mod frame_pacing_budget_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
+        assert_eq!(parse_world_upload_budget_ms(None), 4);
+        assert_eq!(parse_world_upload_budget_ms(Some("8")), 8);
+        assert_eq!(parse_world_upload_budget_ms(Some("0")), 1);
+        assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
+        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
+    }
 
     #[test]
     fn redraw_intervals_and_pipeline_phases_are_kept_separate() {
