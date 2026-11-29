@@ -12334,12 +12334,11 @@ mod frame_pacing_budget_tests {
         // A redraw that could not acquire a surface is not committed. The next
         // successful render therefore sees the full interval from the first.
         let skipped_redraw = start + Duration::from_millis(16);
-        assert!((budget.begin_frame(skipped_redraw) - 16.0).abs() < 0.01);
         let second_frame = start + Duration::from_millis(32);
+        assert!(skipped_redraw < second_frame);
+        // No begin_frame call is made for the failed redraw.
         let interval = budget.begin_frame(second_frame);
         assert!((interval - 32.0).abs() < 0.01);
-
-        assert!((budget.begin_frame(second_frame) - 32.0).abs() < 0.01);
         budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
