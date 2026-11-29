@@ -79,7 +79,26 @@ pub struct RayParams {
     pub celestial_direction: [f32; 4],
     /// Celestial radiance in xyz; w carries daylight (0 night .. 1 day).
     pub celestial_radiance: [f32; 4],
+    /// x=density multiplier, y=wind speed, z=weather influence, w=regional variation.
+    pub fog_controls: [f32; 4],
+    /// x=history allocation valid, y=ping-pong parity, z=history sample cap, w=reserved.
+    pub fog_history_meta: [f32; 4],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FogHistory {
+    /// Accumulated in-scattered radiance (rgb) and view transmittance (a).
+    pub scatter_transmittance: [f32; 4],
+    /// Current ray's linear surface/far-plane distance.
+    pub sample_depth: f32,
+    /// Luminance of estimated incident lighting, used to reject lighting changes.
+    pub lighting_fingerprint: f32,
+    /// 0x80000000 | accumulated sample count (1..=32); zero is invalid.
+    pub sample_meta: u32,
+}
+
+pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
 
 /// ReSTIR history is only reusable when the host explicitly says this frame
 /// continues the same camera history. Checking only that a previous VP exists
@@ -352,13 +371,20 @@ impl RayParams {
             celestial_direction: params
                 .lighting
                 .celestial_direction
-                .extend(VOLUMETRIC_FOG_MAX_CAMERA_RANGE)
+                .extend(plan.volumetric_fog_max_range as f32)
                 .to_array(),
             celestial_radiance: params
                 .lighting
                 .celestial_radiance
                 .extend(params.lighting.daylight.clamp(0.0, 1.0))
                 .to_array(),
+            fog_controls: [
+                plan.volumetric_fog_density_milli as f32 / 1000.0,
+                plan.volumetric_fog_wind_speed_centi as f32 / 100.0,
+                if plan.volumetric_fog_weather { 1.0 } else { 0.0 },
+                if plan.volumetric_fog_regions { 1.0 } else { 0.0 },
+            ],
+            fog_history_meta: [0.0, 0.0, MAX_FOG_HISTORY_SAMPLES as f32, 0.0],
         }
     }
 }
@@ -467,6 +493,33 @@ fn create_restir_reservoir_buffer(
         mapped_at_creation: false,
     });
     (buffer, enabled)
+}
+
+/// Allocate two independent fog-history planes. Keeping each parity in its
+/// own binding avoids per-binding storage-buffer limits at wide resolutions.
+fn create_fog_history_buffers(
+    device: &wgpu::Device,
+    extent: (u32, u32),
+) -> ([wgpu::Buffer; 2], bool) {
+    let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
+    let required = pixels.saturating_mul(std::mem::size_of::<FogHistory>() as u64);
+    let limits = device.limits();
+    let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
+        && required <= limits.max_buffer_size;
+    let size = if enabled { required } else { std::mem::size_of::<FogHistory>() as u64 };
+    let make = |label| device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(24),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (
+        [
+            make("raywatcher volumetric fog history A"),
+            make("raywatcher volumetric fog history B"),
+        ],
+        enabled,
+    )
 }
 
 /// The scene arrays as the shader sees them.
@@ -740,6 +793,15 @@ struct Params {
     restir: vec4<f32>,
     celestial_dir: vec4<f32>,
     celestial_radiance: vec4<f32>,
+    fog_controls: vec4<f32>,
+    fog_history_meta: vec4<f32>,
+};
+
+struct FogHistory {
+    scatter_transmittance: vec4<f32>,
+    sample_depth: f32,
+    lighting_fingerprint: f32,
+    sample_meta: u32,
 };
 
 struct RestirReservoir {
@@ -799,6 +861,9 @@ struct Material {
 @group(0) @binding(14) var src_terrain_map: texture_2d<f32>;
 @group(0) @binding(15) var<storage, read_write> radiance_cache: array<RadianceCacheCell>;
 @group(0) @binding(16) var<storage, read_write> restir_reservoirs: array<RestirReservoir>;
+// Dedicated two-frame volumetric history; parity selects previous/read and current/write.
+@group(2) @binding(0) var<storage, read_write> fog_history_a: array<FogHistory>;
+@group(2) @binding(1) var<storage, read_write> fog_history_b: array<FogHistory>;
 // Full render-resolution raster colour: keep reflected trees/buildings crisp even
 // when the tracing G-buffer is deliberately downsampled for performance.
 @group(1) @binding(0) var src_screen_raster: texture_2d<f32>;
@@ -1317,6 +1382,64 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
     return clamp(base_albedo * slab, vec3<f32>(0.02), vec3<f32>(0.95));
 }
 
+
+fn fog_soft_point_visibility(
+    position: vec3<f32>,
+    axis: vec3<f32>,
+    max_distance: f32,
+    seed: u32,
+    aperture: f32,
+) -> f32 {
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
+    let tangent = normalize(cross(axis, helper));
+    let bitangent = cross(axis, tangent);
+    var visible = 0.0;
+    for (var tap = 0u; tap < 2u; tap = tap + 1u) {
+        let angle = (f32(tap) + ign(vec2<u32>(seed, tap), seed)) * PI;
+        let radial = tangent * cos(angle) + bitangent * sin(angle);
+        let direction = normalize(axis + radial * aperture);
+        if (!occluded_point_light(
+            position + axis * 0.35,
+            direction,
+            0.1,
+            max(max_distance - 0.55, 0.1),
+            0.0,
+            seed ^ (tap * 0x9e3779b9u),
+        )) {
+            visible = visible + 1.0;
+        }
+    }
+    return visible * 0.5;
+}
+
+fn fog_soft_sun_visibility(
+    position: vec3<f32>,
+    axis: vec3<f32>,
+    max_distance: f32,
+    seed: u32,
+    aperture: f32,
+) -> f32 {
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
+    let tangent = normalize(cross(axis, helper));
+    let bitangent = cross(axis, tangent);
+    var visible = 0.0;
+    for (var tap = 0u; tap < 3u; tap = tap + 1u) {
+        let angle = (f32(tap) + ign(vec2<u32>(seed, tap + 11u), seed ^ 0x68bc21ebu)) * 2.0943951;
+        let radial = tangent * cos(angle) + bitangent * sin(angle);
+        let direction = normalize(axis + radial * aperture);
+        if (!occluded(
+            position + axis * 0.45,
+            direction,
+            0.1,
+            max_distance,
+            seed ^ (tap * 0x27d4eb2du),
+        )) {
+            visible = visible + 1.0;
+        }
+    }
+    return visible / 3.0;
+}
+
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
     let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
@@ -1414,18 +1537,22 @@ fn volume_local_light(
     if (best_index != 0xffffffffu) {
         var visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            if (occluded_point_light(position + best_direction * 0.35, best_direction, 0.1,
-                max(best_distance - 0.55, 0.1), 0.0,
-                seed ^ (best_index * 0x9e3779b9u))) { visibility = 0.0; }
+            let penumbra = clamp(best_distance * 0.0012, 0.006, 0.055);
+            visibility = fog_soft_point_visibility(
+                position, best_direction, best_distance,
+                seed ^ (best_index * 0x9e3779b9u), penumbra,
+            );
         }
         radiance = radiance - best_radiance * (1.0 - visibility);
     }
     if (second_index != 0xffffffffu) {
         var visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            if (occluded_point_light(position + second_direction * 0.35, second_direction, 0.1,
-                max(second_distance - 0.55, 0.1), 0.0,
-                seed ^ (second_index * 0x9e3779b9u))) { visibility = 0.0; }
+            let penumbra = clamp(second_distance * 0.0012, 0.006, 0.055);
+            visibility = fog_soft_point_visibility(
+                position, second_direction, second_distance,
+                seed ^ (second_index * 0x9e3779b9u), penumbra,
+            );
         }
         radiance = radiance - second_radiance * (1.0 - visibility);
     }
@@ -1445,6 +1572,115 @@ fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
     let near_world = near_h.xyz / near_w;
     let far_world = far_h.xyz / far_w;
     return normalize(far_world - near_world);
+}
+
+
+fn fog_hash3(cell: vec3<i32>) -> f32 {
+    var h = bitcast<u32>(cell.x) * 0x8da6b343u
+        ^ bitcast<u32>(cell.y) * 0xd8163841u
+        ^ bitcast<u32>(cell.z) * 0xcb1ab31fu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+fn fog_noise(position: vec3<f32>) -> f32 {
+    let cell = vec3<i32>(floor(position));
+    let f = fract(position);
+    let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+    let z0 = mix(
+        mix(fog_hash3(cell), fog_hash3(cell + vec3<i32>(1, 0, 0)), u.x),
+        mix(fog_hash3(cell + vec3<i32>(0, 1, 0)), fog_hash3(cell + vec3<i32>(1, 1, 0)), u.x),
+        u.y,
+    );
+    let z1 = mix(
+        mix(fog_hash3(cell + vec3<i32>(0, 0, 1)), fog_hash3(cell + vec3<i32>(1, 0, 1)), u.x),
+        mix(fog_hash3(cell + vec3<i32>(0, 1, 1)), fog_hash3(cell + vec3<i32>(1, 1, 1)), u.x),
+        u.y,
+    );
+    return mix(z0, z1, u.z);
+}
+
+fn fog_density(position: vec3<f32>) -> f32 {
+    let altitude = max(position.y - 10.0, 0.0);
+    let ground_mist = exp(-altitude * 0.075) * 0.62;
+    let valley_layer = exp(-abs(altitude - 24.0) * 0.012) * 0.34;
+    let elevated_layer = smoothstep(32.0, 65.0, altitude)
+        * (1.0 - smoothstep(145.0, 230.0, altitude)) * 0.22;
+    let high_haze = exp(-altitude * 0.0024) * 0.18;
+    let wind_time = params.frame.x * params.fog_controls.y * 0.012;
+    let wind = vec3<f32>(wind_time, 0.0, wind_time * 0.63);
+    let broad = fog_noise(position * 0.0032 + wind);
+    let detail = fog_noise(position * 0.010 + wind * 1.8);
+    var density = (ground_mist + valley_layer + elevated_layer + high_haze)
+        * mix(0.42, 1.52, broad)
+        * mix(0.84, 1.16, detail);
+    if (params.fog_controls.w > 0.5) {
+        density = density * mix(0.68, 1.36, fog_noise(position * 0.00055));
+    }
+    if (params.fog_controls.z > 0.5) {
+        density = density * mix(0.92, 1.42, fog_noise(position * 0.0018 + wind * 0.4));
+    }
+    return clamp(density, 0.015, 2.5);
+}
+
+fn fog_temporal_accumulate(
+    current: vec4<f32>,
+    representative_position: vec3<f32>,
+    receiver_depth: f32,
+    lighting_fingerprint: f32,
+    pixel: vec2<u32>,
+) -> vec4<f32> {
+    if (params.fog_history_meta.x < 0.5) { return current; }
+    let extent = max(vec2<u32>(u32(params.extents.x), u32(params.extents.y)), vec2<u32>(1u));
+    let parity = u32(round(params.fog_history_meta.y)) & 1u;
+    let current_index = pixel.y * extent.x + pixel.x;
+    let clip = params.prev_vp * vec4<f32>(representative_position, 1.0);
+    var previous = FogHistory(vec4<f32>(0.0), 0.0, 0.0, 0u);
+    var can_reuse = false;
+    var old_count = 0u;
+    if (params.frame.w > 0.5 && clip.w > 1e-4) {
+        let ndc = clip.xy / clip.w;
+        let previous_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (all(previous_uv >= vec2<f32>(0.0)) && all(previous_uv < vec2<f32>(1.0))) {
+            let old_pixel = clamp(
+                vec2<i32>(floor(previous_uv * vec2<f32>(extent))),
+                vec2<i32>(0),
+                vec2<i32>(extent) - vec2<i32>(1),
+            );
+            let old_index = u32(old_pixel.y) * extent.x + u32(old_pixel.x);
+            if (parity == 0u) { previous = fog_history_b[old_index]; }
+            else { previous = fog_history_a[old_index]; }
+            old_count = previous.sample_meta & 0x3fu;
+            let valid_meta = previous.sample_meta == (0x80000000u | old_count);
+            let depth_error = abs(previous.sample_depth - receiver_depth);
+            let depth_tolerance = max(8.0, receiver_depth * 0.18);
+            let light_error = abs(previous.lighting_fingerprint - lighting_fingerprint);
+            let light_tolerance = max(0.18, max(abs(previous.lighting_fingerprint), abs(lighting_fingerprint)) * 0.35);
+            can_reuse = valid_meta && old_count > 0u && old_count <= MAX_FOG_HISTORY_SAMPLES
+                && previous.sample_depth > 0.0
+                && depth_error <= depth_tolerance
+                && light_error <= light_tolerance;
+        }
+    }
+    var result = current;
+    var new_count = 1u;
+    if (can_reuse) {
+        let rgb_delta = max(vec3<f32>(0.025), abs(current.rgb) * 0.65 + vec3<f32>(0.015));
+        let alpha_delta = 0.10 + abs(current.a) * 0.15;
+        let clamped_history = vec4<f32>(
+            clamp(previous.scatter_transmittance.rgb, current.rgb - rgb_delta, current.rgb + rgb_delta),
+            clamp(previous.scatter_transmittance.a, current.a - alpha_delta, current.a + alpha_delta),
+        );
+        let history_weight = min(f32(old_count) / f32(old_count + 1u), 0.90);
+        result = mix(current, clamped_history, history_weight);
+        new_count = min(old_count + 1u, MAX_FOG_HISTORY_SAMPLES);
+    }
+    let record = FogHistory(result, receiver_depth, lighting_fingerprint, 0x80000000u | new_count);
+    if (parity == 0u) { fog_history_a[current_index] = record; }
+    else { fog_history_b[current_index] = record; }
+    return result;
 }
 
 fn integrate_volumetric_fog(
@@ -1476,14 +1712,9 @@ fn integrate_volumetric_fog(
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Spend more samples on the camera-local volume or where local emitters
-    // are present, without increasing work in the distant scene.
-    let volume_steps = select(8u, 12u, (march_end - fog_start) > 140.0 || pl_count > 0u);
-    let step_length = (march_end - fog_start) / f32(volume_steps);
     let range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
-    // Keep the integrated optical depth moderate: the previous 1.8 target
-    // over-darkened long views and made the medium read as a solid colour veil.
-    let base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
+    let base_density = clamp(0.9 / reference_span, 0.00015, 0.008)
+        * clamp(params.fog_controls.x, 0.1, 3.0);
     // A missing/disabled celestial source can carry a zero vector. Avoid
     // normalize(0), which may produce NaNs that contaminate the fog output.
     let celestial_dir_raw = params.celestial_dir.xyz;
@@ -1493,9 +1724,23 @@ fn integrate_volumetric_fog(
         celestial_dir_raw * inverseSqrt(max(celestial_dir_len2, 1e-8)),
         celestial_dir_len2 > 1e-8,
     );
-    // Frame-stable seed: the in-scattered channel is separately composited,
-    // so temporal hash changes would appear as shimmer instead of being denoised.
-    let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    // Rotate the jitter sequence per frame; the dedicated fog history converges it.
+    let frame_seed = u32(round(params.frame.x));
+    let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ frame_seed * 0xc2b2ae35u;
+    let probe_distance = (fog_start + march_end) * 0.5;
+    let probe_position = origin + ray_direction * probe_distance;
+    let probe_density = fog_density(probe_position);
+    let density_gradient = max(
+        abs(fog_density(probe_position + vec3<f32>(0.0, 18.0, 0.0)) - probe_density),
+        abs(fog_density(probe_position - vec3<f32>(0.0, 18.0, 0.0)) - probe_density),
+    );
+    let local_probe = volume_local_light(probe_position, ray_direction, pl_count, seed_base, false);
+    let local_peak = max(local_probe.x, max(local_probe.y, local_probe.z));
+    var volume_steps = 8u;
+    if (probe_density > 0.45 || density_gradient > 0.08) { volume_steps = 16u; }
+    if (probe_density > 0.75 || density_gradient > 0.16 || local_peak > 0.035) { volume_steps = 24u; }
+    if (density_gradient > 0.30 || local_peak > 0.16) { volume_steps = 32u; }
+    let step_length = (march_end - fog_start) / f32(volume_steps);
     var transmittance = 1.0;
     var in_scatter = vec3<f32>(0.0);
     var directional_visibility = 1.0;
@@ -1508,7 +1753,7 @@ fn integrate_volumetric_fog(
     for (var step_index = 0u; step_index < volume_steps; step_index = step_index + 1u) {
         // A different deterministic offset per segment breaks up regular
         // marching bands while remaining stable across frames.
-        let sample_jitter = ign(pixel, step_index * 13u);
+        let sample_jitter = ign(pixel, step_index * 13u + frame_seed * 7u);
         let centred_jitter = (sample_jitter - 0.5) * 0.72;
         let sample_distance = fog_start + (f32(step_index) + 0.5 + centred_jitter) * step_length;
         let sample_position = origin + ray_direction * sample_distance;
@@ -1520,15 +1765,18 @@ fn integrate_volumetric_fog(
             previous_local_radiance = sampled_local_radiance;
             sampled_directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
-                if (occluded(
-                    sample_position + celestial_dir * 0.45,
+                let aperture = clamp(
+                    params.lens.z * 0.0174533 * 0.75 + sample_distance * 0.00003,
+                    0.002,
+                    0.045,
+                );
+                sampled_directional_visibility = fog_soft_sun_visibility(
+                    sample_position,
                     celestial_dir,
-                    0.1,
                     params.lens.y,
                     seed_base ^ (step_index * 0x27d4eb2du),
-                )) {
-                    sampled_directional_visibility = 0.0;
-                }
+                    aperture,
+                );
             }
             directional_visibility = sampled_directional_visibility;
             sampled_local_radiance = volume_local_light(
@@ -1545,12 +1793,9 @@ fn integrate_volumetric_fog(
             local_radiance = mix(previous_local_radiance, sampled_local_radiance, 0.75);
         }
 
-        // A stronger height falloff keeps high air and distant ridges clearer.
-        // Extinction and scattering both fade at the camera-relative volume edge.
-        let altitude = max(sample_position.y - 10.0, 0.0);
-        let height_density = clamp(exp(-altitude * 0.0022), 0.12, 1.0);
+        // Extinction samples a world-space, wind-advected heterogeneous medium.
         let range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
-        let sigma_t = base_density * height_density * range_fade;
+        let sigma_t = base_density * fog_density(sample_position) * range_fade;
         let segment_transmittance = exp(-sigma_t * step_length);
         let segment_scattering = (1.0 - segment_transmittance) * 0.92;
 
@@ -1565,11 +1810,15 @@ fn integrate_volumetric_fog(
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
         in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
         transmittance = transmittance * segment_transmittance;
+        if (transmittance < 0.015) { break; }
     }
-    return vec4<f32>(
+    let raw_result = vec4<f32>(
         clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(1.8)),
         clamp(transmittance, 0.0, 1.0),
     );
+    let representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
+    let lighting_fingerprint = luminance(in_scatter) / max(1.0 - transmittance, 0.025);
+    return fog_temporal_accumulate(raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
 }
 
 fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32) -> vec3<f32> {
@@ -3632,6 +3881,7 @@ pub(crate) struct Pipelines {
     atrous: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
     screen_raster_layout: wgpu::BindGroupLayout,
+    fog_history_layout: wgpu::BindGroupLayout,
     screen_raster_copy_layout: wgpu::BindGroupLayout,
     screen_raster_copy: wgpu::ComputePipeline,
     denoise_layout: wgpu::BindGroupLayout,
@@ -3861,9 +4111,34 @@ impl Pipelines {
                 storage_texture_entry(10, wgpu::StorageTextureAccess::WriteOnly, GUIDE_FORMAT),
             ],
         });
+        let fog_history_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raywatcher temporal volumetric fog history"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
-            bind_group_layouts: &[&trace_layout, &screen_raster_layout],
+            bind_group_layouts: &[&trace_layout, &screen_raster_layout, &fog_history_layout],
             push_constant_ranges: &[],
         });
         let denoise_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3897,6 +4172,7 @@ impl Pipelines {
             atrous,
             trace_layout,
             screen_raster_layout,
+            fog_history_layout,
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
@@ -4291,6 +4567,9 @@ pub struct RaywatcherGpu {
     radiance_cache: wgpu::Buffer,
     restir_reservoirs: wgpu::Buffer,
     restir_reservoirs_enabled: bool,
+    fog_history_buffers: [wgpu::Buffer; 2],
+    fog_history_enabled: bool,
+    fog_history_bind_group: wgpu::BindGroup,
     last_scene_albedo_gain: f32,
     filter_colour_tex: [wgpu::Texture; 2],
     filter_moments_tex: [wgpu::Texture; 2],
@@ -4671,6 +4950,10 @@ impl RaywatcherGpu {
         });
         let (restir_reservoirs, restir_reservoirs_enabled) =
             create_restir_reservoir_buffer(device, grid_extent);
+        let (fog_history_buffers, fog_history_enabled) =
+            create_fog_history_buffers(device, grid_extent);
+        let fog_history_bind_group =
+            Self::fog_history_binding(device, &pipelines, &fog_history_buffers);
 
         let trace_bind_group = Self::trace_bindings(
             device,
@@ -4757,6 +5040,9 @@ impl RaywatcherGpu {
             radiance_cache,
             restir_reservoirs,
             restir_reservoirs_enabled,
+            fog_history_buffers,
+            fog_history_enabled,
+            fog_history_bind_group,
             last_scene_albedo_gain: 1.25,
             filter_colour_tex,
             filter_moments_tex,
@@ -4875,6 +5161,28 @@ impl RaywatcherGpu {
                 wgpu::BindGroupEntry {
                     binding: 16,
                     resource: restir_reservoirs.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+
+    fn fog_history_binding(
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        buffers: &[wgpu::Buffer; 2],
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher temporal volumetric fog history"),
+            layout: &pipelines.fog_history_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffers[0].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffers[1].as_entire_binding(),
                 },
             ],
         })
@@ -5078,6 +5386,11 @@ impl RaywatcherGpu {
             let (reservoirs, enabled) = create_restir_reservoir_buffer(device, grid_extent);
             self.restir_reservoirs = reservoirs;
             self.restir_reservoirs_enabled = enabled;
+            let (fog_buffers, fog_enabled) = create_fog_history_buffers(device, grid_extent);
+            self.fog_history_buffers = fog_buffers;
+            self.fog_history_enabled = fog_enabled;
+            self.fog_history_bind_group =
+                Self::fog_history_binding(device, &self.pipelines, &self.fog_history_buffers);
             self.prev_view_projection = None;
             self.frames = 0;
         }
@@ -5713,6 +6026,12 @@ impl RaywatcherGpu {
         packed.restir[1] = adaptive_sample_ceiling(plan.samples);
         packed.restir[2] = 4.0;
         packed.restir[3] = (self.frames & 1) as f32;
+        packed.fog_history_meta = [
+            if self.fog_history_enabled { 1.0 } else { 0.0 },
+            (self.frames & 1) as f32,
+            MAX_FOG_HISTORY_SAMPLES as f32,
+            0.0,
+        ];
         if has_object_mv {
             packed.effects[1] = (packed.effects[1] as u32 | 2048u32) as f32;
         }
@@ -5836,6 +6155,7 @@ impl RaywatcherGpu {
             pass.set_pipeline(&self.pipelines.trace);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
+            pass.set_bind_group(2, &self.fog_history_bind_group, &[]);
             let (w, h) = plan.grid;
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
