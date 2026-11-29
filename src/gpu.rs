@@ -8798,10 +8798,16 @@ pub fn run(
                     if streaming {
                         match result_rx.try_recv() {
                             Ok(Ok(mesh)) => {
+                                let upload_started = Instant::now();
                                 if let Err(e) = renderer.update_mesh(mesh) {
                                     eprintln!("Terrain residency upload failed: {e}");
                                     target.exit(); return;
                                 }
+                                crate::diag!(
+                                    TimingLoad,
+                                    "Terrain GPU residency upload took {:.2} ms",
+                                    upload_started.elapsed().as_secs_f64() * 1000.0
+                                );
                                 streaming = false;
                             }
                             Ok(Err(e)) => {
