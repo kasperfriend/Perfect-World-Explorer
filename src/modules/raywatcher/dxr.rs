@@ -183,8 +183,9 @@ mod imp {
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
-        RayParams, RestirReservoir, COLOUR_FORMAT, FOG_HISTORY_BYTES_PER_PIXEL,
-        FOG_HISTORY_WORDS_PER_PIXEL, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH, TERRAIN_MAP_SIZE,
+        fog_froxel_extent, RayParams, RestirReservoir, COLOUR_FORMAT, FOG_FROXEL_BYTES_PER_CELL,
+        FOG_HISTORY_BYTES_PER_PIXEL, FOG_HISTORY_WORDS_PER_PIXEL, GUIDE_FORMAT, SKY_ENV_HEIGHT,
+        SKY_ENV_WIDTH, TERRAIN_MAP_SIZE,
     };
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
@@ -849,6 +850,8 @@ mod imp {
         /// is six slots deep; deriving this vector from `slot_count()` keeps
         /// acquire() indices and CBV storage in lockstep.
         cbvs: Vec<RawBuffer>,
+        /// Per-ring CBVs for froxel injection; never overwrite a frame's in-flight constants.
+        fog_pass_cbvs: Vec<RawBuffer>,
         scene: DxrScene,
         /// Deferred retirement lists freed once `ring.completed_fence() >= fence`.
         retired_scenes: Vec<(u64, DxrScene)>,
@@ -863,6 +866,10 @@ mod imp {
         /// Dedicated two-frame, six-word-per-pixel volumetric fog accumulation.
         fog_history: [RawBuffer; 2],
         fog_history_enabled: bool,
+        /// Camera-frustum froxel history, one float4 (source radiance + extinction) per cell.
+        fog_froxels: [RawBuffer; 2],
+        fog_froxel_enabled: bool,
+        fog_froxel_extent: (u32, u32, u32),
         targets: DxrTargets,
         /// Opt #22: Reusable grow-only DXR AS scratch buffer (avoids per-rebuild WDDM allocs).
         reusable_scratch: Option<(u64, RawBuffer)>,
@@ -891,9 +898,9 @@ mod imp {
     // 3: t3 world position; 4: t4 normal; 5: t5 ray-grid raster colour
     // 6: t6 sky/cloud atlas; 7: t7 terrain albedo; 8: t8 full-resolution raster colour
     // 9..13: u0..u4 output planes; 14: u5 radiance cache; 15: u6 ReSTIR reservoirs
-    // 16..17: u7/u8 dedicated temporal volumetric fog histories.
+    // 16..17: u7/u8 screen-space volumetric history; 18..19: u9/u10 3D froxel history.
     const RADIANCE_CACHE_CELLS: u32 = 1;
-    const HEAP_SLOTS: u32 = 18;
+    const HEAP_SLOTS: u32 = 20;
 
     impl Drop for DxrTracer {
         fn drop(&mut self) {
@@ -946,8 +953,10 @@ mod imp {
                 Ok::<RawBuffer, String>(buf)
             };
             let mut cbvs = Vec::with_capacity(ring.slot_count());
+            let mut fog_pass_cbvs = Vec::with_capacity(ring.slot_count());
             for _ in 0..ring.slot_count() {
                 cbvs.push(mk_cbv()?);
+                fog_pass_cbvs.push(mk_cbv()?);
             }
             let mut reusable_scratch: Option<(u64, RawBuffer)> = None;
             let mut reusable_instance_desc: Option<RawBuffer> = None;
@@ -1021,6 +1030,31 @@ mod imp {
                     )?
                 },
             ];
+            let fog_froxel_extent = fog_froxel_extent(render_extent);
+            let froxel_cells = u64::from(fog_froxel_extent.0)
+                .saturating_mul(u64::from(fog_froxel_extent.1))
+                .saturating_mul(u64::from(fog_froxel_extent.2));
+            let fog_froxel_bytes = froxel_cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
+            let fog_froxel_enabled = fog_froxel_bytes <= device.limits().max_buffer_size
+                && fog_froxel_bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
+                && froxel_cells <= u64::from(UINT::MAX);
+            let froxel_allocation = if fog_froxel_enabled { fog_froxel_bytes.max(64) } else { 64 };
+            let fog_froxels = [
+                unsafe {
+                    RawBuffer::create(
+                        dev_ptr, froxel_allocation, d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?
+                },
+                unsafe {
+                    RawBuffer::create(
+                        dev_ptr, froxel_allocation, d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?
+                },
+            ];
 
             let mut tracer = Self {
                 raw_device,
@@ -1032,6 +1066,7 @@ mod imp {
                 desc_heap: desc_heap_guard.take() as *mut d12::ID3D12DescriptorHeap,
                 desc_stride,
                 cbvs,
+                fog_pass_cbvs,
                 scene: dxr_scene,
                 retired_scenes: Vec::new(),
                 retired_buffers: vec![(build_fence, staging)],
@@ -1041,6 +1076,9 @@ mod imp {
                 restir_history_valid: false,
                 fog_history,
                 fog_history_enabled,
+                fog_froxels,
+                fog_froxel_enabled,
+                fog_froxel_extent,
                 targets,
                 reusable_scratch,
                 reusable_instance_desc,
