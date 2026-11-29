@@ -4008,8 +4008,6 @@ pub struct RaywatcherGpu {
     /// must not feed their increasingly blurred output back into SVGF.
     history_colour: wgpu::TextureView,
     history_moments: wgpu::TextureView,
-    _history_colour_tex: crate::mem_stats::TrackedGpuTexture,
-    _history_moments_tex: crate::mem_stats::TrackedGpuTexture,
     temporal_colour: wgpu::TextureView,
     temporal_moments: wgpu::TextureView,
     motion: wgpu::TextureView,
@@ -4335,20 +4333,9 @@ impl RaywatcherGpu {
         );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
-        let (history_colour_tex, history_colour) = plane(
-            device,
-            "raywatcher temporal history colour",
-            w,
-            h,
-            COLOUR_FORMAT,
-        );
-        let (history_moments_tex, history_moments) = plane(
-            device,
-            "raywatcher temporal history moments",
-            w,
-            h,
-            GUIDE_FORMAT,
-        );
+        // The temporal pass reads the previous frame's first à-trous output.
+        // Pass 0 writes A only after the temporal dispatch has finished reading
+        // it, so A itself is the history surface: no extra textures or copies.
         let (temporal_colour_tex, temporal_colour) =
             plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
@@ -4357,12 +4344,14 @@ impl RaywatcherGpu {
         // is not written until pass 1, after that read has completed. Alias the
         // exact same size/format textures instead of allocating another pair.
         let (filter_colour_a_tex, filter_colour_a) =
-            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+            plane(device, "raywatcher filter colour A / temporal history", w, h, COLOUR_FORMAT);
+        let history_colour = filter_colour_a_tex.create_view(&Default::default());
         let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
         let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
         let filter_colour = [filter_colour_a, filter_colour_b];
         let (filter_moments_a_tex, filter_moments_a) =
-            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+            plane(device, "raywatcher filter moments A / temporal history", w, h, GUIDE_FORMAT);
+        let history_moments = filter_moments_a_tex.create_view(&Default::default());
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
@@ -4502,8 +4491,6 @@ impl RaywatcherGpu {
             filter_moments_tex,
             history_colour,
             history_moments,
-            _history_colour_tex: history_colour_tex,
-            _history_moments_tex: history_moments_tex,
             temporal_colour,
             temporal_moments,
             motion,
@@ -4891,20 +4878,9 @@ impl RaywatcherGpu {
         }
         let pipelines = &self.pipelines;
         self.render_extent = (w, h);
-        let (history_colour_tex, history_colour) = plane(
-            device,
-            "raywatcher temporal history colour",
-            w,
-            h,
-            COLOUR_FORMAT,
-        );
-        let (history_moments_tex, history_moments) = plane(
-            device,
-            "raywatcher temporal history moments",
-            w,
-            h,
-            GUIDE_FORMAT,
-        );
+        // The temporal pass reads the previous frame's first à-trous output.
+        // Pass 0 writes A only after the temporal dispatch has finished reading
+        // it, so A itself is the history surface: no extra textures or copies.
         let (temporal_colour_tex, temporal_colour) =
             plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
@@ -4913,12 +4889,14 @@ impl RaywatcherGpu {
         // is not written until pass 1, after that read has completed. Alias the
         // exact same size/format textures instead of allocating another pair.
         let (filter_colour_a_tex, filter_colour_a) =
-            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+            plane(device, "raywatcher filter colour A / temporal history", w, h, COLOUR_FORMAT);
+        let history_colour = filter_colour_a_tex.create_view(&Default::default());
         let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
         let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
         let filter_colour = [filter_colour_a, filter_colour_b];
         let (filter_moments_a_tex, filter_moments_a) =
-            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+            plane(device, "raywatcher filter moments A / temporal history", w, h, GUIDE_FORMAT);
+        let history_moments = filter_moments_a_tex.create_view(&Default::default());
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
@@ -4996,8 +4974,6 @@ impl RaywatcherGpu {
         self.filter_moments_tex = filter_moments_tex;
         self.history_colour = history_colour;
         self.history_moments = history_moments;
-        self._history_colour_tex = history_colour_tex;
-        self._history_moments_tex = history_moments_tex;
         self.temporal_colour = temporal_colour;
         self.temporal_moments = temporal_moments;
         self.motion = motion;
@@ -5719,46 +5695,6 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
-            if iteration == 0 {
-                encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &self.filter_colour_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::ImageCopyTexture {
-                        texture: &self._history_colour_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &self.filter_moments_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::ImageCopyTexture {
-                        texture: &self._history_moments_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
         }
         let final_plane = ((iterations - 1) % 2) as usize;
         // Opt #16: Replace full-screen compose_pass compute shader (4 loads + 2 stores + barrier)
@@ -7393,11 +7329,14 @@ mod reflection_sampling_regression_tests {
     }
 
     #[test]
-    fn temporal_history_is_copied_before_later_atrous_iterations_overwrite_it() {
-        assert!(GPU_SOURCE.contains("if iteration == 0"));
-        assert!(GPU_SOURCE.contains("&self._history_colour_tex"));
-        assert!(GPU_SOURCE.contains("&self._history_moments_tex"));
-        assert!(GPU_SOURCE.contains("temporal history colour"));
+    fn temporal_history_aliases_the_first_atrous_ping_pong_surface() {
+        assert!(GPU_SOURCE.contains("let history_colour = filter_colour_a_tex.create_view"));
+        assert!(GPU_SOURCE.contains("let history_moments = filter_moments_a_tex.create_view"));
+        assert!(GPU_SOURCE.contains("filter colour A / temporal history"));
+        assert!(GPU_SOURCE.contains("filter moments A / temporal history"));
+        assert!(!GPU_SOURCE.contains("_history_colour_tex"));
+        assert!(!GPU_SOURCE.contains("_history_moments_tex"));
+        assert!(!GPU_SOURCE.contains("texture: &self.filter_colour_tex[0]"));
     }
 
     #[test]
