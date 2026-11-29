@@ -102,7 +102,8 @@ pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
 /// 3D camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
 pub const FOG_FROXEL_DIVISOR: u32 = 16;
 pub const FOG_FROXEL_SLICES: u32 = 16;
-pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 16;
+/// Two float4 records per cell: radiance/extinction and temporal moments/confidence.
+pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 32;
 
 pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
     (
