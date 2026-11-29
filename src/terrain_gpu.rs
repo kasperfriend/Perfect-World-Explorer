@@ -2085,6 +2085,59 @@ mod tests {
     }
 
     #[test]
+    fn packed_mask_encodings_round_trip_constant_binary_palette_and_raw_data() {
+        let side = 32usize;
+        let fixtures = [
+            vec![173u8; side * side],
+            (0..side * side)
+                .map(|i| if (i + i / side) % 3 == 0 { 37 } else { 211 })
+                .collect(),
+            (0..side * side).map(|i| ((i * 7 + i / side) % 16) as u8 * 13).collect(),
+            (0..side * side).map(|i| (i % 17) as u8).collect(),
+        ];
+        let expected_bits = [0u32, 1, 4, 8];
+        for (values, bits) in fixtures.iter().zip(expected_bits) {
+            let encoding = inspect_mask(values, side);
+            assert_eq!(encoding.bits, bits);
+            let packed = pack_mask(values, side, &encoding).unwrap();
+            assert_eq!(packed.len(), encoding.row_stride * side);
+            for y in 0..side {
+                for x in 0..side {
+                    let actual = match encoding.bits {
+                        0 => encoding.palette[0],
+                        1 => {
+                            let byte = packed[y * encoding.row_stride + x / 8];
+                            encoding.palette[((byte >> (x % 8)) & 1) as usize]
+                        }
+                        4 => {
+                            let byte = packed[y * encoding.row_stride + x / 2];
+                            let index = ((byte >> ((x % 2) * 4)) & 15) as usize;
+                            encoding.palette[index]
+                        }
+                        8 => packed[y * encoding.row_stride + x],
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(actual, values[y * side + x], "at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_mask_size_is_never_larger_than_r8_for_supported_modes() {
+        let side = 256usize;
+        for unique in [1usize, 2, 16, 17, 256] {
+            let values: Vec<u8> = (0..side * side)
+                .map(|index| ((index * 31 + index / side) % unique) as u8)
+                .collect();
+            let encoding = inspect_mask(&values, side);
+            let packed = pack_mask(&values, side, &encoding).unwrap();
+            assert!(packed.len() <= values.len());
+            assert_eq!(packed.len(), encoding.row_stride * side);
+        }
+    }
+
+    #[test]
     fn neutral_tiles_match_the_atlas_block_layout() {
         let rgba = super::neutral_tile(256, false);
         assert_eq!(rgba.len(), 256 * 256 * 4);
@@ -2123,11 +2176,13 @@ mod tests {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut m = crate::material::cutoff_mask_fixture();
         let full = upload_masks(&device, &queue, &m, &[0]).unwrap();
-        assert_eq!(full.bytes, 32 * 1024 * 1024);
+        // All 400 synthetic masks are single-value planes and are represented
+        // by one palette byte each; the R8 atlas itself needs only its sentinel.
+        assert_eq!(full.bytes, 16);
         drop(full);
         let near = m.take_window(Some([2, 3, 5, 6]));
         let compact = upload_masks(&device, &queue, &near, &[0]).unwrap();
-        assert_eq!(compact.bytes, 16 * 1024 * 1024);
+        assert_eq!(compact.bytes, 16);
         // Read actual GPU records: cold global IDs must be empty, not aliased
         // to a neighbouring area; retained layers must use compact mask slots.
         fn read_buffer(
@@ -2161,55 +2216,28 @@ mod tests {
         }
         let areas = read_buffer(&device, &queue, &compact.area_buffer);
         let layers = read_buffer(&device, &queue, &compact.layer_buffer);
-        let mut slot = 0;
+        let infos = read_buffer(&device, &queue, &compact.info_buffer);
+        let palettes = read_buffer(&device, &queue, &compact.palette_buffer);
+        let mut slot = 0usize;
         for id in 0..400 {
             let a: Area = bytemuck::pod_read_unaligned(&areas[id * 16..id * 16 + 16]);
             if (2..5).contains(&(id % 20)) && (3..6).contains(&(id / 20)) {
                 assert_eq!(a.count, 2);
                 let base = a.start as usize * std::mem::size_of::<Layer>();
                 let layer: Layer = bytemuck::pod_read_unaligned(&layers[base + 32..base + 64]);
-                assert_eq!(layer.mask, slot);
+                assert_eq!(layer.mask, slot as u32);
                 assert_eq!(layer.tex, 0);
                 assert_eq!(layer.axis, 1);
                 assert_eq!(layer.uv, [1., 1.]);
-                // Read every native texel, not just a representative pixel.
-                let out = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: None,
-                        size: 256 * 256,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
-                    crate::mem_stats::Category::Other,
+                let info_base = slot * std::mem::size_of::<MaskInfoGpu>();
+                let info: MaskInfoGpu =
+                    bytemuck::pod_read_unaligned(&infos[info_base..info_base + 16]);
+                assert_eq!(info.bits, 0, "constant mask should not allocate pixel bytes");
+                let palette_base = info.palette_offset as usize * 4;
+                let packed = u32::from_le_bytes(
+                    palettes[palette_base..palette_base + 4].try_into().unwrap(),
                 );
-                let mut e = device.create_command_encoder(&Default::default());
-                e.copy_texture_to_buffer(
-                    wgpu::ImageCopyTexture {
-                        texture: &compact.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: slot * 256,
-                            y: 0,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::ImageCopyBuffer {
-                        buffer: &out,
-                        layout: wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(256),
-                            rows_per_image: Some(256),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: 256,
-                        height: 256,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                queue.submit(Some(e.finish()));
-                assert!(mapped(&device, &out).iter().all(|&b| b == id as u8));
+                assert_eq!(packed & 255, id as u32 & 255);
                 slot += 1;
             } else {
                 assert_eq!(a.count, 0);
