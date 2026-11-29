@@ -296,7 +296,12 @@ impl Draw {
         poses: &[PosedMesh],
         frame: Frame,
         receivers: &mut ReceiverCache,
-        mut load: impl FnMut(&str) -> Result<(std::sync::Arc<model_texture_gpu::TrackedTexture>, bool), String>,
+        mut load: impl FnMut(
+            &str,
+        ) -> Result<
+            (std::sync::Arc<model_texture_gpu::TrackedTexture>, bool),
+            String,
+        >,
     ) -> Result<Self, String> {
         let prepared = model_draw::prepare(asset, poses)?;
         // `prepare` is free to drop meshes, so record which pose each surviving
@@ -322,7 +327,8 @@ impl Draw {
             .iter()
             .map(|m| frame.params(m.material, m.color, m.diffuse_alpha_only, m.face_shader))
             .collect::<Result<_, _>>()?;
-        let mut textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>> = Vec::with_capacity(prepared.len());
+        let mut textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>> =
+            Vec::with_capacity(prepared.len());
         let mut cache: std::collections::HashMap<[String; 2], (usize, bool)> =
             std::collections::HashMap::new();
         let mut loaded: Vec<(usize, bool)> = Vec::with_capacity(prepared.len());

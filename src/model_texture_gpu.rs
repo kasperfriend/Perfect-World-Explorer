@@ -144,20 +144,34 @@ impl TrackedTexture {
 }
 impl Deref for TrackedTexture {
     type Target = wgpu::Texture;
-    fn deref(&self) -> &Self::Target { &self.texture }
+    fn deref(&self) -> &Self::Target {
+        &self.texture
+    }
 }
 fn rgba_mip_storage_bytes(mut width: u32, mut height: u32) -> u64 {
-    let mut bytes=0u64;
-    loop { bytes=bytes.saturating_add(width as u64 * height as u64 * 4);
-        if width==1 && height==1 { break; }
-        width=(width/2).max(1); height=(height/2).max(1); }
+    let mut bytes = 0u64;
+    loop {
+        bytes = bytes.saturating_add(width as u64 * height as u64 * 4);
+        if width == 1 && height == 1 {
+            break;
+        }
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
     bytes
 }
 fn bc_mip_storage_bytes(mut width: u32, mut height: u32, block_bytes: u32) -> u64 {
-    let mut bytes=0u64;
-    loop { bytes=bytes.saturating_add(width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * block_bytes as u64);
-        if width==1 && height==1 { break; }
-        width=(width/2).max(1); height=(height/2).max(1); }
+    let mut bytes = 0u64;
+    loop {
+        bytes = bytes.saturating_add(
+            width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * block_bytes as u64,
+        );
+        if width == 1 && height == 1 {
+            break;
+        }
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
     bytes
 }
 
@@ -548,7 +562,9 @@ fn upload_image(
     let bc_format = if matches!(mode, UploadMode::Auto)
         && width % 4 == 0
         && height % 4 == 0
-        && device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        && device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
     {
         Some(image_bc_format(image.as_raw()))
     } else {
@@ -587,10 +603,8 @@ fn upload_image(
         Some(format) => bc_mip_storage_bytes(width, height, bc_block_bytes(format)),
         None => rgba_bytes,
     };
-    let allocation = crate::mem_stats::Allocation::new(
-        crate::mem_stats::Category::ModelTexture,
-        gpu_bytes,
-    );
+    let allocation =
+        crate::mem_stats::Allocation::new(crate::mem_stats::Category::ModelTexture, gpu_bytes);
     // Move, do not clone, the decoded base level. Each next level replaces
     // its parent only after the queue has consumed the parent's bytes.
     let mut current = image.into_raw();
@@ -599,10 +613,17 @@ fn upload_image(
         let encoded = encode_dxt_mip(format, mip_width, mip_height, &current);
         write_bc_mip(queue, &texture, 0, mip_width, mip_height, format, &encoded);
         for mip_level in 1..mip_count {
-            let (next_width, next_height, next) =
-                rgba_mip_next(mip_width, mip_height, &current);
+            let (next_width, next_height, next) = rgba_mip_next(mip_width, mip_height, &current);
             let encoded = encode_dxt_mip(format, next_width, next_height, &next);
-            write_bc_mip(queue, &texture, mip_level, next_width, next_height, format, &encoded);
+            write_bc_mip(
+                queue,
+                &texture,
+                mip_level,
+                next_width,
+                next_height,
+                format,
+                &encoded,
+            );
             current = next;
             (mip_width, mip_height) = (next_width, next_height);
         }
@@ -619,8 +640,7 @@ fn upload_image(
         );
         write_rgba_mip(queue, &texture, 0, width, height, &current);
         for mip_level in 1..mip_count {
-            let (next_width, next_height, next) =
-                rgba_mip_next(mip_width, mip_height, &current);
+            let (next_width, next_height, next) = rgba_mip_next(mip_width, mip_height, &current);
             write_rgba_mip(queue, &texture, mip_level, next_width, next_height, &next);
             current = next;
             (mip_width, mip_height) = (next_width, next_height);
@@ -633,7 +653,13 @@ fn upload_image(
             rgba_bytes.saturating_sub(gpu_bytes)
         );
     }
-    Ok((TrackedTexture { texture, _allocation: allocation }, alpha_texture))
+    Ok((
+        TrackedTexture {
+            texture,
+            _allocation: allocation,
+        },
+        alpha_texture,
+    ))
 }
 
 /// Upload one model texture and retain the channel metadata used by native
@@ -814,7 +840,10 @@ fn upload_dds(
     } else {
         rgba_mip_storage_bytes(first.width, first.height)
     };
-    let allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::ModelTexture, allocation_bytes);
+    let allocation = crate::mem_stats::Allocation::new(
+        crate::mem_stats::Category::ModelTexture,
+        allocation_bytes,
+    );
     if native {
         for (mip_level, mip) in d.mips.iter().enumerate() {
             write_bc_mip(
@@ -889,7 +918,13 @@ fn upload_dds(
             }
         }
     }
-    Ok((TrackedTexture { texture, _allocation: allocation }, d.format.alpha_texture()))
+    Ok((
+        TrackedTexture {
+            texture,
+            _allocation: allocation,
+        },
+        d.format.alpha_texture(),
+    ))
 }
 
 #[cfg(test)]

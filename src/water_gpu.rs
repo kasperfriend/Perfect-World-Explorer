@@ -251,30 +251,38 @@ pub struct WaterGpu {
     has_water: bool,
     reflections_enabled: bool,
 }
-fn color(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
+fn color(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    w: u32,
+    h: u32,
+) -> crate::mem_stats::TrackedGpuTexture {
     let alternate = [format.remove_srgb_suffix()];
     let views = if format.is_srgb() {
         &alternate[..]
     } else {
         &[]
     };
-    crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("water scene map"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
-        view_formats: views,
-    }), crate::mem_stats::Category::RenderTarget)
+    crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("water scene map"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: views,
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    )
 }
 impl WaterGpu {
     pub fn new(
@@ -300,36 +308,42 @@ impl WaterGpu {
         has_water: bool,
     ) -> Self {
         let (tw, th) = if has_water { (w, h) } else { (1, 1) };
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("water uniforms"),
-            contents: bytemuck::bytes_of(&WaterUniform {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                inverse_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                eye_time: [0.; 4],
-                size: [w as f32, h as f32, 0., 0.],
-                animation: [0.; 4],
-                edge_mode: [0.; 4],
-                fog: [0., 1., 0., 0.],
-                fog_color: [1., 1., 1., 1.],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("water uniforms"),
+                contents: bytemuck::bytes_of(&WaterUniform {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    inverse_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    eye_time: [0.; 4],
+                    size: [w as f32, h as f32, 0., 0.],
+                    animation: [0.; 4],
+                    edge_mode: [0.; 4],
+                    fog: [0., 1., 0., 0.],
+                    fog_color: [1., 1., 1., 1.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
         let normal = if has_water {
             let (nw, nh) = frames[0][0].dimensions();
-            let normal = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("client water normals"),
-                size: wgpu::Extent3d {
-                    width: nw,
-                    height: nh,
-                    depth_or_array_layers: frames.len() as u32,
-                },
-                mip_level_count: frames[0].len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }), crate::mem_stats::Category::ModelTexture);
+            let normal = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("client water normals"),
+                    size: wgpu::Extent3d {
+                        width: nw,
+                        height: nh,
+                        depth_or_array_layers: frames.len() as u32,
+                    },
+                    mip_level_count: frames[0].len() as u32,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::ModelTexture,
+            );
             for (i, levels) in frames.iter().enumerate() {
                 for (level, img) in levels.iter().enumerate() {
                     let (mw, mh) = img.dimensions();
@@ -360,20 +374,23 @@ impl WaterGpu {
             }
             normal
         } else {
-            crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("client water normals (dry map dummy)"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }), crate::mem_stats::Category::ModelTexture)
+            crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("client water normals (dry map dummy)"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::ModelTexture,
+            )
         };
         let screen_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -544,15 +561,18 @@ impl WaterGpu {
         });
         // The client renders water_edge_vs/ps into only the refraction
         // target's alpha channel, preserving the previously rendered RGB.
-        let edge_uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("water edge uniforms"),
-            contents: bytemuck::bytes_of(&EdgeUniform {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                bounds: [0.; 4],
-                params: [0.; 4],
+        let edge_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("water edge uniforms"),
+                contents: bytemuck::bytes_of(&EdgeUniform {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    bounds: [0.; 4],
+                    params: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
         let edge_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water edge layout"),
             entries: &[wgpu::BindGroupLayoutEntry {

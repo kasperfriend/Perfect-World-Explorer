@@ -269,10 +269,22 @@ pub struct World {
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
-    textures: HashMap<String, (std::sync::Arc<crate::model_texture_gpu::TrackedTexture>, bool)>,
+    textures: HashMap<
+        String,
+        (
+            std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+            bool,
+        ),
+    >,
     /// Weak content index lets different archive paths share an identical GPU
     /// texture without extending its residency beyond the owning draws/cache.
-    content_textures: HashMap<[u8; 32], (std::sync::Weak<crate::model_texture_gpu::TrackedTexture>, bool)>,
+    content_textures: HashMap<
+        [u8; 32],
+        (
+            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
+            bool,
+        ),
+    >,
     receivers: crate::model_draw_gpu::ReceiverCache,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
@@ -1946,8 +1958,20 @@ fn draw_one(
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
-    textures: &mut HashMap<String, (std::sync::Arc<crate::model_texture_gpu::TrackedTexture>, bool)>,
-    content_textures: &mut HashMap<[u8; 32], (std::sync::Weak<crate::model_texture_gpu::TrackedTexture>, bool)>,
+    textures: &mut HashMap<
+        String,
+        (
+            std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+            bool,
+        ),
+    >,
+    content_textures: &mut HashMap<
+        [u8; 32],
+        (
+            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
+            bool,
+        ),
+    >,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
