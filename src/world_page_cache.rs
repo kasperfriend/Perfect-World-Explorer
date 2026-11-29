@@ -540,7 +540,14 @@ fn read_compressed_section(
     match tag[0] {
         0 if stored_len == expected_len => Ok(stored),
         1 => {
-            let decoded = zstd::stream::decode_all(std::io::Cursor::new(stored))
+            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(stored))
+                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
+            // Do not let a corrupt compressed section expand beyond its
+            // metadata-declared size plus one sentinel byte.
+            let mut limited = decoder.take(expected_len.saturating_add(1) as u64);
+            let mut decoded = Vec::with_capacity(expected_len);
+            limited
+                .read_to_end(&mut decoded)
                 .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
             if decoded.len() != expected_len {
                 return Err("Zstandard page-cache section expanded to an unexpected size".into());
