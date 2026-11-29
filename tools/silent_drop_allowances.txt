@@ -120,3 +120,4 @@ src/fsr/fg.rs unreachable an SDK destroy call's status: the context is being tor
 src/fsr/fg.rs unreachable an absent SDK option is the documented default value; code: .unwrap_or_default()
 src/xess/fg.rs unreachable an SDK marker call's status: a marker is not content; code: let _ = unsafe {
 src/xess/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = unsafe { (loader.destroy_context)(context) };
+src/gpu.rs unreachable async timestamp readback completion is ignored only after its owning profiler has been dropped; no render result is lost; code: let _ = completed.send((index, result.is_ok()));
