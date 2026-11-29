@@ -10298,12 +10298,15 @@ fn read_target_pixels(
     height: u32,
 ) -> Result<Vec<u8>, String> {
     let row = width * 4;
-    let buffer = crate::mem_stats::TrackedGpuBuffer::new(renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (row as u64) * (height as u64),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    }), crate::mem_stats::Category::Other);
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
@@ -10529,24 +10532,27 @@ pub fn preview(
         }
     }
     let alternate_format = [fmt.remove_srgb_suffix()];
-    let target = crate::mem_stats::TrackedGpuTexture::estimated(renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("headless world image"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: if fmt.is_srgb() {
-            &alternate_format
-        } else {
-            &[]
-        },
-    }), crate::mem_stats::Category::RenderTarget);
+    let target = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless world image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: if fmt.is_srgb() {
+                &alternate_format
+            } else {
+                &[]
+            },
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     // An A/B of the world-effect pass, so "no effects" can be answered rather
     // than argued. The same camera and the same frame are rendered twice, the
     // only difference being the map's own effect roots, and the two images are
@@ -10635,12 +10641,15 @@ pub fn preview(
         );
     }
     let row = width * 4;
-    let buffer = crate::mem_stats::TrackedGpuBuffer::new(renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("image readback"),
-        size: (row * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    }), crate::mem_stats::Category::Other);
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("image readback"),
+            size: (row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
