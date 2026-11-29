@@ -773,22 +773,18 @@ float3 volume_local_light(
         return float3(0.0, 0.0, 0.0);
     }
 
-    // Accumulate every light intersecting this sample's BVH path. Only the
-    // two strongest contributors receive expensive visibility rays; weaker
-    // contributors remain unshadowed rather than disappearing entirely.
+    // Importance-sample a contributor from the complete local-light BVH.
+    // Dividing by P(select light) keeps the estimator unbiased, while the
+    // temporal fog history averages soft visibility for all torches/portals.
     uint stack[16];
     uint stack_len = 1u;
     stack[0] = 0u;
-    uint best_index = 0xffffffffu;
-    uint second_index = 0xffffffffu;
-    float best_score = 0.0;
-    float second_score = 0.0;
-    float best_distance = 0.0;
-    float second_distance = 0.0;
-    float3 best_direction = float3(0.0, 1.0, 0.0);
-    float3 second_direction = float3(0.0, 1.0, 0.0);
-    float3 best_radiance = float3(0.0, 0.0, 0.0);
-    float3 second_radiance = float3(0.0, 0.0, 0.0);
+    float shadow_total_score = 0.0;
+    uint shadow_selected_index = 0xffffffffu;
+    float shadow_selected_score = 0.0;
+    float shadow_selected_distance = 0.0;
+    float3 shadow_selected_direction = float3(0.0, 1.0, 0.0);
+    float3 shadow_selected_radiance = float3(0.0, 0.0, 0.0);
     float3 all_radiance = float3(0.0, 0.0, 0.0);
 
     while (stack_len > 0u) {
@@ -813,24 +809,17 @@ float3 volume_local_light(
                 float phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
                 float3 contribution = ci.rgb * (ci.w * falloff * phase * 0.18);
                 all_radiance += contribution;
-                if (score > best_score) {
-                    second_index = best_index;
-                    second_score = best_score;
-                    second_distance = best_distance;
-                    second_direction = best_direction;
-                    second_radiance = best_radiance;
-                    best_index = light_index;
-                    best_score = score;
-                    best_distance = light_distance;
-                    best_direction = direction;
-                    best_radiance = contribution;
-                } else if (score > second_score && light_index != best_index) {
-                    second_index = light_index;
-                    second_score = score;
-                    second_distance = light_distance;
-                    second_direction = direction;
-                    second_radiance = contribution;
+
+                // Weighted reservoir sampling: P(select this light) = score / total.
+                float updated_total = shadow_total_score + score;
+                if (ign(uint2(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
+                    shadow_selected_index = light_index;
+                    shadow_selected_score = score;
+                    shadow_selected_distance = light_distance;
+                    shadow_selected_direction = direction;
+                    shadow_selected_radiance = contribution;
                 }
+                shadow_total_score = updated_total;
             }
         } else {
             stack[stack_len++] = (uint)node_max.w;
@@ -839,27 +828,24 @@ float3 volume_local_light(
     }
 
     float3 radiance = all_radiance;
-    if (best_index != 0xffffffffu) {
-        float visibility = 1.0;
-        if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            float penumbra = clamp(best_distance * 0.0012, 0.006, 0.055);
-            visibility = fog_soft_point_visibility(
-                position, best_direction, best_distance,
-                seed ^ (best_index * 0x9e3779b9u), penumbra,
-                opaque_offset, tri_count);
-        }
-        radiance -= best_radiance * (1.0 - visibility);
-    }
-    if (second_index != 0xffffffffu) {
-        float visibility = 1.0;
-        if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            float penumbra = clamp(second_distance * 0.0012, 0.006, 0.055);
-            visibility = fog_soft_point_visibility(
-                position, second_direction, second_distance,
-                seed ^ (second_index * 0x9e3779b9u), penumbra,
-                opaque_offset, tri_count);
-        }
-        radiance -= second_radiance * (1.0 - visibility);
+    if (shadows_enabled
+        && params.point_light_meta.y > 0.5
+        && shadow_selected_index != 0xffffffffu
+        && shadow_selected_distance > 0.8)
+    {
+        float penumbra = clamp(shadow_selected_distance * 0.0012, 0.006, 0.055);
+        float visibility = fog_soft_point_visibility(
+            position,
+            shadow_selected_direction,
+            shadow_selected_distance,
+            seed ^ (shadow_selected_index * 0x9e3779b9u),
+            penumbra,
+            opaque_offset,
+            tri_count);
+        // Unbiased estimate of the sum after visibility, using one sampled light.
+        radiance = shadow_selected_radiance
+            * (shadow_total_score / max(shadow_selected_score, 1e-5))
+            * visibility;
     }
     float peak = max(radiance.x, max(radiance.y, radiance.z));
     return max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
