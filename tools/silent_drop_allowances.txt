@@ -126,4 +126,4 @@ src/gpu.rs unreachable the harvest poll installs the completed scene in its cach
 src/gpu.rs unreachable refusing an identical initial day/night pairing leaves the seeded sky transition state valid; code: let _ = sky_transition.author(
 src/dlss/loader.rs unreachable OnceLock::set can fail only when another initialisation already won; CORE.get below uses the live core singleton; code: let _ = CORE.set(core);
 src/fsr/imp.rs unreachable this implementation keeps the same queue parameter as the shared FSR constructor but builds the native queue from the DX12 device; code: let _ = queue;
-src/model_draw_gpu.rs:721 unreachable the let-else guard returns when no alpha receiver or indexed mesh is available; there is no drawable alpha mesh in that case
+src/model_draw_gpu.rs:727 unreachable the let-else guard returns when no alpha receiver or indexed mesh is available; there is no drawable alpha mesh in that case

@@ -105,7 +105,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/loading_screen.rs` | 714 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
 | `src/model_asset.rs` | 362 | `unwrap_or_default` | **unreachable** | `(primary, beside.unwrap_or_default())` |
 | `src/model_dds.rs` | 192 | `let-underscore` | **unreachable** | `let _ = offset;` |
-| `src/model_draw_gpu.rs` | 721 | `else-continue` | **unreachable** | `else {` |
+| `src/model_draw_gpu.rs` | 727 | `else-continue` | **unreachable** | `else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 273 | `let-underscore` | **unreachable** | `let _ = MODEL_LOAD_LOGGER.set(logger);` |
 | `src/pck.rs` | 604 | `ok-question` | **probe** | `let len = fs::metadata(path).ok()?.len();` |
