@@ -8983,6 +8983,14 @@ pub fn run(
                                     page,
                                 );
                                 let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
+                                if upload_ms >= 5.0 {
+                                    crate::diag!(
+                                        TimingFrame,
+                                        "[World] GPU page upload CPU {:.2} ms (page {})",
+                                        upload_ms,
+                                        renderer.world_pages.len() + 1
+                                    );
+                                }
                                 renderer.world_pages.push(uploaded);
                                 uploaded_this_frame += 1;
                                 world_status = format!(
