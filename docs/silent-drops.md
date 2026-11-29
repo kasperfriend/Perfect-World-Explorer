@@ -61,9 +61,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/imp.rs` | 1340 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/imp.rs` | 1465 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/gfx_effect_gpu.rs` | 626 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
-| `src/gfx_effect_gpu.rs` | 824 | `else-continue` | **named** | `else {` |
-| `src/gfx_effect_gpu.rs` | 904 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 629 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
+| `src/gfx_effect_gpu.rs` | 833 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 913 | `else-continue` | **named** | `else {` |
 | `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` |
 | `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` |
 | `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` |
@@ -112,10 +112,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/pck.rs` | 611 | `ok-question` | **probe** | `let file = File::open(&pkx).ok()?;` |
 | `src/pck.rs` | 612 | `ok-question` | **probe** | `let len = file.metadata().ok()?.len();` |
 | `src/pck.rs` | 1033 | `unwrap_or_default` | **unreachable** | `let mut name = self.path.file_stem().unwrap_or_default().to_os_string();` |
-| `src/sky_gpu.rs` | 1589 | `ok-question` | **probe** | `let mut file = File::open(element.join("configs.pck")).ok()?;` |
-| `src/sky_gpu.rs` | 1590 | `ok-question` | **probe** | `let entries = crate::angelica_pck::directory(&mut file).ok()?;` |
-| `src/sky_gpu.rs` | 1597 | `ok-question` | **probe** | `let list_bytes = pck::read_entry(&mut file, list).ok()?;` |
-| `src/sky_gpu.rs` | 1598 | `ok-question` | **probe** | `let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;` |
+| `src/sky_gpu.rs` | 1598 | `ok-question` | **probe** | `let mut file = File::open(element.join("configs.pck")).ok()?;` |
+| `src/sky_gpu.rs` | 1599 | `ok-question` | **probe** | `let entries = crate::angelica_pck::directory(&mut file).ok()?;` |
+| `src/sky_gpu.rs` | 1606 | `ok-question` | **probe** | `let list_bytes = pck::read_entry(&mut file, list).ok()?;` |
+| `src/sky_gpu.rs` | 1607 | `ok-question` | **probe** | `let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;` |
 | `src/speedtree_version.rs` | 56 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 61 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
 | `src/terrain_store.rs` | 412 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
