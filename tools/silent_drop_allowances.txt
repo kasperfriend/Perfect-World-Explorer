@@ -72,7 +72,6 @@ src/weather_gpu.rs:313 unreachable an absent field is the documented default of 
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
 src/world_page_cache.rs:147 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter
-src/dlss/imp.rs:912 unreachable an absent SDK frame-generation option is the documented default value
 src/fsr/fg.rs:568 unreachable an absent SDK option is the documented default value
 src/fsr/fg.rs:578 unreachable an absent SDK option is the documented default value
 src/model_asset.rs:362 unreachable an absent optional field is the documented default of the record

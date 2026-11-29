@@ -912,9 +912,10 @@ impl DlssUpscaler {
             // and the key is the experiment's result: the four were written
             // through one slot, so a complaint about one of them means that slot
             // is not the overload the feature reads through.
+            // The NGX log may not have been written yet; in that case omit
+            // the optional context rather than inventing a missing-parameter reason.
             let complaint = crate::dlss::loader::last_missing_parameter()
-                .map(|line| format!("; its log says: {line}"))
-                .unwrap_or_default();
+                .map_or_else(String::new, |line| format!("; its log says: {line}"));
             let described = params.describe_pointer_gets(P_COLOR);
             crate::dlss::diag(&format!(
                 "[DLSS] evaluate rejected Set slot {slot} ({}){complaint}; Color reads back as \

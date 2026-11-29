@@ -8953,9 +8953,11 @@ pub fn run(
                                     )
                                 };
                                 let counters_line = stats.status_line();
+                                let elapsed_text = elapsed
+                                    .map(|seconds| format!("{seconds:.1}s"))
+                                    .unwrap_or_else(|| "time unavailable".to_string());
                                 world_status = format!(
-                                    "Loaded {processed} objects in {:.1}s{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
-                                    elapsed.unwrap_or_default(),
+                                    "Loaded {processed} objects in {elapsed_text}{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
                                     if stats.cache_hit { " (warm page cache)" } else { "" },
                                     renderer.world_pages.len(),
                                     stats.pages,
