@@ -1862,6 +1862,7 @@ mod imp {
                     self.fog_froxel_extent.0 as u64
                         * self.fog_froxel_extent.1 as u64
                         * self.fog_froxel_extent.2 as u64
+                        * 2
                 } else {
                     1
                 };
