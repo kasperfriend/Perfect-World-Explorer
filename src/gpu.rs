@@ -624,6 +624,8 @@ struct FramePacingBudget {
     worst_total_ms: f64,
     max_interval_ms: f64,
     max_wait_ms: f64,
+    /// Maximum single-frame duration for each CPU-side phase (excluding interval).
+    phase_max_ms: [f64; 8],
     interval_samples: Vec<f64>,
     total_samples: Vec<f64>,
 }
@@ -638,6 +640,7 @@ impl Default for FramePacingBudget {
             worst_total_ms: 0.0,
             max_interval_ms: 0.0,
             max_wait_ms: 0.0,
+            phase_max_ms: [0.0; 8],
             interval_samples: Vec::with_capacity(256),
             total_samples: Vec::with_capacity(256),
         }
@@ -695,6 +698,9 @@ impl FramePacingBudget {
         for (total, value) in self.totals_ms.iter_mut().zip(values) {
             *total += value;
         }
+        for (maximum, value) in self.phase_max_ms.iter_mut().zip(values[1..9].iter().copied()) {
+            *maximum = maximum.max(value);
+        }
         self.frames += 1;
         self.worst_total_ms = self.worst_total_ms.max(total_ms);
         self.max_interval_ms = self.max_interval_ms.max(interval_ms);
@@ -738,7 +744,7 @@ impl FramePacingBudget {
                 / n;
             crate::diag!(
                 TimingFrame,
-                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms; scene CPU {:.2} ms; raywatcher CPU {:.2} ms; upscaler CPU {:.2} ms; FG prepare CPU {:.2} ms; surface acquire CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
+                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms avg / {:.2} max; scene CPU {:.2} ms avg / {:.2} max; raywatcher CPU {:.2} ms avg / {:.2} max; upscaler CPU {:.2} ms avg / {:.2} max; FG prepare CPU {:.2} ms avg / {:.2} max; surface acquire CPU {:.2} ms avg / {:.2} max; FG finish/present CPU {:.2} ms avg / {:.2} max; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
                 base_fps,
                 self.totals_ms[0] / n,
                 interval_p95,
@@ -747,12 +753,19 @@ impl FramePacingBudget {
                 self.totals_ms[1] / n,
                 self.max_wait_ms,
                 self.totals_ms[2] / n,
+                self.phase_max_ms[1],
                 self.totals_ms[3] / n,
+                self.phase_max_ms[2],
                 self.totals_ms[4] / n,
+                self.phase_max_ms[3],
                 self.totals_ms[5] / n,
+                self.phase_max_ms[4],
                 self.totals_ms[6] / n,
+                self.phase_max_ms[5],
                 self.totals_ms[7] / n,
+                self.phase_max_ms[6],
                 self.totals_ms[8] / n,
+                self.phase_max_ms[7],
                 other_cpu_ms,
                 self.totals_ms[9] / n,
                 total_p95,
@@ -765,6 +778,7 @@ impl FramePacingBudget {
         self.worst_total_ms = 0.0;
         self.max_interval_ms = 0.0;
         self.max_wait_ms = 0.0;
+        self.phase_max_ms = [0.0; 8];
         self.interval_samples.clear();
         self.total_samples.clear();
         self.since = Some(Instant::now());
