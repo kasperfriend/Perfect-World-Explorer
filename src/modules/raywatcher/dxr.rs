@@ -1364,20 +1364,22 @@ mod imp {
 
             unsafe {
                 let verts_bytes = (raw_tris.len() * 3 * size_of::<[f32; 3]>()) as u64;
-                let vertices = RawBuffer::create(
+                let vertices = RawBuffer::create_with_category(
                     dev_ptr,
                     verts_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 let tris_bytes = (raw_tris.len() * size_of::<RayTriangle>()) as u64;
-                let tris_upload = RawBuffer::create(
+                let tris_upload = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 {
                     let read_range = d12::D3D12_RANGE { Begin: 0, End: 0 };
@@ -1419,29 +1421,32 @@ mod imp {
                     (*tris_upload.resource).Unmap(0, null());
                     (*vertices.resource).Unmap(0, null());
                 }
-                let tris = RawBuffer::create(
+                let tris = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
                 )?;
 
                 let mats_bytes = (mats_data.len() * size_of::<RayMaterial>()) as u64;
-                let mats_upload = RawBuffer::create(
+                let mats_upload = RawBuffer::create_with_category(
                     dev_ptr,
                     mats_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 mats_upload.write_upload(bytemuck::cast_slice(&mats_data))?;
-                let materials = RawBuffer::create(
+                let materials = RawBuffer::create_with_category(
                     dev_ptr,
                     mats_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
                 )?;
 
                 let vert_stride = size_of::<[f32; 3]>() as u64;
@@ -1515,12 +1520,13 @@ mod imp {
 
                 // Opt #22: Reuse persistent mapped instance_desc upload buffer across rebuilds.
                 if reusable_instance_desc.is_none() {
-                    let mut buf = RawBuffer::create(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         (size_of::<InstanceDesc>() * 2) as u64,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        Category::Tlas,
                     )?;
                     buf.map_persistent()?;
                     *reusable_instance_desc = Some(buf);
@@ -1552,19 +1558,21 @@ mod imp {
                     Category::Tlas,
                 )?;
 
-                let compacted_size_buffer = RawBuffer::create(
+                let compacted_size_buffer = RawBuffer::create_with_category(
                     dev_ptr,
                     8,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    Category::Blas,
                 )?;
-                let compacted_size_readback = RawBuffer::create(
+                let compacted_size_readback = RawBuffer::create_with_category(
                     dev_ptr,
                     8,
                     d12::D3D12_HEAP_TYPE_READBACK,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
                 )?;
                 let postbuild_info = PostbuildInfoDesc {
                     dest_buffer: compacted_size_buffer.gpu_va,
@@ -2158,12 +2166,13 @@ mod imp {
                 self.gc_retired();
                 let mut retired_now: Vec<RawBuffer> = Vec::new();
                 if self.dyn_inst_desc[s].is_none() {
-                    let mut buf = RawBuffer::create(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         (size_of::<InstanceDesc>() * 2) as u64,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        Category::Tlas,
                     )?;
                     buf.map_persistent()?;
                     self.dyn_inst_desc[s] = Some(buf);

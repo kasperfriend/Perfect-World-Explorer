@@ -65,6 +65,145 @@ impl Drop for Allocation {
     }
 }
 
+/// GPU buffer wrapper whose allocation counter follows the wgpu buffer lifetime.
+pub struct TrackedGpuBuffer {
+    buffer: wgpu::Buffer,
+    _allocation: Allocation,
+}
+
+impl TrackedGpuBuffer {
+    pub fn new(buffer: wgpu::Buffer, category: Category) -> Self {
+        let bytes = buffer.size();
+        Self {
+            buffer,
+            _allocation: Allocation::new(category, bytes),
+        }
+    }
+}
+
+impl std::ops::Deref for TrackedGpuBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
+/// GPU texture wrapper whose allocation counter follows the wgpu texture lifetime.
+pub struct TrackedGpuTexture {
+    texture: wgpu::Texture,
+    _allocation: Allocation,
+}
+
+impl TrackedGpuTexture {
+    pub fn new(texture: wgpu::Texture, category: Category, bytes: u64) -> Self {
+        Self {
+            texture,
+            _allocation: Allocation::new(category, bytes),
+        }
+    }
+}
+
+impl std::ops::Deref for TrackedGpuTexture {
+    type Target = wgpu::Texture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.texture
+    }
+}
+
+/// Estimates the committed storage for a 2D/array texture, including all mip levels.
+pub fn texture_allocation_bytes(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mip_levels: u32,
+    samples: u32,
+) -> u64 {
+    let (block_width, block_height, block_bytes) = match format {
+        wgpu::TextureFormat::Bc1RgbaUnorm
+        | wgpu::TextureFormat::Bc1RgbaUnormSrgb
+        | wgpu::TextureFormat::Bc4RUnorm
+        | wgpu::TextureFormat::Bc4RSnorm => (4u32, 4u32, 8u64),
+        wgpu::TextureFormat::Bc2RgbaUnorm
+        | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+        | wgpu::TextureFormat::Bc3RgbaUnorm
+        | wgpu::TextureFormat::Bc3RgbaUnormSrgb
+        | wgpu::TextureFormat::Bc5RgUnorm
+        | wgpu::TextureFormat::Bc5RgSnorm
+        | wgpu::TextureFormat::Bc6hRgbUfloat
+        | wgpu::TextureFormat::Bc6hRgbFloat
+        | wgpu::TextureFormat::Bc7RgbaUnorm
+        | wgpu::TextureFormat::Bc7RgbaUnormSrgb => (4, 4, 16),
+        _ => {
+            let bytes_per_pixel = match format {
+                wgpu::TextureFormat::R8Unorm
+                | wgpu::TextureFormat::R8Snorm
+                | wgpu::TextureFormat::R8Uint
+                | wgpu::TextureFormat::R8Sint => 1u64,
+                wgpu::TextureFormat::R16Uint
+                | wgpu::TextureFormat::R16Sint
+                | wgpu::TextureFormat::R16Float
+                | wgpu::TextureFormat::Rg8Unorm
+                | wgpu::TextureFormat::Rg8Snorm
+                | wgpu::TextureFormat::Rg8Uint
+                | wgpu::TextureFormat::Rg8Sint => 2,
+                wgpu::TextureFormat::Rg16Uint
+                | wgpu::TextureFormat::Rg16Sint
+                | wgpu::TextureFormat::Rg16Float
+                | wgpu::TextureFormat::R32Uint
+                | wgpu::TextureFormat::R32Sint
+                | wgpu::TextureFormat::R32Float
+                | wgpu::TextureFormat::Depth32Float
+                | wgpu::TextureFormat::Depth24Plus
+                | wgpu::TextureFormat::Depth24PlusStencil8
+                | wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+                | wgpu::TextureFormat::Rgba8Snorm
+                | wgpu::TextureFormat::Rgba8Uint
+                | wgpu::TextureFormat::Rgba8Sint
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+                | wgpu::TextureFormat::Rgb10a2Unorm
+                | wgpu::TextureFormat::Rg11b10Ufloat => 4,
+                wgpu::TextureFormat::Rg32Uint
+                | wgpu::TextureFormat::Rg32Sint
+                | wgpu::TextureFormat::Rg32Float
+                | wgpu::TextureFormat::Rgba16Uint
+                | wgpu::TextureFormat::Rgba16Sint
+                | wgpu::TextureFormat::Rgba16Float
+                | wgpu::TextureFormat::Rgba16Unorm
+                | wgpu::TextureFormat::Rgba16Snorm => 8,
+                wgpu::TextureFormat::Rgba32Uint
+                | wgpu::TextureFormat::Rgba32Sint
+                | wgpu::TextureFormat::Rgba32Float => 16,
+                wgpu::TextureFormat::Depth32FloatStencil8 => 8,
+                _ => 4,
+            };
+            (1, 1, bytes_per_pixel)
+        }
+    };
+
+    let mut total = 0u64;
+    let mut mip_width = width.max(1);
+    let mut mip_height = height.max(1);
+    for _ in 0..mip_levels.max(1) {
+        let blocks_x = mip_width.div_ceil(block_width);
+        let blocks_y = mip_height.div_ceil(block_height);
+        total = total.saturating_add(
+            u64::from(blocks_x)
+                .saturating_mul(u64::from(blocks_y))
+                .saturating_mul(block_bytes)
+                .saturating_mul(u64::from(layers.max(1)))
+                .saturating_mul(u64::from(samples.max(1))),
+        );
+        mip_width = (mip_width / 2).max(1);
+        mip_height = (mip_height / 2).max(1);
+    }
+    total
+}
+
 pub fn report(label: &str) {
     let mut total = 0u64;
     let mut fields = String::with_capacity(192);
