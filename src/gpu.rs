@@ -724,10 +724,11 @@ impl FramePacingBudget {
         surface_acquire_ms: f64,
         present_ms: f64,
         total_ms: f64,
+        collect_diagnostics: bool,
     ) {
         // The frame clock is also used for vendor temporal deltas, but all
         // aggregation and sample-vector writes are diagnostic-only.
-        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+        if !collect_diagnostics {
             return;
         }
         let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
@@ -10789,6 +10790,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 surface_acquire_cpu_ms,
                                 present_cpu_ms,
                                 frame_started.elapsed().as_secs_f64() * 1000.0,
+                                crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame),
                             );
                             let active_frame_generation = if framegen.is_some() {
                                 crate::FrameGenMethod::Fsr
@@ -12291,7 +12293,7 @@ mod frame_pacing_budget_tests {
         let mut budget = FramePacingBudget::default();
         let first_frame = Instant::now();
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, true);
         assert_eq!(
             budget.frames, 1,
             "the first rendered frame still counts for FPS"
@@ -12302,7 +12304,7 @@ mod frame_pacing_budget_tests {
 
         let second_frame = first_frame + Duration::from_millis(16);
         assert!((budget.begin_frame(second_frame) - 16.0).abs() < 0.01);
-        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0);
+        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, true);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![16.0]);
@@ -12323,7 +12325,7 @@ mod frame_pacing_budget_tests {
         let mut budget = FramePacingBudget::default();
         let start = Instant::now();
         assert_eq!(budget.begin_frame(start), 0.0);
-        budget.add(0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25);
+        budget.add(0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25, true);
 
         // A redraw that could not acquire a surface is not committed. The next
         // successful render therefore sees the full interval from the first.
@@ -12333,7 +12335,7 @@ mod frame_pacing_budget_tests {
         // No begin_frame call is made for the failed redraw.
         let interval = budget.begin_frame(second_frame);
         assert!((interval - 32.0).abs() < 0.01);
-        budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25);
+        budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25, true);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![32.0]);
@@ -12356,10 +12358,10 @@ mod frame_pacing_budget_tests {
         let start = Instant::now();
         let first_frame = start;
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true);
         let next_frame = start + Duration::from_millis(33);
         let interval = budget.begin_frame(next_frame);
-        budget.add(interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0);
+        budget.add(interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0, true);
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[2], 3.0);
