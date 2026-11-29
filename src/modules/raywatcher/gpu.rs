@@ -7504,8 +7504,12 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("volume_local_light("));
         assert!(RAY_SHADER.contains("second_index != 0xffffffffu"));
         assert!(dxr.contains("second_index != 0xffffffffu"));
-        assert!(RAY_SHADER.contains("max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5))"));
-        assert!(dxr.contains("max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5))"));
+        assert!(
+            RAY_SHADER.contains("max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
+        );
+        assert!(
+            dxr.contains("max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
+        );
         assert!(RAY_SHADER.contains("second_direction"));
         assert!(dxr.contains("second_direction"));
         assert!(RAY_SHADER.contains("params.celestial_radiance.xyz"));
