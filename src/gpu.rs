@@ -5492,7 +5492,15 @@ impl Renderer {
         // Raywatcher consumes the same shared object-motion surfaces as the
         // upscalers. Both precipitation and blended GFX sheets write them; do
         // not skip the copy just because the weather override is clear.
-        let has_object_motion = (main_weather.rain || main_weather.snow)
+        let ray_weather = camera.weather_override.apply(
+            camera.regional_light.map_or(
+                crate::client_weather::WeatherSelection::default(),
+                |light| light.weather_selection(),
+            ),
+        );
+        let has_precipitation = camera.underwater_depth <= 0.0
+            && (ray_weather.rain || ray_weather.snow);
+        let has_object_motion = has_precipitation
             || self.models.as_ref().is_some_and(|models| models.effect_quad_count() > 0);
         gpu.record(
             &self.device,
