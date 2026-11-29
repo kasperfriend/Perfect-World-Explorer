@@ -2627,7 +2627,7 @@ fn grid_coord(pixel: vec2<i32>, render_size: vec2<i32>, grid_dim: vec2<u32>) -> 
     return vec2<i32>(clamp(mapped, vec2<f32>(0.0), g - vec2<f32>(1.0)));
 }
 
-struct ReprojectResult {
+const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;\n\nstruct ReprojectResult {
     colour: vec3<f32>,
     light_factor: f32,
     moments: vec2<f32>,
@@ -2676,6 +2676,14 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
         expected_prev_depth = prev_ndc.z;
     }
 
+    // A valid depth match is not sufficient when the camera or object moved
+    // far enough that the old pixel belongs to a different part of the image.
+    // Discard long reprojections rather than dragging distant history across
+    // the screen during fast flight; the current ray sample remains usable.
+    let source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
+    if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
+        return empty;
+    }
     if (source.x < 0.0 || source.y < 0.0 || source.x >= f32(size.x) || source.y >= f32(size.y)) {
         return empty;
     }
@@ -2726,7 +2734,7 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     // Measure motion in render pixels. Water reflections are view-dependent
     // signals, so surface reprojection becomes less trustworthy as the camera
     // moves the reflecting surface farther across the screen.
-    out.source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
+    out.source_delta = source_delta;
     return out;
 }
 
@@ -3262,7 +3270,7 @@ fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 /// Shader modules and pipeline layouts, created once.
-struct Pipelines {
+pub(crate) struct Pipelines {
     gbuf_prep: wgpu::ComputePipeline,
     gbuf_prep_layout: wgpu::BindGroupLayout,
     trace: wgpu::ComputePipeline,
@@ -3281,7 +3289,7 @@ struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         // Naga's SPIR-V output is a cache optimization, not a requirement for
         // Raywatcher. Some adapters/backends accept the WGSL path but reject
         // otherwise valid SPIR-V modules or their generated pipelines. Keep
@@ -3308,7 +3316,7 @@ impl Pipelines {
         }
     }
 
-    fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
+    pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
         let create_shader_module = |label, source| {
             if use_spirv_cache {
                 super::shader_cache::create_shader_module(device, label, source)
@@ -3884,7 +3892,7 @@ fn hardware_trace_ready(
 /// Everything Raywatcher owns on the GPU.
 pub struct RaywatcherGpu {
     device: std::sync::Arc<wgpu::Device>,
-    pipelines: Pipelines,
+    pipelines: Arc<Pipelines>,
     gbuf_prep_uniforms: wgpu::Buffer,
     gbuf_prep_bind_group: Option<wgpu::BindGroup>,
     uniforms: wgpu::Buffer,
@@ -4046,11 +4054,33 @@ impl RaywatcherGpu {
     ) -> Self {
         let device_handle = device;
         let device = device_handle.as_ref();
-        let pipelines = if use_spirv_cache {
+        let pipelines = Arc::new(if use_spirv_cache {
             Pipelines::new(device)
         } else {
             Pipelines::build(device, false)
-        };
+        });
+        Self::new_with_pipelines(
+            device_handle,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            pipelines,
+        )
+    }
+
+    /// Build per-scene targets around a pipeline bundle that was prewarmed while
+    /// the viewer was loading. The shared bundle survives toggling Raywatcher
+    /// off, so re-enabling it does not compile its shader/pipeline set again.
+    pub(crate) fn new_with_pipelines(
+        device_handle: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+        pipelines: Arc<Pipelines>,
+    ) -> Self {
+        let device = device_handle.as_ref();
         // The terrain-map and sky-environment blits both target COLOUR_FORMAT.
         // Build this shared PSO during renderer construction so neither path
         // pays pipeline compilation on its first visible frame.
@@ -6998,6 +7028,16 @@ mod shader_optimization_regression_tests {
         assert!(water.contains("w.fog.w>0.5"));
         assert!(COMPOSITE_SHADER.contains("comp_params.z <= 0.5"));
         assert!(COMPOSITE_SHADER.contains("raster.rgb + rt.rgb"));
+    }
+
+    #[test]
+    fn temporal_reprojection_rejects_distant_history_during_fast_motion() {
+        let shader = include_str!("gpu.rs");
+        assert!(shader.contains("const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;"));
+        assert!(shader.contains(
+            "if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
+        ));
+        assert!(shader.contains("out.source_delta = source_delta;"));
     }
 
     #[test]
