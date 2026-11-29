@@ -3985,8 +3985,6 @@ pub struct RaywatcherGpu {
         wgpu::TextureView,
         wgpu::BindGroup,
     )>,
-    /// Full-resolution linear raster colour used to fetch crisp reflected geometry.
-    screen_raster_tex: crate::mem_stats::TrackedGpuTexture,
     screen_raster_view: wgpu::TextureView,
     screen_raster_bind_group: wgpu::BindGroup,
     screen_raster_copy_bind_group: Option<wgpu::BindGroup>,
@@ -4377,13 +4375,12 @@ impl RaywatcherGpu {
             wgpu::TextureFormat::R8Unorm,
         );
         let (depth_tex, depth) = depth_plane(device, w, h);
-        let (screen_raster_tex, screen_raster_view) = plane(
-            device,
-            "raywatcher full-resolution raster",
-            w,
-            h,
-            COLOUR_FORMAT,
-        );
+        // The full-resolution raster is read only during the reflection trace.
+        // The output is written later by denoising / DLSS RR. They have identical
+        // extent and format and their lifetimes do not overlap, so keep separate
+        // views but back both with the single output allocation.
+        let (output, output_view) = plane(device, "raywatcher output / full-resolution raster", w, h, COLOUR_FORMAT);
+        let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
             layout: &pipelines.screen_raster_layout,
@@ -4392,7 +4389,6 @@ impl RaywatcherGpu {
                 resource: wgpu::BindingResource::TextureView(&screen_raster_view),
             }],
         });
-        let (output, output_view) = plane(device, "raywatcher output", w, h, COLOUR_FORMAT);
         let composite_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher composite params"),
@@ -4486,7 +4482,6 @@ impl RaywatcherGpu {
                 variants
             },
             raster_copy: None,
-            screen_raster_tex,
             screen_raster_view,
             screen_raster_bind_group,
             screen_raster_copy_bind_group: None,
@@ -4936,13 +4931,12 @@ impl RaywatcherGpu {
             wgpu::TextureFormat::R8Unorm,
         );
         let (depth_tex, depth) = depth_plane(device, w, h);
-        let (screen_raster_tex, screen_raster_view) = plane(
-            device,
-            "raywatcher full-resolution raster",
-            w,
-            h,
-            COLOUR_FORMAT,
-        );
+        // The full-resolution raster is read only during the reflection trace.
+        // The output is written later by denoising / DLSS RR. They have identical
+        // extent and format and their lifetimes do not overlap, so keep separate
+        // views but back both with the single output allocation.
+        let (output, output_view) = plane(device, "raywatcher output / full-resolution raster", w, h, COLOUR_FORMAT);
+        let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
             layout: &pipelines.screen_raster_layout,
@@ -4951,7 +4945,6 @@ impl RaywatcherGpu {
                 resource: wgpu::BindingResource::TextureView(&screen_raster_view),
             }],
         });
-        let (output, output_view) = plane(device, "raywatcher output", w, h, COLOUR_FORMAT);
         self.trace_bind_group = Self::trace_bindings(
             device,
             pipelines,
@@ -5015,7 +5008,6 @@ impl RaywatcherGpu {
         self._depth_tex = depth_tex;
         self.blit_bind_group = Self::blit_binding(device, &self.pipelines, &output_view);
         self.raster_copy = None;
-        self.screen_raster_tex = screen_raster_tex;
         self.screen_raster_view = screen_raster_view;
         self.screen_raster_bind_group = screen_raster_bind_group;
         self.screen_raster_copy_bind_group = None;
@@ -5543,7 +5535,7 @@ impl RaywatcherGpu {
                     &self.grid.gbuf_pos,
                     &self.grid.gbuf_norm,
                     &self.grid.gbuf_raster,
-                    &self.screen_raster_tex,
+                    &self.output,
                     plan.effects.reflections || plan.effects.global_illumination,
                     &self.sky_env_tex,
                     self.sky_env_dirty,
