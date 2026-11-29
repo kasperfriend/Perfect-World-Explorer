@@ -2266,22 +2266,24 @@ mod imp {
                 } else {
                     FOG_HISTORY_BYTES_PER_PIXEL.max(64)
                 };
-                self.fog_history = [
-                    RawBuffer::create(
-                        self.raw_device.as_mut_ptr(),
-                        fog_bytes,
-                        d12::D3D12_HEAP_TYPE_DEFAULT,
-                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )?,
-                    RawBuffer::create(
-                        self.raw_device.as_mut_ptr(),
-                        fog_bytes,
-                        d12::D3D12_HEAP_TYPE_DEFAULT,
-                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )?,
-                ];
+                self.fog_history = unsafe {
+                    [
+                        RawBuffer::create(
+                            self.raw_device.as_mut_ptr(),
+                            fog_bytes,
+                            d12::D3D12_HEAP_TYPE_DEFAULT,
+                            d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?,
+                        RawBuffer::create(
+                            self.raw_device.as_mut_ptr(),
+                            fog_bytes,
+                            d12::D3D12_HEAP_TYPE_DEFAULT,
+                            d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?,
+                    ]
+                };
             }
             self.restir_history_valid = false;
             self.write_target_descriptors();
