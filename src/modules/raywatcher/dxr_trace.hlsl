@@ -84,6 +84,7 @@ RWStructuredBuffer<uint4> radiance_cache : register(u5);
 RWStructuredBuffer<RestirReservoir> restir_reservoirs : register(u6);
 
 static const float PI = 3.14159265;
+static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
 static const float SKY_ENV_FACE_F = 512.0;
 static const float TERRAIN_MAP_SIZE_F = 512.0;
 static const uint RC_MASK = 65535u;
@@ -984,6 +985,9 @@ void restir_reuse_history(
     float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (any(uv < 0.0) || any(uv >= 1.0)) return;
     int2 previous_pixel = int2(uv * float2(extent));
+    float2 reprojection_delta = float2(previous_pixel) - float2(pixel);
+    if (dot(reprojection_delta, reprojection_delta) >
+        MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS) return;
     uint pixel_linear_index = uint(previous_pixel.y) * extent.x + uint(previous_pixel.x);
     restir_reuse_one(reservoir, restir_reservoirs[previous_base + pixel_linear_index],
         receiver_position, normal, ray_origin, bias, distance, false,
