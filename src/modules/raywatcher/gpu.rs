@@ -8507,7 +8507,7 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("fog_soft_point_visibility"));
         assert!(RAY_SHADER.contains("fog_temporal_accumulate"));
         assert!(dxr.contains("fog_temporal_accumulate"));
-        assert!(RAY_SHADER.contains("fog_history_a: array<u32>"));
+        assert!(RAY_SHADER.contains("@group(2) @binding(0) var<storage, read_write> fog_history: array<u32>;"));
         assert!(dxr.contains("fog_history_a : register(u7)"));
         assert!(RAY_SHADER.contains("FOG_HISTORY_WORDS_PER_PIXEL: u32 = 6u"));
         assert!(dxr.contains("FOG_HISTORY_WORDS_PER_PIXEL = 6u"));
