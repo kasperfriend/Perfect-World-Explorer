@@ -1438,27 +1438,12 @@ mod tests {
     #[test]
     fn volumetric_light_shapes_have_safe_axes_and_spot_cones() {
         let colour = Vec3::ONE;
-        let spot = PointLight::spot(
-            Vec3::ZERO,
-            Vec3::ZERO,
-            24.0,
-            colour,
-            3.0,
-            0.55,
-            0.82,
-        );
+        let spot = PointLight::spot(Vec3::ZERO, Vec3::ZERO, 24.0, colour, 3.0, 0.55, 0.82);
         assert_eq!(spot.shape, VolumetricLightShape::Spot);
         assert!(spot.direction.length_squared() > 0.99);
         assert!(spot.inner_cone_cos >= spot.outer_cone_cos);
 
-        let area = PointLight::area(
-            Vec3::ZERO,
-            Vec3::Y,
-            18.0,
-            1.25,
-            colour,
-            2.0,
-        );
+        let area = PointLight::area(Vec3::ZERO, Vec3::Y, 18.0, 1.25, colour, 2.0);
         assert_eq!(area.shape, VolumetricLightShape::Area);
         assert!((area.direction.length() - 1.0).abs() < 1e-5);
         assert!((area.source_radius - 1.25).abs() < 1e-6);
