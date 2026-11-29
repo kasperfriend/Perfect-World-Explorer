@@ -120,7 +120,7 @@ pub(crate) fn remove_file_best_effort(path: &Path, operation: &str) {
     }
 }
 
-fn migrate_legacy_directory(source: &Path, destination: &Path) -> io::Result<bool> {
+pub(crate) fn migrate_legacy_directory(source: &Path, destination: &Path) -> io::Result<bool> {
     if destination.exists() || !source.is_dir() {
         return Ok(false);
     }

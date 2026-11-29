@@ -17,7 +17,6 @@
 //! B-25 for why model-attached sheets do not need a producer of their own.
 
 use glam::Mat4;
-use wgpu::TextureFormat;
 
 /// Clip-space jitter for a view-projection matrix.
 ///
