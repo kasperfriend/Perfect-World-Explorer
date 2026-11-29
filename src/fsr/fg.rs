@@ -255,7 +255,7 @@ pub struct FrameGeneration {
     /// AMD recommends waiting on it before starting each frame so the CPU
     /// cannot build an unbounded queue behind the frame-generation presenter.
     frame_latency_waitable: Option<HANDLE>,
-    frame_latency_wait_warning_reported: Cell<bool>,
+    frame_latency_wait_disabled: Cell<bool>,
     /// `true` while the proxy is valid.
     proxy_alive: bool,
     size: (u32, u32),
@@ -719,7 +719,7 @@ impl FrameGeneration {
             swapchain_context,
             proxy,
             frame_latency_waitable,
-            frame_latency_wait_warning_reported: Cell::new(false),
+            frame_latency_wait_disabled: Cell::new(false),
             proxy_alive: true,
             size: display_extent,
             render_extent,
@@ -748,14 +748,17 @@ impl FrameGeneration {
             return;
         };
         // A driver/device-loss or occlusion edge must not leave the UI thread
-        // blocked forever. A normal frame-latency event signals far sooner;
-        // after this bounded escape we keep the waitable active and try again
-        // on the next redraw, preserving DXGI's maximum-queue cap.
+        // blocked forever or make every later frame pay another timeout. After
+        // one abnormal wait, disable only this CPU-side wait for the rest of the
+        // FG session; the DXGI queue cap and FFX presenter remain active.
+        if self.frame_latency_wait_disabled.get() {
+            return;
+        }
         const WAIT_TIMEOUT_MS: u32 = 250;
         let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
-        if result != WAIT_OBJECT_0 && !self.frame_latency_wait_warning_reported.replace(true) {
+        if result != WAIT_OBJECT_0 && !self.frame_latency_wait_disabled.replace(true) {
             super::diag(&format!(
-                "[FSR FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); continuing and retaining the DXGI queue cap"
+                "[FSR FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); disabling the app-side wait for this session (DXGI queue cap retained)"
             ));
         }
     }
