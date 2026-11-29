@@ -248,6 +248,7 @@ impl PointLight {
         let outer = outer_cone_cos.clamp(-1.0, 1.0);
         let axis = direction.normalize_or_zero();
         Self {
+            position,
             shape: VolumetricLightShape::Spot,
             direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
             radius,
@@ -265,6 +266,7 @@ impl PointLight {
         colour: Vec3, intensity: f32) -> Self {
         let axis = direction.normalize_or_zero();
         Self {
+            position,
             shape: VolumetricLightShape::Area,
             direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
             source_radius: source_radius.max(0.0),
