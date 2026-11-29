@@ -651,9 +651,17 @@ impl FramePacingBudget {
         }
         if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             let n = self.frames as f64;
+            let other_cpu_ms = (self.totals_ms[6]
+                - self.totals_ms[1]
+                - self.totals_ms[2]
+                - self.totals_ms[3]
+                - self.totals_ms[4]
+                - self.totals_ms[5])
+                .max(0.0)
+                / n;
             crate::diag!(
                 TimingFrame,
-                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} ms max; wait {:.2} ms avg / {:.2} ms max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} ms worst",
+                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} ms max; wait {:.2} ms avg / {:.2} ms max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} ms worst",
                 n / elapsed,
                 self.totals_ms[0] / n,
                 self.max_interval_ms,
@@ -663,6 +671,7 @@ impl FramePacingBudget {
                 self.totals_ms[3] / n,
                 self.totals_ms[4] / n,
                 self.totals_ms[5] / n,
+                other_cpu_ms,
                 self.totals_ms[6] / n,
                 self.worst_total_ms
             );
