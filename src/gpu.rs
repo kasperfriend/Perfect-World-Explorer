@@ -11700,10 +11700,10 @@ mod frame_pacing_budget_tests {
         let interval = budget.begin_frame(start + Duration::from_millis(16));
         assert!((interval - 16.0).abs() < 0.01);
 
-        budget.add(interval, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 15.0);
+        budget.add(interval, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25);
         assert_eq!(budget.frames, 1);
-        assert_eq!(budget.totals_ms, [16.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 15.0]);
-        assert_eq!(budget.worst_total_ms, 15.0);
+        assert_eq!(budget.totals_ms, [16.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25]);
+        assert_eq!(budget.worst_total_ms, 16.25);
         assert_eq!(budget.max_interval_ms, 16.0);
         assert_eq!(budget.max_wait_ms, 2.0);
     }
