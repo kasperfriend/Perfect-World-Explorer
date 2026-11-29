@@ -3319,8 +3319,7 @@ impl Pipelines {
                 })
             }
         };
-        let gbuf_prep_module =
-            create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
+        let gbuf_prep_module = create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -4009,7 +4008,14 @@ impl RaywatcherGpu {
         grid_extent: (u32, u32),
         output_format: wgpu::TextureFormat,
     ) -> Self {
-        Self::new_with_shader_cache(device, scene, render_extent, grid_extent, output_format, true)
+        Self::new_with_shader_cache(
+            device,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            true,
+        )
     }
 
     /// Build with the original WGSL path when the adapter rejects cached SPIR-V.
@@ -4020,7 +4026,14 @@ impl RaywatcherGpu {
         grid_extent: (u32, u32),
         output_format: wgpu::TextureFormat,
     ) -> Self {
-        Self::new_with_shader_cache(device, scene, render_extent, grid_extent, output_format, false)
+        Self::new_with_shader_cache(
+            device,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            false,
+        )
     }
 
     fn new_with_shader_cache(
