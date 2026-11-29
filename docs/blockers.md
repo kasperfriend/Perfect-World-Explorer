@@ -573,7 +573,7 @@ reopened, the overlap above is what to expect again.
   (`…AllocateParameters` + `NVSDK_NGX_Parameter_Set*`); the in-tree table stays
   as the fallback for driver builds that do not export those.
 - **Diagnostics added:** the loaded core path, the application data folder (now
-  `%LOCALAPPDATA%\PerfectWorldExplorer\NGX`, because NGX answers
+  `<viewer root>\pwe-logs\ngx`, because NGX answers
   `FAIL_PlatformError` when it cannot write its log next to an executable in
   `Program Files`), each init attempt's named result, every NGX log line
   (through `NVSDK_NGX_LoggingInfo`, prefixed `[NGX …]`, written to
@@ -1030,7 +1030,7 @@ no error either. So:
   `3` and to the viewer's application-data folder before `Init`, which is what
   NGX's own binary reads when the registry says nothing (§3.19);
 * on the *first* failed evaluate the viewer now copies the tail of every `*.log`
-  in `%LOCALAPPDATA%\PerfectWorldExplorer\NGX` into `session.log`
+  in `<viewer root>\pwe-logs\ngx` into `session.log`
   (`[NGX file …] last N line(s)`). NGX writes those files regardless of whether
   the callback is honoured, so that is the channel that survives.
 

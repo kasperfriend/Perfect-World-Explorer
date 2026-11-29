@@ -207,6 +207,124 @@ pub struct DlssRrInputs<'a> {
     pub view_to_clip: [[f32; 4]; 4],
 }
 
+#[allow(dead_code)]
+const PREP_SHADER: &str = r#"
+@group(0) @binding(0) var src_colour: texture_2d<f32>;
+@group(0) @binding(1) var src_reflection: texture_2d<f32>;
+@group(0) @binding(2) var src_normals: texture_2d<f32>;
+@group(0) @binding(3) var src_albedo: texture_2d<f32>;
+@group(0) @binding(4) var src_depth: texture_depth_2d;
+@group(0) @binding(5) var lin_samp: sampler;
+@group(0) @binding(6) var src_raster: texture_2d<f32>;
+struct PrepUniform {
+    flags: vec4<f32>,
+    prev_vp_inv_vp: mat4x4<f32>,
+};
+@group(0) @binding(7) var<uniform> prep_u: PrepUniform;
+@group(0) @binding(8) var src_object_mv: texture_2d<f32>;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> VOut {
+    // Keep the fullscreen triangle's vertex positions branch-selected rather
+    // than dynamically indexing a function-local array. Naga 0.19's SPIR-V
+    // round trip cannot safely re-import that access chain on the wgpu path.
+    let xy = vec2<f32>(
+        select(-1.0, 3.0, idx == 1u),
+        select(1.0, -3.0, idx == 0u)
+    );
+    var out: VOut;
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    return out;
+}
+
+struct FOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: f32,
+    @location(2) normals: vec4<f32>,
+    @location(3) diffuse_albedo: vec4<f32>,
+    @location(4) specular_albedo: vec4<f32>,
+    @location(5) hit_distance: f32,
+    @location(6) motion: vec4<f32>,
+};
+
+@fragment
+fn fs(i: VOut) -> FOut {
+    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let d = textureLoad(src_depth, dcoord, 0);
+
+    let rdim = vec2<f32>(textureDimensions(src_raster));
+    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
+    let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
+
+    // Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
+    // (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
+    // smears buildings during camera motion / upscaler jitter.
+    var mv_px = vec2<f32>(0.0);
+    let obj_mv = textureLoad(src_object_mv, dcoord, 0);
+    if (obj_mv.z > 0.5) {
+        mv_px = obj_mv.xy;
+    } else if (prep_u.flags.z > 0.5) {
+        let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+        let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
+        let z_reproj = select(d, 0.0, d <= 1e-6);
+        let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, z_reproj, 1.0);
+        if (abs(prev_clip.w) > 1e-5) {
+            let prev_ndc = prev_clip.xyz / prev_clip.w;
+            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+            mv_px = (prev_uv - uv_c) * depth_dim;
+        }
+    }
+
+    // Sky pixels pass through 100% untouched (with exact sky-dome motion vectors)
+    // so clouds never ghost and rooftop GI never bleeds onto sky in DLSS RR.
+    var out: FOut;
+    if (d <= 1e-6) {
+        out.color = vec4<f32>(raster_rgb, 1.0);
+        out.depth = 0.0;
+        out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+        out.diffuse_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.hit_distance = 1.0;
+        out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+        return out;
+    }
+
+    // Nearest texel fetch on ray-grid buffers prevents GI irradiance, shadow
+    // light-factor, and surface normals from smearing across building silhouettes.
+    // Opt #19: Removed redundant unused `src_albedo` load and dummy bilinear sample
+    // (saves 2 full-screen RGBA16F texture fetches per pixel in DLSS RR prep).
+    let gdim = vec2<f32>(textureDimensions(src_colour));
+    let gcoord = vec2<i32>(clamp(i.uv * gdim, vec2<f32>(0.0), gdim - vec2<f32>(1.0)));
+    let c = textureLoad(src_colour, gcoord, 0);
+    let r = textureLoad(src_reflection, gcoord, 0);
+    let n = textureLoad(src_normals, gcoord, 0);
+
+    let layered = prep_u.flags.x > 0.5;
+    let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
+    let full_albedo = clamp(raster_rgb * scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
+    let is_water = n.w <= 0.12;
+    let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
+    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
+    out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
+    let rough = clamp(n.w, 0.02, 1.0);
+    out.depth = d;
+    out.normals = vec4<f32>(n.xyz, rough);
+    out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);
+    let spec_f0 = select(select(0.02, 0.06, rough <= 0.36), 0.18, is_water);
+    out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
+    out.hit_distance = r.a;
+    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+    return out;
+}
+"#;
+
 #[cfg(windows)]
 mod dlss_rr {
     //! NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`, NGX feature
@@ -302,121 +420,6 @@ mod dlss_rr {
     /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
     /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
-    const PREP_SHADER: &str = r#"
-@group(0) @binding(0) var src_colour: texture_2d<f32>;
-@group(0) @binding(1) var src_reflection: texture_2d<f32>;
-@group(0) @binding(2) var src_normals: texture_2d<f32>;
-@group(0) @binding(3) var src_albedo: texture_2d<f32>;
-@group(0) @binding(4) var src_depth: texture_depth_2d;
-@group(0) @binding(5) var lin_samp: sampler;
-@group(0) @binding(6) var src_raster: texture_2d<f32>;
-struct PrepUniform {
-    flags: vec4<f32>,
-    prev_vp_inv_vp: mat4x4<f32>,
-};
-@group(0) @binding(7) var<uniform> prep_u: PrepUniform;
-@group(0) @binding(8) var src_object_mv: texture_2d<f32>;
-
-struct VOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs(@builtin(vertex_index) idx: u32) -> VOut {
-    var p = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(3.0, 1.0),
-        vec2<f32>(-1.0, 1.0),
-    );
-    var out: VOut;
-    let xy = p[idx];
-    out.pos = vec4<f32>(xy, 0.0, 1.0);
-    out.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
-    return out;
-}
-
-struct FOut {
-    @location(0) color: vec4<f32>,
-    @location(1) depth: f32,
-    @location(2) normals: vec4<f32>,
-    @location(3) diffuse_albedo: vec4<f32>,
-    @location(4) specular_albedo: vec4<f32>,
-    @location(5) hit_distance: f32,
-    @location(6) motion: vec4<f32>,
-};
-
-@fragment
-fn fs(i: VOut) -> FOut {
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
-    let d = textureLoad(src_depth, dcoord, 0);
-
-    let rdim = vec2<f32>(textureDimensions(src_raster));
-    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
-    let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
-
-    // Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
-    // (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
-    // smears buildings during camera motion / upscaler jitter.
-    var mv_px = vec2<f32>(0.0);
-    let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    if (obj_mv.z > 0.5) {
-        mv_px = obj_mv.xy;
-    } else if (prep_u.flags.z > 0.5) {
-        let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
-        let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
-        let z_reproj = select(d, 0.0, d <= 1e-6);
-        let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, z_reproj, 1.0);
-        if (abs(prev_clip.w) > 1e-5) {
-            let prev_ndc = prev_clip.xyz / prev_clip.w;
-            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            mv_px = (prev_uv - uv_c) * depth_dim;
-        }
-    }
-
-    // Sky pixels pass through 100% untouched (with exact sky-dome motion vectors)
-    // so clouds never ghost and rooftop GI never bleeds onto sky in DLSS RR.
-    var out: FOut;
-    if (d <= 1e-6) {
-        out.color = vec4<f32>(raster_rgb, 1.0);
-        out.depth = 0.0;
-        out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
-        out.diffuse_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.hit_distance = 1.0;
-        out.motion = vec4<f32>(mv_px, 0.0, 0.0);
-        return out;
-    }
-
-    // Nearest texel fetch on ray-grid buffers prevents GI irradiance, shadow
-    // light-factor, and surface normals from smearing across building silhouettes.
-    // Opt #19: Removed redundant unused `src_albedo` load and dummy bilinear sample
-    // (saves 2 full-screen RGBA16F texture fetches per pixel in DLSS RR prep).
-    let gdim = vec2<f32>(textureDimensions(src_colour));
-    let gcoord = vec2<i32>(clamp(i.uv * gdim, vec2<f32>(0.0), gdim - vec2<f32>(1.0)));
-    let c = textureLoad(src_colour, gcoord, 0);
-    let r = textureLoad(src_reflection, gcoord, 0);
-    let n = textureLoad(src_normals, gcoord, 0);
-
-    let layered = prep_u.flags.x > 0.5;
-    let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
-    let full_albedo = clamp(raster_rgb * scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
-    let is_water = n.w <= 0.12;
-    let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
-    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
-    out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
-    let rough = clamp(n.w, 0.02, 1.0);
-    out.depth = d;
-    out.normals = vec4<f32>(n.xyz, rough);
-    out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);
-    let spec_f0 = select(select(0.02, 0.06, rough <= 0.36), 0.18, is_water);
-    out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
-    out.hit_distance = r.a;
-    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
-    return out;
-}
-"#;
 
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
@@ -427,10 +430,11 @@ fn fs(i: VOut) -> FOut {
 
     impl PrepPipeline {
         fn new(device: &wgpu::Device) -> Self {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                source: wgpu::ShaderSource::Wgsl(PREP_SHADER.into()),
-            });
+            let module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher dlss-rr prep",
+                super::PREP_SHADER,
+            );
             let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1493,5 +1497,30 @@ mod ffi_tests {
             ],
             [1, 2, 4, 8, 16, 32, 64]
         );
+    }
+}
+
+#[cfg(test)]
+mod persistent_shader_cache_tests {
+    #[test]
+    fn dlss_ray_reconstruction_prep_uses_wgsl_when_spirv_round_trip_is_invalid() {
+        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER)
+            .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
+
+        assert!(
+            error.contains("InvalidAccess"),
+            "unexpected SPIR-V failure: {error}"
+        );
+
+        // The original wgpu WGSL path remains valid and is what
+        // create_shader_module selects when the SPIR-V check fails.
+        let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
+            .expect("DLSS RR prep WGSL fallback must parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("DLSS RR prep WGSL fallback must validate");
     }
 }

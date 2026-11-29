@@ -87,19 +87,31 @@ RUSTC_VERSION=1.88.0
 mkdir -p "$OUT"
 
 toolchain() {
-    if [ ! -d "$RT/node_modules/@rustbin" ]; then
+    # rust-cache can restore the namespace directory while omitting or
+    # partially restoring its npm package payload. Validate the actual files,
+    # not merely node_modules/@rustbin, before treating the cache as complete.
+    local rustc_package="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE"
+    local std_package="$RT/node_modules/@rustbin/rust-std-$RUSTC_VERSION-$TRIPLE"
+    local fmt_package="$RT/node_modules/@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE"
+    local rustc_bin="$rustc_package/rustc/bin/rustc"
+    local stdlib_dir="$std_package/rust-std-$TRIPLE/lib/rustlib/$TRIPLE/lib"
+    local rustfmt_bin="$fmt_package/rustfmt-preview/bin/rustfmt"
+
+    if [ ! -x "$rustc_bin" ] || [ ! -d "$stdlib_dir" ] || [ ! -x "$rustfmt_bin" ]; then
         mkdir -p "$RT"
         (cd "$RT" && npm install --silent --no-audit --no-fund \
             "@rustbin/rustc-$RUSTC_VERSION-$TRIPLE@$RUSTC_VERSION" \
             "@rustbin/rust-std-$RUSTC_VERSION-$TRIPLE@$RUSTC_VERSION" \
             "@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE@1.8.0")
     fi
-    # The rustc package nests its payload under an extra rustc/ directory.
-    RUSTC="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE/rustc/bin/rustc"
-    export LD_LIBRARY_PATH="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE/rustc/lib"
-    PATH="$RT/node_modules/@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE/rustfmt-preview/bin:$PATH"
+
+    RUSTC="$rustc_bin"
+    export LD_LIBRARY_PATH="$rustc_package/rustc/lib"
+    PATH="$fmt_package/rustfmt-preview/bin:$PATH"
     export PATH
-    [ -x "$RUSTC" ] || { echo "rustc missing; run: $0 setup" >&2; exit 1; }
+    [ -x "$RUSTC" ] || { echo "rustc missing after toolchain install: $RUSTC" >&2; exit 1; }
+    [ -d "$stdlib_dir" ] || { echo "Rust standard library missing after toolchain install: $stdlib_dir" >&2; exit 1; }
+    [ -x "$rustfmt_bin" ] || { echo "rustfmt missing after toolchain install: $rustfmt_bin" >&2; exit 1; }
 }
 
 sysroot() {
@@ -333,8 +345,18 @@ EOF
 }
 
 real_deps() {
-    if [ ! -d "$DEP/goblin" ]; then
+    # Cache restores can leave a directory without its checkout contents.
+    # Validate every source consumed below, and rebuild the whole proc-macro
+    # dependency set if any one of those checkouts is incomplete.
+    if [ ! -f "$DEP/goblin/src/lib.rs" ] ||
+        [ ! -f "$DEP/scroll/src/lib.rs" ] ||
+        [ ! -f "$DEP/log/src/lib.rs" ] ||
+        [ ! -f "$DEP/syn/src/lib.rs" ] ||
+        [ ! -f "$DEP/quote/src/lib.rs" ] ||
+        [ ! -f "$DEP/proc_macro2/src/lib.rs" ] ||
+        [ ! -f "$DEP/unicode_ident/src/lib.rs" ]; then
         mkdir -p "$DEP"
+        rm -rf "$DEP/goblin" "$DEP/scroll" "$DEP/log" "$DEP/syn" "$DEP/quote" "$DEP/proc_macro2" "$DEP/unicode_ident"
         git clone -q --depth 1 --branch 0.8.2 https://github.com/m4b/goblin "$DEP/goblin"
         git clone -q --depth 1 https://github.com/m4b/scroll "$DEP/scroll"
         git clone -q --depth 1 https://github.com/rust-lang/log "$DEP/log"
@@ -386,8 +408,13 @@ real_deps() {
     # BSData reader needs it too (`stored, raw, zlib` records). It was claimed
     # below but never built, so every `client` run failed on a missing extern.
     if [ ! -f "$OUT/libflate2.rlib" ]; then
-        if [ ! -d "$DEP/flate2" ]; then
+        if [ ! -f "$DEP/flate2/src/lib.rs" ] ||
+            [ ! -f "$DEP/miniz_oxide/miniz_oxide/src/lib.rs" ] ||
+            [ ! -f "$DEP/adler2/src/lib.rs" ] ||
+            [ ! -f "$DEP/crc32fast/src/lib.rs" ] ||
+            [ ! -f "$DEP/cfg_if/src/lib.rs" ]; then
             mkdir -p "$DEP"
+            rm -rf "$DEP/flate2" "$DEP/miniz_oxide" "$DEP/adler2" "$DEP/crc32fast" "$DEP/cfg_if"
             git clone -q --depth 1 https://github.com/rust-lang/flate2-rs "$DEP/flate2"
             git clone -q --depth 1 https://github.com/Frommi/miniz_oxide "$DEP/miniz_oxide"
             git clone -q --depth 1 https://github.com/oyvindln/adler2 "$DEP/adler2"
@@ -570,8 +597,11 @@ EOF
 
 deps() {
     gbk_table
-    if [ ! -d "$DEP/glam" ]; then
+    # A restored cache can contain an empty/truncated directory. Check
+    # the actual source file and discard incomplete checkouts before cloning.
+    if [ ! -f "$DEP/glam/src/lib.rs" ]; then
         mkdir -p "$DEP"
+        rm -rf "$DEP/glam"
         # glam's tags carry no `v` prefix.
         git clone -q --depth 1 --branch 0.27.0 https://github.com/bitshifter/glam-rs "$DEP/glam"
     fi
@@ -1486,6 +1516,8 @@ pub mod gfx_player {
         }
     }
 }
+#[path = "$REPO/src/app_paths.rs"]
+pub mod app_paths;
 #[path = "$REPO/src/view_settings.rs"]
 pub mod view_settings;
 EOF
@@ -1577,6 +1609,7 @@ EOF
         mkdir -p "$OUT/launcher"
         sed -e '/#\[link(name = "user32")\]/d' -e '/#\[link(name = "gdi32")\]/d' \
             "$REPO/src/launcher_ui.rs" > "$OUT/launcher/launcher_ui.rs"
+        printf '\n#[path = "%s/src/app_paths.rs"]\nmod app_paths;\n' "$REPO" >> "$OUT/launcher/launcher_ui.rs"
         # The artwork path is relative to `src/`, so it has to be re-anchored.
         sed -i "s|include_bytes!(\"../tools/launcher-art.jpg\")|include_bytes!(\"$REPO/tools/launcher-art.jpg\")|" \
             "$OUT/launcher/launcher_ui.rs"

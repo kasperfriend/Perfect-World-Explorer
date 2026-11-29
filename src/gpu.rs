@@ -513,6 +513,24 @@ impl MenuPage {
     fn is_open(self) -> bool {
         self != Self::Closed
     }
+
+    fn right_click(self, cursor_captured: bool) -> Self {
+        if cursor_captured {
+            Self::Main
+        } else if self.is_open() {
+            self.escape()
+        } else {
+            Self::Closed
+        }
+    }
+}
+
+fn raywatcher_gpu_retry_suppressed(
+    failed: bool,
+    failed_hardware: bool,
+    hardware_mode: bool,
+) -> bool {
+    failed && failed_hardware == hardware_mode
 }
 /// The terrain the recovered rules select: the camera block window (`0x77ecf0`)
 /// and the level of every block inside it (`0x77e360`). Comparing it with the
@@ -1954,6 +1972,16 @@ struct Renderer {
     /// for a traced frame and dropped when it stops asking. `None` on any frame
     /// the module is off, so a disabled module owns no GPU memory at all.
     raywatcher_gpu: Option<crate::modules::raywatcher::gpu::RaywatcherGpu>,
+    /// Device pipelines are compiled in the background during ordinary viewer
+    /// startup and retained independently of scene/target resources. Toggling
+    /// Raywatcher therefore reuses the same native pipeline objects.
+    raywatcher_pipelines: Option<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>>,
+    raywatcher_pipelines_init: Option<
+        std::sync::mpsc::Receiver<
+            Result<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>, String>,
+        >,
+    >,
+    raywatcher_pipelines_init_failed: bool,
     /// First-use GPU state is created on a worker; raster remains visible until ready.
     raywatcher_gpu_init: Option<
         std::sync::mpsc::Receiver<Result<crate::modules::raywatcher::gpu::RaywatcherGpu, String>>,
@@ -1962,6 +1990,11 @@ struct Renderer {
     /// Newer harvested scenes are applied to its result instead of abandoning it.
     raywatcher_gpu_init_scene:
         Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
+    /// A failed first-use setup is not retried each frame (scene snapshots can
+    /// change continuously while flying). Retry requires toggling Raywatcher or
+    /// changing its backend, which also gives the user a stable diagnostic.
+    raywatcher_gpu_init_failed: bool,
+    raywatcher_gpu_init_failed_hardware: bool,
     /// The geometry the current `raywatcher_gpu` was built from, so a world
     /// change can drop the tree instead of tracing stale geometry.
     raywatcher_scene: Option<std::sync::Arc<crate::modules::raywatcher::bvh::SceneGeometry>>,
@@ -2773,8 +2806,13 @@ impl Renderer {
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
+            raywatcher_pipelines: None,
+            raywatcher_pipelines_init: None,
+            raywatcher_pipelines_init_failed: false,
             raywatcher_gpu_init: None,
             raywatcher_gpu_init_scene: None,
+            raywatcher_gpu_init_failed: false,
+            raywatcher_gpu_init_failed_hardware: false,
             raywatcher_scene: None,
             raywatcher_harvest: crate::modules::raywatcher::harvest::Harvester::new(),
             raywatcher_worst_frame_ms: 0.0,
@@ -4028,6 +4066,91 @@ impl Renderer {
             Some(&self.reflected_far_runs),
         );
     }
+    /// Compile Raywatcher's device-specific pipelines off the render thread as
+    /// soon as the viewer starts rendering, not when the user first enables the
+    /// module. The shader SPIR-V cache removes front-end compilation; retaining
+    /// this bundle also removes lazy native pipeline creation from the enable path.
+    fn prewarm_raywatcher_pipelines(&mut self) {
+        if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
+            return;
+        }
+        if self.raywatcher_pipelines_init.is_none() {
+            let worker_device = std::sync::Arc::clone(&self.device);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawn = std::thread::Builder::new()
+                .name("pwe-raywatcher-pipeline-prewarm".to_string())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        std::sync::Arc::new(crate::modules::raywatcher::gpu::Pipelines::new(
+                            &worker_device,
+                        ))
+                    }))
+                    .map_err(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        format!("Raywatcher pipeline prewarm panicked: {detail}")
+                    });
+                    eprintln!(
+                        "[Raywatcher] background pipeline prewarm took {:.2}s (success={})",
+                        started.elapsed().as_secs_f32(),
+                        result.is_ok()
+                    );
+                    if tx.send(result).is_err() {
+                        eprintln!("[Raywatcher] pipeline prewarm receiver was dropped");
+                    }
+                });
+            match spawn {
+                Ok(_) => self.raywatcher_pipelines_init = Some(rx),
+                Err(error) => {
+                    self.raywatcher_pipelines_init_failed = true;
+                    self.modules
+                        .raywatcher_mut()
+                        .set_gpu_init_error(Some(format!(
+                            "Could not start Raywatcher pipeline prewarm: {error}"
+                        )));
+                    eprintln!("[Raywatcher] could not start pipeline prewarm ({error})");
+                }
+            }
+        }
+        match self
+            .raywatcher_pipelines_init
+            .as_ref()
+            .map(|rx| rx.try_recv())
+        {
+            Some(Ok(Ok(pipelines))) => {
+                self.raywatcher_pipelines = Some(pipelines);
+                self.raywatcher_pipelines_init = None;
+                eprintln!("[Raywatcher] background pipeline bundle is ready for instant reuse");
+            }
+            Some(Ok(Err(error))) => {
+                self.raywatcher_pipelines_init = None;
+                self.raywatcher_pipelines_init_failed = true;
+                self.modules
+                    .raywatcher_mut()
+                    .set_gpu_init_error(Some(error.clone()));
+                self.modules
+                    .raywatcher_mut()
+                    .set_hardware_initializing(false);
+                eprintln!("[Raywatcher] {error}");
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.raywatcher_pipelines_init = None;
+                self.raywatcher_pipelines_init_failed = true;
+                self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                    "Raywatcher pipeline prewarm worker disconnected without a result".into(),
+                ));
+                self.modules
+                    .raywatcher_mut()
+                    .set_hardware_initializing(false);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
+    }
+
     /// Decide this frame's ray traces and tell the raster pass which original
     /// effects to leave off.
     ///
@@ -4041,6 +4164,7 @@ impl Renderer {
         reset_history: bool,
     ) -> crate::modules::raywatcher::frame::RasterOverrides {
         use crate::modules::raywatcher::frame::RasterOverrides;
+        self.prewarm_raywatcher_pipelines();
         let (availability, sdk_probe_pending) = {
             // The providers are probed from the DLLs that are present, not by
             // creating a context: a context is created on the first traced
@@ -4151,6 +4275,9 @@ impl Renderer {
                 self.raywatcher_gpu = None;
             }
             self.raywatcher_scene = None;
+            self.raywatcher_gpu_init_failed = false;
+            self.raywatcher_gpu_init_failed_hardware = false;
+            self.modules.raywatcher_mut().set_gpu_init_error(None);
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
@@ -4167,12 +4294,15 @@ impl Renderer {
         // initialization and missing software BVHs keep the raster path on.
         let hardware_mode = self.modules.raywatcher().effective_mode()
             == crate::modules::raywatcher::plan::RayTracingMode::Hardware;
-        let rt_output_ready = !reset_history
-            && self.raywatcher_gpu.as_ref().is_some_and(|gpu| {
-                gpu.render_extent() == render_extent
-                    && gpu.can_replace_raster_effects()
-                    && gpu.can_trace_this_frame(hardware_mode)
-            });
+        // Temporal-history invalidation is independent from pipeline/output
+        // readiness. The renderer records a fresh RT frame with history_valid=0;
+        // briefly restoring native raster here caused the visible RT on/off blink
+        // whenever a fast but legitimate camera movement crossed the cut threshold.
+        let rt_output_ready = self.raywatcher_gpu.as_ref().is_some_and(|gpu| {
+            gpu.render_extent() == render_extent
+                && gpu.can_replace_raster_effects()
+                && gpu.can_trace_this_frame(hardware_mode)
+        });
         RasterOverrides::for_plan_when_ready(&plan, rt_output_ready)
     }
 
@@ -4487,6 +4617,24 @@ impl Renderer {
             // the untouched 1:1 raster world visible until it finishes.
             return;
         };
+        if raywatcher_gpu_retry_suppressed(
+            self.raywatcher_gpu_init_failed,
+            self.raywatcher_gpu_init_failed_hardware,
+            hardware_mode,
+        ) {
+            // Do not restart a failed shader/PSO setup for every new scene
+            // snapshot while the camera moves. Toggle Raywatcher off/on or
+            // change backend to explicitly retry the same device setup.
+            self.modules
+                .raywatcher_mut()
+                .set_hardware_initializing(false);
+            return;
+        }
+        if self.raywatcher_gpu_init_failed {
+            self.raywatcher_gpu_init_failed = false;
+            self.raywatcher_scene = None;
+            self.modules.raywatcher_mut().set_gpu_init_error(None);
+        }
         let same_world = self
             .raywatcher_scene
             .as_ref()
@@ -4506,6 +4654,15 @@ impl Renderer {
                     .raywatcher_mut()
                     .set_hardware_initializing(hardware_mode);
             } else {
+                // The shared pipeline bundle is built asynchronously while the
+                // viewer is loading. Leave native raster untouched until that
+                // one-time prewarm completes, then build only scene/target state.
+                let Some(worker_pipelines) = self.raywatcher_pipelines.clone() else {
+                    self.modules
+                        .raywatcher_mut()
+                        .set_hardware_initializing(!self.raywatcher_pipelines_init_failed);
+                    return;
+                };
                 let worker_device = std::sync::Arc::clone(&self.device);
                 let worker_scene = scene.clone();
                 let worker_extent = depth_extent;
@@ -4515,6 +4672,7 @@ impl Renderer {
                 // the first traced frame instead of being compiled on that frame.
                 let worker_output_format = destination.format();
                 let worker_hardware = hardware_mode;
+                self.modules.raywatcher_mut().set_gpu_init_error(None);
                 let triangle_count = worker_scene.triangles.len();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let spawn = std::thread::Builder::new()
@@ -4522,19 +4680,64 @@ impl Renderer {
                     .spawn(move || {
                         let started = std::time::Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new(
+                            // Validate the entire first-use setup, including
+                            // the output-format render pipelines created after
+                            // Pipelines::new. If any cached SPIR-V module is rejected,
+                            // rebuild every Raywatcher resource from the original WGSL.
+                            worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                 std::sync::Arc::clone(&worker_device),
-                                worker_scene,
+                                worker_scene.clone(),
                                 worker_extent,
                                 worker_grid,
                                 worker_output_format,
+                                std::sync::Arc::clone(&worker_pipelines),
                             );
+                            worker_device.poll(wgpu::Maintain::Wait);
+                            if let Some(error) =
+                                pollster::block_on(worker_device.pop_error_scope())
+                            {
+                                eprintln!(
+                                    "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
+                                );
+                                drop(gpu);
+                                worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let fallback_pipelines = std::sync::Arc::new(
+                                    crate::modules::raywatcher::gpu::Pipelines::build(
+                                        &worker_device,
+                                        false,
+                                    ),
+                                );
+                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
+                                    std::sync::Arc::clone(&worker_device),
+                                    worker_scene.clone(),
+                                    worker_extent,
+                                    worker_grid,
+                                    worker_output_format,
+                                    fallback_pipelines,
+                                );
+                                worker_device.poll(wgpu::Maintain::Wait);
+                                if let Some(fallback_error) =
+                                    pollster::block_on(worker_device.pop_error_scope())
+                                {
+                                    panic!(
+                                        "Raywatcher WGSL GPU setup failed validation: {fallback_error}"
+                                    );
+                                }
+                            }
                             if worker_hardware {
                                 gpu.initialize_hardware();
                             }
                             gpu
                         }))
-                        .map_err(|_| "Raywatcher GPU initialization panicked".to_string());
+                        .map_err(|payload| {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown panic");
+                            format!("Raywatcher GPU initialization panicked: {detail}")
+                        });
                         eprintln!(
                             "[Raywatcher] First-use GPU setup took {:.1}s ({} triangles, hardware_requested={}, success={})",
                             started.elapsed().as_secs_f32(),
@@ -4555,7 +4758,14 @@ impl Renderer {
                     }
                     Err(err) => {
                         self.raywatcher_gpu_init_scene = None;
-                        self.raywatcher_scene = None;
+                        self.raywatcher_gpu_init_failed = true;
+                        self.raywatcher_gpu_init_failed_hardware = worker_hardware;
+                        self.raywatcher_scene = Some(scene.clone());
+                        self.modules
+                            .raywatcher_mut()
+                            .set_gpu_init_error(Some(format!(
+                                "Could not start GPU initialization worker: {err}"
+                            )));
                         self.modules
                             .raywatcher_mut()
                             .set_hardware_initializing(false);
@@ -4584,6 +4794,9 @@ impl Renderer {
                     let still_initializing = gpu.hardware_initializing();
                     self.raywatcher_gpu = Some(gpu);
                     self.raywatcher_scene = Some(scene.clone());
+                    self.raywatcher_gpu_init_failed = false;
+                    self.raywatcher_gpu_init_failed_hardware = false;
+                    self.modules.raywatcher_mut().set_gpu_init_error(None);
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(still_initializing);
@@ -4591,7 +4804,12 @@ impl Renderer {
                 Some(Ok(Err(err))) => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_scene = None;
+                    self.raywatcher_gpu_init_failed = true;
+                    self.raywatcher_gpu_init_failed_hardware = hardware_mode;
+                    self.raywatcher_scene = Some(scene.clone());
+                    self.modules
+                        .raywatcher_mut()
+                        .set_gpu_init_error(Some(err.clone()));
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
@@ -4607,7 +4825,12 @@ impl Renderer {
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
                     self.raywatcher_gpu_init = None;
                     self.raywatcher_gpu_init_scene = None;
-                    self.raywatcher_scene = None;
+                    self.raywatcher_gpu_init_failed = true;
+                    self.raywatcher_gpu_init_failed_hardware = hardware_mode;
+                    self.raywatcher_scene = Some(scene.clone());
+                    self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                        "GPU initialization worker disconnected before returning a result".into(),
+                    ));
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
@@ -6596,10 +6819,13 @@ fn camera_cut_detected(
 ) -> bool {
     let max_continuous_step = movement_speed.max(0.0) * frame_dt.clamp(0.0, 0.1) * 3.0f32.sqrt();
     let position_cut_threshold = 64.0f32.max(max_continuous_step * 1.5 + 8.0);
+    // A look direction may legitimately cross 90 degrees in one fast mouse
+    // update. Treat only an almost complete reversal as a cut; large but
+    // continuous turns are handled by bounded per-pixel history reprojection.
     let turned_around = previous_direction
         .normalize_or_zero()
         .dot(current_direction.normalize_or_zero())
-        < 0.0;
+        < -0.9;
     current_position.distance_squared(previous_position)
         > position_cut_threshold * position_cut_threshold
         || turned_around
@@ -7675,6 +7901,26 @@ pub fn run(
             Event::WindowEvent { event, window_id } if window_id == window.id() => {
                 if world_loading_active && matches!(&event, WindowEvent::KeyboardInput { .. }) {
                     keys.clear();
+                    return;
+                }
+                if let WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } = &event
+                {
+                    if window_focused && !world_loading_active {
+                        menu_page = menu_page.right_click(captured);
+                        keys.clear();
+                        if captured {
+                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            window.set_cursor_visible(true);
+                            captured = false;
+                        }
+                        if input_debug() {
+                            eprintln!("Right-click menu: {:?}", menu_page);
+                        }
+                    }
                     return;
                 }
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
@@ -10389,6 +10635,24 @@ mod water_batch_tests {
         assert_eq!(MenuPage::Settings.escape(), MenuPage::Main);
         assert_eq!(MenuPage::Main.escape(), MenuPage::Closed);
     }
+
+    #[test]
+    fn right_click_opens_main_menu_from_camera_capture_and_goes_back_in_menus() {
+        assert_eq!(MenuPage::Closed.right_click(true), MenuPage::Main);
+        assert_eq!(MenuPage::Settings.right_click(false), MenuPage::Main);
+        assert_eq!(MenuPage::Teleports.right_click(false), MenuPage::Main);
+        assert_eq!(MenuPage::Main.right_click(false), MenuPage::Closed);
+        assert_eq!(MenuPage::Closed.right_click(false), MenuPage::Closed);
+        assert_eq!(MenuPage::WorldMap.right_click(false), MenuPage::Closed);
+    }
+
+    #[test]
+    fn raywatcher_failed_initialization_stays_suppressed_until_backend_changes() {
+        assert!(raywatcher_gpu_retry_suppressed(true, true, true));
+        assert!(raywatcher_gpu_retry_suppressed(true, false, false));
+        assert!(!raywatcher_gpu_retry_suppressed(true, true, false));
+        assert!(!raywatcher_gpu_retry_suppressed(false, true, true));
+    }
     #[test]
     fn north_camera_east_is_right_and_turning_left_points_west() {
         // Real client targets: Raging Tide has greater X than Archosaur.
@@ -11166,6 +11430,29 @@ mod raywatcher_camera_cut_tests {
             1.0 / 60.0,
             240.0,
         ));
+    }
+
+    #[test]
+    fn a_fast_120_degree_look_turn_does_not_reset_temporal_history() {
+        let turned_120_degrees = Vec3::new(3.0_f32.sqrt() * 0.5, 0.0, 0.5);
+        assert!(!camera_cut_detected(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            turned_120_degrees,
+            1.0 / 60.0,
+            240.0,
+        ));
+    }
+
+    #[test]
+    fn temporal_history_reset_does_not_toggle_raster_replacement() {
+        let source = include_str!("gpu.rs")
+            .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
+            .next()
+            .expect("renderer implementation before regression tests");
+        assert!(source.contains("let rt_output_ready = self.raywatcher_gpu.as_ref()"));
+        assert!(!source.contains("let rt_output_ready = !reset_history"));
     }
 
     #[test]

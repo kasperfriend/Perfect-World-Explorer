@@ -191,9 +191,9 @@ struct State {
 /// for the remembered client folder; the toggle lives beside it in its own
 /// file so neither write can truncate the other.
 fn settings_file() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("PerfectWorldViewer").join("low-memory"))
+    let path = crate::app_paths::settings_file("low-memory");
+    crate::app_paths::migrate_legacy_viewer_file("low-memory", &path);
+    Some(path)
 }
 
 /// The stored form of the toggle: exactly `b"1"` or `b"0"`.
@@ -223,7 +223,7 @@ fn load_low_memory() -> Option<bool> {
 }
 
 fn save_low_memory(value: bool) -> Result<(), String> {
-    let file = settings_file().ok_or("LOCALAPPDATA is not set")?;
+    let file = settings_file().ok_or("application settings path is unavailable")?;
     fs::create_dir_all(file.parent().ok_or("Invalid settings path")?)
         .map_err(|e| format!("Unable to save the low-memory setting: {e}"))?;
     fs::write(file, encode(value))
@@ -330,108 +330,97 @@ pub fn set_scan(
 mod tests {
     use super::*;
     use std::sync::Mutex;
-
-    /// `LOCALAPPDATA` is process-global and libtest runs tests in parallel
-    /// threads, so the three that set, remove and depend on it would race. This
-    /// is not theoretical: the launcher suite passed on this machine and failed
-    /// in CI on this exact step, because the ordering that happened to hold here
-    /// did not hold there. One lock, taken by every test that touches the
-    /// variable, makes the ordering explicit.
-    static ENV: Mutex<()> = Mutex::new(());
-
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        ENV.lock().unwrap_or_else(|e| e.into_inner())
+    static FILE_LOCK: Mutex<()> = Mutex::new(());
+    fn file_guard() -> std::sync::MutexGuard<'static, ()> {
+        FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    /// The stored form is exactly `1` or `0`, and nothing else is a value.
+    fn isolated_file() -> (PathBuf, PathBuf, Option<std::ffi::OsString>) {
+        let root = std::env::temp_dir().join(format!("pwe-launcher-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let old = std::env::var_os("PW_TEST_APP_ROOT");
+        unsafe { std::env::set_var("PW_TEST_APP_ROOT", &root) };
+        let file = settings_file().expect("portable settings path");
+        (root, file, old)
+    }
+    fn cleanup(root: &PathBuf, old: Option<std::ffi::OsString>) {
+        if let Some(value) = old {
+            unsafe { std::env::set_var("PW_TEST_APP_ROOT", value) };
+        } else {
+            unsafe { std::env::remove_var("PW_TEST_APP_ROOT") };
+        }
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn only_the_two_written_bytes_decode() {
         assert_eq!(decode(b"1"), Some(true));
         assert_eq!(decode(b"0"), Some(false));
         assert_eq!(encode(true), b"1");
         assert_eq!(encode(false), b"0");
-        // A fresh install has no file; a truncated or hand-edited one is not
-        // evidence of a choice either way.
         assert_eq!(decode(b""), None);
         assert_eq!(decode(b"true"), None);
         assert_eq!(decode(b"01"), None);
-        assert_eq!(decode(b"1\n"), None);
-        assert_eq!(decode(b"\x00"), None);
+        assert_eq!(decode(b"1\\n"), None);
+        assert_eq!(decode(b"\\x00"), None);
     }
-
     #[test]
     fn every_written_value_reads_back_as_itself() {
         for value in [true, false] {
             assert_eq!(decode(encode(value)), Some(value), "{value}");
         }
     }
-
-    /// Toggling persists: the value on disk after one click is the opposite of
-    /// the value in memory before it.
     #[test]
     fn a_toggle_writes_the_new_value_and_updates_the_state() {
-        let _guard = env_guard();
+        let _guard = file_guard();
+        let (root, file, old) = isolated_file();
         let mut state = State::default();
         assert!(!state.low_memory);
-        // `save_low_memory` needs `LOCALAPPDATA`; point it at a temp directory
-        // so the test never touches the real profile.
-        let dir = std::env::temp_dir().join("pw-launcher-toggle-test");
-        fs::create_dir_all(&dir).unwrap();
-        // SAFETY: this test is the only reader of the variable in this binary.
-        unsafe { std::env::set_var("LOCALAPPDATA", &dir) };
         toggle_low_memory(&mut state).unwrap();
         assert!(state.low_memory);
         assert_eq!(load_low_memory(), Some(true));
         toggle_low_memory(&mut state).unwrap();
         assert!(!state.low_memory);
         assert_eq!(load_low_memory(), Some(false));
-        // A fresh read from the same file agrees with the surviving state.
         assert_eq!(load_low_memory().unwrap(), state.low_memory);
-        unsafe { std::env::remove_var("LOCALAPPDATA") };
-        fs::remove_dir_all(&dir).ok();
+        assert!(file.is_file());
+        cleanup(&root, old);
     }
-
-    /// `initialize()` is what puts the stored value back into the state, and it
-    /// is the half a toggle test cannot see: a build could write the file on
-    /// every click and still start unchecked.
     #[test]
     fn initialize_restores_the_stored_toggle() {
-        let _guard = env_guard();
-        let dir = std::env::temp_dir().join("pw-launcher-restore-test");
-        fs::remove_dir_all(&dir).ok();
-        fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("LOCALAPPDATA", &dir) };
-
-        // Nothing stored yet: the checkbox starts clear.
+        let _guard = file_guard();
+        let (root, file, old) = isolated_file();
         restore_state();
         assert!(!low_memory());
-
         save_low_memory(true).unwrap();
         restore_state();
         assert!(low_memory(), "a stored 1 must come back ticked");
-
         save_low_memory(false).unwrap();
         restore_state();
         assert!(!low_memory());
-
-        // An unreadable value is not a choice, so it reads as clear.
-        fs::write(settings_file().unwrap(), b"garbage").unwrap();
+        fs::write(&file, b"garbage").unwrap();
         restore_state();
         assert!(!low_memory());
-
-        unsafe { std::env::remove_var("LOCALAPPDATA") };
-        fs::remove_dir_all(&dir).ok();
+        cleanup(&root, old);
     }
-
     #[test]
-    fn a_missing_environment_is_an_error_not_a_silent_default() {
-        let _guard = env_guard();
+    fn portable_settings_path_does_not_require_localappdata() {
+        let _guard = file_guard();
+        let (root, file, old) = isolated_file();
+        let old_local = std::env::var_os("LOCALAPPDATA");
         unsafe { std::env::remove_var("LOCALAPPDATA") };
-        assert!(save_low_memory(true).is_err());
-        assert_eq!(load_low_memory(), None);
+        assert_eq!(
+            settings_file().unwrap(),
+            root.join("settings").join("low-memory")
+        );
+        save_low_memory(true).unwrap();
+        assert_eq!(load_low_memory(), Some(true));
+        assert!(file.is_file());
+        if let Some(value) = old_local {
+            unsafe { std::env::set_var("LOCALAPPDATA", value) };
+        }
+        cleanup(&root, old);
     }
 }
-
 pub fn low_memory() -> bool {
     state().lock().map(|s| s.low_memory).unwrap_or(false)
 }

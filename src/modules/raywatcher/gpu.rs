@@ -690,6 +690,8 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
 /// `shade::trace` stage by stage. Every stage is gated by an effect bit, so a
 /// frame with shadows off does not spend a ray on them.
 pub const RAY_SHADER: &str = r#"
+const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;
+
 struct Params {
     inv_vp: mat4x4<f32>,
     vp: mat4x4<f32>,
@@ -1561,6 +1563,10 @@ fn restir_reuse_history(
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) { return; }
     let previous_pixel = vec2<i32>(uv * vec2<f32>(extent));
+    let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);
+    if dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
+        return;
+    }
     let linear = u32(previous_pixel.y) * extent.x + u32(previous_pixel.x);
     restir_reuse_one(
         reservoir, restir_reservoirs[previous_base + linear],
@@ -2627,6 +2633,8 @@ fn grid_coord(pixel: vec2<i32>, render_size: vec2<i32>, grid_dim: vec2<u32>) -> 
     return vec2<i32>(clamp(mapped, vec2<f32>(0.0), g - vec2<f32>(1.0)));
 }
 
+const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;
+
 struct ReprojectResult {
     colour: vec3<f32>,
     light_factor: f32,
@@ -2676,6 +2684,14 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
         expected_prev_depth = prev_ndc.z;
     }
 
+    // A valid depth match is not sufficient when the camera or object moved
+    // far enough that the old pixel belongs to a different part of the image.
+    // Discard long reprojections rather than dragging distant history across
+    // the screen during fast flight; the current ray sample remains usable.
+    let source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
+    if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
+        return empty;
+    }
     if (source.x < 0.0 || source.y < 0.0 || source.x >= f32(size.x) || source.y >= f32(size.y)) {
         return empty;
     }
@@ -2726,7 +2742,7 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     // Measure motion in render pixels. Water reflections are view-dependent
     // signals, so surface reprojection becomes less trustworthy as the camera
     // moves the reflecting surface farther across the screen.
-    out.source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
+    out.source_delta = source_delta;
     return out;
 }
 
@@ -3262,7 +3278,7 @@ fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 /// Shader modules and pipeline layouts, created once.
-struct Pipelines {
+pub(crate) struct Pipelines {
     gbuf_prep: wgpu::ComputePipeline,
     gbuf_prep_layout: wgpu::BindGroupLayout,
     trace: wgpu::ComputePipeline,
@@ -3281,11 +3297,45 @@ struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
-        let gbuf_prep_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher gbuf prep"),
-            source: wgpu::ShaderSource::Wgsl(GBUF_PREP_SHADER.into()),
-        });
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        // Naga's SPIR-V output is a cache optimization, not a requirement for
+        // Raywatcher. Some adapters/backends accept the WGSL path but reject
+        // otherwise valid SPIR-V modules or their generated pipelines. Keep
+        // the whole cache-backed construction inside a validation scope and
+        // retry the original WGSL route before giving up on the renderer.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cached = Self::build(device, true);
+        device.poll(wgpu::Maintain::Wait);
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            eprintln!(
+                "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
+            );
+            drop(cached);
+
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let fallback = Self::build(device, false);
+            device.poll(wgpu::Maintain::Wait);
+            if let Some(fallback_error) = pollster::block_on(device.pop_error_scope()) {
+                panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
+            }
+            fallback
+        } else {
+            cached
+        }
+    }
+
+    pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
+        let create_shader_module = |label, source| {
+            if use_spirv_cache {
+                super::shader_cache::create_shader_module(device, label, source)
+            } else {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            }
+        };
+        let gbuf_prep_module = create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -3321,18 +3371,12 @@ impl Pipelines {
             module: &gbuf_prep_module,
             entry_point: "gbuf_prep",
         });
-        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher trace"),
-            source: wgpu::ShaderSource::Wgsl(RAY_SHADER.into()),
-        });
-        let denoise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher denoise"),
-            source: wgpu::ShaderSource::Wgsl(DENOISE_SHADER.into()),
-        });
-        let screen_raster_copy_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raywatcher full-resolution raster copy"),
-            source: wgpu::ShaderSource::Wgsl(SCREEN_RASTER_COPY_SHADER.into()),
-        });
+        let trace_module = create_shader_module("raywatcher trace", RAY_SHADER);
+        let denoise_module = create_shader_module("raywatcher denoise", DENOISE_SHADER);
+        let screen_raster_copy_module = create_shader_module(
+            "raywatcher full-resolution raster copy",
+            SCREEN_RASTER_COPY_SHADER,
+        );
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher scene"),
             entries: &[
@@ -3510,10 +3554,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher blit"),
-                source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
-            }),
+            blit_module: create_shader_module("raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -3541,10 +3582,7 @@ impl Pipelines {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            composite_module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher composite"),
-                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-            }),
+            composite_module: create_shader_module("raywatcher composite", COMPOSITE_SHADER),
             composite_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher composite"),
                 entries: &[
@@ -3862,7 +3900,7 @@ fn hardware_trace_ready(
 /// Everything Raywatcher owns on the GPU.
 pub struct RaywatcherGpu {
     device: std::sync::Arc<wgpu::Device>,
-    pipelines: Pipelines,
+    pipelines: Arc<Pipelines>,
     gbuf_prep_uniforms: wgpu::Buffer,
     gbuf_prep_bind_group: Option<wgpu::BindGroup>,
     uniforms: wgpu::Buffer,
@@ -3986,9 +4024,71 @@ impl RaywatcherGpu {
         grid_extent: (u32, u32),
         output_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_shader_cache(
+            device,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            true,
+        )
+    }
+
+    /// Build with the original WGSL path when the adapter rejects cached SPIR-V.
+    pub fn new_wgsl(
+        device: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_with_shader_cache(
+            device,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            false,
+        )
+    }
+
+    fn new_with_shader_cache(
+        device: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+        use_spirv_cache: bool,
+    ) -> Self {
         let device_handle = device;
         let device = device_handle.as_ref();
-        let pipelines = Pipelines::new(device);
+        let pipelines = Arc::new(if use_spirv_cache {
+            Pipelines::new(device)
+        } else {
+            Pipelines::build(device, false)
+        });
+        Self::new_with_pipelines(
+            device_handle,
+            scene,
+            render_extent,
+            grid_extent,
+            output_format,
+            pipelines,
+        )
+    }
+
+    /// Build per-scene targets around a pipeline bundle that was prewarmed while
+    /// the viewer was loading. The shared bundle survives toggling Raywatcher
+    /// off, so re-enabling it does not compile its shader/pipeline set again.
+    pub(crate) fn new_with_pipelines(
+        device_handle: std::sync::Arc<wgpu::Device>,
+        scene: Arc<super::bvh::SceneGeometry>,
+        render_extent: (u32, u32),
+        grid_extent: (u32, u32),
+        output_format: wgpu::TextureFormat,
+        pipelines: Arc<Pipelines>,
+    ) -> Self {
+        let device = device_handle.as_ref();
         // The terrain-map and sky-environment blits both target COLOUR_FORMAT.
         // Build this shared PSO during renderer construction so neither path
         // pays pipeline compilation on its first visible frame.
@@ -6939,6 +7039,29 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
+    fn temporal_reprojection_rejects_distant_history_during_fast_motion() {
+        let shader = include_str!("gpu.rs");
+        assert!(shader.contains("const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;"));
+        assert!(shader.contains(
+            "if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
+        ));
+        assert!(shader.contains("out.source_delta = source_delta;"));
+    }
+
+    #[test]
+    fn restir_reuse_rejects_large_screen_space_history_carryover_in_both_backends() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(RAY_SHADER
+            .contains("let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);"));
+        assert!(dxr.contains("float2 reprojection_delta = float2(previous_pixel) - float2(pixel);"));
+        assert!(RAY_SHADER.contains(
+            "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
+        ));
+        assert!(dxr.contains("dot(reprojection_delta, reprojection_delta) >"));
+        assert!(dxr.contains("MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"));
+    }
+
+    #[test]
     fn restir_history_requires_the_host_camera_reset_flag() {
         assert!(!super::restir_history_valid_for_frame(0, 12, true));
         assert!(!super::restir_history_valid_for_frame(1, 0, true));
@@ -7217,5 +7340,28 @@ mod reflection_sampling_regression_tests {
     #[test]
     fn steep_terrain_depth_gradients_are_not_rejected_as_discontinuities() {
         assert!(GBUF_PREP_SHADER.contains("let max_rel_dz = 0.18;"));
+    }
+}
+
+#[cfg(test)]
+mod persistent_shader_cache_tests {
+    use super::*;
+
+    #[test]
+    fn all_raywatcher_compute_and_fullscreen_shaders_emit_spirv() {
+        for (label, source) in [
+            ("gbuf prep", GBUF_PREP_SHADER),
+            ("trace", RAY_SHADER),
+            ("denoiser", DENOISE_SHADER),
+            ("raster copy", SCREEN_RASTER_COPY_SHADER),
+            ("blit", BLIT_SHADER),
+            ("composite", COMPOSITE_SHADER),
+        ] {
+            let words =
+                super::super::shader_cache::compile_wgsl_to_spirv(source).unwrap_or_else(|error| {
+                    panic!("{label} shader did not compile to SPIR-V: {error}")
+                });
+            assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
+        }
     }
 }

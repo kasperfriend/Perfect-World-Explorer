@@ -89,10 +89,7 @@ pub(crate) fn identity(
 }
 
 fn cache_root() -> PathBuf {
-    std::env::var_os("PW_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cache"))
-        .join("world-pages-v1")
+    crate::app_paths::cache_root().join("world-pages-v1")
 }
 fn final_dir(key: &[u8; 32]) -> PathBuf {
     cache_root().join(hex(key))

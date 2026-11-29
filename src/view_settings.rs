@@ -639,21 +639,9 @@ impl ViewSettings {
             self.weather_override.token(),self.sky_override.token(),self.effect_shaft.token(),self.effect_distance,self.logging_mask,self.logging_dir,self.selected_world)
     }
     fn file() -> Option<std::path::PathBuf> {
-        #[cfg(windows)]
-        {
-            std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .map(|p| p.join("PerfectWorldViewer").join("viewer-settings.txt"))
-        }
-        #[cfg(not(windows))]
-        {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".config"))
-                })
-                .map(|p| p.join("PerfectWorldViewer").join("viewer-settings.txt"))
-        }
+        let path = crate::app_paths::settings_file("viewer-settings.txt");
+        crate::app_paths::migrate_legacy_viewer_file("viewer-settings.txt", &path);
+        Some(path)
     }
     pub fn load() -> Self {
         Self::load_with_default_fog(true)

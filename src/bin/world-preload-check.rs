@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../app_paths.rs"]
+mod app_paths;
 #[path = "../bmd.rs"]
 mod bmd;
 // The baked draw-state table is shared with the production scenery path.

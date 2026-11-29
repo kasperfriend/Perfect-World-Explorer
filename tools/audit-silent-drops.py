@@ -247,12 +247,32 @@ def main():
         # code it describes, which is what had already happened here.
         try:
             with open(report, encoding="utf-8") as f:
-                if f.read() != text:
+                actual = f.read()
+                if actual != text:
                     print(
                         "docs/silent-drops.md is stale -- run "
                         "`python3 tools/audit-silent-drops.py` and commit it",
                         file=sys.stderr,
                     )
+                    expected_lines = text.splitlines()
+                    actual_lines = actual.splitlines()
+                    for index, (expected_line, actual_line) in enumerate(
+                        zip(expected_lines, actual_lines), 1
+                    ):
+                        if expected_line != actual_line:
+                            print(
+                                f"first difference at line {index}: "
+                                f"expected {expected_line!r}; found {actual_line!r}",
+                                file=sys.stderr,
+                            )
+                            break
+                    else:
+                        if len(expected_lines) != len(actual_lines):
+                            print(
+                                f"line count differs: expected {len(expected_lines)}, "
+                                f"found {len(actual_lines)}",
+                                file=sys.stderr,
+                            )
                     return 1
         except FileNotFoundError:
             print("docs/silent-drops.md is missing", file=sys.stderr)
