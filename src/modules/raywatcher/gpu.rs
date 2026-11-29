@@ -1099,9 +1099,8 @@ fn volumetric_god_rays(
     // penumbrae readable at world-viewer distances.
     let angular_radius = tan(clamp(params.lens.z * 2.0, 0.008726646, 0.08726646));
 
-    // Spend fewer samples on short rays and more on long shafts. A centre
-    // visibility ray handles open space; four finite-disc taps are added only
-    // for blocked samples to resolve partial visibility around silhouettes.
+    // Spend fewer samples on short rays and more on long shafts. Four angular
+    // samples are evaluated at every step so partial canopy coverage is retained.
     let step_count = select(12u, 20u, march_distance > 120.0);
     let step_length = march_distance / f32(step_count);
     // A fixed rotated disc pattern is temporally stable and avoids per-pixel
@@ -1116,7 +1115,7 @@ fn volumetric_god_rays(
         vec2<f32>(0.0, -0.65)
     );
     // The source-disc directions are constant for this pixel. Normalize them
-    // once rather than rebuilding four directions at every blocked march step.
+    // once rather than rebuilding four directions at every volume step.
     let disc_directions = array<vec3<f32>, 4>(
         normalize(light_dir + light_basis * vec3<f32>(
             vec2<f32>(disc_offsets[0].x * rotation_cos - disc_offsets[0].y * rotation_sin,
@@ -7349,14 +7348,14 @@ mod shader_optimization_regression_tests {
         // Shafts use one narrow, forward-facing celestial phase function; there
         // is deliberately no broad atmospheric fill lobe.
         assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.82)"));
-        assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
+        assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.82)"));
         assert!(RAY_SHADER.contains("select(12u, 20u, march_distance > 120.0)"));
         assert!(dxr.contains("march_distance > 120.0 ? 20u : 12u"));
         assert!(RAY_SHADER.contains("disc_index < 4u"));
         assert!(dxr.contains("disc_index < 4u"));
         assert!(!RAY_SHADER.contains("if (centre_blocked)"));
-        assert!(dxr.contains("if (centre_blocked)"));
-        assert!(dxr.contains("float visible_fraction = 1.0;"));
+        assert!(!dxr.contains("if (centre_blocked)"));
+        assert!(dxr.contains("float visible_fraction = 0.0;"));
         assert!(RAY_SHADER.contains("visible_fraction"));
         assert!(dxr.contains("visible_fraction"));
         assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
@@ -7366,7 +7365,7 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("let rotation_cos = cos(rotation);"));
         assert!(RAY_SHADER.contains("let rotation_sin = sin(rotation);"));
         assert!(RAY_SHADER.contains("let disc_directions = array<vec3<f32>, 4>("));
-        assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(dxr.contains("smoothstep(0.28, 0.72, forward_alignment)"));
         assert!(dxr.contains("if (source_facing <= 0.001)"));
         assert!(dxr.contains("float rotation_cos = cos(rotation);"));
         assert!(dxr.contains("float rotation_sin = sin(rotation);"));
@@ -7375,7 +7374,9 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("visible_fraction = 0.0;"));
         assert!(RAY_SHADER.contains("visible_fraction * 1.25 * moon_boost"));
         assert!(RAY_SHADER.contains("vec3<f32>(2.5)"));
-        assert!(dxr.contains("float density = 0.0012 * height_density;"));
+        assert!(dxr.contains("float density = 0.0024 * height_density;"));
+        assert!(dxr.contains("visible_fraction * 1.25 * moon_boost"));
+        assert!(dxr.contains("float3(2.5, 2.5, 2.5)"));
         assert!(!RAY_SHADER.contains("broad_phase"));
         assert!(!dxr.contains("broad_phase"));
         // Layered land multiplies rt.rgb by albedo, so atmospheric radiance
