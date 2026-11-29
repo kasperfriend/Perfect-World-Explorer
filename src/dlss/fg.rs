@@ -189,7 +189,6 @@ impl DlssFrameGeneration {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -199,7 +198,6 @@ impl DlssFrameGeneration {
         generated_frames: u32,
     ) -> Result<Self, String> {
         let generated_frames = generated_frames.clamp(1, 5);
-        let _ = queue;
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
         let queue_ptr = raw_queue.as_mut_ptr() as *mut c_void;
