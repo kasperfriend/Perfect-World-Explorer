@@ -577,6 +577,11 @@ const STAGE_NAMES: [&str; STAGE_COUNT] = [
 
 /// Fold elapsed time into one stage and move the cursor.
 fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Instant) {
+    // Stage timing is optional instrumentation. The atomic channel check is
+    // cheaper than taking an Instant at every draw-stage boundary.
+    if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+        return;
+    }
     let now = Instant::now();
     stage_ms[stage] += now.duration_since(*at).as_secs_f64() * 1000.;
     *at = now;
@@ -1197,8 +1202,17 @@ impl FrameBudget {
         self.worst_ms = self.worst_ms.max(stage_ms.iter().sum::<f64>());
     }
 
+    /// Clear a disabled capture so re-enabling the channel starts with a
+    /// fresh interval rather than dividing new frames by time spent disabled.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// Fold in a stage measured outside `render` (the minimap's own pass).
     fn note(&mut self, stage: usize, started: Instant) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
         self.stage_ms[stage] += started.elapsed().as_secs_f64() * 1000.;
     }
 
@@ -7055,6 +7069,10 @@ impl Renderer {
     /// "rest" (the encoder finish, the present-side work and the branches this
     /// frame skipped), then the budget decides whether a second has passed.
     fn end_frame(&mut self, mut stage_ms: [f64; STAGE_COUNT], lap_at: Instant) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            self.frame_budget.reset();
+            return;
+        }
         stage_ms[STAGE_REST] += lap_at.elapsed().as_secs_f64() * 1000.;
         let pages = self.world_pages.len();
         let passes = self.scene_passes;
@@ -11869,6 +11887,20 @@ mod frame_budget_tests {
         assert_ne!(base, MinimapKey::new(10., -20., 300., false, 7));
         assert_ne!(base, MinimapKey::new(10., -20., 256., true, 7));
         assert_ne!(base, MinimapKey::new(10., -20., 256., false, 8));
+    }
+
+    #[test]
+    fn a_disabled_timing_capture_resets_the_previous_sampling_window() {
+        let mut budget = FrameBudget::default();
+        budget.add(sample(2.0, 5.0), 3, 1, 0.5);
+        budget.reset();
+        assert_eq!(budget.stage_ms, [0.0; STAGE_COUNT]);
+        assert_eq!(budget.frames, 0);
+        assert_eq!(budget.passes, 0);
+        assert_eq!(budget.scissored, 0);
+        assert_eq!(budget.scissor_cover, 0.0);
+        assert_eq!(budget.scissor_frames, 0);
+        assert!(budget.since.is_none());
     }
 
     #[test]
