@@ -6248,6 +6248,13 @@ impl RaywatcherGpu {
             .prev_view_projection
             .unwrap_or(unjittered_vp)
             .to_cols_array_2d();
+        packed.prev_eye = self.previous_eye.unwrap_or(params.eye).extend(0.0).to_array();
+        packed.fog_froxel_meta = [
+            self.fog_froxel_grid.0 as f32,
+            self.fog_froxel_grid.1 as f32,
+            self.fog_froxel_grid.2 as f32,
+            if self.fog_froxel_enabled { 1.0 } else { 0.0 },
+        ];
         packed.frame[3] = if restir_history_valid_for_frame(
             params.history_valid,
             self.frames,
@@ -6329,6 +6336,10 @@ impl RaywatcherGpu {
         if plan.volumetric_fog && (self.frames == 0 || params.history_valid == 0) {
             encoder.clear_buffer(&self.fog_history_buffers[0], 0, None);
             encoder.clear_buffer(&self.fog_history_buffers[1], 0, None);
+            if self.fog_froxel_enabled {
+                encoder.clear_buffer(&self.fog_froxel_buffers[0], 0, None);
+                encoder.clear_buffer(&self.fog_froxel_buffers[1], 0, None);
+            }
         }
 
         if requested_hardware {
@@ -6397,7 +6408,30 @@ impl RaywatcherGpu {
         }
 
         if !traced_hw {
-            queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&packed));
+            if plan.volumetric_fog && self.fog_froxel_enabled {
+                let mut injection_params = packed;
+                injection_params.fog_history_meta[3] = 1.0;
+                queue.write_buffer(
+                    &self.fog_pass_uniforms,
+                    0,
+                    bytemuck::bytes_of(&injection_params),
+                );
+                let (fw, fh, slices) = self.fog_froxel_grid;
+                let mut injection = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("raywatcher logarithmic froxel injection and temporal reprojection"),
+                    timestamp_writes: None,
+                });
+                injection.set_pipeline(&self.pipelines.trace);
+                injection.set_bind_group(0, &self.fog_pass_bind_group, &[]);
+                injection.set_bind_group(1, &self.screen_raster_bind_group, &[]);
+                injection.set_bind_group(2, &self.fog_history_bind_group, &[]);
+                injection.set_bind_group(3, &self.fog_froxel_bind_group, &[]);
+                injection.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), slices);
+            }
+
+            let mut trace_params = packed;
+            trace_params.fog_history_meta[3] = 0.0;
+            queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&trace_params));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher trace"),
                 timestamp_writes: None,
@@ -6406,6 +6440,7 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             pass.set_bind_group(2, &self.fog_history_bind_group, &[]);
+            pass.set_bind_group(3, &self.fog_froxel_bind_group, &[]);
             let (w, h) = plan.grid;
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
@@ -6422,6 +6457,7 @@ impl RaywatcherGpu {
             );
         }
         self.frames = self.frames.saturating_add(1);
+        self.previous_eye = Some(params.eye);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
     }
@@ -7353,6 +7389,7 @@ impl RaywatcherGpu {
     /// switched off and on again.
     pub fn reset(&mut self) {
         self.prev_view_projection = None;
+        self.previous_eye = None;
         self.frames = 0;
     }
 
