@@ -3366,10 +3366,16 @@ mod tests {
         assert!(!multiplier_support_for_refresh(
             FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, None
         ).is_available());
-        // Other vendors retain their own SDK-reported maximum and pacing model.
+        // XeSS has its own Intel Arc hardware gate and SDK multiplier model;
+        // NVIDIA's DLSS-G/VSync refresh cap must not be used as its test fixture.
         assert!(multiplier_support_for_refresh(
-            FrameGenMethod::Xess, FrameMultiplier::X6, &gpu, &sdk, Some(60_000)
-        ).is_available());
+            FrameGenMethod::Xess,
+            FrameMultiplier::X6,
+            &intel_arc_a770(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
     }
 
 }
