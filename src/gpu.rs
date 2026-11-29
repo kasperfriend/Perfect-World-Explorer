@@ -987,9 +987,7 @@ impl GpuFrameProfiler {
                 });
                 drop(mapped);
                 slot.readback.unmap();
-                if let Some(sample) =
-                    gpu_frame_durations(&timestamps, self.timestamp_period_ns)
-                {
+                if let Some(sample) = gpu_frame_durations(&timestamps, self.timestamp_period_ns) {
                     self.queue_span_samples_ms.push(sample.queue_span_ms);
                     self.scene_samples_ms.push(sample.scene_ms);
                     self.raywatcher_samples_ms.push(sample.raywatcher_ms);
@@ -1061,9 +1059,8 @@ impl GpuFrameProfiler {
         let Some(slot) = self.slots.get(index) else {
             return;
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(label),
-        });
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         encoder.write_timestamp(&slot.queries, query_index);
         queue.submit(Some(encoder.finish()));
     }
@@ -1084,19 +1081,8 @@ impl GpuFrameProfiler {
             label: Some("frame pacing GPU timestamp resolve"),
         });
         encoder.write_timestamp(&slot.queries, GPU_QUERY_FRAME_END);
-        encoder.resolve_query_set(
-            &slot.queries,
-            0..GPU_FRAME_QUERY_COUNT,
-            &slot.resolve,
-            0,
-        );
-        encoder.copy_buffer_to_buffer(
-            &slot.resolve,
-            0,
-            &slot.readback,
-            0,
-            GPU_FRAME_READBACK_SIZE,
-        );
+        encoder.resolve_query_set(&slot.queries, 0..GPU_FRAME_QUERY_COUNT, &slot.resolve, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, GPU_FRAME_READBACK_SIZE);
         queue.submit(Some(encoder.finish()));
         let completed = self.completed_tx.clone();
         slot.readback
@@ -1111,8 +1097,7 @@ impl GpuFrameProfiler {
         if elapsed < 1.0 {
             return;
         }
-        let timing_enabled =
-            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         if !self.queue_span_samples_ms.is_empty() && timing_enabled {
             self.queue_span_samples_ms.sort_by(f64::total_cmp);
             self.scene_samples_ms.sort_by(f64::total_cmp);
@@ -1121,9 +1106,8 @@ impl GpuFrameProfiler {
             self.fg_prepare_samples_ms.sort_by(f64::total_cmp);
             self.ui_minimap_samples_ms.sort_by(f64::total_cmp);
             self.fg_finish_samples_ms.sort_by(f64::total_cmp);
-            let average = |samples: &[f64]| {
-                samples.iter().sum::<f64>() / samples.len().max(1) as f64
-            };
+            let average =
+                |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
             crate::diag!(
                 TimingFrame,
                 "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max; skipped {}, failed {}",
