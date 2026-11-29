@@ -209,4 +209,3 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/xess/imp.rs` | 323 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/xess/xell.rs` | 197 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.marker_fn)(self.context, frame_id, marker) };` |
 | `src/xess/xell.rs` | 204 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.destroy_context)(self.context) };` |
-
