@@ -237,20 +237,40 @@ pub struct PointLight {
 
 impl PointLight {
     pub fn point(position: Vec3, radius: f32, colour: Vec3, intensity: f32) -> Self {
-        Self { position, radius, colour, intensity, casts_shadow: true,
-            shape: VolumetricLightShape::Point, direction: Vec3::NEG_Y,
-            source_radius: 0.0, inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+        Self {
+            position,
+            radius,
+            colour,
+            intensity,
+            casts_shadow: true,
+            shape: VolumetricLightShape::Point,
+            direction: Vec3::NEG_Y,
+            source_radius: 0.0,
+            inner_cone_cos: 1.0,
+            outer_cone_cos: -1.0,
+        }
     }
 
-    pub fn spot(position: Vec3, direction: Vec3, radius: f32, colour: Vec3,
-        intensity: f32, inner_cone_cos: f32, outer_cone_cos: f32) -> Self {
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        radius: f32,
+        colour: Vec3,
+        intensity: f32,
+        inner_cone_cos: f32,
+        outer_cone_cos: f32,
+    ) -> Self {
         let inner = inner_cone_cos.clamp(-1.0, 1.0);
         let outer = outer_cone_cos.clamp(-1.0, 1.0);
         let axis = direction.normalize_or_zero();
         Self {
             position,
             shape: VolumetricLightShape::Spot,
-            direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
+            direction: if axis.length_squared() > 1e-6 {
+                axis
+            } else {
+                Vec3::NEG_Y
+            },
             radius,
             colour,
             intensity,
@@ -262,13 +282,23 @@ impl PointLight {
         }
     }
 
-    pub fn area(position: Vec3, direction: Vec3, radius: f32, source_radius: f32,
-        colour: Vec3, intensity: f32) -> Self {
+    pub fn area(
+        position: Vec3,
+        direction: Vec3,
+        radius: f32,
+        source_radius: f32,
+        colour: Vec3,
+        intensity: f32,
+    ) -> Self {
         let axis = direction.normalize_or_zero();
         Self {
             position,
             shape: VolumetricLightShape::Area,
-            direction: if axis.length_squared() > 1e-6 { axis } else { Vec3::NEG_Y },
+            direction: if axis.length_squared() > 1e-6 {
+                axis
+            } else {
+                Vec3::NEG_Y
+            },
             source_radius: source_radius.max(0.0),
             radius,
             colour,
@@ -279,18 +309,46 @@ impl PointLight {
         }
     }
 
-    pub fn emissive(position: Vec3, radius: f32, source_radius: f32,
-        colour: Vec3, intensity: f32) -> Self {
-        Self { shape: VolumetricLightShape::Emissive, position, radius, colour,
-            intensity, casts_shadow: false, direction: Vec3::NEG_Y,
-            source_radius: source_radius.max(0.0), inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    pub fn emissive(
+        position: Vec3,
+        radius: f32,
+        source_radius: f32,
+        colour: Vec3,
+        intensity: f32,
+    ) -> Self {
+        Self {
+            shape: VolumetricLightShape::Emissive,
+            position,
+            radius,
+            colour,
+            intensity,
+            casts_shadow: false,
+            direction: Vec3::NEG_Y,
+            source_radius: source_radius.max(0.0),
+            inner_cone_cos: 1.0,
+            outer_cone_cos: -1.0,
+        }
     }
 
-    pub fn particle(position: Vec3, radius: f32, source_radius: f32,
-        colour: Vec3, intensity: f32) -> Self {
-        Self { shape: VolumetricLightShape::Particle, position, radius, colour,
-            intensity, casts_shadow: false, direction: Vec3::NEG_Y,
-            source_radius: source_radius.max(0.0), inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    pub fn particle(
+        position: Vec3,
+        radius: f32,
+        source_radius: f32,
+        colour: Vec3,
+        intensity: f32,
+    ) -> Self {
+        Self {
+            shape: VolumetricLightShape::Particle,
+            position,
+            radius,
+            colour,
+            intensity,
+            casts_shadow: false,
+            direction: Vec3::NEG_Y,
+            source_radius: source_radius.max(0.0),
+            inner_cone_cos: 1.0,
+            outer_cone_cos: -1.0,
+        }
     }
 }
 
