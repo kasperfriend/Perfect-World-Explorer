@@ -1792,6 +1792,33 @@ mod imp {
                     &restir_uav,
                     self.cpu_handle(15),
                 );
+
+                // Slots 16..17: independent ping-pong fog histories (uint words).
+                let fog_words = if self.fog_history_enabled {
+                    self.targets.extent.0 as u64
+                        * self.targets.extent.1 as u64
+                        * FOG_HISTORY_WORDS_PER_PIXEL
+                } else {
+                    1
+                };
+                let mut fog_uav: d12::D3D12_UNORDERED_ACCESS_VIEW_DESC = zeroed();
+                fog_uav.Format = DXGI_FORMAT_UNKNOWN;
+                fog_uav.ViewDimension = d12::D3D12_UAV_DIMENSION_BUFFER;
+                *fog_uav.u.Buffer_mut() = d12::D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: fog_words as u32,
+                    StructureByteStride: 4,
+                    CounterOffsetInBytes: 0,
+                    Flags: d12::D3D12_BUFFER_UAV_FLAG_NONE,
+                };
+                for parity in 0..2 {
+                    (*dev).CreateUnorderedAccessView(
+                        self.fog_history[parity].resource,
+                        null_mut(),
+                        &fog_uav,
+                        self.cpu_handle(16 + parity as u32),
+                    );
+                }
             }
         }
 
