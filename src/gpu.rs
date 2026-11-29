@@ -548,8 +548,7 @@ struct LodState {
 const PARALLEL_TERRAIN_CULL_MIN_SPANS: usize = 1024;
 
 fn parallelize_terrain_culling(near_spans: usize, far_spans: usize) -> bool {
-    near_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
-        && far_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
+    near_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS && far_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
 }
 
 const STAGE_COUNT: usize = 10;
@@ -676,9 +675,9 @@ fn framegen_base_rate_warning(
         crate::FrameGenMethod::Fsr if base_fps < 30.0 => {
             Some("FSR-FG input is below 30 FPS; interpolation cannot restore a stable base cadence")
         }
-        crate::FrameGenMethod::Dlss if base_fps < 30.0 => {
-            Some("DLSS-FG input is below 30 FPS; interpolation cannot restore a stable base cadence")
-        }
+        crate::FrameGenMethod::Dlss if base_fps < 30.0 => Some(
+            "DLSS-FG input is below 30 FPS; interpolation cannot restore a stable base cadence",
+        ),
         _ => None,
     }
 }
@@ -704,11 +703,26 @@ impl FramePacingBudget {
         present_ms: f64,
         total_ms: f64,
     ) {
-        let values = [interval_ms, wait_ms, world_upload_ms, scene_ms, raywatcher_ms, upscale_ms, fg_prepare_ms, surface_acquire_ms, present_ms, total_ms];
+        let values = [
+            interval_ms,
+            wait_ms,
+            world_upload_ms,
+            scene_ms,
+            raywatcher_ms,
+            upscale_ms,
+            fg_prepare_ms,
+            surface_acquire_ms,
+            present_ms,
+            total_ms,
+        ];
         for (total, value) in self.totals_ms.iter_mut().zip(values) {
             *total += value;
         }
-        for (maximum, value) in self.phase_max_ms.iter_mut().zip(values[1..9].iter().copied()) {
+        for (maximum, value) in self
+            .phase_max_ms
+            .iter_mut()
+            .zip(values[1..9].iter().copied())
+        {
             *maximum = maximum.max(value);
         }
         self.frames += 1;
@@ -725,7 +739,8 @@ impl FramePacingBudget {
         if elapsed < 1.0 {
             return;
         }
-        if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+        if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+        {
             let n = self.frames as f64;
             let base_fps = n / elapsed;
             if let Some(warning) = framegen_base_rate_warning(frame_generation, base_fps) {
@@ -11782,11 +11797,17 @@ mod frame_pacing_budget_tests {
 
         budget.add(interval, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25);
         assert_eq!(budget.frames, 1);
-        assert_eq!(budget.totals_ms, [16.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25]);
+        assert_eq!(
+            budget.totals_ms,
+            [16.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25]
+        );
         assert_eq!(budget.worst_total_ms, 16.25);
         assert_eq!(budget.max_interval_ms, 16.0);
         assert_eq!(budget.max_wait_ms, 2.0);
-        assert_eq!(budget.phase_max_ms, [2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]);
+        assert_eq!(
+            budget.phase_max_ms,
+            [2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]
+        );
     }
 
     #[test]
