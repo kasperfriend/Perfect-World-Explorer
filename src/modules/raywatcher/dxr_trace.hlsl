@@ -1168,7 +1168,7 @@ float4 integrate_volumetric_fog(
         clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.8, 1.8, 1.8)),
         saturate(transmittance));
     float3 representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
-    float lighting_fingerprint = luma(in_scatter) / max(1.0 - transmittance, 0.025);
+    float lighting_fingerprint = dot(in_scatter, float3(0.2126, 0.7152, 0.0722)) / max(1.0 - transmittance, 0.025);
     return fog_temporal_accumulate(
         raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
 }
