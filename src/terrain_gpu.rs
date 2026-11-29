@@ -42,8 +42,9 @@ pub struct TerrainGpu {
     /// One indirect record per visible run, for the near and the far mesh. The
     /// runs change every view, so they are rewritten in `prepare_runs` and then
     /// drawn as a single call each.
-    near_args: wgpu::Buffer,
-    far_args: wgpu::Buffer,
+    near_args: crate::mem_stats::TrackedGpuBuffer,
+    far_args: crate::mem_stats::TrackedGpuBuffer,
+    _availability: crate::mem_stats::TrackedGpuBuffer,
     near_capacity: u32,
     far_capacity: u32,
     near_records: u32,
@@ -64,24 +65,24 @@ pub type FarMesh = (
     Vec<crate::terrain_residency::Span>,
 );
 struct FarGpu {
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
     count: u32,
     spans: Vec<crate::terrain_residency::Span>,
 }
 impl FarGpu {
     fn upload(device: &wgpu::Device, mesh: &FarMesh) -> Self {
         Self {
-            vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            vertex: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("full-world terrain LOD vertices"),
                 contents: bytemuck::cast_slice(&mesh.0),
                 usage: wgpu::BufferUsages::VERTEX,
-            }),
-            index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            }), crate::mem_stats::Category::Other),
+            index: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("full-world terrain LOD indices"),
                 contents: bytemuck::cast_slice(&mesh.1),
                 usage: wgpu::BufferUsages::INDEX,
-            }),
+            }), crate::mem_stats::Category::Other),
             count: mesh.1.len() as u32,
             spans: mesh.2.clone(),
         }
@@ -91,7 +92,8 @@ impl FarGpu {
 // Old bind groups are replaced, so they cannot pin the old whole-world atlas.
 struct MaterialBindings {
     layout: wgpu::BindGroupLayout,
-    settings: wgpu::Buffer,
+    settings: crate::mem_stats::TrackedGpuBuffer,
+    _textures: Vec<crate::mem_stats::TrackedGpuTexture>,
     tv: wgpu::TextureView,
     small_view: wgpu::TextureView,
     full_view: wgpu::TextureView,
@@ -101,12 +103,11 @@ struct MaterialBindings {
     mask_sampler: wgpu::Sampler,
 }
 struct MaskResources {
-    #[cfg(test)]
-    texture: wgpu::Texture,
+    texture: crate::mem_stats::TrackedGpuTexture,
     bytes: usize,
     mv: wgpu::TextureView,
-    area_buffer: wgpu::Buffer,
-    layer_buffer: wgpu::Buffer,
+    area_buffer: crate::mem_stats::TrackedGpuBuffer,
+    layer_buffer: crate::mem_stats::TrackedGpuBuffer,
 }
 impl MaterialBindings {
     fn bind(
@@ -125,6 +126,7 @@ impl MaterialBindings {
             light_view,
             sampler,
             mask_sampler,
+            _textures: _,
         } = self;
         let MaskResources {
             mv,
@@ -336,7 +338,7 @@ impl TerrainGpu {
                 } else {
                     256u32 << (group % 3)
                 };
-                device.create_texture(&wgpu::TextureDescriptor {
+                crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("authored compressed terrain"),
                     size: wgpu::Extent3d {
                         width: side,
@@ -360,7 +362,7 @@ impl TerrainGpu {
                     },
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
-                })
+                }), crate::mem_stats::Category::Other)
             })
             .collect();
         // Avoid upscaling every 256px source into a 512px array: preserve
@@ -432,7 +434,7 @@ impl TerrainGpu {
         }
         let create_array = |side: usize, count: usize| {
             let side = if count == 0 { 4 } else { side };
-            device.create_texture(&wgpu::TextureDescriptor {
+            crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("original terrain texture array"),
                 size: wgpu::Extent3d {
                     width: side as u32,
@@ -446,7 +448,7 @@ impl TerrainGpu {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            })
+            }), crate::mem_stats::Category::Other)
         };
         let small_tex = create_array(256, count_small);
         let tex = create_array(TEX, count_large);
@@ -547,7 +549,7 @@ impl TerrainGpu {
         let masks = upload_masks(device, queue, m, &tex_map)?;
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
             load_lightmaps(device, queue, t, m, mask_side)?;
-        let settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let settings = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("terrain world settings"),
             contents: bytemuck::bytes_of(&Settings {
                 params: [
@@ -570,7 +572,7 @@ impl TerrainGpu {
                 ],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
-        });
+        }), crate::mem_stats::Category::Other);
         let tv = tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -638,11 +640,11 @@ impl TerrainGpu {
                     ),
                 ],
             });
-        let availability = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let availability = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("authored terrain lightmap availability for grass"),
             contents: bytemuck::cast_slice(&availability),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         let grass_light_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("grass terrain day/night lightmaps"),
             layout: &grass_light_layout,
@@ -691,9 +693,15 @@ impl TerrainGpu {
                 ),
             ],
         });
+        let mut tracked_textures = native_textures;
+        tracked_textures.push(small_tex);
+        tracked_textures.push(tex);
+        tracked_textures.push(full_tex);
+        tracked_textures.push(lighttex);
         let resources = MaterialBindings {
             layout,
             settings,
+            _textures: tracked_textures,
             tv,
             small_view,
             full_view,
@@ -810,12 +818,12 @@ impl TerrainGpu {
         );
         // Start with room for a typical view's runs; `prepare_runs` grows them.
         let run_args = |label| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: 256 * crate::indirect_args::DRAW_ARGS,
                 usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            }), crate::mem_stats::Category::Other)
         };
         Ok(Self {
             pipeline,
@@ -830,6 +838,7 @@ impl TerrainGpu {
             grass_light_bind,
             near_args: run_args("terrain near run args"),
             far_args: run_args("terrain far run args"),
+            _availability: availability,
             near_capacity: 256,
             far_capacity: 256,
             near_records: 0,
@@ -958,7 +967,7 @@ impl TerrainGpu {
     fn upload_runs(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        buffer: &mut wgpu::Buffer,
+        buffer: &mut crate::mem_stats::TrackedGpuBuffer,
         capacity: &mut u32,
         scratch: &mut Vec<crate::indirect_args::DrawIndexedArgs>,
         label: &str,
@@ -970,12 +979,12 @@ impl TerrainGpu {
         let records = runs.len() as u32;
         if records > *capacity {
             *capacity = records.next_power_of_two();
-            *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            *buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: *capacity as u64 * crate::indirect_args::DRAW_ARGS,
                 usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            }), crate::mem_stats::Category::Other);
         }
         scratch.clear();
         scratch.extend(
@@ -1076,7 +1085,7 @@ fn upload_masks(
     if pages > device.limits().max_texture_array_layers as usize {
         return Err("GPU terrain mask layer limit exceeded".into());
     }
-    let masktex = device.create_texture(&wgpu::TextureDescriptor {
+    let masktex = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("terrain layer masks"),
         size: wgpu::Extent3d {
             width: MASK_PAGE as u32,
@@ -1095,7 +1104,7 @@ fn upload_masks(
                 wgpu::TextureUsages::empty()
             },
         view_formats: &[],
-    });
+    }), crate::mem_stats::Category::Other);
     let mut areas = Vec::new();
     let mut layers = Vec::new();
     let mut page = vec![0u8; MASK_PAGE * MASK_PAGE];
@@ -1176,7 +1185,7 @@ fn upload_masks(
     queue.submit(std::iter::empty());
     device.poll(wgpu::Maintain::Wait);
     drop(page);
-    let area_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("terrain areas"),
         contents: bytemuck::cast_slice(&areas),
         usage: wgpu::BufferUsages::STORAGE
@@ -1185,13 +1194,13 @@ fn upload_masks(
             } else {
                 wgpu::BufferUsages::empty()
             },
-    });
+    }), crate::mem_stats::Category::Other);
     // A camera outside the map can have no resident layers. Keep the storage
     // binding valid even though there are no terrain triangles to sample it.
     if layers.is_empty() {
         layers.push(Layer::zeroed());
     }
-    let layer_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let layer_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("terrain layers"),
         contents: bytemuck::cast_slice(&layers),
         usage: wgpu::BufferUsages::STORAGE
@@ -1200,13 +1209,12 @@ fn upload_masks(
             } else {
                 wgpu::BufferUsages::empty()
             },
-    });
+    }), crate::mem_stats::Category::Other);
     let mv = masktex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
     Ok(MaskResources {
-        #[cfg(test)]
         texture: masktex,
         bytes: pages * MASK_PAGE * MASK_PAGE,
         mv,
@@ -1261,12 +1269,12 @@ fn load_lightmaps(
     t: &Terrain,
     m: &crate::material::Materials,
     side: usize,
-) -> Result<(wgpu::Texture, usize, usize, usize, usize, Vec<u32>), String> {
+) -> Result<(crate::mem_stats::TrackedGpuTexture, usize, usize, usize, usize, Vec<u32>), String> {
     if std::env::var_os("PW_TEST_NO_LIGHTMAPS").is_some() {
         let per_row = 16usize;
         let per_page = 256usize;
         let pages = ((m.areas.len() + per_page - 1) / per_page).max(1);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("diagnostic neutral lightmaps"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1279,7 +1287,7 @@ fn load_lightmaps(
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::Other);
         return Ok((
             texture,
             256,
@@ -1335,7 +1343,7 @@ fn load_lightmaps(
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("client terrain day/night lightmaps"),
         size: wgpu::Extent3d {
             width: 4096,
@@ -1348,7 +1356,7 @@ fn load_lightmaps(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    }), crate::mem_stats::Category::Other);
     // Upload each original tile directly into its atlas slot. Building a full
     // CPU copy of all atlas pages duplicates hundreds of MiB during startup.
     // Queue uploads are flushed in bounded groups below; the GPU atlas layout
@@ -1752,12 +1760,12 @@ mod tests {
             queue: &wgpu::Queue,
             source: &wgpu::Buffer,
         ) -> Vec<u8> {
-            let out = device.create_buffer(&wgpu::BufferDescriptor {
+            let out = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: source.size(),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
-            });
+            }), crate::mem_stats::Category::Other);
             let mut e = device.create_command_encoder(&Default::default());
             e.copy_buffer_to_buffer(source, 0, &out, 0, source.size());
             queue.submit(Some(e.finish()));
@@ -1787,12 +1795,12 @@ mod tests {
                 assert_eq!(layer.axis, 1);
                 assert_eq!(layer.uv, [1., 1.]);
                 // Read every native texel, not just a representative pixel.
-                let out = device.create_buffer(&wgpu::BufferDescriptor {
+                let out = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 256 * 256,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
-                });
+                }), crate::mem_stats::Category::Other);
                 let mut e = device.create_command_encoder(&Default::default());
                 e.copy_texture_to_buffer(
                     wgpu::ImageCopyTexture {
