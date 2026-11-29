@@ -56,6 +56,10 @@
 //!   failure and the vsync'd present path continues unchanged.
 //! * All GPU work must be finished before `xellSetSleepMode` is called; the
 //!   session therefore waits for an idle device first.
+//! * Intel requires competing frame limiters / wait-based latency technologies
+//!   to be disabled. The UI therefore permits this standalone session only
+//!   when frame generation is off; XeSS-FG owns its mandatory XeLL context, and
+//!   FSR/DLSS frame-generation modes are not combined with a separate XeLL wait.
 //!
 //! The removed experimental CPU pacer was not NVIDIA Reflex: a fixed 60 Hz
 //! estimate plus a sleep after a VSync-paced present introduced missed refreshes
