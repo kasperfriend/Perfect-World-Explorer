@@ -75,8 +75,9 @@ pub struct RayParams {
     pub prev_view_projection: [[f32; 4]; 4],
     /// x=ReSTIR GI enabled, y=max adaptive samples, z=spatial reuse count, w=history ping-pong parity.
     pub restir: [f32; 4],
-    /// Animated sun/moon source used by the volumetric scattering integral.
+    /// Animated sun/moon direction in xyz; w is the camera-relative fog range.
     pub celestial_direction: [f32; 4],
+    /// Celestial radiance in xyz; w carries daylight (0 night .. 1 day).
     pub celestial_radiance: [f32; 4],
 }
 
@@ -93,6 +94,10 @@ fn restir_history_valid_for_frame(
 
 /// Maximum active point lights + luminous world effects packed for ReSTIR DI.
 pub const MAX_RAY_LIGHTS: usize = 128;
+
+/// Camera-relative limit for volumetric scattering, in Perfect World world units.
+/// The final 30% of this interval fades smoothly to zero to avoid a visible cutoff.
+pub const VOLUMETRIC_FOG_MAX_CAMERA_RANGE: f32 = 260.0;
 
 /// One-cell dummy retained for descriptor compatibility; the collision-prone cache is disabled.
 pub const RADIANCE_CACHE_CELLS: usize = 1;
@@ -344,8 +349,16 @@ impl RayParams {
                 4.0,
                 0.0,
             ],
-            celestial_direction: params.lighting.celestial_direction.extend(0.0).to_array(),
-            celestial_radiance: params.lighting.celestial_radiance.extend(0.0).to_array(),
+            celestial_direction: params
+                .lighting
+                .celestial_direction
+                .extend(VOLUMETRIC_FOG_MAX_CAMERA_RANGE)
+                .to_array(),
+            celestial_radiance: params
+                .lighting
+                .celestial_radiance
+                .extend(params.lighting.daylight.clamp(0.0, 1.0))
+                .to_array(),
         }
     }
 }
@@ -1443,28 +1456,31 @@ fn integrate_volumetric_fog(
     shadows_enabled: bool,
 ) -> vec4<f32> {
     // The return value is (in-scattered radiance, view transmittance).
-    if (max_distance <= 6.0) {
+    if (max_distance <= 10.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    var fog_start = 6.0;
+    var fog_start = 10.0;
     var fog_end = 500.0;
-    var reference_span = 494.0;
+    var reference_span = 490.0;
     if (params.fog.y > params.fog.x && params.fog.x >= 0.0) {
-        fog_start = max(params.fog.x * 0.18, 6.0);
+        fog_start = max(params.fog.x * 0.18, 10.0);
         fog_end = params.fog.y;
         reference_span = max(fog_end - fog_start, 120.0);
     }
-    // Integrate the complete authored fog interval. A hard-coded 900-unit cap
-    // made long-range fog disappear abruptly even when the game fog extended farther.
-    let march_end = min(max_distance, fog_end);
+    // Keep the scattering medium around the camera instead of laying a
+    // full-depth veil over the entire daytime view. The outer edge fades out.
+    let camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0);
+    let volume_end = min(fog_end, camera_volume_end);
+    let march_end = min(max_distance, volume_end);
     if (march_end <= fog_start + 1.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Twelve stratified segments reduce visible banding without introducing
-    // frame-to-frame noise into this separately-composited radiance channel.
-    let volume_steps = select(8u, 12u, (march_end - fog_start) > 220.0 || pl_count > 0u);
+    // Spend more samples on the camera-local volume or where local emitters
+    // are present, without increasing work in the distant scene.
+    let volume_steps = select(8u, 12u, (march_end - fog_start) > 140.0 || pl_count > 0u);
     let step_length = (march_end - fog_start) / f32(volume_steps);
+    let range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
     // Keep the integrated optical depth moderate: the previous 1.8 target
     // over-darkened long views and made the medium read as a solid colour veil.
     let base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
@@ -1484,8 +1500,10 @@ fn integrate_volumetric_fog(
     var in_scatter = vec3<f32>(0.0);
     var directional_visibility = 1.0;
     var previous_directional_visibility = 1.0;
+    var sampled_directional_visibility = 1.0;
     var local_radiance = vec3<f32>(0.0);
     var previous_local_radiance = vec3<f32>(0.0);
+    var sampled_local_radiance = vec3<f32>(0.0);
 
     for (var step_index = 0u; step_index < volume_steps; step_index = step_index + 1u) {
         // A different deterministic offset per segment breaks up regular
@@ -1495,12 +1513,12 @@ fn integrate_volumetric_fog(
         let sample_distance = fog_start + (f32(step_index) + 0.5 + centred_jitter) * step_length;
         let sample_position = origin + ray_direction * sample_distance;
 
-        // Re-evaluate light visibility once per two segments, which preserves
-        // soft volumetric gradients without doubling the RT ray budget.
+        // Evaluate the costly light queries every second segment, but retain
+        // raw samples separately so interpolation never recursively drifts.
         if ((step_index & 1u) == 0u) {
-            previous_directional_visibility = directional_visibility;
-            previous_local_radiance = local_radiance;
-            directional_visibility = 1.0;
+            previous_directional_visibility = sampled_directional_visibility;
+            previous_local_radiance = sampled_local_radiance;
+            sampled_directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
                 if (occluded(
                     sample_position + celestial_dir * 0.45,
@@ -1509,34 +1527,39 @@ fn integrate_volumetric_fog(
                     params.lens.y,
                     seed_base ^ (step_index * 0x27d4eb2du),
                 )) {
-                    directional_visibility = 0.0;
+                    sampled_directional_visibility = 0.0;
                 }
             }
-            local_radiance = volume_local_light(
+            directional_visibility = sampled_directional_visibility;
+            sampled_local_radiance = volume_local_light(
                 sample_position,
                 ray_direction,
                 pl_count,
                 seed_base ^ (step_index * 0x165667b1u),
                 shadows_enabled,
             );
+            local_radiance = sampled_local_radiance;
         } else if (step_index > 1u) {
-            // Blend the two neighbouring expensive evaluations over the
-            // intervening segment instead of holding a hard two-step edge.
-            directional_visibility = mix(previous_directional_visibility, directional_visibility, 0.75);
-            local_radiance = mix(previous_local_radiance, local_radiance, 0.75);
+            // Interpolate only between the two actual expensive evaluations.
+            directional_visibility = mix(previous_directional_visibility, sampled_directional_visibility, 0.75);
+            local_radiance = mix(previous_local_radiance, sampled_local_radiance, 0.75);
         }
 
-        // A gentle ground-biased density profile lets low-lying mist collect
-        // naturally while leaving high ridges and distant sky clearer.
+        // A stronger height falloff keeps high air and distant ridges clearer.
+        // Extinction and scattering both fade at the camera-relative volume edge.
         let altitude = max(sample_position.y - 10.0, 0.0);
-        let height_density = clamp(exp(-altitude * 0.0018), 0.22, 1.0);
-        let sigma_t = base_density * height_density;
+        let height_density = clamp(exp(-altitude * 0.0022), 0.12, 1.0);
+        let range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
+        let sigma_t = base_density * height_density * range_fade;
         let segment_transmittance = exp(-sigma_t * step_length);
         let segment_scattering = (1.0 - segment_transmittance) * 0.92;
 
-        // Forward-biased Mie scattering reveals the shadowed sun/moon shafts.
-        let phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
-        let celestial = params.celestial_radiance.xyz * (phase * 0.22 * directional_visibility);
+        // A broader Mie lobe reduces the artificial halo around the sun/moon.
+        // Daylight is restrained while moonlight retains more weight at night.
+        let phase = hg_phase(dot(celestial_dir, ray_direction), 0.35) * 12.5663706;
+        let daylight = clamp(params.celestial_radiance.w, 0.0, 1.0);
+        let celestial_strength = mix(0.22, 0.065, daylight);
+        let celestial = params.celestial_radiance.xyz * (phase * celestial_strength * directional_visibility);
         let ambient = params.ambient.xyz * 0.035
             + srgb_to_linear(params.fog_colour.xyz) * 0.025;
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
@@ -1544,7 +1567,7 @@ fn integrate_volumetric_fog(
         transmittance = transmittance * segment_transmittance;
     }
     return vec4<f32>(
-        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(2.4)),
+        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(1.8)),
         clamp(transmittance, 0.0, 1.0),
     );
 }
@@ -6941,6 +6964,29 @@ mod phase_r1_tests {
         );
         assert!(lighting.celestial_is_moon);
         assert!(lighting.celestial_radiance.z > lighting.celestial_radiance.x);
+
+        let settings = super::super::plan::Settings::default();
+        let plan = super::super::plan::Plan::decide(&settings, (64, 64), false, |_| false);
+        let frame = super::super::frame::FrameParams {
+            eye: glam::Vec3::ZERO,
+            inv_view_projection: glam::Mat4::IDENTITY,
+            view_projection: glam::Mat4::IDENTITY,
+            extent: (64, 64),
+            grid: (64, 64),
+            near: 0.1,
+            far: 1000.0,
+            jitter: (0.0, 0.0),
+            frame: 0,
+            history_valid: 0,
+            sun: super::super::frame::Sun::from_lighting(&lighting),
+            lighting,
+            bounces: 0,
+            samples: 1,
+        };
+        let config = super::super::shade::TransportConfig::new(lighting, 1.0, 1.0, 0.4, 0.002);
+        let packed = RayParams::pack(&frame, &plan, &config, [0, 0, 0], &[]);
+        assert_eq!(packed.celestial_direction[3], VOLUMETRIC_FOG_MAX_CAMERA_RANGE);
+        assert_eq!(packed.celestial_radiance[3], 0.0);
     }
 
     #[test]
@@ -7526,12 +7572,28 @@ mod shader_optimization_regression_tests {
         assert!(!dxr.contains("transmittance < 0.015"));
         assert!(RAY_SHADER.contains("0.9 / reference_span"));
         assert!(dxr.contains("0.9 / reference_span"));
+        assert!(RAY_SHADER.contains("(march_end - fog_start) > 140.0 || pl_count > 0u"));
+        assert!(dxr.contains("(march_end - fog_start) > 140.0 || pl_count > 0u"));
         assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
         assert!(dxr.contains("ign(pixel, step_index * 13u)"));
-        assert!(RAY_SHADER.contains("let march_end = min(max_distance, fog_end)"));
-        assert!(dxr.contains("float march_end = min(max_distance, fog_end)"));
-        assert!(RAY_SHADER.contains("exp(-altitude * 0.0018)"));
-        assert!(dxr.contains("exp(-altitude * 0.0018)"));
+        assert!(RAY_SHADER.contains("let camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
+        assert!(dxr.contains("float camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
+        assert!(RAY_SHADER.contains("let march_end = min(max_distance, volume_end)"));
+        assert!(dxr.contains("float march_end = min(max_distance, volume_end)"));
+        assert!(RAY_SHADER.contains("range_fade_start, volume_end, sample_distance"));
+        assert!(dxr.contains("range_fade_start, volume_end, sample_distance"));
+        assert!(RAY_SHADER.contains("exp(-altitude * 0.0022), 0.12, 1.0"));
+        assert!(dxr.contains("exp(-altitude * 0.0022), 0.12, 1.0"));
+        assert!(RAY_SHADER.contains("celestial_radiance.w, 0.0, 1.0"));
+        assert!(dxr.contains("celestial_radiance.w"));
+        assert!(RAY_SHADER.contains("hg_phase(dot(celestial_dir, ray_direction), 0.35)"));
+        assert!(dxr.contains("hg_phase(dot(celestial_dir, ray_direction), 0.35)"));
+        assert!(RAY_SHADER.contains("mix(0.22, 0.065, daylight)"));
+        assert!(dxr.contains("lerp(0.22, 0.065, daylight)"));
+        assert!(RAY_SHADER.contains("sampled_directional_visibility"));
+        assert!(dxr.contains("sampled_directional_visibility"));
+        assert!(RAY_SHADER.contains("sampled_local_radiance"));
+        assert!(dxr.contains("sampled_local_radiance"));
         assert!(RAY_SHADER.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(dxr.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
