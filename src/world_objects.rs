@@ -1676,6 +1676,11 @@ impl GpuPage {
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
         // instead of smearing transparent leaf margins into solid quads at mip 4.
         let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get(1) {
+            let saved = page.atlas.len().saturating_sub(mip2.len());
+            eprintln!(
+                "[MEM] thumb saved {:.1} MiB (mip-2 atlas thumbnail)",
+                saved as f64 / (1024.0 * 1024.0)
+            );
             Arc::new((
                 (SIDE / 4).max(1),
                 (page.used_height / 4).max(1),
