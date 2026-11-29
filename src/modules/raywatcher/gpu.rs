@@ -7896,13 +7896,12 @@ mod phase_r1_tests {
     #[test]
     fn restir_di_packs_up_to_128_point_and_effect_lights() {
         let lights: Vec<super::super::frame::PointLight> = (0..150)
-            .map(|i| super::super::frame::PointLight {
-                position: glam::Vec3::new(i as f32, 2.0, 0.0),
-                colour: glam::Vec3::new(1.0, 0.5, 0.2),
-                radius: 20.0,
-                intensity: 3.0,
-                casts_shadow: true,
-            })
+            .map(|i| super::super::frame::PointLight::point(
+                glam::Vec3::new(i as f32, 2.0, 0.0),
+                20.0,
+                glam::Vec3::new(1.0, 0.5, 0.2),
+                3.0,
+            ))
             .collect();
         let settings = super::super::plan::Settings::default();
         let plan = super::super::plan::Plan::decide(&settings, (640, 360), false, |_| false);
@@ -8147,27 +8146,15 @@ mod phase_r1_tests {
             samples: 1,
         };
         let lights = vec![
-            super::super::frame::PointLight {
-                position: glam::Vec3::new(1000.0, 0.0, 0.0),
-                colour: glam::Vec3::ONE,
-                radius: 10.0,
-                intensity: 1.0,
-                casts_shadow: true,
-            },
-            super::super::frame::PointLight {
-                position: glam::Vec3::new(50.0, 0.0, 0.0),
-                colour: glam::Vec3::ONE,
-                radius: 5.0,
-                intensity: 2.0,
-                casts_shadow: true,
-            },
-            super::super::frame::PointLight {
-                position: glam::Vec3::new(108.0, 0.0, 0.0),
-                colour: glam::Vec3::ONE,
-                radius: 10.0,
-                intensity: 3.0,
-                casts_shadow: true,
-            },
+            super::super::frame::PointLight::point(
+                glam::Vec3::new(1000.0, 0.0, 0.0), 10.0, glam::Vec3::ONE, 1.0,
+            ),
+            super::super::frame::PointLight::point(
+                glam::Vec3::new(50.0, 0.0, 0.0), 5.0, glam::Vec3::ONE, 2.0,
+            ),
+            super::super::frame::PointLight::point(
+                glam::Vec3::new(108.0, 0.0, 0.0), 10.0, glam::Vec3::ONE, 3.0,
+            ),
         ];
         let plan = super::super::plan::Plan::decide(
             &super::super::plan::Settings::default(),
