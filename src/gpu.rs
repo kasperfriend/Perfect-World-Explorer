@@ -3491,7 +3491,7 @@ impl Renderer {
         if self.vertex_capacity < vertex_bytes {
             self.vertex_capacity =
                 world_buffer_capacity(vertices.len(), std::mem::size_of::<Vertex>());
-            self.vertex = self.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+            self.vertex = crate::mem_stats::TrackedGpuBuffer::new(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("near terrain vertices"),
                 size: self.vertex_capacity,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
@@ -3500,7 +3500,7 @@ impl Renderer {
         }
         if self.index_capacity < index_bytes {
             self.index_capacity = world_buffer_capacity(indices.len(), std::mem::size_of::<u32>());
-            self.index = self.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+            self.index = crate::mem_stats::TrackedGpuBuffer::new(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("near terrain indices"),
                 size: self.index_capacity,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
@@ -7796,7 +7796,7 @@ pub fn run(
         None,
     );
     let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, None, 1);
-    let map_texture = renderer.crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
+    let map_texture = crate::mem_stats::TrackedGpuTexture::estimated(renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("live minimap"),
         size: wgpu::Extent3d {
             width: 320,
@@ -7846,7 +7846,7 @@ pub fn run(
             1408u32,
         )
     };
-    let full_map_texture = renderer.crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
+    let full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("selected-world overhead map"),
         size: wgpu::Extent3d {
             width: full_map_width,
@@ -10258,7 +10258,7 @@ fn read_target_pixels(
     height: u32,
 ) -> Result<Vec<u8>, String> {
     let row = width * 4;
-    let buffer = renderer.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
         size: (row as u64) * (height as u64),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -10489,7 +10489,7 @@ pub fn preview(
         }
     }
     let alternate_format = [fmt.remove_srgb_suffix()];
-    let target = renderer.crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
+    let target = crate::mem_stats::TrackedGpuTexture::estimated(renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("headless world image"),
         size: wgpu::Extent3d {
             width,
@@ -10595,7 +10595,7 @@ pub fn preview(
         );
     }
     let row = width * 4;
-    let buffer = renderer.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("image readback"),
         size: (row * height) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,

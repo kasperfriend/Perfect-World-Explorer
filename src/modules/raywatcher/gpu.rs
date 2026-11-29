@@ -3736,11 +3736,11 @@ impl SceneBuffers {
             contents: bytemuck::cast_slice(tri_slice),
             usage: wgpu::BufferUsages::STORAGE,
         }), crate::mem_stats::Category::Other);
-        let nodes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let nodes = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher bvh"),
             contents: bytemuck::cast_slice(node_slice),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         let order = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher order"),
             contents: bytemuck::cast_slice(ord_slice),
