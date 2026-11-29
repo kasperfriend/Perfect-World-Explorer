@@ -1594,8 +1594,9 @@ mod imp {
                         .max(tlas_info.scratch_data_size_in_bytes),
                 );
                 let mut staging = vec![vertices, tris_upload, mats_upload];
-                // The dynamic character/NPC path also uses this allocation. Keep
-                // one grow-only buffer sized for the largest static/dynamic build.
+                // This scratch buffer is needed only through the static BLAS/TLAS
+                // submissions. It is retired with the other staging resources at
+                // build_fence below; dynamic character/NPC builds allocate lazily.
                 let scratch_before_bytes =
                     reusable_scratch.as_ref().map(|(cap, _)| *cap).unwrap_or(0);
                 let need_new_scratch = reusable_scratch
@@ -1818,6 +1819,14 @@ mod imp {
                     (None, None) => None,
                     _ => unreachable!("compacted BLAS source and copy fence must agree"),
                 };
+
+                // Static BLAS and TLAS builds have both consumed this scratch
+                // allocation by build_fence. Retire it with staging rather than
+                // keeping it resident for the tracer lifetime. The dynamic path
+                // recreates a correctly-sized reusable buffer only when needed.
+                if let Some((_, static_scratch)) = reusable_scratch.take() {
+                    staging.push(static_scratch);
+                }
 
                 Ok((
                     DxrScene {
