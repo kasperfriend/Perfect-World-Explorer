@@ -1236,7 +1236,7 @@ mod tests {
         device: wgpu::Device,
         queue: wgpu::Queue,
         target: wgpu::Texture,
-        readback: wgpu::Buffer,
+        readback: crate::mem_stats::TrackedGpuBuffer,
     }
 
     fn harness() -> Option<Harness> {
