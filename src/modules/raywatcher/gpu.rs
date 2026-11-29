@@ -7460,17 +7460,11 @@ mod shader_optimization_regression_tests {
         assert!(
             RAY_SHADER.contains("world_space_surface_shafts(point: vec3<f32>, normal: vec3<f32>)")
         );
-        assert!(dxr.contains(
-            "world_space_surface_shafts(float3 world_pos, float3 normal)"
-        ));
+        assert!(dxr.contains("world_space_surface_shafts(float3 world_pos, float3 normal)"));
         assert!(RAY_SHADER.contains("world_space_surface_shafts(point, normal)"));
         assert!(dxr.contains("world_space_surface_shafts(world_pos, normal)"));
-        assert!(RAY_SHADER.contains(
-            "partial_coverage = clamp(4.0 * visible_fraction"
-        ));
-        assert!(dxr.contains(
-            "partial_coverage = saturate(4.0 * visible_fraction"
-        ));
+        assert!(RAY_SHADER.contains("partial_coverage = clamp(4.0 * visible_fraction"));
+        assert!(dxr.contains("partial_coverage = saturate(4.0 * visible_fraction"));
         let surface_wgsl = RAY_SHADER
             .split("fn world_space_surface_shafts(")
             .nth(1)
