@@ -725,16 +725,21 @@ float3 volume_local_light(
         return float3(0.0, 0.0, 0.0);
     }
 
-    // Reuse the scene's conservative point-light BVH; only the strongest
-    // nearby emitter is visibility-tested at a pair of march segments.
+    // Accumulate the two strongest relevant emitters while keeping visibility
+    // work bounded to at most two shadow rays per fog sample.
     uint stack[16];
     uint stack_len = 1u;
     stack[0] = 0u;
     uint best_index = 0xffffffffu;
+    uint second_index = 0xffffffffu;
     float best_score = 0.0;
+    float second_score = 0.0;
     float best_falloff = 0.0;
+    float second_falloff = 0.0;
     float best_distance = 0.0;
+    float second_distance = 0.0;
     float3 best_direction = float3(0.0, 1.0, 0.0);
+    float3 second_direction = float3(0.0, 1.0, 0.0);
 
     while (stack_len > 0u) {
         uint node_index = stack[--stack_len];
@@ -757,40 +762,71 @@ float3 volume_local_light(
                 float falloff = point_light_falloff(light_distance, light_pos_rad.w);
                 float4 colour_intensity = params.point_lights_col_int[light_index];
                 float score = luma(colour_intensity.rgb) * colour_intensity.w * falloff;
-                if (score > best_score && falloff > 0.0) {
+                if (falloff > 0.0 && score > best_score) {
+                    second_index = best_index;
+                    second_score = best_score;
+                    second_falloff = best_falloff;
+                    second_distance = best_distance;
+                    second_direction = best_direction;
                     best_index = light_index;
                     best_score = score;
                     best_falloff = falloff;
                     best_distance = light_distance;
                     best_direction = to_light / max(light_distance, 1e-4);
+                } else if (falloff > 0.0 && score > second_score && light_index != best_index) {
+                    second_index = light_index;
+                    second_score = score;
+                    second_falloff = falloff;
+                    second_distance = light_distance;
+                    second_direction = to_light / max(light_distance, 1e-4);
                 }
             }
         } else {
-            // The builder stores left as index+1 and the right child explicitly.
             stack[stack_len++] = (uint)node_max.w;
             stack[stack_len++] = node_index + 1u;
         }
     }
 
-    if (best_index == 0xffffffffu) {
-        return float3(0.0, 0.0, 0.0);
+    float3 radiance = float3(0.0, 0.0, 0.0);
+    if (best_index != 0xffffffffu) {
+        float visibility = 1.0;
+        if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
+            bool blocked = occluded_point_light(
+                position + best_direction * 0.35,
+                best_direction,
+                0.1,
+                max(best_distance - 0.55, 0.1),
+                0.0,
+                0.0,
+                opaque_offset,
+                tri_count);
+            visibility = blocked ? 0.0 : 1.0;
+        }
+        float4 ci = params.point_lights_col_int[best_index];
+        float phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
+        radiance += ci.rgb * (ci.w * best_falloff * phase * 0.18 * visibility);
     }
-    float visibility = 1.0;
-    if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-        bool blocked = occluded_point_light(
-            position + best_direction * 0.35,
-            best_direction,
-            0.1,
-            max(best_distance - 0.55, 0.1),
-            0.0,
-            0.0,
-            opaque_offset,
-            tri_count);
-        visibility = blocked ? 0.0 : 1.0;
+    if (second_index != 0xffffffffu) {
+        float visibility = 1.0;
+        if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
+            bool blocked = occluded_point_light(
+                position + second_direction * 0.35,
+                second_direction,
+                0.1,
+                max(second_distance - 0.55, 0.1),
+                0.0,
+                0.0,
+                opaque_offset,
+                tri_count);
+            visibility = blocked ? 0.0 : 1.0;
+        }
+        float4 ci = params.point_lights_col_int[second_index];
+        float phase = hg_phase(dot(second_direction, ray_direction), 0.28) * 12.5663706;
+        radiance += ci.rgb * (ci.w * second_falloff * phase * 0.18 * visibility);
     }
-    float4 ci = params.point_lights_col_int[best_index];
-    float phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
-    return ci.rgb * (ci.w * best_falloff * phase * 0.18 * visibility);
+    // Clamp the combined contribution to avoid washing out dense light clusters.
+    float peak = max(radiance.x, max(radiance.y, radiance.z));
+    return radiance * min(1.0, 2.5 / max(peak, 1e-5));
 }
 
 float3 ray_direction_for_pixel(uint2 pixel, uint2 extent) {
