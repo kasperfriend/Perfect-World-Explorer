@@ -184,8 +184,7 @@ mod imp {
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
         RayParams, RestirReservoir, COLOUR_FORMAT, FOG_HISTORY_BYTES_PER_PIXEL,
-        FOG_HISTORY_WORDS_PER_PIXEL, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
-        TERRAIN_MAP_SIZE,
+        FOG_HISTORY_WORDS_PER_PIXEL, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH, TERRAIN_MAP_SIZE,
     };
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
