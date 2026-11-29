@@ -318,11 +318,26 @@ fn snow_luminance_mask(mut pixels: image::RgbaImage) -> image::RgbaImage {
 
 fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
     const SIZE: u32 = 64;
-    let mut file = File::open(element.join("textures.pck")).ok();
-    let entries = file
-        .as_mut()
-        .and_then(|file| crate::pck::directory(file).ok())
-        .unwrap_or_default();
+    let (mut file, entries) = match File::open(element.join("textures.pck")) {
+        Ok(mut file) => {
+            let entries = match crate::pck::directory(&mut file) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!(
+                        "Native weather textures.pck is unreadable; using fallback masks: {error}"
+                    );
+                    Vec::new()
+                }
+            };
+            (Some(file), entries)
+        }
+        Err(error) => {
+            eprintln!(
+                "Native weather textures.pck is unavailable; using fallback masks: {error}"
+            );
+            (None, Vec::new())
+        }
+    };
     let load = |name: &str, kind: usize, file: &mut Option<File>| {
         let bytes = entries
             .iter()

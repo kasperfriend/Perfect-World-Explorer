@@ -68,7 +68,6 @@ src/weather_gpu.rs:68 unreachable an absent size_variation is the documented def
 src/weather_gpu.rs:70 unreachable an absent size_variation is the documented default of a uniform effect
 src/weather_gpu.rs:74 unreachable an absent count is the documented default of a uniform effect
 src/weather_gpu.rs:76 unreachable an absent count is the documented default of a uniform effect
-src/weather_gpu.rs:313 unreachable an absent field is the documented default of a uniform
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
 src/world_page_cache.rs:147 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter

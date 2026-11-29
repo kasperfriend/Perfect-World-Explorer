@@ -5,7 +5,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | category | sites |
 |---|---|
 | named | 7 |
-| unreachable | 112 |
+| unreachable | 111 |
 | fix | 0 |
 | ? | 0 |
 
@@ -133,7 +133,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/weather_gpu.rs` | 70 | `unwrap_or_default` | **unreachable** | `snow.size_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 74 | `unwrap_or_default` | **unreachable** | `rain.speed_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 76 | `unwrap_or_default` | **unreachable** | `snow.speed_variation.unwrap_or_default(),` |
-| `src/weather_gpu.rs` | 313 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
+
 | `src/windows_setup.rs` | 123 | `ok-question` | **probe** | `.ok()?` |
 | `src/windows_setup.rs` | 454 | `let-underscore` | **unreachable** | `let _ = tx.send(message);` |
 | `src/windows_setup.rs` | 1303 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
