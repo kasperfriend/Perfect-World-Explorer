@@ -2290,6 +2290,7 @@ mod imp {
         /// Invalidate temporal ReSTIR history when the renderer switches tracing backends.
         pub fn invalidate_restir_history(&mut self) {
             self.restir_history_valid = false;
+            self.fog_history_valid = false;
         }
 
         pub fn resize(
