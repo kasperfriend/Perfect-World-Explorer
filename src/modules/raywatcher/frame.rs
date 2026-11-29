@@ -814,7 +814,7 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
-            volumetric_god_rays: false,
+                volumetric_god_rays: false,
             };
             f(&mut e);
             RasterOverrides::for_effects(e, true)
@@ -836,6 +836,10 @@ mod tests {
         let g = only(|e| e.global_illumination = true);
         assert!(g.ambient);
         assert!(!g.directional_light && !g.reflection_pass && !g.occlusion);
+
+        // Volumetric scattering adds radiance but does not replace any raster term.
+        let rays = only(|e| e.volumetric_god_rays = true);
+        assert_eq!(rays, RasterOverrides::NONE);
     }
 
     #[test]
