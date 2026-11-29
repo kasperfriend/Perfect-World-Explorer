@@ -1087,6 +1087,11 @@ fn volumetric_god_rays(
     // celestial source. There is no isotropic/broad haze contribution.
     let forward_alignment = max(dot(view_dir, light_dir), 0.0);
     let source_facing = smoothstep(0.45, 0.82, forward_alignment);
+    // Pixels outside the narrow source-facing cone cannot receive visible shafts;
+    // skip the expensive per-step BVH visibility queries entirely.
+    if (source_facing <= 0.001) {
+        return vec3<f32>(0.0);
+    }
     let phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
     let light_basis = orthonormal_basis(light_dir);
@@ -7352,7 +7357,9 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
         assert!(dxr.contains("float rotation = 0.78539816339;"));
         assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(RAY_SHADER.contains("if (source_facing <= 0.001)"));
         assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(dxr.contains("if (source_facing <= 0.001)"));
         assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
         assert!(dxr.contains("float density = 0.0012 * height_density;"));
         assert!(!RAY_SHADER.contains("broad_phase"));
