@@ -430,6 +430,7 @@ impl Draw {
             );
             let texture = model_texture_gpu::TrackedTexture::track(
                 texture,
+                4,
                 "native GFX effect placeholder",
             );
             let view = texture.create_view(&Default::default());
