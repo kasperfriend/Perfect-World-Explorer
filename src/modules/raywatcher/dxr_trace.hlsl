@@ -876,7 +876,13 @@ float4 integrate_volumetric_fog(
     float step_length = (march_end - fog_start) / float(VOLUME_STEPS);
     // A moderate optical-depth target avoids turning long views into a solid veil.
     float base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
-    float3 celestial_dir = normalize(params.celestial_dir.xyz);
+    // A missing/disabled celestial source can carry a zero vector. Avoid
+    // normalize(0), which may produce NaNs that contaminate the fog output.
+    float3 celestial_dir_raw = params.celestial_dir.xyz;
+    float celestial_dir_len2 = dot(celestial_dir_raw, celestial_dir_raw);
+    float3 celestial_dir = celestial_dir_len2 > 1e-8
+        ? celestial_dir_raw * rsqrt(max(celestial_dir_len2, 1e-8))
+        : float3(0.0, 1.0, 0.0);
     // Frame-stable seed: this additive channel bypasses the diffuse SVGF history.
     uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
     float transmittance = 1.0;
@@ -929,6 +935,10 @@ float4 integrate_volumetric_fog(
         float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
+        // Remaining radiance is below 1.5%; avoid further BVH and shadow work.
+        if (transmittance < 0.015) {
+            break;
+        }
     }
     return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(2.4, 2.4, 2.4)), saturate(transmittance));
 }
