@@ -8228,6 +8228,11 @@ pub fn run(
                     if let Some(fg) = framegen.as_ref() {
                         fg.wait_for_frame_latency();
                     }
+                    // DLSS-G owns the same DXGI waitable-object contract in its
+                    // direct NGX swapchain path; wait before simulation/render too.
+                    if let Some(fg) = dlss_framegen.as_ref() {
+                        fg.wait_for_frame_latency();
+                    }
                     // XeSS Frame Generation: xellSleep must be called once per
                     // frame before any simulation or render work for it.
                     if let Some(fg) = xess_framegen.as_mut() {
