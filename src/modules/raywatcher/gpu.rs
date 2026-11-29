@@ -1441,7 +1441,9 @@ fn integrate_volumetric_fog(
     // Stable between frames because this additive channel is composited separately.
     let jitter = ign(pixel, 0u);
     let celestial_dir = normalize(params.celestial_dir.xyz);
-    let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ u32(params.frame.x);
+    // Frame-stable seed: the in-scattered channel is separately composited,
+    // so temporal hash changes would appear as shimmer instead of being denoised.
+    let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
     var transmittance = 1.0;
     var in_scatter = vec3<f32>(0.0);
     var directional_visibility = 1.0;
@@ -3361,7 +3363,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Layered ray output stores only sky scattering/transmittance; DLSS RR
     // and replace-raster modes already carry a complete sky colour.
     if (z_center <= 0.0) {
-        let sky_rt = textureLoad(src_rt, px, 0);
+        let sky_rt = textureSampleLevel(src_rt, src_samp, i.uv, 0.0);
         if (comp_params.y > 0.5) {
             return sky_rt;
         }
@@ -3385,7 +3387,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // scattering. Layered mode stores (scatter, transmittance); replace-raster
     // mode stores the already-composited water colour.
     if (is_water && comp_params.z <= 0.5) {
-        let native_water_rt = textureLoad(src_rt, px, 0);
+        let native_water_rt = textureSampleLevel(src_rt, src_samp, i.uv, 0.0);
         if (comp_params.y > 0.5) {
             let transmittance = clamp(native_water_rt.a, 0.0, 1.0);
             if (transmittance >= 0.99999
@@ -7452,6 +7454,7 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
         assert!(dxr.contains("store_refl += volume.rgb"));
         assert!(COMPOSITE_SHADER.contains("raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb"));
+        assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_rt, src_samp, i.uv, 0.0)"));
         assert!(COMPOSITE_SHADER.contains("if (comp_params.y > 0.5) {\n            return sky_rt;"));
 
         let sky_source = include_str!("../../sky_gpu.rs");

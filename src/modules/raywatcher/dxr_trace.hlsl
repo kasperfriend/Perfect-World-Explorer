@@ -838,7 +838,8 @@ float4 integrate_volumetric_fog(
     // Stable between frames because this additive channel is composited separately.
     float jitter = ign(pixel, 0u);
     float3 celestial_dir = normalize(params.celestial_dir.xyz);
-    uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ (uint)params.frame.x;
+    // Frame-stable seed: this additive channel bypasses the diffuse SVGF history.
+    uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
     float transmittance = 1.0;
     float3 in_scatter = float3(0.0, 0.0, 0.0);
     float directional_visibility = 1.0;
