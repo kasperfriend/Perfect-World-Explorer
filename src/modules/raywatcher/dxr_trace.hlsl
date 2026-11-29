@@ -465,54 +465,56 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         return float3(0.0, 0.0, 0.0);
     }
 
-    // A single forward-scattering Mie lobe keeps the effect tied to the
-    // active celestial disc. The previous broad secondary lobe illuminated
-    // almost the entire view and read as haze rather than distinct shafts.
-    float alignment = dot(view_dir, light_dir);
-    float forward_alignment = max(alignment, 0.0);
+    float forward_alignment = max(dot(view_dir, light_dir), 0.0);
     float source_facing = smoothstep(0.45, 0.82, forward_alignment);
     float phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
-    // Moonlight uses the same traced path but remains cool and restrained.
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
     float3 basis_up = (abs(light_dir.y) < 0.999) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 light_tangent = normalize(cross(basis_up, light_dir));
     float3 light_bitangent = cross(light_dir, light_tangent);
     float angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
-    float step_length = march_distance / 10.0;
+    uint step_count = march_distance > 120.0 ? 20u : 12u;
+    float step_length = march_distance / float(step_count);
+    float pixel_hash = frac(sin(dot(float2(pixel), float2(127.1, 311.7))) * 43758.5453);
+    float rotation = pixel_hash * 6.28318530718;
+    float2 disc_offsets[4] = {
+        float2(0.35355339, 0.0), float2(-0.35355339, 0.0),
+        float2(0.0, 0.35355339), float2(0.0, -0.35355339)
+    };
 
     uint opaque_offset = uint(round(params.fog.w));
     uint tri_count = uint(params.counts.x);
     float optical_depth = 0.0;
     float3 scattered = float3(0.0, 0.0, 0.0);
-    for (uint step_index = 0u; step_index < 10u; ++step_index) {
-        // Fixed stratification prevents per-pixel noise in the additive lane.
+    for (uint step_index = 0u; step_index < step_count; ++step_index) {
         float t = (float(step_index) + 0.5) * step_length;
         float3 sample_pos = origin + view_dir * t;
-
-        // Low-amplitude height and world-space density variation keeps shafts smooth.
         float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         float density = 0.0012 * height_density;
         float optical_step = density * step_length;
+        float visible_fraction = 0.0;
 
-        float disk_u = (float(step_index) + 0.5) / 10.0;
-        float angle = float(step_index) * 2.39996323;
-        float disk_radius = angular_radius * sqrt(disk_u);
-        float3 light_sample_dir = normalize(
-            light_dir + (light_tangent * cos(angle) + light_bitangent * sin(angle)) * disk_radius
-        );
-        bool blocked = occluded_fast(
-            sample_pos + light_sample_dir * 0.18,
-            light_sample_dir,
-            0.08,
-            min(params.lens.y, 2048.0),
-            opaque_offset,
-            tri_count
-        );
-        if (!blocked) {
-            float view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.95 * moon_boost);
+        [unroll]
+        for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+            float2 offset = disc_offsets[disc_index];
+            float c = cos(rotation);
+            float s = sin(rotation);
+            float2 rotated = float2(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+            float3 light_sample_dir = normalize(light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius);
+            bool blocked = occluded_fast(
+                sample_pos + light_sample_dir * 0.18,
+                light_sample_dir,
+                0.08,
+                min(params.lens.y, 2048.0),
+                opaque_offset,
+                tri_count
+            );
+            visible_fraction += blocked ? 0.0 : 0.25;
         }
+
+        float view_transmittance = exp(-optical_depth);
+        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 0.95 * moon_boost);
         optical_depth += optical_step * 0.58;
     }
     return min(scattered, float3(1.5, 1.5, 1.5));
@@ -1169,7 +1171,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     bool bits_twilight_sky = (effects & 4096u) != 0u;
     bool bits_god_rays = (effects & 8192u) != 0u;
     uint debug_mode_god_rays = uint(round(params.counts.w));
-    uint god_ray_seed = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ uint(params.frame.x);
+    uint god_ray_seed = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu;
     float3 god_ray_scattering = float3(0.0, 0.0, 0.0);
     if (bits_god_rays && debug_mode_god_rays == 0u) {
         god_ray_scattering = volumetric_god_rays(
