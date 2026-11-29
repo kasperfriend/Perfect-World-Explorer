@@ -1092,9 +1092,9 @@ fn volumetric_god_rays(
     let light_basis = orthonormal_basis(light_dir);
     let angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
 
-    // Spend fewer samples on short rays and more on long shafts. Each volume
-    // sample tests four points across the finite celestial disc, preserving
-    // penumbrae instead of turning one visibility ray into a binary beam.
+    // Spend fewer samples on short rays and more on long shafts. A centre
+    // visibility ray handles open space; four finite-disc taps are added only
+    // for blocked samples to resolve partial visibility around silhouettes.
     let step_count = select(12u, 20u, march_distance > 120.0);
     let step_length = march_distance / f32(step_count);
     // A fixed rotated disc pattern is temporally stable and avoids per-pixel
@@ -1116,8 +1116,8 @@ fn volumetric_god_rays(
         let density = 0.0012 * height_density;
         let optical_step = density * step_length;
         // Fast path: in fully lit space a centre visibility ray is enough.
-        // Only spend four additional rays near/inside an occluder, where the
-        // finite source samples estimate the soft penumbra.
+        // Spend four additional rays only when blocked, estimating the soft
+        // penumbra from the finite angular size of the celestial source.
         let centre_blocked = occluded(
             sample_pos + light_dir * 0.18,
             light_dir,
