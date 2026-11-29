@@ -617,8 +617,9 @@ struct FramePacingBudget {
     last_redraw: Option<Instant>,
     frames: u32,
     /// Interval, pacing wait, world recording, upscaler/post, FG prepare,
+    /// whole-world uploads, scene recording, upscaler/post, FG prepare,
     /// present, and complete redraw duration.
-    totals_ms: [f64; 7],
+    totals_ms: [f64; 8],
     worst_total_ms: f64,
     max_interval_ms: f64,
     max_wait_ms: f64,
@@ -632,7 +633,7 @@ impl Default for FramePacingBudget {
             since: None,
             last_redraw: None,
             frames: 0,
-            totals_ms: [0.0; 7],
+            totals_ms: [0.0; 8],
             worst_total_ms: 0.0,
             max_interval_ms: 0.0,
             max_wait_ms: 0.0,
@@ -662,13 +663,14 @@ impl FramePacingBudget {
         &mut self,
         interval_ms: f64,
         wait_ms: f64,
+        world_upload_ms: f64,
         scene_ms: f64,
         upscale_ms: f64,
         fg_prepare_ms: f64,
         present_ms: f64,
         total_ms: f64,
     ) {
-        let values = [interval_ms, wait_ms, scene_ms, upscale_ms, fg_prepare_ms, present_ms, total_ms];
+        let values = [interval_ms, wait_ms, world_upload_ms, scene_ms, upscale_ms, fg_prepare_ms, present_ms, total_ms];
         for (total, value) in self.totals_ms.iter_mut().zip(values) {
             *total += value;
         }
@@ -694,17 +696,18 @@ impl FramePacingBudget {
             let interval_p99 = frame_percentile(&self.interval_samples, 0.99);
             let total_p95 = frame_percentile(&self.total_samples, 0.95);
             let total_p99 = frame_percentile(&self.total_samples, 0.99);
-            let other_cpu_ms = (self.totals_ms[6]
+            let other_cpu_ms = (self.totals_ms[7]
                 - self.totals_ms[1]
                 - self.totals_ms[2]
                 - self.totals_ms[3]
                 - self.totals_ms[4]
-                - self.totals_ms[5])
+                - self.totals_ms[5]
+                - self.totals_ms[6])
                 .max(0.0)
                 / n;
             crate::diag!(
                 TimingFrame,
-                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
+                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
                 n / elapsed,
                 self.totals_ms[0] / n,
                 interval_p95,
@@ -716,14 +719,15 @@ impl FramePacingBudget {
                 self.totals_ms[3] / n,
                 self.totals_ms[4] / n,
                 self.totals_ms[5] / n,
-                other_cpu_ms,
                 self.totals_ms[6] / n,
+                other_cpu_ms,
+                self.totals_ms[7] / n,
                 total_p95,
                 total_p99,
                 self.worst_total_ms
             );
         }
-        self.totals_ms = [0.0; 7];
+        self.totals_ms = [0.0; 8];
         self.frames = 0;
         self.worst_total_ms = 0.0;
         self.max_interval_ms = 0.0;
@@ -8898,6 +8902,7 @@ pub fn run(
                             world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
                         } else {world_started_at=None;world_status=String::from("Off");}
                     }
+                let world_upload_started = Instant::now();
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
                     // preload, but keep the default upload slice to 4 ms so
@@ -9033,6 +9038,7 @@ pub fn run(
                         }
                     }
                 }
+                let world_upload_cpu_ms = world_upload_started.elapsed().as_secs_f64() * 1000.0;
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
                     // Time pass: the client's own clock, replayed on wall-clock
                     // time. `sky_time::advance` is 1/600 authored hour per real
@@ -10212,6 +10218,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             frame_pacing.add(
                                 frame_interval_ms,
                                 pacing_wait_ms,
+                                world_upload_cpu_ms,
                                 scene_cpu_ms,
                                 upscale_post_cpu_ms,
                                 fg_prepare_cpu_ms,
@@ -11667,9 +11674,9 @@ mod frame_pacing_budget_tests {
         let interval = budget.begin_frame(start + Duration::from_millis(16));
         assert!((interval - 16.0).abs() < 0.01);
 
-        budget.add(interval, 2.0, 4.0, 3.0, 1.0, 5.0, 15.0);
+        budget.add(interval, 2.0, 0.5, 4.0, 3.0, 1.0, 5.0, 15.0);
         assert_eq!(budget.frames, 1);
-        assert_eq!(budget.totals_ms, [16.0, 2.0, 4.0, 3.0, 1.0, 5.0, 15.0]);
+        assert_eq!(budget.totals_ms, [16.0, 2.0, 0.5, 4.0, 3.0, 1.0, 5.0, 15.0]);
         assert_eq!(budget.worst_total_ms, 15.0);
         assert_eq!(budget.max_interval_ms, 16.0);
         assert_eq!(budget.max_wait_ms, 2.0);
@@ -11681,10 +11688,11 @@ mod frame_pacing_budget_tests {
         let start = Instant::now();
         budget.begin_frame(start);
         let interval = budget.begin_frame(start + Duration::from_millis(33));
-        budget.add(interval, 20.0, 8.0, 2.0, 1.0, 2.0, 33.0);
+        budget.add(interval, 20.0, 3.0, 8.0, 2.0, 1.0, 2.0, 33.0);
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
-        assert_eq!(budget.totals_ms[6], 33.0);
+        assert_eq!(budget.totals_ms[2], 3.0);
+        assert_eq!(budget.totals_ms[7], 33.0);
     }
 }
 
