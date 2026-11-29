@@ -428,7 +428,7 @@ pub struct RestirReservoir {
 fn create_restir_reservoir_buffer(
     device: &wgpu::Device,
     extent: (u32, u32),
-) -> (wgpu::Buffer, bool) {
+) -> (crate::mem_stats::TrackedGpuBuffer, bool) {
     let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
     let required = pixels
         .saturating_mul(2)
@@ -439,12 +439,12 @@ fn create_restir_reservoir_buffer(
     // Keep a harmless non-zero descriptor bound when this adapter cannot fit
     // the full two-frame history. The shader guards all reservoir accesses.
     let size = if enabled { required } else { 64 };
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("raywatcher ReSTIR GI reservoirs"),
         size: size.max(64),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    }), crate::mem_stats::Category::Other);
     (buffer, enabled)
 }
 
@@ -3690,10 +3690,10 @@ fn storage_texture_entry(
 
 /// The uploaded scene buffers. Rebuilt only when the resident set changes.
 pub struct SceneBuffers {
-    pub triangles: wgpu::Buffer,
-    pub nodes: wgpu::Buffer,
-    pub order: wgpu::Buffer,
-    pub materials: wgpu::Buffer,
+    pub triangles: crate::mem_stats::TrackedGpuBuffer,
+    pub nodes: crate::mem_stats::TrackedGpuBuffer,
+    pub order: crate::mem_stats::TrackedGpuBuffer,
+    pub materials: crate::mem_stats::TrackedGpuBuffer,
     pub counts: SceneCounts,
     /// The CPU copy, kept for the software path and for the tests.
     pub source: Arc<super::bvh::SceneGeometry>,
@@ -3731,26 +3731,26 @@ impl SceneBuffers {
         } else {
             &scene.materials[..]
         };
-        let triangles = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let triangles = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher triangles"),
             contents: bytemuck::cast_slice(tri_slice),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         let nodes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher bvh"),
             contents: bytemuck::cast_slice(node_slice),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let order = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let order = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher order"),
             contents: bytemuck::cast_slice(ord_slice),
             usage: wgpu::BufferUsages::STORAGE,
-        });
-        let materials = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        }), crate::mem_stats::Category::Other);
+        let materials = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher materials"),
             contents: bytemuck::cast_slice(mat_slice),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         Self {
             triangles,
             nodes,
@@ -3901,11 +3901,11 @@ fn hardware_trace_ready(
 pub struct RaywatcherGpu {
     device: std::sync::Arc<wgpu::Device>,
     pipelines: Arc<Pipelines>,
-    gbuf_prep_uniforms: wgpu::Buffer,
+    gbuf_prep_uniforms: crate::mem_stats::TrackedGpuBuffer,
     gbuf_prep_bind_group: Option<wgpu::BindGroup>,
-    uniforms: wgpu::Buffer,
-    temporal_uniforms: wgpu::Buffer,
-    atrous_uniforms: Vec<wgpu::Buffer>,
+    uniforms: crate::mem_stats::TrackedGpuBuffer,
+    temporal_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    atrous_uniforms: Vec<crate::mem_stats::TrackedGpuBuffer>,
     scene: SceneBuffers,
     scene_geom: Arc<super::bvh::SceneGeometry>,
     dxr: Option<super::dxr::DxrTracer>,
@@ -3941,9 +3941,9 @@ pub struct RaywatcherGpu {
     filter_moments: [wgpu::TextureView; 2],
     temporal_bind_group: wgpu::BindGroup,
     atrous_bind_groups: Vec<wgpu::BindGroup>,
-    composite_uniforms: wgpu::Buffer,
-    radiance_cache: wgpu::Buffer,
-    restir_reservoirs: wgpu::Buffer,
+    composite_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    radiance_cache: crate::mem_stats::TrackedGpuBuffer,
+    restir_reservoirs: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs_enabled: bool,
     last_scene_albedo_gain: f32,
     filter_colour_tex: [crate::mem_stats::TrackedGpuTexture; 2],
@@ -4202,25 +4202,25 @@ impl RaywatcherGpu {
                 multiview: None,
             })
         });
-        let gbuf_prep_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("raywatcher gbuf prep params"),
             size: std::mem::size_of::<GbufPrepParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        }), crate::mem_stats::Category::Other);
+        let uniforms = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("raywatcher params"),
             size: std::mem::size_of::<RayParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }), crate::mem_stats::Category::Other);
         let mk_denoise_buf = |label: &str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: std::mem::size_of::<DenoiseParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            }), crate::mem_stats::Category::Other)
         };
         let temporal_uniforms = mk_denoise_buf("raywatcher temporal params");
         let atrous_uniforms: Vec<wgpu::Buffer> = (0..MAX_PASSES)
@@ -4310,19 +4310,19 @@ impl RaywatcherGpu {
             }],
         });
         let (output, output_view) = plane(device, "raywatcher output", w, h, COLOUR_FORMAT);
-        let composite_uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let composite_uniforms = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher composite params"),
             contents: bytemuck::bytes_of(&[1.25f32, 0.0, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         // Explicitly initialise cache confidence to zero. Hardware DXR mirrors
         // this packed layout and performs its own upload-heap clear on creation.
         let radiance_cache_zeroes = vec![0u8; RADIANCE_CACHE_CELLS * 16];
-        let radiance_cache = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let radiance_cache = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raywatcher world-space radiance cache (packed atomic)"),
             contents: &radiance_cache_zeroes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let (restir_reservoirs, restir_reservoirs_enabled) =
             create_restir_reservoir_buffer(device, grid_extent);
 
@@ -4606,7 +4606,7 @@ impl RaywatcherGpu {
     fn atrous_bindings(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        uniforms: &[wgpu::Buffer],
+        uniforms: &[crate::mem_stats::TrackedGpuBuffer],
         grid: &GridTargets,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
