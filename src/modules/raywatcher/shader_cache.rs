@@ -96,14 +96,30 @@ fn decode(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u32>> {
     (output.first().copied() == Some(SPIRV_MAGIC)).then_some(output)
 }
 
+fn validate_spirv(words: &[u32]) -> Result<(), String> {
+    // wgpu 0.19 parses ShaderSource::SpirV with this same Naga front end.
+    // Validate the emitted artifact before it reaches create_shader_module:
+    // WGSL validation alone cannot catch a writer/reader round-trip mismatch.
+    let options = naga::front::spv::Options::default();
+    let module = naga::front::spv::Frontend::new(words.iter().copied(), &options)
+        .parse()
+        .map_err(|error| format!("SPIR-V round-trip parse: {error:?}"))?;
+    Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|error| format!("SPIR-V round-trip validation: {error:?}"))?;
+    Ok(())
+}
+
 pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let module = wgsl::parse_str(source).map_err(|error| format!("WGSL parse: {error:?}"))?;
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|error| format!("WGSL validation: {error:?}"))?;
     let options = spv::Options::default();
-    spv::write_vec(&module, &info, &options, None)
-        .map_err(|error| format!("SPIR-V emit: {error:?}"))
+    let words = spv::write_vec(&module, &info, &options, None)
+        .map_err(|error| format!("SPIR-V emit: {error:?}"))?;
+    validate_spirv(&words)?;
+    Ok(words)
 }
 
 fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
@@ -123,7 +139,17 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
         }
     };
     match decode(key, &bytes) {
-        Some(words) => Some(words),
+        Some(words) => match validate_spirv(&words) {
+            Ok(()) => Some(words),
+            Err(error) => {
+                eprintln!(
+                    "[Raywatcher] cached SPIR-V failed validation for {}: {error}; rebuilding",
+                    path.display()
+                );
+                let _ = fs::remove_file(path);
+                None
+            }
+        },
         None => {
             let _ = fs::remove_file(path);
             None
