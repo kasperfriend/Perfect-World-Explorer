@@ -235,7 +235,10 @@ impl Page {
             return Ok(());
         }
         if self.mips.len() != 7 {
-            return Err(format!("scenery page has {} lower mips, expected 7", self.mips.len()));
+            return Err(format!(
+                "scenery page has {} lower mips, expected 7",
+                self.mips.len()
+            ));
         }
         let mut levels = Vec::with_capacity(8);
         levels.push((SIDE as u32, self.used_height as u32, self.atlas.as_slice()));
@@ -930,7 +933,16 @@ fn run(
                     atlas_bytes += atlas_mip_bytes(finished.used_height);
                     remember_atlas(&finished, pages, &mut shared_slots);
                     pages += 1;
-                    if !emit_page(tx, &mut cache, &mut world_metadata, &mut atlas_compressed_bytes, &mut atlas_fallback_bytes, &mut atlas_bc1_pages, &mut atlas_bc3_pages, finished.page(id)) {
+                    if !emit_page(
+                        tx,
+                        &mut cache,
+                        &mut world_metadata,
+                        &mut atlas_compressed_bytes,
+                        &mut atlas_fallback_bytes,
+                        &mut atlas_bc1_pages,
+                        &mut atlas_bc3_pages,
+                        finished.page(id),
+                    ) {
                         return Ok(());
                     }
                 }
@@ -946,7 +958,16 @@ fn run(
                             Builder::shared(shared.source, shared.height),
                         );
                         pages += 1;
-                        if !emit_page(tx, &mut cache, &mut world_metadata, &mut atlas_compressed_bytes, &mut atlas_fallback_bytes, &mut atlas_bc1_pages, &mut atlas_bc3_pages, ready.page(id)) {
+                        if !emit_page(
+                            tx,
+                            &mut cache,
+                            &mut world_metadata,
+                            &mut atlas_compressed_bytes,
+                            &mut atlas_fallback_bytes,
+                            &mut atlas_bc1_pages,
+                            &mut atlas_bc3_pages,
+                            ready.page(id),
+                        ) {
                             return Ok(());
                         }
                     }
@@ -958,7 +979,16 @@ fn run(
                         atlas_bytes += atlas_mip_bytes(finished.used_height);
                         remember_atlas(&finished, pages, &mut shared_slots);
                         pages += 1;
-                        if !emit_page(tx, &mut cache, &mut world_metadata, &mut atlas_compressed_bytes, &mut atlas_fallback_bytes, &mut atlas_bc1_pages, &mut atlas_bc3_pages, finished.page(id)) {
+                        if !emit_page(
+                            tx,
+                            &mut cache,
+                            &mut world_metadata,
+                            &mut atlas_compressed_bytes,
+                            &mut atlas_fallback_bytes,
+                            &mut atlas_bc1_pages,
+                            &mut atlas_bc3_pages,
+                            finished.page(id),
+                        ) {
                             return Ok(());
                         }
                     }
@@ -1011,7 +1041,16 @@ fn run(
         for (_, builder) in ready {
             if !builder.indices.is_empty() {
                 pages += 1;
-                if !emit_page(tx, &mut cache, &mut world_metadata, &mut atlas_compressed_bytes, &mut atlas_fallback_bytes, &mut atlas_bc1_pages, &mut atlas_bc3_pages, builder.page(end)) {
+                if !emit_page(
+                    tx,
+                    &mut cache,
+                    &mut world_metadata,
+                    &mut atlas_compressed_bytes,
+                    &mut atlas_fallback_bytes,
+                    &mut atlas_bc1_pages,
+                    &mut atlas_bc3_pages,
+                    builder.page(end),
+                ) {
                     return Ok(());
                 }
             }
@@ -1021,7 +1060,16 @@ fn run(
         atlas_pages += 1;
         atlas_bytes += atlas_mip_bytes(page.used_height);
         pages += 1;
-        if !emit_page(tx, &mut cache, &mut world_metadata, &mut atlas_compressed_bytes, &mut atlas_fallback_bytes, &mut atlas_bc1_pages, &mut atlas_bc3_pages, page.page(limit)) {
+        if !emit_page(
+            tx,
+            &mut cache,
+            &mut world_metadata,
+            &mut atlas_compressed_bytes,
+            &mut atlas_fallback_bytes,
+            &mut atlas_bc1_pages,
+            &mut atlas_bc3_pages,
+            page.page(limit),
+        ) {
             return Ok(());
         }
     }

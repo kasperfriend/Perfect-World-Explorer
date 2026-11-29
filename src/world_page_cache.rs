@@ -404,14 +404,14 @@ impl Reader {
                 for level in 0..8u32 {
                     let width = (crate::world_objects::SIDE as u32 >> level).max(1);
                     let height = (used_height as u32 >> level).max(1);
-                    let expected = width.div_ceil(4) as usize
-                        * height.div_ceil(4) as usize
-                        * block_bytes;
+                    let expected =
+                        width.div_ceil(4) as usize * height.div_ceil(4) as usize * block_bytes;
                     let len = checked_count(read_u64(file, &mut hash)?, expected)?;
                     if len != expected {
                         return Err("invalid cached compressed atlas mip size".into());
                     }
-                    total_bytes = total_bytes.checked_add(len)
+                    total_bytes = total_bytes
+                        .checked_add(len)
                         .ok_or("cached compressed atlas size overflow")?;
                     levels.push(read_byte_vec(file, &mut hash, len)?);
                 }

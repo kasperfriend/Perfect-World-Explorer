@@ -1,8 +1,14 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtlasFormat { Bc1, Bc3 }
+pub enum AtlasFormat {
+    Bc1,
+    Bc3,
+}
 impl AtlasFormat {
     pub fn bytes_per_block(self) -> usize {
-        match self { Self::Bc1 => 8, Self::Bc3 => 16 }
+        match self {
+            Self::Bc1 => 8,
+            Self::Bc3 => 16,
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -21,7 +27,11 @@ fn unpack565(v: u16) -> [u8; 3] {
     let r = u32::from((v >> 11) & 31);
     let g = u32::from((v >> 5) & 63);
     let b = u32::from(v & 31);
-    [((r * 255 + 15) / 31) as u8, ((g * 255 + 31) / 63) as u8, ((b * 255 + 15) / 31) as u8]
+    [
+        ((r * 255 + 15) / 31) as u8,
+        ((g * 255 + 31) / 63) as u8,
+        ((b * 255 + 15) / 31) as u8,
+    ]
 }
 fn color_block(pixels: &[[u8; 4]; 16], punch: bool) -> [u8; 8] {
     // Principal-component endpoints follow the RGB variation of this 4x4
@@ -100,14 +110,22 @@ fn color_block(pixels: &[[u8; 4]; 16], punch: bool) -> [u8; 8] {
             std::mem::swap(&mut c0, &mut c1);
         }
         if c0 == c1 {
-            if c1 < u16::MAX { c1 += 1; } else { c0 -= 1; }
+            if c1 < u16::MAX {
+                c1 += 1;
+            } else {
+                c0 -= 1;
+            }
         }
     } else {
         if c0 < c1 {
             std::mem::swap(&mut c0, &mut c1);
         }
         if c0 == c1 {
-            if c0 > 0 { c1 = c0 - 1; } else { c0 = 1; }
+            if c0 > 0 {
+                c1 = c0 - 1;
+            } else {
+                c0 = 1;
+            }
         }
     }
     let p0 = unpack565(c0);
@@ -154,18 +172,25 @@ fn color_block(pixels: &[[u8; 4]; 16], punch: bool) -> [u8; 8] {
 fn alpha_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
     let mut a0 = 0u8;
     let mut a1 = 255u8;
-    for p in pixels { a0 = a0.max(p[3]); a1 = a1.min(p[3]); }
+    for p in pixels {
+        a0 = a0.max(p[3]);
+        a1 = a1.min(p[3]);
+    }
     let mut palette = [0u8; 8];
-    palette[0] = a0; palette[1] = a1;
+    palette[0] = a0;
+    palette[1] = a1;
     if a0 > a1 {
         for i in 1..=6 {
-            palette[i + 1] = (((7 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 7) as u8;
+            palette[i + 1] =
+                (((7 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 7) as u8;
         }
     } else {
         for i in 1..=4 {
-            palette[i + 1] = (((5 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 5) as u8;
+            palette[i + 1] =
+                (((5 - i) as u16 * u16::from(a0) + i as u16 * u16::from(a1)) / 5) as u8;
         }
-        palette[6] = 0; palette[7] = 255;
+        palette[6] = 0;
+        palette[7] = 255;
     }
     let mut selectors = 0u64;
     for (i, p) in pixels.iter().enumerate() {
@@ -173,16 +198,30 @@ fn alpha_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
         let mut error_best = u16::MAX;
         for (n, &v) in palette.iter().enumerate() {
             let error = u16::from(p[3].abs_diff(v));
-            if error < error_best { error_best = error; best = n; }
+            if error < error_best {
+                error_best = error;
+                best = n;
+            }
         }
         selectors |= (best as u64) << (3 * i);
     }
     let mut out = [0u8; 8];
-    out[0] = a0; out[1] = a1;
-    for i in 0..6 { out[i + 2] = (selectors >> (8 * i)) as u8; }
+    out[0] = a0;
+    out[1] = a1;
+    for i in 0..6 {
+        out[i + 2] = (selectors >> (8 * i)) as u8;
+    }
     out
 }
-fn encode_block(src: &[u8], width: usize, height: usize, bx: usize, by: usize, format: AtlasFormat, out: &mut [u8]) {
+fn encode_block(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bx: usize,
+    by: usize,
+    format: AtlasFormat,
+    out: &mut [u8],
+) {
     let mut pixels = [[0u8; 4]; 16];
     for y in 0..4 {
         for x in 0..4 {
@@ -203,18 +242,34 @@ fn encode_block(src: &[u8], width: usize, height: usize, bx: usize, by: usize, f
         }
     }
 }
-fn encode_level(width: u32, height: u32, rgba: &[u8], format: AtlasFormat) -> Result<Vec<u8>, String> {
-    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
+fn encode_level(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: AtlasFormat,
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
         .ok_or("scenery atlas mip size overflow")?;
     if width == 0 || height == 0 || rgba.len() != expected {
-        return Err(format!("invalid scenery atlas mip {}x{} ({} bytes, expected {expected})", width, height, rgba.len()));
+        return Err(format!(
+            "invalid scenery atlas mip {}x{} ({} bytes, expected {expected})",
+            width,
+            height,
+            rgba.len()
+        ));
     }
     let blocks_x = (width as usize).div_ceil(4);
     let blocks_y = (height as usize).div_ceil(4);
     let block_bytes = format.bytes_per_block();
     let row_bytes = blocks_x * block_bytes;
     let mut output = vec![0u8; row_bytes * blocks_y];
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(blocks_y.max(1));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16)
+        .min(blocks_y.max(1));
     let rows_per_worker = blocks_y.div_ceil(workers);
     std::thread::scope(|scope| {
         for (chunk_index, chunk) in output.chunks_mut(row_bytes * rows_per_worker).enumerate() {
@@ -223,7 +278,15 @@ fn encode_level(width: u32, height: u32, rgba: &[u8], format: AtlasFormat) -> Re
                 for (local_row, row) in chunk.chunks_mut(row_bytes).enumerate() {
                     for bx in 0..blocks_x {
                         let start = bx * block_bytes;
-                        encode_block(rgba, width as usize, height as usize, bx, first_row + local_row, format, &mut row[start..start + block_bytes]);
+                        encode_block(
+                            rgba,
+                            width as usize,
+                            height as usize,
+                            bx,
+                            first_row + local_row,
+                            format,
+                            &mut row[start..start + block_bytes],
+                        );
                     }
                 }
             });
@@ -232,12 +295,21 @@ fn encode_level(width: u32, height: u32, rgba: &[u8], format: AtlasFormat) -> Re
     Ok(output)
 }
 pub fn choose_format(levels: &[(u32, u32, &[u8])]) -> Result<AtlasFormat, String> {
-    if levels.is_empty() { return Err("scenery atlas has no mip levels".into()); }
+    if levels.is_empty() {
+        return Err("scenery atlas has no mip levels".into());
+    }
     for &(width, height, bytes) in levels {
-        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
             .ok_or("scenery atlas mip size overflow")?;
         if bytes.len() != expected {
-            return Err(format!("invalid scenery atlas mip {}x{} ({} bytes, expected {expected})", width, height, bytes.len()));
+            return Err(format!(
+                "invalid scenery atlas mip {}x{} ({} bytes, expected {expected})",
+                width,
+                height,
+                bytes.len()
+            ));
         }
         if bytes[3..].iter().step_by(4).any(|a| *a != 0 && *a != 255) {
             return Ok(AtlasFormat::Bc3);
@@ -251,17 +323,25 @@ pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, St
     let mut total_bytes = 0usize;
     for &(width, height, rgba) in levels {
         let mip = encode_level(width, height, rgba, format)?;
-        total_bytes = total_bytes.checked_add(mip.len()).ok_or("compressed scenery atlas size overflow")?;
+        total_bytes = total_bytes
+            .checked_add(mip.len())
+            .ok_or("compressed scenery atlas size overflow")?;
         encoded.push(mip);
     }
-    Ok(CompressedAtlas { format, levels: encoded, total_bytes })
+    Ok(CompressedAtlas {
+        format,
+        levels: encoded,
+        total_bytes,
+    })
 }
 pub fn estimated_bytes(width: u32, height: u32, mip_count: u32, format: AtlasFormat) -> usize {
-    (0..mip_count).map(|level| {
-        let w = (width >> level).max(1);
-        let h = (height >> level).max(1);
-        w.div_ceil(4) as usize * h.div_ceil(4) as usize * format.bytes_per_block()
-    }).sum()
+    (0..mip_count)
+        .map(|level| {
+            let w = (width >> level).max(1);
+            let h = (height >> level).max(1);
+            w.div_ceil(4) as usize * h.div_ceil(4) as usize * format.bytes_per_block()
+        })
+        .sum()
 }
 #[cfg(test)]
 mod tests {
@@ -270,21 +350,26 @@ mod tests {
     fn opaque_and_binary_alpha_atlases_use_bc1() {
         let opaque = vec![55u8, 105, 170, 255].repeat(16);
         assert_eq!(choose_format(&[(4, 4, &opaque)]).unwrap(), AtlasFormat::Bc1);
-        let mut cutout = opaque.clone(); cutout[3] = 0;
+        let mut cutout = opaque.clone();
+        cutout[3] = 0;
         assert_eq!(choose_format(&[(4, 4, &cutout)]).unwrap(), AtlasFormat::Bc1);
     }
     #[test]
     fn fractional_mip_alpha_selects_bc3() {
-        let mut mip = vec![55u8, 105, 170, 255].repeat(16); mip[3] = 128;
+        let mut mip = vec![55u8, 105, 170, 255].repeat(16);
+        mip[3] = 128;
         assert_eq!(choose_format(&[(4, 4, &mip)]).unwrap(), AtlasFormat::Bc3);
     }
     #[test]
     fn block_sizes_match_four_and_eight_bits_per_pixel() {
         let opaque = vec![80u8, 120, 180, 255].repeat(16);
         let bc1 = encode_levels(&[(4, 4, &opaque)]).unwrap();
-        assert_eq!(bc1.format, AtlasFormat::Bc1); assert_eq!(bc1.total_bytes, 8);
-        let mut fractional = opaque; fractional[3] = 128;
+        assert_eq!(bc1.format, AtlasFormat::Bc1);
+        assert_eq!(bc1.total_bytes, 8);
+        let mut fractional = opaque;
+        fractional[3] = 128;
         let bc3 = encode_levels(&[(4, 4, &fractional)]).unwrap();
-        assert_eq!(bc3.format, AtlasFormat::Bc3); assert_eq!(bc3.total_bytes, 16);
+        assert_eq!(bc3.format, AtlasFormat::Bc3);
+        assert_eq!(bc3.total_bytes, 16);
     }
 }
