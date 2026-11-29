@@ -4294,10 +4294,10 @@ impl Renderer {
         // briefly restoring native raster here caused the visible RT on/off blink
         // whenever a fast but legitimate camera movement crossed the cut threshold.
         let rt_output_ready = self.raywatcher_gpu.as_ref().is_some_and(|gpu| {
-                gpu.render_extent() == render_extent
-                    && gpu.can_replace_raster_effects()
-                    && gpu.can_trace_this_frame(hardware_mode)
-            });
+            gpu.render_extent() == render_extent
+                && gpu.can_replace_raster_effects()
+                && gpu.can_trace_this_frame(hardware_mode)
+        });
         RasterOverrides::for_plan_when_ready(&plan, rt_output_ready)
     }
 
@@ -11442,7 +11442,10 @@ mod raywatcher_camera_cut_tests {
 
     #[test]
     fn temporal_history_reset_does_not_toggle_raster_replacement() {
-        let source = include_str!("gpu.rs");
+        let source = include_str!("gpu.rs")
+            .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
+            .next()
+            .expect("renderer implementation before regression tests");
         assert!(source.contains("let rt_output_ready = self.raywatcher_gpu.as_ref()"));
         assert!(!source.contains("let rt_output_ready = !reset_history"));
     }
