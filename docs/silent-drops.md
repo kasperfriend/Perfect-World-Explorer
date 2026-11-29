@@ -5,7 +5,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | category | sites |
 |---|---|
 | named | 7 |
-| unreachable | 112 |
+| unreachable | 111 |
 | fix | 0 |
 | ? | 0 |
 
@@ -44,7 +44,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/fg.rs` | 305 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");` |
 | `src/dlss/imp.rs` | 415 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/dlss/imp.rs` | 539 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS");` |
-| `src/dlss/imp.rs` | 912 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
+
 | `src/dlss/loader.rs` | 298 | `let-underscore` | **unreachable** | `let _ = CORE.set(core);` |
 | `src/dlss/loader.rs` | 844 | `ok-question` | **unreachable** | `let name = std::ffi::CString::new(name).ok()?;` |
 | `src/dlss/loader.rs` | 1085 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
