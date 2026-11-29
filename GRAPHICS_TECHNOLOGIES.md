@@ -365,9 +365,11 @@ once-per-second reports:
   acquisition, frame-generation finish/present call, unclassified CPU work (UI and setup),
   and total redraw CPU time. Frame-interval and total-redraw samples include p95/p99/max, and each
   CPU phase reports its maximum, so occasional hitches remain visible even when
-  averages look healthy. The
-  reported redraw rate is the application-rendered rate; frame generation may
-  display additional frames. When FG is active, the log warns if its input falls
+  averages look healthy. Whole-world scenery page uploads are limited to a
+  4 ms slice per redraw by default; `PW_WORLD_UPLOAD_BUDGET_MS` (1–250) trades
+  frame pacing for faster preload when explicitly raised. The reported redraw
+  rate is the application-rendered rate; frame generation may display
+  additional frames. When FG is active, the log warns if its input falls
   below 40 FPS for XeSS-FG or 30 FPS for FSR/DLSS-FG. Intel recommends 40 FPS
   minimum and 60 FPS for best XeSS-FG latency; AMD's FSR guidance also warns that
   low input rates can produce poor pacing/artifacts.
