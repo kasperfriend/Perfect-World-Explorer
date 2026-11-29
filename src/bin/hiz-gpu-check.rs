@@ -1,3 +1,5 @@
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 //! Headless GPU regression for the production reversed-Z Hi-Z reduction shader.
 use std::sync::mpsc;
 use wgpu::util::DeviceExt;
