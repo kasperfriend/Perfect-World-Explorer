@@ -257,7 +257,6 @@ reason on screen.
   GPUs with SM 6.4. Multi Frame Generation (x3/x4, at most three generated
   frames) is Intel-only. The SDK reports `maxSupportedInterpolations`; the
   viewer clamps to that value and logs the request and the device maximum.
-  clamping it.
 * **FSR** frame generation generates exactly one frame per present
   (`ffxDispatchDescFrameGeneration.numGeneratedFrames`; `outputs[4]` exists in
   the header but the shipped runtime only fills one).
