@@ -85,19 +85,9 @@ pub struct RayParams {
     pub fog_history_meta: [f32; 4],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct FogHistory {
-    /// Accumulated in-scattered radiance (rgb) and view transmittance (a).
-    pub scatter_transmittance: [f32; 4],
-    /// Current ray's linear surface/far-plane distance.
-    pub sample_depth: f32,
-    /// Luminance of estimated incident lighting, used to reject lighting changes.
-    pub lighting_fingerprint: f32,
-    /// 0x80000000 | accumulated sample count (1..=32); zero is invalid.
-    pub sample_meta: u32,
-}
-
+/// Compact 6-word (24-byte) record per pixel: RGBA32F + packed depth/light + count/valid.
+pub const FOG_HISTORY_WORDS_PER_PIXEL: u64 = 6;
+pub const FOG_HISTORY_BYTES_PER_PIXEL: u64 = FOG_HISTORY_WORDS_PER_PIXEL * 4;
 pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
 
 /// ReSTIR history is only reusable when the host explicitly says this frame
@@ -502,14 +492,14 @@ fn create_fog_history_buffers(
     extent: (u32, u32),
 ) -> ([wgpu::Buffer; 2], bool) {
     let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
-    let required = pixels.saturating_mul(std::mem::size_of::<FogHistory>() as u64);
+    let required = pixels.saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
-    let size = if enabled { required } else { std::mem::size_of::<FogHistory>() as u64 };
+    let size = if enabled { required } else { FOG_HISTORY_BYTES_PER_PIXEL };
     let make = |label| device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: size.max(24),
+        size: size.max(FOG_HISTORY_BYTES_PER_PIXEL),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -797,13 +787,6 @@ struct Params {
     fog_history_meta: vec4<f32>,
 };
 
-struct FogHistory {
-    scatter_transmittance: vec4<f32>,
-    sample_depth: f32,
-    lighting_fingerprint: f32,
-    sample_meta: u32,
-};
-
 struct RestirReservoir {
     sample_pos_weight: vec4<f32>,
     radiance_m: vec4<f32>,
@@ -862,8 +845,8 @@ struct Material {
 @group(0) @binding(15) var<storage, read_write> radiance_cache: array<RadianceCacheCell>;
 @group(0) @binding(16) var<storage, read_write> restir_reservoirs: array<RestirReservoir>;
 // Dedicated two-frame volumetric history; parity selects previous/read and current/write.
-@group(2) @binding(0) var<storage, read_write> fog_history_a: array<FogHistory>;
-@group(2) @binding(1) var<storage, read_write> fog_history_b: array<FogHistory>;
+@group(2) @binding(0) var<storage, read_write> fog_history_a: array<u32>;
+@group(2) @binding(1) var<storage, read_write> fog_history_b: array<u32>;
 // Full render-resolution raster colour: keep reflected trees/buildings crisp even
 // when the tracing G-buffer is deliberately downsampled for performance.
 @group(1) @binding(0) var src_screen_raster: texture_2d<f32>;
@@ -1625,6 +1608,21 @@ fn fog_density(position: vec3<f32>) -> f32 {
     return clamp(density, 0.015, 2.5);
 }
 
+
+fn fog_pack_depth_lighting(depth: f32, lighting: f32) -> u32 {
+    let depth_q = u32(round(clamp(depth / 8192.0, 0.0, 1.0) * 65535.0));
+    let light_q = u32(round(clamp(lighting / 8.0, 0.0, 1.0) * 65535.0));
+    return (depth_q << 16u) | light_q;
+}
+
+fn fog_unpack_depth(packed: u32) -> f32 {
+    return f32(packed >> 16u) * (8192.0 / 65535.0);
+}
+
+fn fog_unpack_lighting(packed: u32) -> f32 {
+    return f32(packed & 0xffffu) * (8.0 / 65535.0);
+}
+
 fn fog_temporal_accumulate(
     current: vec4<f32>,
     representative_position: vec3<f32>,
@@ -1637,7 +1635,10 @@ fn fog_temporal_accumulate(
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
     let current_index = pixel.y * extent.x + pixel.x;
     let clip = params.prev_vp * vec4<f32>(representative_position, 1.0);
-    var previous = FogHistory(vec4<f32>(0.0), 0.0, 0.0, 0u);
+    var previous = vec4<f32>(0.0);
+    var previous_depth = 0.0;
+    var previous_lighting = 0.0;
+    var previous_meta = 0u;
     var can_reuse = false;
     var old_count = 0u;
     if (params.frame.w > 0.5 && clip.w > 1e-4) {
@@ -1650,16 +1651,36 @@ fn fog_temporal_accumulate(
                 vec2<i32>(extent) - vec2<i32>(1),
             );
             let old_index = u32(old_pixel.y) * extent.x + u32(old_pixel.x);
-            if (parity == 0u) { previous = fog_history_b[old_index]; }
-            else { previous = fog_history_a[old_index]; }
-            old_count = previous.sample_meta & 0x3fu;
-            let valid_meta = previous.sample_meta == (0x80000000u | old_count);
-            let depth_error = abs(previous.sample_depth - receiver_depth);
+            let old_base = old_index * FOG_HISTORY_WORDS_PER_PIXEL as u32;
+            if (parity == 0u) {
+                previous = vec4<f32>(
+                    bitcast<f32>(fog_history_b[old_base]),
+                    bitcast<f32>(fog_history_b[old_base + 1u]),
+                    bitcast<f32>(fog_history_b[old_base + 2u]),
+                    bitcast<f32>(fog_history_b[old_base + 3u]),
+                );
+                previous_depth = fog_unpack_depth(fog_history_b[old_base + 4u]);
+                previous_lighting = fog_unpack_lighting(fog_history_b[old_base + 4u]);
+                previous_meta = fog_history_b[old_base + 5u];
+            } else {
+                previous = vec4<f32>(
+                    bitcast<f32>(fog_history_a[old_base]),
+                    bitcast<f32>(fog_history_a[old_base + 1u]),
+                    bitcast<f32>(fog_history_a[old_base + 2u]),
+                    bitcast<f32>(fog_history_a[old_base + 3u]),
+                );
+                previous_depth = fog_unpack_depth(fog_history_a[old_base + 4u]);
+                previous_lighting = fog_unpack_lighting(fog_history_a[old_base + 4u]);
+                previous_meta = fog_history_a[old_base + 5u];
+            }
+            old_count = previous_meta & 0x3fu;
+            let valid_meta = previous_meta == (0x80000000u | old_count);
+            let depth_error = abs(previous_depth - receiver_depth);
             let depth_tolerance = max(8.0, receiver_depth * 0.18);
-            let light_error = abs(previous.lighting_fingerprint - lighting_fingerprint);
-            let light_tolerance = max(0.18, max(abs(previous.lighting_fingerprint), abs(lighting_fingerprint)) * 0.35);
+            let light_error = abs(previous_lighting - lighting_fingerprint);
+            let light_tolerance = max(0.18, max(abs(previous_lighting), abs(lighting_fingerprint)) * 0.35);
             can_reuse = valid_meta && old_count > 0u && old_count <= MAX_FOG_HISTORY_SAMPLES
-                && previous.sample_depth > 0.0
+                && previous_depth > 0.0
                 && depth_error <= depth_tolerance
                 && light_error <= light_tolerance;
         }
@@ -1670,16 +1691,31 @@ fn fog_temporal_accumulate(
         let rgb_delta = max(vec3<f32>(0.025), abs(current.rgb) * 0.65 + vec3<f32>(0.015));
         let alpha_delta = 0.10 + abs(current.a) * 0.15;
         let clamped_history = vec4<f32>(
-            clamp(previous.scatter_transmittance.rgb, current.rgb - rgb_delta, current.rgb + rgb_delta),
-            clamp(previous.scatter_transmittance.a, current.a - alpha_delta, current.a + alpha_delta),
+            clamp(previous.rgb, current.rgb - rgb_delta, current.rgb + rgb_delta),
+            clamp(previous.a, current.a - alpha_delta, current.a + alpha_delta),
         );
         let history_weight = min(f32(old_count) / f32(old_count + 1u), 0.90);
         result = mix(current, clamped_history, history_weight);
         new_count = min(old_count + 1u, MAX_FOG_HISTORY_SAMPLES);
     }
-    let record = FogHistory(result, receiver_depth, lighting_fingerprint, 0x80000000u | new_count);
-    if (parity == 0u) { fog_history_a[current_index] = record; }
-    else { fog_history_b[current_index] = record; }
+    let current_base = current_index * FOG_HISTORY_WORDS_PER_PIXEL as u32;
+    let packed_depth_lighting = fog_pack_depth_lighting(receiver_depth, lighting_fingerprint);
+    let packed_meta = 0x80000000u | new_count;
+    if (parity == 0u) {
+        fog_history_a[current_base] = bitcast<u32>(result.r);
+        fog_history_a[current_base + 1u] = bitcast<u32>(result.g);
+        fog_history_a[current_base + 2u] = bitcast<u32>(result.b);
+        fog_history_a[current_base + 3u] = bitcast<u32>(result.a);
+        fog_history_a[current_base + 4u] = packed_depth_lighting;
+        fog_history_a[current_base + 5u] = packed_meta;
+    } else {
+        fog_history_b[current_base] = bitcast<u32>(result.r);
+        fog_history_b[current_base + 1u] = bitcast<u32>(result.g);
+        fog_history_b[current_base + 2u] = bitcast<u32>(result.b);
+        fog_history_b[current_base + 3u] = bitcast<u32>(result.a);
+        fog_history_b[current_base + 4u] = packed_depth_lighting;
+        fog_history_b[current_base + 5u] = packed_meta;
+    }
     return result;
 }
 
