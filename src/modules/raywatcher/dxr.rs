@@ -603,7 +603,14 @@ mod imp {
             flags: d12::D3D12_RESOURCE_FLAGS,
             initial_state: d12::D3D12_RESOURCE_STATES,
         ) -> Result<Self, String> {
-            Self::create_with_category(device, size, heap_type, flags, initial_state, Category::Other)
+            Self::create_with_category(
+                device,
+                size,
+                heap_type,
+                flags,
+                initial_state,
+                Category::Other,
+            )
         }
 
         unsafe fn create_with_category(
@@ -1589,10 +1596,8 @@ mod imp {
                 let mut staging = vec![vertices, tris_upload, mats_upload];
                 // The dynamic character/NPC path also uses this allocation. Keep
                 // one grow-only buffer sized for the largest static/dynamic build.
-                let scratch_before_bytes = reusable_scratch
-                    .as_ref()
-                    .map(|(cap, _)| *cap)
-                    .unwrap_or(0);
+                let scratch_before_bytes =
+                    reusable_scratch.as_ref().map(|(cap, _)| *cap).unwrap_or(0);
                 let need_new_scratch = reusable_scratch
                     .as_ref()
                     .is_none_or(|(cap, _)| *cap < scratch_size);
@@ -1610,7 +1615,7 @@ mod imp {
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         Category::Dynamic,
-                )?;
+                    )?;
                     *reusable_scratch = Some((new_cap, buf));
                 }
                 let scratch_after_bytes = reusable_scratch.as_ref().unwrap().0;
@@ -1697,7 +1702,7 @@ mod imp {
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                         Category::Blas,
-                )?;
+                    )?;
                     eprintln!(
                         "[Raywatcher] Static BLAS compaction: {} -> {} bytes ({:.1}% smaller)",
                         blas.size,
@@ -1744,7 +1749,9 @@ mod imp {
                         copy_list_ptr as *mut c_void,
                         &IID_ID3D12_GRAPHICS_COMMAND_LIST4,
                     )
-                    .map_err(|hr| format!("DXR compact-copy command list QueryInterface failed (0x{hr:08x})"))?;
+                    .map_err(|hr| {
+                        format!("DXR compact-copy command list QueryInterface failed (0x{hr:08x})")
+                    })?;
                     cmdlist4_copy_as(copy_list4, blas_for_scene.gpu_va, source.gpu_va);
                     let mut copy_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
                     copy_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2088,15 +2095,19 @@ mod imp {
                 return;
             }
             let done = self.ring.completed_fence();
-            let freed_compacted_blas = self.retired_buffers.iter()
+            let freed_compacted_blas = self
+                .retired_buffers
+                .iter()
                 .filter(|(fence, _)| *fence <= done)
                 .flat_map(|(_, buffers)| buffers.iter())
                 .filter(|buffer| buffer.category == Category::Blas)
                 .map(|buffer| buffer.size)
                 .sum::<u64>();
             if freed_compacted_blas > 0 {
-                eprintln!("[MEM] compacted_source_blas_freed={:.1} MiB fence={done}",
-                    freed_compacted_blas as f64 / (1024.0 * 1024.0));
+                eprintln!(
+                    "[MEM] compacted_source_blas_freed={:.1} MiB fence={done}",
+                    freed_compacted_blas as f64 / (1024.0 * 1024.0)
+                );
             }
             self.retired_buffers.retain(|(f, _)| *f > done);
             self.retired_scenes.retain(|(f, _)| *f > done);
@@ -2199,7 +2210,7 @@ mod imp {
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
                         Category::Dynamic,
-                )?;
+                    )?;
                     buf.map_persistent()?;
                     self.dyn_verts[s] = Some((cap, buf));
                 }
@@ -2263,7 +2274,7 @@ mod imp {
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                         Category::Dynamic,
-                )?;
+                    )?;
                     self.dyn_blas[s] = Some((cap, buf));
                 }
                 let blas_gpu_va = self.dyn_blas[s].as_ref().unwrap().1.gpu_va;
@@ -2379,7 +2390,7 @@ mod imp {
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                         Category::Dynamic,
-                )?;
+                    )?;
                     self.dyn_tlas[s] = Some((cap, buf));
                 }
                 let tlas_gpu_va = self.dyn_tlas[s].as_ref().unwrap().1.gpu_va;
