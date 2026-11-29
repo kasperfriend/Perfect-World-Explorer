@@ -1852,8 +1852,9 @@ pub fn multiplier_support_for_refresh(
 /// reduction on non-Intel GPUs is only enabled while XeSS Frame Generation is
 /// active. Intel also requires other wait-based frame limiters to be disabled.
 /// Accordingly standalone XeLL is available only with Frame Generation Off;
-/// XeSS-FG owns its mandatory context, while FSR/DLSS-FG are not combined with
-/// an independent XeLL session.
+/// XeLL is supported on Intel Arc A-Series or later only. XeSS-FG owns its
+/// mandatory context, while FSR/DLSS-FG are not combined with an independent
+/// XeLL session.
 pub fn support_latency(
     mode: LatencyMode,
     frame_generation: FrameGenMethod,
@@ -2624,6 +2625,21 @@ mod tests {
         // `upscaling=fsr` + `fsr_version` explicitly (see view_settings).
         assert_eq!(UpscaleMethod::parse("fsr"), None);
         assert_eq!(UpscaleMethod::parse("FSR4.1"), Some(UpscaleMethod::Fsr4));
+    }
+
+    #[test]
+    fn intel_arc_detection_requires_vendor_and_arc_name() {
+        assert!(intel_arc_a770().is_intel_arc());
+        assert!(!nvidia_rtx4070().is_intel_arc());
+        assert!(!amd_rx9070().is_intel_arc());
+        let intel_uhd = GpuFacts::from_parts(
+            VENDOR_INTEL,
+            0x1234,
+            "Intel(R) UHD Graphics 770",
+            "dx12",
+            false,
+        );
+        assert!(!intel_uhd.is_intel_arc());
     }
 
     #[test]
