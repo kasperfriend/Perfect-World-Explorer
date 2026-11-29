@@ -7367,6 +7367,30 @@ mod reflection_sampling_regression_tests {
     }
 
     #[test]
+    fn full_resolution_raster_surface_aliases_the_later_output() {
+        assert_eq!(
+            GPU_SOURCE
+                .matches("plane(device, \"raywatcher output / full-resolution raster\"")
+                .count(),
+            2,
+            "constructor and resize must each allocate only the shared surface"
+        );
+        assert_eq!(
+            GPU_SOURCE.matches("let screen_raster_view = output.create_view").count(),
+            2,
+            "constructor and resize must sample the shared output allocation for the trace"
+        );
+        assert!(!GPU_SOURCE.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture"));
+        let trace = GPU_SOURCE
+            .find("label: Some(\"raywatcher trace\"),\n                timestamp_writes: None,")
+            .expect("trace dispatch");
+        let temporal = GPU_SOURCE
+            .find("label: Some(\"raywatcher temporal\"),\n                timestamp_writes: None,")
+            .expect("temporal dispatch");
+        assert!(trace < temporal, "trace must finish reading the raster surface before denoising overwrites it");
+    }
+
+    #[test]
     fn reflections_are_water_only_and_distant_dxr_keeps_alpha_tested_foliage() {
         assert!(!GBUF_PREP_SHADER.contains("spec_contrast > 0.14"));
         assert!(!GBUF_PREP_SHADER.contains("roughness = clamp(0.34"));
