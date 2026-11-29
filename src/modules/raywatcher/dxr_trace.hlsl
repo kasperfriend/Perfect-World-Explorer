@@ -465,9 +465,13 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         return float3(0.0, 0.0, 0.0);
     }
 
-    float forward_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.78);
-    float broad_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.28);
-    float phase = forward_phase * 0.15 + broad_phase * 1.38;
+    // A single forward-scattering Mie lobe keeps the effect tied to the
+    // active celestial disc. The previous broad secondary lobe illuminated
+    // almost the entire view and read as haze rather than distinct shafts.
+    float alignment = dot(view_dir, light_dir);
+    float forward_alignment = max(alignment, 0.0);
+    float source_facing = smoothstep(0.45, 0.82, forward_alignment);
+    float phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
     // Moonlight uses the same traced path but remains cool and restrained.
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
@@ -488,8 +492,7 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
 
         // Low-amplitude height and world-space density variation keeps shafts smooth.
         float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
-        float wisps = 0.94 + 0.06 * sin(dot(sample_pos, float3(0.013, 0.009, 0.011)));
-        float density = 0.0032 * height_density * wisps;
+        float density = 0.0012 * height_density;
         float optical_step = density * step_length;
 
         float disk_u = (float(step_index) + 0.5) / 10.0;
@@ -508,7 +511,7 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         );
         if (!blocked) {
             float view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.75 * moon_boost);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.95 * moon_boost);
         }
         optical_depth += optical_step * 0.58;
     }
