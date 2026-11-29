@@ -364,8 +364,10 @@ once-per-second reports:
   may display additional frames.
 
 D3D12 native command-ring fence waits above 0.25 ms are also logged with
-their subsystem tag, so a slow upscaler/FG stage can be tied to an actual
-allocator-reuse stall rather than guessed from its aggregate time.
+their subsystem tag. Slow vendor calls are identified separately too: FSR's
+frame-generation dispatch, DLSS-G's NGX evaluation calls, and XeSS-FG's proxy
+resource/command preparation. This helps distinguish SDK CPU overhead from
+allocator-reuse stalls and the VSync time spent in Present.
 
 These are CPU-side timings, not GPU execution timestamps. A long scene or
 upscaler stage can include driver/queue back-pressure, so it is not proof that
