@@ -1645,7 +1645,8 @@ impl GpuPage {
             .map(|atlas| atlas.total_bytes)
             .unwrap_or_else(|| page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>());
         let atlas_allocation = std::sync::Arc::new(crate::mem_stats::Allocation::new(
-            crate::mem_stats::Category::ScenerAtlas, atlas_bytes as u64,
+            crate::mem_stats::Category::ScenerAtlas,
+            atlas_bytes as u64,
         ));
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
@@ -1685,7 +1686,15 @@ impl GpuPage {
             // after extraction instead of duplicating the full RGBA allocation.
             Arc::new((SIDE, page.used_height, Vec::new()))
         };
-        Self::geometry(device, page, normal, reflected, atlas_thumb, atlas_format, atlas_allocation)
+        Self::geometry(
+            device,
+            page,
+            normal,
+            reflected,
+            atlas_thumb,
+            atlas_format,
+            atlas_allocation,
+        )
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
     /// original texture/view alive; no second allocation or texture upload.
@@ -1813,8 +1822,10 @@ impl GpuPage {
                 page.indices.len()
             );
         }
-        let vertex_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
-        let index_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
+        let vertex_allocation =
+            crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
+        let index_allocation =
+            crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
         Self {
             vertex,
             index,
@@ -2214,7 +2225,10 @@ mod page_tests {
         assert_eq!(page_index_format(65_535), wgpu::IndexFormat::Uint16);
         assert_eq!(page_index_format(65_536), wgpu::IndexFormat::Uint16);
         assert_eq!(page_index_format(65_537), wgpu::IndexFormat::Uint32);
-        assert_eq!(page_index_format(MAX_PAGE_VERTICES), wgpu::IndexFormat::Uint32);
+        assert_eq!(
+            page_index_format(MAX_PAGE_VERTICES),
+            wgpu::IndexFormat::Uint32
+        );
     }
     fn solid(fill: u8, side: usize) -> crate::objects::Texture {
         crate::objects::Texture {

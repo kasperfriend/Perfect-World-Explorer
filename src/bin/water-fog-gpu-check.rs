@@ -8,10 +8,10 @@
 //! recovered triples: white 100..400 above water, blue 10..60 below it.
 #![allow(dead_code)]
 use wgpu::util::DeviceExt;
-#[path = "../mem_stats.rs"]
-mod mem_stats;
 #[path = "../fog_matrix.rs"]
 mod fog_matrix;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../water_gpu.rs"]
 mod water_gpu;
 /// Minimal stand-in: the water module only needs the vertex stride and layout.

@@ -694,35 +694,44 @@ impl WaterGpu {
         let reflection = color(device, format, rw, rh);
         let refraction = color(device, format, w, h);
         let scene = color(device, format, w, h);
-        let reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(super::gpu::depth(device, rw, rh), crate::mem_stats::Category::RenderTarget);
-        let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("water scene depth copy"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        }), crate::mem_stats::Category::RenderTarget);
-        let terrain_depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("water terrain-only depth"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        }), crate::mem_stats::Category::RenderTarget);
+        let reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+            super::gpu::depth(device, rw, rh),
+            crate::mem_stats::Category::RenderTarget,
+        );
+        let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water scene depth copy"),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
+        let terrain_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("water terrain-only depth"),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let terrain_depth_view = terrain_depth.create_view(&Default::default());
         let sample_depth_view = sample_depth.create_view(&Default::default());
         let normal_view = normal.create_view(&wgpu::TextureViewDescriptor {
@@ -810,7 +819,10 @@ impl WaterGpu {
         }
         let (rw, rh) = if enabled { (w, h) } else { (1, 1) };
         self.targets.reflection = color(device, self.format, rw, rh);
-        self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(super::gpu::depth(device, rw, rh), crate::mem_stats::Category::RenderTarget);
+        self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+            super::gpu::depth(device, rw, rh),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
             ..Default::default()
