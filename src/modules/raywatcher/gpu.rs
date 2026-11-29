@@ -2627,7 +2627,9 @@ fn grid_coord(pixel: vec2<i32>, render_size: vec2<i32>, grid_dim: vec2<u32>) -> 
     return vec2<i32>(clamp(mapped, vec2<f32>(0.0), g - vec2<f32>(1.0)));
 }
 
-const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;\n\nstruct ReprojectResult {
+const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;
+
+struct ReprojectResult {
     colour: vec3<f32>,
     light_factor: f32,
     moments: vec2<f32>,
