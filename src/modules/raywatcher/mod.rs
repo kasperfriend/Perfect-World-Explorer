@@ -443,7 +443,7 @@ impl Raywatcher {
         changed_effects |= ui
             .checkbox(&mut effects.volumetric_god_rays, "Volumetric god rays")
             .on_hover_text(
-                "Ray-marches the world-space atmosphere and traces visibility toward the active sun or moon. Adds soft, light-coloured shafts over the RT lighting.",
+                "Traces the active sun or moon through world-space geometry to add camera-independent shafts to trees, buildings and terrain. The sky retains volumetric atmospheric scattering.",
             )
             .changed();
         if changed_effects {
