@@ -7627,11 +7627,10 @@ pub fn run(
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))
         .ok_or("surface configuration unavailable")?;
     config.format = surface_format;
-    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-        config.present_mode = wgpu::PresentMode::Mailbox;
-    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-        config.present_mode = wgpu::PresentMode::Immediate;
-    }
+    // Every current latency strategy (VSync and XeLL) presents at sync
+    // interval 1. Start with FIFO rather than selecting Mailbox/Immediate here
+    // and reconfiguring the surface on the first redraw.
+    config.present_mode = wgpu::PresentMode::Fifo;
     if surface_format.is_srgb() {
         config
             .view_formats
