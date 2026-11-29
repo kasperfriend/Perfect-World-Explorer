@@ -930,16 +930,10 @@ impl GpuFrameProfiler {
                 let queue_end = u64::from_ne_bytes(mapped[24..32].try_into().unwrap());
                 drop(mapped);
                 slot.readback.unmap();
-                let queue_span = gpu_timestamp_delta_ms(
-                    queue_start,
-                    queue_end,
-                    self.timestamp_period_ns,
-                );
-                let scene_span = gpu_timestamp_delta_ms(
-                    scene_start,
-                    scene_end,
-                    self.timestamp_period_ns,
-                );
+                let queue_span =
+                    gpu_timestamp_delta_ms(queue_start, queue_end, self.timestamp_period_ns);
+                let scene_span =
+                    gpu_timestamp_delta_ms(scene_start, scene_end, self.timestamp_period_ns);
                 match (queue_span, scene_span) {
                     (Some(queue_ms), Some(scene_ms)) => {
                         self.queue_span_samples_ms.push(queue_ms);
@@ -1009,9 +1003,11 @@ impl GpuFrameProfiler {
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 32);
         queue.submit(Some(encoder.finish()));
         let completed = self.completed_tx.clone();
-        slot.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = completed.send((index, result.is_ok()));
-        });
+        slot.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = completed.send((index, result.is_ok()));
+            });
     }
 
     fn report(&mut self) {
@@ -1028,7 +1024,11 @@ impl GpuFrameProfiler {
                 / self.queue_span_samples_ms.len() as f64;
             let queue_p95 = frame_percentile(&self.queue_span_samples_ms, 0.95);
             let queue_p99 = frame_percentile(&self.queue_span_samples_ms, 0.99);
-            let queue_max = self.queue_span_samples_ms.last().copied().unwrap_or_default();
+            let queue_max = self
+                .queue_span_samples_ms
+                .last()
+                .copied()
+                .unwrap_or_default();
             let scene_avg = self.scene_samples_ms.iter().sum::<f64>()
                 / self.scene_samples_ms.len().max(1) as f64;
             let scene_p95 = frame_percentile(&self.scene_samples_ms, 0.95);
@@ -12210,7 +12210,10 @@ mod gpu_timestamp_tests {
     #[test]
     fn timestamp_delta_converts_ticks_and_handles_counter_wrap() {
         assert_eq!(gpu_timestamp_delta_ms(1_000, 4_000, 1.0), Some(0.003));
-        assert_eq!(gpu_timestamp_delta_ms(u64::MAX - 1, 1, 1_000.0), Some(0.003));
+        assert_eq!(
+            gpu_timestamp_delta_ms(u64::MAX - 1, 1, 1_000.0),
+            Some(0.003)
+        );
         assert_eq!(gpu_timestamp_delta_ms(1, 2, 0.0), None);
         assert_eq!(gpu_timestamp_delta_ms(1, 2, f64::NAN), None);
         assert_eq!(gpu_timestamp_delta_ms(0, 20_000_000_000, 1_000.0), None);
