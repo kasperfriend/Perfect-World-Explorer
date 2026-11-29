@@ -138,7 +138,7 @@ pub struct Pyramid {
     dummy_view: wgpu::TextureView,
     pipeline: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
-    _params: Vec<wgpu::Buffer>,
+    _params: Vec<crate::mem_stats::TrackedGpuBuffer>,
     /// Bind groups are immutable until the scene-depth texture is resized.
     depth_bindings: Option<Vec<wgpu::BindGroup>>,
 }
@@ -375,11 +375,11 @@ impl Pyramid {
                 mode,
                 pad: 0,
             };
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Hi-Z level parameters"),
                 contents: bytemuck::bytes_of(&data),
                 usage: wgpu::BufferUsages::UNIFORM,
-            });
+            }), crate::mem_stats::Category::Other);
             params.push(uniform);
         }
         Ok(Self {
