@@ -476,8 +476,8 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     float angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
     uint step_count = march_distance > 120.0 ? 20u : 12u;
     float step_length = march_distance / float(step_count);
-    float pixel_hash = frac(sin(dot(float2(pixel), float2(127.1, 311.7))) * 43758.5453);
-    float rotation = pixel_hash * 6.28318530718;
+    // Match the deterministic WGSL pattern; no per-pixel random shimmer.
+    float rotation = 0.78539816339;
     float2 disc_offsets[4] = {
         float2(0.35355339, 0.0), float2(-0.35355339, 0.0),
         float2(0.0, 0.35355339), float2(0.0, -0.35355339)
