@@ -467,6 +467,11 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
 
     float forward_alignment = max(dot(view_dir, light_dir), 0.0);
     float source_facing = smoothstep(0.45, 0.82, forward_alignment);
+    // Outside the narrow source-facing cone no shafts are visible, so avoid
+    // issuing the expensive per-step DXR visibility queries for these pixels.
+    if (source_facing <= 0.001) {
+        return float3(0.0, 0.0, 0.0);
+    }
     float phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
