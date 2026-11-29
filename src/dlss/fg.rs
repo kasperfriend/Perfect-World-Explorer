@@ -63,7 +63,7 @@ use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT
 use winapi::um::d3d12 as d3d12_ty;
 use winapi::um::handleapi::CloseHandle;
 use winapi::um::synchapi::WaitForSingleObject;
-use winapi::um::winbase::{WAIT_FAILED, WAIT_OBJECT_0};
+use winapi::um::winbase::WAIT_OBJECT_0;
 use winapi::um::winnt::HANDLE;
 // Provides `uuidof()` on the COM interfaces.
 use winapi::Interface;
@@ -193,7 +193,7 @@ impl FrameLatencyWaitable {
         // keep the handle active and try again on the next redraw.
         const WAIT_TIMEOUT_MS: u32 = 250;
         let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
-        if (result == WAIT_FAILED || result != WAIT_OBJECT_0)
+        if result != WAIT_OBJECT_0
             && !self.wait_warning_reported.replace(true)
         {
             crate::dlss::diag(&format!(
