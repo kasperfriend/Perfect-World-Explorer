@@ -135,7 +135,7 @@ fn migrate_legacy_directory(source: &Path, destination: &Path) -> io::Result<boo
 
     let leaf = destination
         .file_name()
-        .unwrap_or_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name"))?
         .to_string_lossy();
     let staging = parent.join(format!(".{leaf}.migrating-{}", std::process::id()));
     if staging.exists() {
@@ -191,7 +191,7 @@ fn move_file_if_missing(source: &Path, destination: &Path) -> io::Result<bool> {
 
     let leaf = destination
         .file_name()
-        .unwrap_or_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name"))?
         .to_string_lossy();
     let staging = parent.join(format!(".{leaf}.migrating-{}.tmp", std::process::id()));
     fs::copy(source, &staging)?;
