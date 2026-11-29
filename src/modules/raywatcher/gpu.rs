@@ -7051,12 +7051,9 @@ mod shader_optimization_regression_tests {
     #[test]
     fn restir_reuse_rejects_large_screen_space_history_carryover_in_both_backends() {
         let dxr = include_str!("dxr_trace.hlsl");
-        assert!(RAY_SHADER.contains(
-            "let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);"
-        ));
-        assert!(dxr.contains(
-            "float2 reprojection_delta = float2(previous_pixel) - float2(pixel);"
-        ));
+        assert!(RAY_SHADER
+            .contains("let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);"));
+        assert!(dxr.contains("float2 reprojection_delta = float2(previous_pixel) - float2(pixel);"));
         assert!(RAY_SHADER.contains(
             "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
         ));
