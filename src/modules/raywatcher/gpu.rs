@@ -7255,6 +7255,17 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
+    fn volumetric_toggle_uses_a_dedicated_effect_bit() {
+        let mut effects = super::super::plan::Effects::default();
+        effects.volumetric_god_rays = false;
+        let disabled = super::RayParams::effect_bits(effects);
+        effects.volumetric_god_rays = true;
+        let enabled = super::RayParams::effect_bits(effects);
+        assert_eq!(enabled, disabled | 8192);
+        assert_eq!(enabled & 8192, 8192);
+    }
+
+    #[test]
     fn sun_moon_volumetric_shafts_are_ray_traced_in_both_backends() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(RAY_SHADER.contains("fn volumetric_god_rays("));
