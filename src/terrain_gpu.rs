@@ -1570,9 +1570,13 @@ fn upload_masks(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
+    let metadata_bytes = info_data.len() * std::mem::size_of::<MaskInfoGpu>()
+        + palettes.len() * std::mem::size_of::<u32>();
     Ok(MaskResources {
         texture: masktex,
-        bytes: allocated_bytes,
+        // Include descriptors and palettes: this is the complete GPU mask
+        // footprint, not merely the R8 texture allocation.
+        bytes: allocated_bytes + metadata_bytes,
         mv,
         area_buffer,
         layer_buffer,
@@ -2176,13 +2180,13 @@ mod tests {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut m = crate::material::cutoff_mask_fixture();
         let full = upload_masks(&device, &queue, &m, &[0]).unwrap();
-        // All 400 synthetic masks are single-value planes and are represented
-        // by one palette byte each; the R8 atlas itself needs only its sentinel.
-        assert_eq!(full.bytes, 16);
+        // All 400 synthetic masks are single-value planes: they need no R8
+        // pixel storage, only one descriptor and one packed palette word each.
+        assert_eq!(full.bytes, 16 + 400 * 16 + 400 * 4);
         drop(full);
         let near = m.take_window(Some([2, 3, 5, 6]));
         let compact = upload_masks(&device, &queue, &near, &[0]).unwrap();
-        assert_eq!(compact.bytes, 16);
+        assert_eq!(compact.bytes, 16 + 9 * 16 + 9 * 4);
         // Read actual GPU records: cold global IDs must be empty, not aliased
         // to a neighbouring area; retained layers must use compact mask slots.
         fn read_buffer(
