@@ -61,22 +61,26 @@ pub struct PresentEncode {
 impl PresentEncode {
     fn texture(device: &wgpu::Device, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
         let alternate = [INTERMEDIATE.remove_srgb_suffix()];
-        crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("presentation encode intermediate"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: INTERMEDIATE,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &alternate,
-        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(INTERMEDIATE, w, h, 1, 1, 1))
+        crate::mem_stats::TrackedGpuTexture::new(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("presentation encode intermediate"),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: INTERMEDIATE,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &alternate,
+            }),
+            crate::mem_stats::Category::RenderTarget,
+            crate::mem_stats::texture_allocation_bytes(INTERMEDIATE, w, h, 1, 1, 1),
+        )
     }
 
     pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, w: u32, h: u32) -> Self {

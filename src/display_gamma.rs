@@ -36,40 +36,53 @@ pub struct DisplayGamma {
     uniform: crate::mem_stats::TrackedGpuBuffer,
 }
 impl DisplayGamma {
-    fn frame(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
+    fn frame(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> crate::mem_stats::TrackedGpuTexture {
         let alternate = [format.remove_srgb_suffix()];
         let views = if format.is_srgb() {
             &alternate[..]
         } else {
             &[]
         };
-        crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("fullscreen frame before display gamma"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: views,
-        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1))
+        crate::mem_stats::TrackedGpuTexture::new(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("fullscreen frame before display gamma"),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: views,
+            }),
+            crate::mem_stats::Category::RenderTarget,
+            crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1),
+        )
     }
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         let frame = Self::frame(device, format, w, h);
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("display gamma setting"),
-            contents: bytemuck::bytes_of(&Params {
-                setting: 41.,
-                srgb: if format.is_srgb() { 1. } else { 0. },
-                _pad: [0.; 2],
-                ramp: gamma_curve::table(41.),
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("display gamma setting"),
+                contents: bytemuck::bytes_of(&Params {
+                    setting: 41.,
+                    srgb: if format.is_srgb() { 1. } else { 0. },
+                    _pad: [0.; 2],
+                    ramp: gamma_curve::table(41.),
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("display gamma layout"),
             entries: &[

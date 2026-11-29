@@ -1,14 +1,14 @@
 //! Read back the production whole-frame gamma pass through UNORM and sRGB targets.
 //! Run with: cargo run --bin display-gamma-gpu-check
 #![allow(dead_code)]
-#[path = "../mem_stats.rs"]
-mod mem_stats;
 #[path = "../color_chain.rs"]
 mod color_chain;
 #[path = "../display_gamma.rs"]
 mod display_gamma;
 #[path = "../gamma_curve.rs"]
 mod gamma_curve;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../present_encode.rs"]
 mod present_encode;
 

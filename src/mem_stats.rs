@@ -13,8 +13,24 @@ pub enum Category {
     Other = 6,
 }
 
-const NAMES: [&str; 7] = ["scenery_atlas", "model_texture", "blas", "tlas", "render_target", "dynamic", "other"];
-static COUNTERS: [AtomicU64; 7] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+const NAMES: [&str; 7] = [
+    "scenery_atlas",
+    "model_texture",
+    "blas",
+    "tlas",
+    "render_target",
+    "dynamic",
+    "other",
+];
+static COUNTERS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 static DYNAMIC_REALLOCS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 #[derive(Clone, Copy, Debug)]
@@ -223,7 +239,11 @@ pub fn report(label: &str) {
     for (i, c) in COUNTERS.iter().enumerate() {
         let bytes = c.load(Ordering::Relaxed);
         total = total.saturating_add(bytes);
-        fields.push_str(&format!(" {}={:.1}", NAMES[i], bytes as f64 / (1024.0 * 1024.0)));
+        fields.push_str(&format!(
+            " {}={:.1}",
+            NAMES[i],
+            bytes as f64 / (1024.0 * 1024.0)
+        ));
     }
     eprintln!(
         "[MEM] {label}{} total={:.1} MiB",
@@ -262,15 +282,23 @@ impl DxgiMemoryMonitor {
         use winapi::shared::winerror::DXGI_ERROR_NOT_FOUND;
 
         let Some((wanted_low, wanted_high)) = adapter_luid else {
-            eprintln!("[MEM] DXGI adapter LUID unavailable; process memory reporting remains active");
-            return Self { adapter: null_mut(), last: None };
+            eprintln!(
+                "[MEM] DXGI adapter LUID unavailable; process memory reporting remains active"
+            );
+            return Self {
+                adapter: null_mut(),
+                last: None,
+            };
         };
 
         unsafe {
             let mut factory: *mut IDXGIFactory1 = null_mut();
             let hr = CreateDXGIFactory1(&IID_IDXGIFactory1, &mut factory as *mut _ as *mut *mut _);
             if hr < 0 || factory.is_null() {
-                return Self { adapter: null_mut(), last: None };
+                return Self {
+                    adapter: null_mut(),
+                    last: None,
+                };
             }
 
             let mut found: *mut IDXGIAdapter3 = null_mut();
@@ -305,7 +333,10 @@ impl DxgiMemoryMonitor {
             if found.is_null() {
                 eprintln!("[MEM] DXGI adapter matching active D3D12 LUID was not found");
             }
-            Self { adapter: found, last: None }
+            Self {
+                adapter: found,
+                last: None,
+            }
         }
     }
 
@@ -321,8 +352,11 @@ impl DxgiMemoryMonitor {
             } else {
                 let mut info: DXGI_QUERY_VIDEO_MEMORY_INFO = std::mem::zeroed();
                 if (*self.adapter).QueryVideoMemoryInfo(
-                    0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info,
-                ) >= 0 {
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    &mut info,
+                ) >= 0
+                {
                     (Some(info.CurrentUsage), Some(info.Budget))
                 } else {
                     (None, None)
@@ -411,7 +445,10 @@ mod tests {
             let allocation = Allocation::new(Category::Other, 123_456);
             assert_eq!(allocation.bytes(), 123_456);
         }
-        assert_eq!(COUNTERS[Category::Other as usize].load(Ordering::Relaxed), before);
+        assert_eq!(
+            COUNTERS[Category::Other as usize].load(Ordering::Relaxed),
+            before
+        );
     }
 
     #[test]
