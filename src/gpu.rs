@@ -9305,6 +9305,7 @@ pub fn run(
                             // Raywatcher decides before the world pass which
                             // original effects to leave off, so a replaced
                             // effect never draws twice (or at all).
+                            let raywatcher_plan_started = Instant::now();
                             renderer
                                 .modules
                                 .raywatcher_mut()
@@ -9312,6 +9313,8 @@ pub fn run(
                             let ray_overrides = renderer
                                 .raywatcher_plan(world_extent, camera_jumped);
                             renderer.raywatcher_overrides = ray_overrides;
+                            let raywatcher_plan_cpu_ms =
+                                raywatcher_plan_started.elapsed().as_secs_f64() * 1000.0;
                             let scene_cpu_started = Instant::now();
                             renderer.render(
                                 &world_view,
@@ -9350,8 +9353,8 @@ pub fn run(
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
-                            let raywatcher_cpu_ms =
-                                raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let raywatcher_cpu_ms = raywatcher_plan_cpu_ms
+                                + raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
                             let upscaler_cpu_started = Instant::now();
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
