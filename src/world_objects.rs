@@ -579,8 +579,7 @@ struct Builder {
     atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
-    encoded_tiles_bc1: HashMap<(usize,usize,[u8;32]),crate::texture_atlas::Slot>,
-    encoded_tiles_bc3: HashMap<(usize,usize,[u8;32]),crate::texture_atlas::Slot>,
+    encoded_tiles: HashMap<(usize, usize, [u8; 32], [u8; 32]), crate::texture_atlas::Slot>,
     deduplicated_tiles: usize,
     deduplicated_tile_bytes: usize,
     packing: crate::texture_atlas::Atlas,
@@ -596,8 +595,7 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: None,
             slots: HashMap::new(),
-            encoded_tiles_bc1: HashMap::new(),
-            encoded_tiles_bc3: HashMap::new(),
+            encoded_tiles: HashMap::new(),
             deduplicated_tiles: 0,
             deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
@@ -612,8 +610,7 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: Some(source),
             slots: HashMap::new(),
-            encoded_tiles_bc1: HashMap::new(),
-            encoded_tiles_bc3: HashMap::new(),
+            encoded_tiles: HashMap::new(),
             deduplicated_tiles: 0,
             deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
@@ -686,14 +683,15 @@ fn allocate_slot(page:&mut Builder,key:TextureKey,tex:&crate::objects::Texture)-
         &&tex.rgba.len()==tex.width*tex.height*4 {
         Some(crate::scenery_bc::encoded_tile_hashes(&tex.rgba,tex.width as u32,tex.height as u32)?)
     } else {None};
-    if let Some((bc1,bc3))=hashes {
-        let k1=(tex.width,tex.height,bc1); let k3=(tex.width,tex.height,bc3);
-        if let (Some(&s1),Some(&s3))=(page.encoded_tiles_bc1.get(&k1),page.encoded_tiles_bc3.get(&k3)){
-            if s1.x==s3.x&&s1.y==s3.y&&s1.w==s3.w&&s1.h==s3.h {
-                page.slots.insert(key,s1); page.deduplicated_tiles+=1;
-                page.deduplicated_tile_bytes=page.deduplicated_tile_bytes.saturating_add(s1.w*s1.h*4);
-                return Ok((s1,None));
-            }
+    if let Some((bc1, bc3)) = hashes {
+        let encoded_key = (tex.width, tex.height, bc1, bc3);
+        if let Some(&slot) = page.encoded_tiles.get(&encoded_key) {
+            page.slots.insert(key, slot);
+            page.deduplicated_tiles += 1;
+            page.deduplicated_tile_bytes = page
+                .deduplicated_tile_bytes
+                .saturating_add(slot.w * slot.h * 4);
+            return Ok((slot, None));
         }
     }
     let mut allocate=|target:&mut Builder|{
@@ -706,10 +704,10 @@ fn allocate_slot(page:&mut Builder,key:TextureKey,tex:&crate::objects::Texture)-
         turned=Some(std::mem::replace(page,Builder::new())); slot=allocate(page);
     }
     let slot=slot.ok_or("scenery texture exceeds atlas capacity")?;
-    if let Some((bc1,bc3))=hashes {
-        if slot.x%512==0&&slot.y%512==0&&slot.w%512==0&&slot.h%512==0 {
-            page.encoded_tiles_bc1.insert((tex.width,tex.height,bc1),slot);
-            page.encoded_tiles_bc3.insert((tex.width,tex.height,bc3),slot);
+    if let Some((bc1, bc3)) = hashes {
+        if slot.x % 512 == 0 && slot.y % 512 == 0 && slot.w % 512 == 0 && slot.h % 512 == 0 {
+            page.encoded_tiles
+                .insert((tex.width, tex.height, bc1, bc3), slot);
         }
     }
     let required=(slot.y+slot.h)*SIDE*4;
