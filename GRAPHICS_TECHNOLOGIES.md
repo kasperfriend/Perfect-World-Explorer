@@ -356,12 +356,16 @@ once-per-second reports:
   remaining renderer work. This is CPU time spent inside the world renderer.
 - `End-to-end pacing` spans the full redraw transaction: time between redraw
   starts, vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
-  page-upload CPU time, world-render CPU time, ray/upscaler CPU submission,
-  frame-generation preparation, swapchain surface acquisition, final present
-  call, unclassified CPU work (UI and setup), and total redraw CPU time. Interval and total-redraw samples include
-  p95/p99/max so occasional hitches remain visible when averages look healthy.
-  The reported redraw rate is the application-rendered rate; frame generation
-  may display additional frames.
+  page-upload CPU time, world-render CPU time, Raywatcher planning/tracing,
+  temporal upscaler CPU submission, frame-generation preparation, swapchain
+  surface acquisition, final present call, unclassified CPU work (UI and setup),
+  and total redraw CPU time. Interval and total-redraw samples include p95/p99/max
+  so occasional hitches remain visible even when averages look healthy. The
+  reported redraw rate is the application-rendered rate; frame generation may
+  display additional frames. When FG is active, the log warns if its input falls
+  below 40 FPS for XeSS-FG or 30 FPS for FSR/DLSS-FG. Intel recommends 40 FPS
+  minimum and 60 FPS for best XeSS-FG latency; AMD's FSR guidance also warns that
+  low input rates can produce poor pacing/artifacts.
 
 D3D12 native command-ring fence waits above 1 ms are also logged with
 their subsystem tag. Vendor calls exceeding 5 ms are identified separately too: FSR's
