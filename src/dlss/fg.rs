@@ -36,12 +36,14 @@
 //!
 //! One app frame becomes a group of presents: the real frame followed by
 //! each generated frame, all using `Present(1, 0)` (sync interval 1). Every
-//! generated frame therefore consumes its own VSync interval. The swapchain is
-//! created without the frame-latency waitable-object flag: a one-frame queue
-//! limit would prevent the generated frames in the group from being queued.
-//! NVIDIA's published DLSS-G guidance warns that x6 at 60 Hz and above x5 at
-//! 75 Hz can accumulate queued frames and significantly increase input
-//! latency. The Graphics settings now gate x6 on the current monitor refresh.
+//! generated frame therefore consumes its own VSync interval. The swapchain
+//! keeps DXGI's frame-latency waitable object and caps queued presents at two;
+//! the app waits before starting each rendered frame. This allows a real/frame
+//! pair while keeping CPU run-ahead shallow; larger generated groups are paced
+//! by DXGI back-pressure as queue slots become available. NVIDIA's published
+//! DLSS-G guidance warns that x6 at 60 Hz and above x5 at 75 Hz can accumulate
+//! queued frames and significantly increase input latency. The Graphics
+//! settings now gate x6 on the current monitor refresh.
 
 use super::loader::{NgxApi, NGX_FEATURE_FRAME_GENERATION, NGX_VERSION_API};
 use super::params::NgxParams;
@@ -310,7 +312,7 @@ impl DlssFrameGeneration {
             ));
         }
         let factory = prepared.factory;
-        let mut desc = prepared.desc;
+        let desc = prepared.desc;
         let handover = prepared.report;
         // The shared descriptor includes DXGI's waitable-object flag. This
         // direct NGX integration owns the handle and caps the queue at two.
