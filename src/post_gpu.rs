@@ -158,9 +158,9 @@ fn texture(
     w: u32,
     h: u32,
     label: &str,
-) -> wgpu::Texture {
+) -> crate::mem_stats::TrackedGpuTexture {
     let alternate = [format.remove_srgb_suffix()];
-    device.create_texture(&wgpu::TextureDescriptor {
+    crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
             width: w.max(1),
@@ -173,34 +173,34 @@ fn texture(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: if format.is_srgb() { &alternate } else { &[] },
-    })
+    }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1))
 }
 pub struct PostGpu {
     modulation: [f32; 4],
     sharpen: bool,
     /// Lazily allocated only when sharpen is enabled; dropped when disabled
     /// (saves 8.3 MiB at 1080p / 33 MiB at 4K VRAM).
-    composite_target: std::sync::Mutex<Option<wgpu::Texture>>,
+    composite_target: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     encoded_finish: wgpu::RenderPipeline,
     sharpen_finish: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
     /// Lazily retained only while `use_post` is active; initialized `Some(...)`
     /// in `PostGpu::new` so standalone checks (`post-gpu-check`, `bloom-gpu-check`)
     /// continue to work without calling `set_scene_active`.
-    scene: std::sync::Mutex<Option<wgpu::Texture>>,
+    scene: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     /// Diagnostic-only depth-fog target; allocated only when `plan.fog`.
-    fogged: std::sync::Mutex<Option<wgpu::Texture>>,
+    fogged: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     /// Lazily allocated only when camera goes underwater (saves 8.3 MiB at
     /// 1080p / 33 MiB at 4K VRAM during normal above-water exploration).
-    warped: std::sync::Mutex<Option<wgpu::Texture>>,
+    warped: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     /// Quarter-res glow targets; allocated only when `plan.glow`.
-    downsample: std::sync::Mutex<Option<wgpu::Texture>>,
-    blur: std::sync::Mutex<Option<wgpu::Texture>>,
+    downsample: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    blur: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     /// 1x1 stand-in bound at `@binding(1)` when `!plan.glow`.
-    blur_dummy: wgpu::Texture,
+    blur_dummy: crate::mem_stats::TrackedGpuTexture,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
     fog_pipeline: wgpu::RenderPipeline,
     warp_pipeline: wgpu::RenderPipeline,
     downsample_pipeline: wgpu::RenderPipeline,
@@ -215,7 +215,7 @@ impl PostGpu {
         let downsample = std::sync::Mutex::new(None);
         let blur = std::sync::Mutex::new(None);
         let blur_dummy = texture(device, format.remove_srgb_suffix(), 1, 1, "glow blur dummy");
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post parameters"),
             contents: bytemuck::bytes_of(&Params {
                 screen: [1.; 4],
@@ -228,7 +228,7 @@ impl PostGpu {
                 ramp: gamma_curve::table(41.),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -347,7 +347,7 @@ impl PostGpu {
         }
     }
     fn ensure_target(
-        slot: &std::sync::Mutex<Option<wgpu::Texture>>,
+        slot: &std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         w: u32,

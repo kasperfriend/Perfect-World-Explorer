@@ -19,8 +19,8 @@ fn intermediate(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     size: (u32, u32),
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+) -> crate::mem_stats::TrackedGpuTexture {
+    crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("FSR 1 EASU output (native resolution)"),
         size: wgpu::Extent3d {
             width: size.0.max(1),
@@ -33,14 +33,14 @@ fn intermediate(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    })
+    }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1))
 }
 
 pub(crate) struct Fsr1Gpu {
     format: wgpu::TextureFormat,
     size: (u32, u32),
-    easu_output: wgpu::Texture,
-    params: wgpu::Buffer,
+    easu_output: crate::mem_stats::TrackedGpuTexture,
+    params: crate::mem_stats::TrackedGpuBuffer,
     layout: wgpu::BindGroupLayout,
     easu: wgpu::RenderPipeline,
     rcas: wgpu::RenderPipeline,
@@ -114,12 +114,12 @@ impl Fsr1Gpu {
             format,
             size,
             easu_output: intermediate(device, format, size),
-            params: device.create_buffer(&wgpu::BufferDescriptor {
+            params: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("FSR 1 EASU/RCAS constants"),
                 size: std::mem::size_of::<Params>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }),
+            }), crate::mem_stats::Category::Other),
             layout,
             easu: pipeline("easu"),
             rcas: pipeline("rcas"),

@@ -2141,7 +2141,7 @@ struct Renderer {
     /// consumer call sites need one per frame.
     /// Kept alive for the view below; nothing reads the texture directly.
     #[allow(dead_code)]
-    object_mv: wgpu::Texture,
+    object_mv: crate::mem_stats::TrackedGpuTexture,
     object_mv_view: wgpu::TextureView,
     center: (isize, isize),
 }
@@ -2152,8 +2152,8 @@ struct Renderer {
 /// coverage flag. `Rgba16Float` rather than `Rg16Float` because the flag needs a
 /// channel of its own and zero is a legal vector — the consumer must be able to
 /// tell "no producer wrote this pixel" from "the producer says it did not move".
-fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
+    crate::mem_stats::TrackedGpuTexture::new(let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("object motion vectors"),
         size: wgpu::Extent3d {
             width: w.max(1),
@@ -2168,7 +2168,7 @@ fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wg
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    });
+    }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Rgba16Float, w, h, 1, 1, 1));
     let view = texture.create_view(&Default::default());
     (texture, view)
 }

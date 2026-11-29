@@ -194,12 +194,12 @@ struct O { @builtin(position) pos:vec4<f32>, @location(0) world:vec3<f32>, @loca
 }
 "#;
 struct Targets {
-    reflection: wgpu::Texture,
-    refraction: wgpu::Texture,
-    scene: wgpu::Texture,
-    reflect_depth: wgpu::Texture,
-    sample_depth: wgpu::Texture,
-    terrain_depth: wgpu::Texture,
+    reflection: crate::mem_stats::TrackedGpuTexture,
+    refraction: crate::mem_stats::TrackedGpuTexture,
+    scene: crate::mem_stats::TrackedGpuTexture,
+    reflect_depth: crate::mem_stats::TrackedGpuTexture,
+    sample_depth: crate::mem_stats::TrackedGpuTexture,
+    terrain_depth: crate::mem_stats::TrackedGpuTexture,
     width: u32,
     height: u32,
     bind: wgpu::BindGroup,
@@ -232,14 +232,14 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
 
 pub struct WaterGpu {
     layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
-    normal: wgpu::Texture,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    normal: crate::mem_stats::TrackedGpuTexture,
     screen_sampler: wgpu::Sampler,
     tile_sampler: wgpu::Sampler,
     targets: Targets,
     water_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
-    edge_uniform: wgpu::Buffer,
+    edge_uniform: crate::mem_stats::TrackedGpuBuffer,
     edge_bind: wgpu::BindGroup,
     edge_near: wgpu::RenderPipeline,
     edge_far: wgpu::RenderPipeline,
@@ -251,14 +251,14 @@ pub struct WaterGpu {
     has_water: bool,
     reflections_enabled: bool,
 }
-fn color(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> wgpu::Texture {
+fn color(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
     let alternate = [format.remove_srgb_suffix()];
     let views = if format.is_srgb() {
         &alternate[..]
     } else {
         &[]
     };
-    device.create_texture(&wgpu::TextureDescriptor {
+    crate::mem_stats::TrackedGpuTexture::new(crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("water scene map"),
         size: wgpu::Extent3d {
             width: w.max(1),
@@ -274,7 +274,7 @@ fn color(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> 
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: views,
-    })
+    }), crate::mem_stats::Category::Other, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Rgba8Unorm, 1, 1, 1, 1, 1)), crate::mem_stats::Category::Other, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Rgba8Unorm, nw, nh, frames.len() as u32, frames[0].len() as u32, 1))
 }
 impl WaterGpu {
     pub fn new(
@@ -300,7 +300,7 @@ impl WaterGpu {
         has_water: bool,
     ) -> Self {
         let (tw, th) = if has_water { (w, h) } else { (1, 1) };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        crate::mem_stats::TrackedGpuBuffer::new(let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("water uniforms"),
             contents: bytemuck::bytes_of(&WaterUniform {
                 matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -313,7 +313,7 @@ impl WaterGpu {
                 fog_color: [1., 1., 1., 1.],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let normal = if has_water {
             let (nw, nh) = frames[0][0].dimensions();
             let normal = device.create_texture(&wgpu::TextureDescriptor {
@@ -544,7 +544,7 @@ impl WaterGpu {
         });
         // The client renders water_edge_vs/ps into only the refraction
         // target's alpha channel, preserving the previously rendered RGB.
-        let edge_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        crate::mem_stats::TrackedGpuBuffer::new(let edge_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("water edge uniforms"),
             contents: bytemuck::bytes_of(&EdgeUniform {
                 matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -552,7 +552,7 @@ impl WaterGpu {
                 params: [0.; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let edge_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water edge layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -674,8 +674,8 @@ impl WaterGpu {
         let reflection = color(device, format, rw, rh);
         let refraction = color(device, format, w, h);
         let scene = color(device, format, w, h);
-        let reflect_depth = super::gpu::depth(device, rw, rh);
-        let sample_depth = device.create_texture(&wgpu::TextureDescriptor {
+        let reflect_depth = crate::mem_stats::TrackedGpuTexture::new(let reflect_depth = super::gpu::depth(device, rw, rh), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Depth32Float, rw, rh, 1, 1, 1));
+        crate::mem_stats::TrackedGpuTexture::new(let sample_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("water scene depth copy"),
             size: wgpu::Extent3d {
                 width: w.max(1),
@@ -688,8 +688,8 @@ impl WaterGpu {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
-        let terrain_depth = device.create_texture(&wgpu::TextureDescriptor {
+        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Depth32Float, w, h, 1, 1, 1));
+        crate::mem_stats::TrackedGpuTexture::new(let terrain_depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("water terrain-only depth"),
             size: wgpu::Extent3d {
                 width: w.max(1),
@@ -702,7 +702,7 @@ impl WaterGpu {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Depth32Float, w, h, 1, 1, 1));
         let terrain_depth_view = terrain_depth.create_view(&Default::default());
         let sample_depth_view = sample_depth.create_view(&Default::default());
         let normal_view = normal.create_view(&wgpu::TextureViewDescriptor {

@@ -435,6 +435,7 @@ pub(crate) fn hr_ok(hr: winapi::shared::winerror::HRESULT) -> bool {
 pub(crate) struct NativeTexture2D {
     pub(crate) resource: d3d12::Resource,
     pub(crate) texture: wgpu::Texture,
+    _allocation: crate::mem_stats::Allocation,
 }
 
 /// One heap/format combination to attempt when the requested creation
@@ -778,7 +779,16 @@ impl NativeTexture2D {
         let texture = unsafe {
             device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc)
         };
-        Ok(NativeTexture2D { resource, texture })
+        let allocation_bytes =
+            crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1);
+        Ok(NativeTexture2D {
+            resource,
+            texture,
+            _allocation: crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::RenderTarget,
+                allocation_bytes,
+            ),
+        })
     }
 }
 

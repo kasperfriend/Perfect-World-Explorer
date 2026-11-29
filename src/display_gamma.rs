@@ -30,20 +30,20 @@ struct Params {setting:f32,srgb:f32,pad:vec2<f32>,ramp:array<vec4<f32>,64>};
 "#;
 pub struct DisplayGamma {
     format: wgpu::TextureFormat,
-    frame: wgpu::Texture,
+    frame: crate::mem_stats::TrackedGpuTexture,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
 }
 impl DisplayGamma {
-    fn frame(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> wgpu::Texture {
+    fn frame(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
         let alternate = [format.remove_srgb_suffix()];
         let views = if format.is_srgb() {
             &alternate[..]
         } else {
             &[]
         };
-        device.create_texture(&wgpu::TextureDescriptor {
+        crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fullscreen frame before display gamma"),
             size: wgpu::Extent3d {
                 width: w.max(1),
@@ -56,11 +56,11 @@ impl DisplayGamma {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: views,
-        })
+        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1))
     }
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         let frame = Self::frame(device, format, w, h);
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("display gamma setting"),
             contents: bytemuck::bytes_of(&Params {
                 setting: 41.,
@@ -69,7 +69,7 @@ impl DisplayGamma {
                 ramp: gamma_curve::table(41.),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("display gamma layout"),
             entries: &[

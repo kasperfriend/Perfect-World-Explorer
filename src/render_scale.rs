@@ -97,9 +97,9 @@ fn target_texture(
     format: wgpu::TextureFormat,
     w: u32,
     h: u32,
-) -> wgpu::Texture {
+) -> crate::mem_stats::TrackedGpuTexture {
     let alternate = [format.remove_srgb_suffix()];
-    device.create_texture(&wgpu::TextureDescriptor {
+    crate::mem_stats::TrackedGpuTexture::new(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scaled world render target"),
         size: wgpu::Extent3d {
             width: w.max(1),
@@ -119,13 +119,13 @@ fn target_texture(
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: if format.is_srgb() { &alternate } else { &[] },
-    })
+    }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1))
 }
 
 /// Offscreen world target plus the fullscreen bilinear upscale pipeline.
 pub struct RenderScale {
     format: wgpu::TextureFormat,
-    frame: Option<wgpu::Texture>,
+    frame: Option<crate::mem_stats::TrackedGpuTexture>,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,

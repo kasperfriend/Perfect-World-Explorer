@@ -131,10 +131,10 @@ pub struct Pyramid {
     source_extent: (u32, u32),
     downsample_depth: bool,
     levels: Vec<LevelInfo>,
-    texture: wgpu::Texture,
+    texture: crate::mem_stats::TrackedGpuTexture,
     view: wgpu::TextureView,
     level_views: Vec<wgpu::TextureView>,
-    _dummy_texture: wgpu::Texture,
+    _dummy_texture: crate::mem_stats::TrackedGpuTexture,
     dummy_view: wgpu::TextureView,
     pipeline: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
@@ -218,7 +218,7 @@ impl Pyramid {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        crate::mem_stats::TrackedGpuTexture::new(let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reversed-Z minimum depth pyramid"),
             size: wgpu::Extent3d {
                 width,
@@ -233,7 +233,7 @@ impl Pyramid {
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::R32Float, width, height, 1, levels.len() as u32, 1));
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("Hi-Z full mip texture view"),
             format: Some(wgpu::TextureFormat::R32Float),
@@ -260,7 +260,7 @@ impl Pyramid {
             .collect();
         // Level zero's unused source binding must not alias its destination
         // storage view, even though mode=0 never loads it.
-        let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+        crate::mem_stats::TrackedGpuTexture::new(let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Hi-Z unused source mip fallback"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -273,7 +273,7 @@ impl Pyramid {
             format: wgpu::TextureFormat::R32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::R32Float, 1, 1, 1, 1, 1));
         let dummy_view = dummy_texture.create_view(&Default::default());
 
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
