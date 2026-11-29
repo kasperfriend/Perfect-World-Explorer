@@ -1870,7 +1870,12 @@ impl FsrUpscaler {
             view_space_to_meters_factor: 1.0,
             flags: FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB,
         };
+        let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.context, &dispatch.header) };
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if dispatch_ms >= 5.0 {
+            crate::diag!(TimingFrame, "[FSR] upscale SDK dispatch CPU {:.2} ms", dispatch_ms);
+        }
         let restore = [
             barrier(
                 &self.natives.color.resource,
