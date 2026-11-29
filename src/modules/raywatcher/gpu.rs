@@ -2613,6 +2613,7 @@ struct Params {
 @group(0) @binding(2) var src_guide: texture_2d<f32>;
 @group(0) @binding(3) var src_reflection: texture_2d<f32>;
 @group(0) @binding(4) var src_motion: texture_2d<f32>;
+@group(0) @binding(11) var src_motion_coverage: texture_2d<f32>;
 @group(0) @binding(5) var src_depth: texture_depth_2d;
 // History: accumulated colour and moments. The moments carry `depth` in `.z`
 // and the history length in `.w`, so the temporal and atrous passes need only
@@ -2668,7 +2669,8 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     var used_obj_mv = false;
     if (params.misc.w < 1.5) {
         let mv = textureLoad(src_motion, pixel, 0);
-        if (mv.z >= 0.5) {
+        let coverage = textureLoad(src_motion_coverage, pixel, 0).x;
+        if (coverage >= 0.5) {
             source = source - mv.xy;
             used_obj_mv = true;
         }
@@ -3519,6 +3521,7 @@ impl Pipelines {
                 texture_entry(8, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_texture_entry(9, wgpu::StorageTextureAccess::WriteOnly, COLOUR_FORMAT),
                 storage_texture_entry(10, wgpu::StorageTextureAccess::WriteOnly, GUIDE_FORMAT),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3985,6 +3988,8 @@ pub struct RaywatcherGpu {
     _temporal_moments_tex: crate::mem_stats::TrackedGpuTexture,
     motion: wgpu::TextureView,
     _motion_tex: crate::mem_stats::TrackedGpuTexture,
+    motion_coverage: wgpu::TextureView,
+    _motion_coverage_tex: crate::mem_stats::TrackedGpuTexture,
     depth: wgpu::TextureView,
     _depth_tex: crate::mem_stats::TrackedGpuTexture,
     /// 3x2 cubemap atlas (`SKY_ENV_WIDTH x SKY_ENV_HEIGHT`, `COLOUR_FORMAT`)
@@ -4332,7 +4337,9 @@ impl RaywatcherGpu {
             plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
             plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
-        let (motion_tex, motion) = plane(device, "raywatcher motion", w, h, COLOUR_FORMAT);
+        let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_coverage_tex, motion_coverage) =
+            plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
         let (depth_tex, depth) = depth_plane(device, w, h);
         let (screen_raster_tex, screen_raster_view) = plane(
             device,
@@ -4389,6 +4396,7 @@ impl RaywatcherGpu {
             &temporal_uniforms,
             &grid,
             &motion,
+            &motion_coverage,
             &depth,
             &history_colour,
             &history_moments,
@@ -4402,6 +4410,7 @@ impl RaywatcherGpu {
             &grid,
             &depth,
             &motion,
+            &motion_coverage,
             &filter_colour,
             &filter_moments,
             &temporal_colour,
@@ -4470,6 +4479,8 @@ impl RaywatcherGpu {
             _temporal_moments_tex: temporal_moments_tex,
             motion,
             _motion_tex: motion_tex,
+            motion_coverage,
+            _motion_coverage_tex: motion_coverage_tex,
             depth,
             _depth_tex: depth_tex,
             sky_env_tex,
@@ -4587,6 +4598,7 @@ impl RaywatcherGpu {
         uniforms: &wgpu::Buffer,
         grid: &GridTargets,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         history_colour: &wgpu::TextureView,
         history_moments: &wgpu::TextureView,
@@ -4641,6 +4653,10 @@ impl RaywatcherGpu {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(out_moments),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(motion_coverage),
+                },
             ],
         })
     }
@@ -4656,6 +4672,7 @@ impl RaywatcherGpu {
         grid: &GridTargets,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         colour: &[wgpu::TextureView; 2],
         moments: &[wgpu::TextureView; 2],
         temporal_colour: &wgpu::TextureView,
@@ -4720,6 +4737,10 @@ impl RaywatcherGpu {
                     wgpu::BindGroupEntry {
                         binding: 10,
                         resource: wgpu::BindingResource::TextureView(&moments[write]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(motion_coverage),
                     },
                 ],
             }));
@@ -4809,6 +4830,7 @@ impl RaywatcherGpu {
                 &self.temporal_uniforms,
                 &self.grid,
                 &self.motion,
+                &self.motion_coverage,
                 &self.depth,
                 &self.history_colour,
                 &self.history_moments,
@@ -4822,6 +4844,7 @@ impl RaywatcherGpu {
                 &self.grid,
                 &self.depth,
                 &self.motion,
+                &self.motion_coverage,
                 &self.filter_colour,
                 &self.filter_moments,
                 &self.temporal_colour,
@@ -4867,7 +4890,9 @@ impl RaywatcherGpu {
             plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
             plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
-        let (motion_tex, motion) = plane(device, "raywatcher motion", w, h, COLOUR_FORMAT);
+        let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_coverage_tex, motion_coverage) =
+            plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
         let (depth_tex, depth) = depth_plane(device, w, h);
         let (screen_raster_tex, screen_raster_view) = plane(
             device,
@@ -4902,6 +4927,7 @@ impl RaywatcherGpu {
             &self.temporal_uniforms,
             &self.grid,
             &motion,
+            &motion_coverage,
             &depth,
             &history_colour,
             &history_moments,
@@ -4915,6 +4941,7 @@ impl RaywatcherGpu {
             &self.grid,
             &depth,
             &motion,
+            &motion_coverage,
             &filter_colour,
             &filter_moments,
             &temporal_colour,
@@ -4942,6 +4969,8 @@ impl RaywatcherGpu {
         self._temporal_moments_tex = temporal_moments_tex;
         self.motion = motion;
         self._motion_tex = motion_tex;
+        self.motion_coverage = motion_coverage;
+        self._motion_coverage_tex = motion_coverage_tex;
         self.depth = depth;
         self._depth_tex = depth_tex;
         self.blit_bind_group = Self::blit_binding(device, &self.pipelines, &output_view);
@@ -5244,6 +5273,7 @@ impl RaywatcherGpu {
         transport: &super::shade::TransportConfig,
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
+        motion_coverage: &wgpu::Texture,
         depth: &wgpu::Texture,
         water: &[super::harvest::WaterSurface],
         point_lights: &[super::frame::PointLight],
@@ -5547,6 +5577,7 @@ impl RaywatcherGpu {
                 params,
                 config,
                 motion,
+                motion_coverage,
                 unjittered_vp,
                 has_object_mv,
             );
@@ -5564,6 +5595,7 @@ impl RaywatcherGpu {
         params: &FrameParams,
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
+        motion_coverage: &wgpu::Texture,
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
     ) {
@@ -5586,6 +5618,25 @@ impl RaywatcherGpu {
                 wgpu::Extent3d {
                     width: rw.min(motion.width()),
                     height: rh.min(motion.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion_coverage,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_coverage_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion_coverage.width()),
+                    height: rh.min(motion_coverage.height()),
                     depth_or_array_layers: 1,
                 },
             );
@@ -5721,6 +5772,7 @@ impl RaywatcherGpu {
         sdk_dir: &std::path::Path,
         params: &FrameParams,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         reset: bool,
         layered: bool,
         unjittered_vp: glam::Mat4,
@@ -5764,6 +5816,7 @@ impl RaywatcherGpu {
             layered,
             scene_albedo_gain: self.last_scene_albedo_gain,
             motion,
+            motion_coverage,
             prev_vp_inv_vp,
             history_valid,
             jitter: params.jitter,

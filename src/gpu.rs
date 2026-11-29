@@ -5499,6 +5499,7 @@ impl Renderer {
             &transport,
             &denoise,
             &self.object_mv,
+            &self.object_coverage,
             &self.depth,
             &active_water,
             &active_point_lights,
@@ -5540,6 +5541,7 @@ impl Renderer {
                     &sdk_dir,
                     &params,
                     &self.object_mv_view,
+                    &self.object_coverage_view,
                     reset_history,
                     layered,
                     unjittered_vp,
@@ -5553,6 +5555,7 @@ impl Renderer {
                         &params,
                         &denoise,
                         &self.object_mv,
+                        &self.object_coverage,
                         unjittered_vp,
                         camera.weather_override != crate::client_weather::WeatherOverride::Clear,
                     );

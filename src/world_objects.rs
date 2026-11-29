@@ -2829,4 +2829,36 @@ mod raywatcher_extract_tests {
             tris[1].albedo
         );
     }
+
+    #[test]
+    fn bc_encoded_equivalent_tiles_reuse_one_atlas_slot() {
+        let texture = |rgba: [u8; 4]| crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: rgba.repeat(512 * 512),
+        };
+        let first = texture([80, 120, 180, 255]);
+        let second = texture([81, 121, 181, 255]);
+        assert_ne!(first.rgba, second.rgba);
+        assert_eq!(
+            crate::scenery_bc::encoded_tile_hashes(&first.rgba, 512, 512).unwrap(),
+            crate::scenery_bc::encoded_tile_hashes(&second.rgba, 512, 512).unwrap(),
+            "the fixture must encode to identical BC1 and BC3 mip chains"
+        );
+        let mut builder = Builder::new();
+        let (first_slot, first_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(1), &first).unwrap();
+        assert!(first_turn.is_none());
+        let allocated_bytes = builder.atlas.len();
+        let (second_slot, second_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(2), &second).unwrap();
+        assert!(second_turn.is_none());
+        assert_eq!(
+            (first_slot.x, first_slot.y, first_slot.w, first_slot.h),
+            (second_slot.x, second_slot.y, second_slot.w, second_slot.h)
+        );
+        assert_eq!(builder.deduplicated_tiles, 1);
+        assert_eq!(builder.deduplicated_tile_bytes, 512 * 512 * 4);
+        assert_eq!(builder.atlas.len(), allocated_bytes);
+    }
 }
