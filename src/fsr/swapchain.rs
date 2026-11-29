@@ -94,12 +94,15 @@ struct Candidate {
     desc: DXGI_SWAP_CHAIN_DESC1,
 }
 
-/// The preferred description uses two buffers, stretching, unspecified alpha,
-/// and a waitable object. AMD's FSR swapchain guide says two application-side
-/// buffers are sufficient; extra backbuffers add latency without helping its
-/// internal real swapchain. A three-buffer variant remains as a compatibility
-/// fallback for drivers/SDKs that reject the lower-latency configuration.
-fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DESC1 {
+/// Build a provider-specific preferred proxy description. FSR requests two
+/// application-side buffers (AMD says more only add latency); XeSS keeps the
+/// existing three-buffer preference until its SDK path is validated on hardware.
+fn base_desc(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    buffer_count: u32,
+) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
@@ -110,7 +113,7 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
+        BufferCount: buffer_count.clamp(2, 3),
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: 0, // DXGI_ALPHA_MODE_UNSPECIFIED
@@ -118,40 +121,72 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
     }
 }
 
-fn candidates(width: u32, height: u32, format: DXGI_FORMAT) -> Vec<Candidate> {
-    let base = base_desc(width, height, format);
+fn candidates(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    preferred_buffer_count: u32,
+) -> Vec<Candidate> {
+    let preferred_buffer_count = preferred_buffer_count.clamp(2, 3);
+    let fallback_buffer_count = if preferred_buffer_count == 2 { 3 } else { 2 };
+    let base = base_desc(width, height, format, preferred_buffer_count);
+    let preferred_label = if preferred_buffer_count == 2 {
+        "2 buffers, stretch, alpha unspecified, waitable"
+    } else {
+        "3 buffers, stretch, alpha unspecified, waitable"
+    };
     let mut list = vec![Candidate {
-        label: "2 buffers, stretch, alpha unspecified, waitable",
+        label: preferred_label,
         desc: base,
     }];
     let mut desc = base;
     desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
-        label: "2 buffers, stretch, alpha unspecified, waitable + allow tearing",
+        label: if preferred_buffer_count == 2 {
+            "2 buffers, stretch, alpha unspecified, waitable + allow tearing"
+        } else {
+            "3 buffers, stretch, alpha unspecified, waitable + allow tearing"
+        },
         desc,
     });
     let mut desc = base;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     list.push(Candidate {
-        label: "2 buffers, stretch, alpha ignore, waitable",
+        label: if preferred_buffer_count == 2 {
+            "2 buffers, stretch, alpha ignore, waitable"
+        } else {
+            "3 buffers, stretch, alpha ignore, waitable"
+        },
         desc,
     });
     let mut desc = base;
     desc.Scaling = DXGI_SCALING_NONE;
     list.push(Candidate {
-        label: "2 buffers, no scaling, alpha unspecified, waitable",
+        label: if preferred_buffer_count == 2 {
+            "2 buffers, no scaling, alpha unspecified, waitable"
+        } else {
+            "3 buffers, no scaling, alpha unspecified, waitable"
+        },
         desc,
     });
     let mut desc = base;
-    desc.BufferCount = 3;
+    desc.BufferCount = fallback_buffer_count;
     list.push(Candidate {
-        label: "3 buffers, stretch, alpha unspecified, waitable compatibility fallback",
+        label: if fallback_buffer_count == 2 {
+            "2 buffers, stretch, alpha unspecified, waitable compatibility fallback"
+        } else {
+            "3 buffers, stretch, alpha unspecified, waitable compatibility fallback"
+        },
         desc,
     });
     let mut desc = base;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
-        label: "2 buffers, stretch, alpha unspecified, allow tearing",
+        label: if preferred_buffer_count == 2 {
+            "2 buffers, stretch, alpha unspecified, allow tearing"
+        } else {
+            "3 buffers, stretch, alpha unspecified, allow tearing"
+        },
         desc,
     });
     list
@@ -286,6 +321,7 @@ pub(crate) fn prepare(
     width: u32,
     height: u32,
     backbuffer_format: DXGI_FORMAT,
+    preferred_buffer_count: u32,
 ) -> Result<Prepared, String> {
     let (raw_device, raw_queue) = super::raw_dx12(device)?;
     let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -310,7 +346,7 @@ pub(crate) fn prepare(
     }
 
     let fullscreen = windowed_fullscreen();
-    let list = candidates(width, height, backbuffer_format);
+    let list = candidates(width, height, backbuffer_format, preferred_buffer_count);
     let mut report = String::new();
     let mut attempts = 0u32;
     let mut last_hr: Option<i32> = None;
