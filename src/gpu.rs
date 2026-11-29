@@ -9263,9 +9263,6 @@ pub fn run(
                             if let Some(session) = latency.as_mut() {
                                 session.render_submit_start();
                             }
-                            let raywatcher_cpu_ms =
-                                raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
-                            let upscaler_cpu_started = Instant::now();
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 fsr.next_jitter();
                             }
@@ -9353,6 +9350,9 @@ pub fn run(
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
+                            let raywatcher_cpu_ms =
+                                raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let upscaler_cpu_started = Instant::now();
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
