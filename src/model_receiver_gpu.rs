@@ -49,8 +49,8 @@ pub struct Params {
     pub water_fog: [f32; 4],
 }
 pub struct Mesh {
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
     count: u32,
     vertices: usize,
 }
@@ -69,16 +69,16 @@ impl Mesh {
         }
         validate_vertices(vertices)?;
         Ok(Self {
-            vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            vertex: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("posed model receiver vertices"),
                 contents: bytemuck::cast_slice(vertices),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            }),
-            index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            }), crate::mem_stats::Category::Other),
+            index: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model receiver triangles"),
                 contents: bytemuck::cast_slice(indices),
                 usage: wgpu::BufferUsages::INDEX,
-            }),
+            }), crate::mem_stats::Category::Other),
             count: indices.len() as u32,
             vertices: vertices.len(),
         })
@@ -102,7 +102,7 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
     Ok(())
 }
 pub struct Binding {
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
 }
 impl Binding {
@@ -266,11 +266,11 @@ impl Receiver {
         params: &Params,
     ) -> Result<Binding, String> {
         validate_params(params)?;
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model receiving material/light constants"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
