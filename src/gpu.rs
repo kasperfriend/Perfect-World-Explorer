@@ -5344,7 +5344,18 @@ impl Renderer {
                             };
                         for (
                             cell,
-                            (pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt, mesh_count, particle_count),
+                            (
+                                pos_sum,
+                                bmin,
+                                bmax,
+                                col_sum,
+                                col_w,
+                                max_rad,
+                                max_lum,
+                                cnt,
+                                mesh_count,
+                                particle_count,
+                            ),
                         ) in grid
                         {
                             if cnt == 0 || col_w <= 1e-5 {
@@ -5411,28 +5422,38 @@ impl Renderer {
                                 if dist_sq > max_d * max_d {
                                     return None;
                                 }
-                                Some((
-                                    dist_sq,
-                                    {
-                                        use crate::modules::raywatcher::frame::{
-                                            PointLight, VolumetricLightShape,
-                                        };
-                                        let source_radius = (c.radius * 0.12).clamp(0.5, 6.0);
-                                        match c.shape {
-                                            VolumetricLightShape::Emissive => {
-                                                let mut light = PointLight::emissive(
-                                                    c.pos, c.radius, source_radius, c.colour, c.intensity,
-                                                );
-                                                light.casts_shadow = true;
-                                                light
-                                            }
-                                            VolumetricLightShape::Particle => PointLight::particle(
-                                                c.pos, c.radius, source_radius, c.colour, c.intensity,
-                                            ),
-                                            _ => PointLight::point(c.pos, c.radius, c.colour, c.intensity),
+                                Some((dist_sq, {
+                                    use crate::modules::raywatcher::frame::{
+                                        PointLight, VolumetricLightShape,
+                                    };
+                                    let source_radius = (c.radius * 0.12).clamp(0.5, 6.0);
+                                    match c.shape {
+                                        VolumetricLightShape::Emissive => {
+                                            let mut light = PointLight::emissive(
+                                                c.pos,
+                                                c.radius,
+                                                source_radius,
+                                                c.colour,
+                                                c.intensity,
+                                            );
+                                            light.casts_shadow = true;
+                                            light
                                         }
-                                    },
-                                ))
+                                        VolumetricLightShape::Particle => PointLight::particle(
+                                            c.pos,
+                                            c.radius,
+                                            source_radius,
+                                            c.colour,
+                                            c.intensity,
+                                        ),
+                                        _ => PointLight::point(
+                                            c.pos,
+                                            c.radius,
+                                            c.colour,
+                                            c.intensity,
+                                        ),
+                                    }
+                                }))
                             })
                             .collect();
                         eff_lights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
