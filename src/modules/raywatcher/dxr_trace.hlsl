@@ -483,6 +483,8 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     float step_length = march_distance / float(step_count);
     // Match the deterministic WGSL pattern; no per-pixel random shimmer.
     float rotation = 0.78539816339;
+    float rotation_cos = cos(rotation);
+    float rotation_sin = sin(rotation);
     float2 disc_offsets[4] = {
         float2(0.65, 0.0), float2(-0.65, 0.0),
         float2(0.0, 0.65), float2(0.0, -0.65)
@@ -514,9 +516,10 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
             [unroll]
             for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
                 float2 offset = disc_offsets[disc_index];
-                float c = cos(rotation);
-                float s = sin(rotation);
-                float2 rotated = float2(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+                float2 rotated = float2(
+                    offset.x * rotation_cos - offset.y * rotation_sin,
+                    offset.x * rotation_sin + offset.y * rotation_cos
+                );
                 float3 light_sample_dir = normalize(light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius);
                 bool blocked = occluded_fast(
                     sample_pos + light_sample_dir * 0.18,
