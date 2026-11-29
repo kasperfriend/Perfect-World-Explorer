@@ -357,8 +357,9 @@ once-per-second reports:
 - `CPU frame` splits renderer command recording into visibility, frame setup, opaque scene,
   models, add-ons, clouds/weather/water, extra water views, post, minimap and
   remaining renderer work. This is CPU time spent inside the world renderer.
-- `End-to-end pacing` spans the full redraw transaction: time between redraw
-  starts, vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
+- `End-to-end pacing` spans the full redraw transaction: time between
+  successfully rendered frames (failed surface-acquisition attempts are not
+  counted as frames), vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
   page-upload CPU time (with individual page uploads over 5 ms logged
   separately), world-render CPU time, Raywatcher planning/tracing, temporal
   upscaler CPU submission, frame-generation preparation, swapchain surface
@@ -405,9 +406,12 @@ four application-rendered frames) add stage-level readings:
 
 The readback is asynchronous and does not wait for the GPU each frame. When
 timestamp queries are unavailable, CPU diagnostics continue unchanged. The
-camera simulation delta remains capped at 100 ms after a pause, but the temporal
-vendor frame-time input receives the actual elapsed interval (bounded to 1 s)
-so FSR/DLSS/XeSS are not told that a long hitch was a shorter frame. A long CPU
+camera simulation delta remains capped at 100 ms after a pause. Temporal vendor
+frame time is measured between frames that actually enter the render path
+(bounded to 1 s), so failed surface acquisitions do not shorten the next
+FSR/DLSS/frame-generation delta. Camera-cut detection runs after camera input
+and add-on movement updates; a detected cut remains pending across skipped
+surface acquisitions and resets temporal histories on the next rendered frame. A long CPU
 stage or GPU queue interval can still reflect driver/queue back-pressure rather
 than an expensive shader alone; compare CPU and GPU timings with utilization and
 a presentation-time capture (FrameView / PresentMon). For DLSS Frame
