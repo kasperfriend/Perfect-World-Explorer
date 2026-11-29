@@ -476,25 +476,25 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     float3 light_bitangent = cross(light_dir, light_tangent);
     float angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
     float step_length = march_distance / 10.0;
-    float base_jitter = ign(pixel, 0u);
 
     uint opaque_offset = uint(round(params.fog.w));
     uint tri_count = uint(params.counts.x);
     float optical_depth = 0.0;
     float3 scattered = float3(0.0, 0.0, 0.0);
     for (uint step_index = 0u; step_index < 10u; ++step_index) {
-        float step_noise = ign(pixel + uint2(step_index * 13u + 5u, step_index * 7u + 11u), 0u);
-        float t = (float(step_index) + 0.5 + (base_jitter - 0.5) * 0.34) * step_length;
+        // Fixed stratification prevents per-pixel noise in the additive lane.
+        float t = (float(step_index) + 0.5) * step_length;
         float3 sample_pos = origin + view_dir * t;
 
         // Low-amplitude height and world-space density variation keeps shafts smooth.
         float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         float wisps = 0.94 + 0.06 * sin(dot(sample_pos, float3(0.013, 0.009, 0.011)));
-        float density = 0.00215 * height_density * wisps;
+        float density = 0.0032 * height_density * wisps;
         float optical_step = density * step_length;
 
-        float angle = float(step_index) * 2.39996323 + step_noise * 6.2831853;
-        float disk_radius = angular_radius * sqrt(step_noise);
+        float disk_u = (float(step_index) + 0.5) / 10.0;
+        float angle = float(step_index) * 2.39996323;
+        float disk_radius = angular_radius * sqrt(disk_u);
         float3 light_sample_dir = normalize(
             light_dir + (light_tangent * cos(angle) + light_bitangent * sin(angle)) * disk_radius
         );
@@ -508,7 +508,7 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         );
         if (!blocked) {
             float view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.28 * moon_boost);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.75 * moon_boost);
         }
         optical_depth += optical_step * 0.58;
     }
