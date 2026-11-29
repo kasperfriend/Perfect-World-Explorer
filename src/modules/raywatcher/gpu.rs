@@ -1118,7 +1118,15 @@ fn volumetric_god_rays(
         var visible_fraction = 0.0;
 
         for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
-            let offset = disc_offsets[disc_index];
+            // Naga's WGSL validator requires constant indexing for this
+            // function-local array, so select the four fixed taps explicitly.
+            var offset = vec2<f32>(0.0);
+            switch disc_index {
+                case 0u: { offset = disc_offsets[0]; }
+                case 1u: { offset = disc_offsets[1]; }
+                case 2u: { offset = disc_offsets[2]; }
+                default: { offset = disc_offsets[3]; }
+            }
             let c = cos(rotation);
             let s = sin(rotation);
             let rotated = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
