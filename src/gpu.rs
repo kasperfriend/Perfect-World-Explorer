@@ -7809,7 +7809,7 @@ pub fn run(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    }), crate::mem_stats::Category::Other);
+    }), crate::mem_stats::Category::RenderTarget);
     // The client's minimap tiles are 2 world units per texel (`original_minimap`
     // composites them at their native 256px). A 512-unit view - twice the default
     // half-width - is therefore 256 texels, so a 256px HUD shows the artwork one
@@ -7859,7 +7859,7 @@ pub fn run(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
-    }), crate::mem_stats::Category::Other);
+    }), crate::mem_stats::Category::RenderTarget);
     let full_map_view = full_map_texture.create_view(&Default::default());
     let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
     let full_map_depth = full_depth_tex.create_view(&Default::default());
@@ -10506,7 +10506,7 @@ pub fn preview(
         } else {
             &[]
         },
-    }), crate::mem_stats::Category::Other);
+    }), crate::mem_stats::Category::RenderTarget);
     // An A/B of the world-effect pass, so "no effects" can be answered rather
     // than argued. The same camera and the same frame are rendered twice, the
     // only difference being the map's own effect roots, and the two images are
