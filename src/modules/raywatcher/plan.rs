@@ -338,6 +338,14 @@ pub struct Settings {
     pub volumetric_fog_weather: bool,
     /// Enable broad regional density modulation.
     pub volumetric_fog_regions: bool,
+    /// Henyey-Greenstein phase anisotropy, clamped to -0.2..=0.85.
+    pub volumetric_fog_anisotropy: f32,
+    /// Ratio of extinction attributable to scattering rather than absorption.
+    pub volumetric_fog_scattering_albedo: f32,
+    /// Ambient/sky illumination multiplier inside the participating medium.
+    pub volumetric_fog_ambient_strength: f32,
+    /// Approximate second-order multiple-scattering contribution.
+    pub volumetric_fog_multiple_scattering: f32,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
     pub bounces: u32,
@@ -419,6 +427,10 @@ impl Default for Settings {
             volumetric_fog_wind_speed: 1.0,
             volumetric_fog_weather: false,
             volumetric_fog_regions: true,
+            volumetric_fog_anisotropy: 0.35,
+            volumetric_fog_scattering_albedo: 0.88,
+            volumetric_fog_ambient_strength: 0.72,
+            volumetric_fog_multiple_scattering: 0.18,
             bounces: 2,
             samples: 1,
             denoise_iterations: 2,
@@ -473,6 +485,14 @@ impl Settings {
             finite_or(self.volumetric_fog_max_range, 260.0).clamp(80.0, 480.0);
         self.volumetric_fog_wind_speed =
             finite_or(self.volumetric_fog_wind_speed, 1.0).clamp(0.0, 4.0);
+        self.volumetric_fog_anisotropy =
+            finite_or(self.volumetric_fog_anisotropy, 0.35).clamp(-0.2, 0.85);
+        self.volumetric_fog_scattering_albedo =
+            finite_or(self.volumetric_fog_scattering_albedo, 0.88).clamp(0.05, 1.0);
+        self.volumetric_fog_ambient_strength =
+            finite_or(self.volumetric_fog_ambient_strength, 0.72).clamp(0.0, 2.0);
+        self.volumetric_fog_multiple_scattering =
+            finite_or(self.volumetric_fog_multiple_scattering, 0.18).clamp(0.0, 1.0);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
     }
@@ -521,6 +541,11 @@ pub struct Plan {
     pub volumetric_fog_wind_speed_centi: u32,
     pub volumetric_fog_weather: bool,
     pub volumetric_fog_regions: bool,
+    /// Fixed-point fog scattering controls used by both GPU backends.
+    pub volumetric_fog_anisotropy_milli: u32,
+    pub volumetric_fog_albedo_milli: u32,
+    pub volumetric_fog_ambient_milli: u32,
+    pub volumetric_fog_multiple_scattering_milli: u32,
     /// The reconstruction provider this frame will actually try. When the
     /// provider's SDK is missing the plan already says `Off`, so the renderer
     /// and the UI cannot disagree about which one produced the pixels.
@@ -565,6 +590,10 @@ impl Plan {
         volumetric_fog_wind_speed_centi: 100,
         volumetric_fog_weather: false,
         volumetric_fog_regions: true,
+        volumetric_fog_anisotropy_milli: 350,
+        volumetric_fog_albedo_milli: 880,
+        volumetric_fog_ambient_milli: 720,
+        volumetric_fog_multiple_scattering_milli: 180,
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
         render: (0, 0),
@@ -641,6 +670,10 @@ impl Plan {
                 as u32,
             volumetric_fog_weather: settings.volumetric_fog_weather,
             volumetric_fog_regions: settings.volumetric_fog_regions,
+            volumetric_fog_anisotropy_milli: (settings.volumetric_fog_anisotropy * 1000.0).round() as u32,
+            volumetric_fog_albedo_milli: (settings.volumetric_fog_scattering_albedo * 1000.0).round() as u32,
+            volumetric_fog_ambient_milli: (settings.volumetric_fog_ambient_strength * 1000.0).round() as u32,
+            volumetric_fog_multiple_scattering_milli: (settings.volumetric_fog_multiple_scattering * 1000.0).round() as u32,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
