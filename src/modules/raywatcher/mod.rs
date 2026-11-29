@@ -1033,6 +1033,7 @@ mod tests {
         on_mod.configure(true, (true, true));
         let mut s = on_mod.settings().clone();
         s.mode = RayTracingMode::Hardware;
+        s.volumetric_fog = false;
         assert!(!s.replace_raster, "layered mode must be the default");
         on_mod.set_settings(s);
         let enabled = on_mod.status((1920, 1080), false);
@@ -1092,6 +1093,7 @@ mod tests {
         m.configure(false, (false, false));
         let mut s = m.settings().clone();
         s.mode = RayTracingMode::Hardware;
+        s.volumetric_fog = false;
         m.set_settings(s);
         m.configure(false, (false, false));
         assert_eq!(m.settings().mode, RayTracingMode::Software);
@@ -1181,6 +1183,12 @@ mod tests {
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
         s.volumetric_fog = false;
+        s.volumetric_fog_half_resolution = false;
+        s.volumetric_fog_density = 1.7;
+        s.volumetric_fog_max_range = 390.0;
+        s.volumetric_fog_wind_speed = 2.3;
+        s.volumetric_fog_weather = true;
+        s.volumetric_fog_regions = false;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
@@ -1208,6 +1216,9 @@ mod tests {
             "sun_radius" => Some("NaN".into()),
             "shadows" => Some("maybe".into()),
             "ambient_strength" => Some("1e9".into()),
+            "volumetric_fog_density" => Some("99".into()),
+            "volumetric_fog_max_range" => Some("1".into()),
+            "volumetric_fog_wind_speed" => Some("NaN".into()),
             _ => None,
         });
         let s = m.settings();
@@ -1218,6 +1229,9 @@ mod tests {
         assert_eq!(s.sun_radius_degrees, 0.6);
         assert!(s.effects.shadows, "an unparseable flag keeps the default");
         assert_eq!(s.ambient_strength, 2.);
+        assert_eq!(s.volumetric_fog_density, 3.0);
+        assert_eq!(s.volumetric_fog_max_range, 80.0);
+        assert_eq!(s.volumetric_fog_wind_speed, 1.0);
     }
 
     #[test]
