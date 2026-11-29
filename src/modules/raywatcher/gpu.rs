@@ -1321,16 +1321,22 @@ fn volume_local_light(
         return vec3<f32>(0.0);
     }
 
-    // Reuse Raywatcher's conservative light BVH. At each pair of march
-    // segments only the strongest nearby emitter needs a visibility ray.
+    // Accumulate the two strongest relevant emitters. This lets overlapping
+    // torches/fires/portals illuminate the same fog sample without tracing
+    // visibility rays for every light in the BVH.
     var stack: array<u32, 16>;
     var stack_len = 1u;
     stack[0] = 0u;
     var best_index = 0xffffffffu;
+    var second_index = 0xffffffffu;
     var best_score = 0.0;
+    var second_score = 0.0;
     var best_falloff = 0.0;
+    var second_falloff = 0.0;
     var best_distance = 0.0;
+    var second_distance = 0.0;
     var best_direction = vec3<f32>(0.0, 1.0, 0.0);
+    var second_direction = vec3<f32>(0.0, 1.0, 0.0);
 
     loop {
         if (stack_len == 0u) {
@@ -1357,12 +1363,23 @@ fn volume_local_light(
                 let falloff = point_light_falloff(light_distance, light_pos_rad.w);
                 let colour_intensity = params.point_lights_col_int[light_index];
                 let score = luminance(colour_intensity.xyz) * colour_intensity.w * falloff;
-                if (score > best_score && falloff > 0.0) {
+                if (falloff > 0.0 && score > best_score) {
+                    second_index = best_index;
+                    second_score = best_score;
+                    second_falloff = best_falloff;
+                    second_distance = best_distance;
+                    second_direction = best_direction;
                     best_index = light_index;
                     best_score = score;
                     best_falloff = falloff;
                     best_distance = light_distance;
                     best_direction = to_light / max(light_distance, 1e-4);
+                } else if (falloff > 0.0 && score > second_score && light_index != best_index) {
+                    second_index = light_index;
+                    second_score = score;
+                    second_falloff = falloff;
+                    second_distance = light_distance;
+                    second_direction = to_light / max(light_distance, 1e-4);
                 }
             }
         } else {
@@ -1375,26 +1392,44 @@ fn volume_local_light(
         }
     }
 
-    if (best_index == 0xffffffffu) {
-        return vec3<f32>(0.0);
-    }
-    var visibility = 1.0;
-    if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-        let blocked = occluded_point_light(
-            position + best_direction * 0.35,
-            best_direction,
-            0.1,
-            max(best_distance - 0.55, 0.1),
-            0.0,
-            seed ^ (best_index * 0x9e3779b9u),
-        );
-        if (blocked) {
-            visibility = 0.0;
+    var radiance = vec3<f32>(0.0);
+    if (best_index != 0xffffffffu) {
+        var visibility = 1.0;
+        if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
+            let blocked = occluded_point_light(
+                position + best_direction * 0.35,
+                best_direction,
+                0.1,
+                max(best_distance - 0.55, 0.1),
+                0.0,
+                seed ^ (best_index * 0x9e3779b9u),
+            );
+            if (blocked) { visibility = 0.0; }
         }
+        let ci = params.point_lights_col_int[best_index];
+        let phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
+        radiance = radiance + ci.xyz * (ci.w * best_falloff * phase * 0.18 * visibility);
     }
-    let ci = params.point_lights_col_int[best_index];
-    let phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
-    return ci.xyz * (ci.w * best_falloff * phase * 0.18 * visibility);
+    if (second_index != 0xffffffffu) {
+        var visibility = 1.0;
+        if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
+            let blocked = occluded_point_light(
+                position + second_direction * 0.35,
+                second_direction,
+                0.1,
+                max(second_distance - 0.55, 0.1),
+                0.0,
+                seed ^ (second_index * 0x9e3779b9u),
+            );
+            if (blocked) { visibility = 0.0; }
+        }
+        let ci = params.point_lights_col_int[second_index];
+        let phase = hg_phase(dot(second_direction, ray_direction), 0.28) * 12.5663706;
+        radiance = radiance + ci.xyz * (ci.w * second_falloff * phase * 0.18 * visibility);
+    }
+    // Bound additive fog lighting so dense clusters cannot wash out the medium.
+    let peak = max(radiance.x, max(radiance.y, radiance.z));
+    return radiance * min(1.0, 2.5 / max(peak, 1e-5));
 }
 
 fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
