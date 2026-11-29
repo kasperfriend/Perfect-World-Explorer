@@ -2411,6 +2411,14 @@ mod imp {
                             null_mut(),
                         );
                     }
+                    let mut clear_barriers: [d12::D3D12_RESOURCE_BARRIER; 2] = zeroed();
+                    for (index, fog_buffer) in self.fog_history.iter().enumerate() {
+                        clear_barriers[index].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        *clear_barriers[index].u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: fog_buffer.resource,
+                        };
+                    }
+                    (*list).ResourceBarrier(2, clear_barriers.as_ptr());
                 }
                 (*list).SetComputeRootSignature(self.root_sig);
                 (*list).SetPipelineState(self.pso);
