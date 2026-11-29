@@ -166,7 +166,6 @@ mod imp_stub {
     impl DlssUpscaler {
         pub fn new(
             _device: &wgpu::Device,
-            _queue: &wgpu::Queue,
             _sdk_dir: &str,
             _render_extent: (u32, u32),
             _display_extent: (u32, u32),
@@ -252,6 +251,9 @@ mod fg_stub {
                     .to_string(),
             )
         }
+
+        /// Mirrors the Windows DXGI queue wait; the unsupported-platform stub never runs.
+        pub fn wait_for_frame_latency(&self) {}
 
         pub fn compose_view(&self) -> wgpu::TextureView {
             unimplemented!()
