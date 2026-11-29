@@ -59,8 +59,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/fsr/imp.rs` | 1337 | `let-underscore` | **unreachable** | `let _ = queue;` |
-| `src/fsr/imp.rs` | 1462 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/fsr/imp.rs` | 1340 | `let-underscore` | **unreachable** | `let _ = queue;` |
+| `src/fsr/imp.rs` | 1465 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/gfx_effect_gpu.rs` | 626 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
 | `src/gfx_effect_gpu.rs` | 824 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 904 | `else-continue` | **named** | `else {` |
