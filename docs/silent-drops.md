@@ -54,9 +54,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/far_trees_gpu.rs` | 1779 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
 | `src/far_trees_gpu.rs` | 1802 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/far_trees_gpu.rs` | 1819 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
-| `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/fsr/fg.rs` | 349 | `let-underscore` | **unreachable** | `let _ = queue;` |
+| `src/fsr/fg.rs` | 585 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/fsr/fg.rs` | 595 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/imp.rs` | 1179 | `let-underscore` | **unreachable** | `let _ = self` |
 | `src/fsr/imp.rs` | 1316 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/imp.rs` | 1441 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
