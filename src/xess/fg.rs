@@ -1359,7 +1359,7 @@ impl XessFrameGeneration {
         }
         self.ring.retire(slot_index, &self.queue, "XeSS FG")?;
         let prepare_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
-        if prepare_ms >= 2.0 {
+        if prepare_ms >= 5.0 {
             crate::diag!(
                 TimingFrame,
                 "[XeSS FG] proxy resource tagging / command preparation CPU {:.2} ms",
