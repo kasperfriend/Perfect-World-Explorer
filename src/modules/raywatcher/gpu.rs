@@ -87,7 +87,7 @@ pub struct RayParams {
     pub celestial_radiance: [f32; 4],
     /// x=density multiplier, y=wind speed, z=weather influence, w=regional variation.
     pub fog_controls: [f32; 4],
-    /// x=history allocation valid, y=ping-pong parity, z=history sample cap, w=froxel injection pass.
+    /// x=screen history allocation, y=ping-pong parity, z=shared history-valid flag, w=froxel injection pass.
     pub fog_history_meta: [f32; 4],
     /// x=phase anisotropy, y=scattering albedo, z=ambient/sky strength, w=multiple-scatter approximation.
     pub fog_scattering: [f32; 4],
@@ -417,7 +417,12 @@ impl RayParams {
                     0.0
                 },
             ],
-            fog_history_meta: [0.0, 0.0, MAX_FOG_HISTORY_SAMPLES as f32, 0.0],
+            fog_history_meta: [
+                0.0,
+                0.0,
+                if params.history_valid != 0 { 1.0 } else { 0.0 },
+                0.0,
+            ],
             fog_scattering: [
                 plan.volumetric_fog_anisotropy_milli as f32 / 1000.0,
                 plan.volumetric_fog_albedo_milli as f32 / 1000.0,
@@ -1726,7 +1731,7 @@ fn fog_temporal_accumulate(
     var previous_meta = 0u;
     var can_reuse = false;
     var old_count = 0u;
-    if (params.frame.w > 0.5 && clip.w > 1e-4) {
+    if (params.fog_history_meta.z > 0.5 && clip.w > 1e-4) {
         let ndc = clip.xy / clip.w;
         let previous_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (all(previous_uv >= vec2<f32>(0.0)) && all(previous_uv < vec2<f32>(1.0))) {
@@ -1899,7 +1904,7 @@ fn fog_froxel_inject(id: vec3<u32>) {
     var history_valid = false;
     var previous_value = vec4<f32>(0.0);
     var previous_moments = vec4<f32>(0.0);
-    if (params.frame.w > 0.5 && params.fog_history_meta.x > 0.5) {
+    if (params.fog_history_meta.z > 0.5 && params.fog_froxel_meta.w > 0.5) {
         let wind_step = vec3<f32>(
             params.fog_controls.y * 0.012,
             0.0,
