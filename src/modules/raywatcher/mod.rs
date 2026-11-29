@@ -177,6 +177,10 @@ impl Raywatcher {
             || settings.volumetric_fog_wind_speed != self.settings.volumetric_fog_wind_speed
             || settings.volumetric_fog_weather != self.settings.volumetric_fog_weather
             || settings.volumetric_fog_regions != self.settings.volumetric_fog_regions
+            || settings.volumetric_fog_anisotropy != self.settings.volumetric_fog_anisotropy
+            || settings.volumetric_fog_scattering_albedo != self.settings.volumetric_fog_scattering_albedo
+            || settings.volumetric_fog_ambient_strength != self.settings.volumetric_fog_ambient_strength
+            || settings.volumetric_fog_multiple_scattering != self.settings.volumetric_fog_multiple_scattering
             || settings.debug_view != self.settings.debug_view
         {
             self.pending_reset = true;
@@ -475,6 +479,14 @@ impl Raywatcher {
                     );
                     ui.checkbox(&mut settings.volumetric_fog_weather, "Weather density influence");
                     ui.checkbox(&mut settings.volumetric_fog_regions, "Regional density variation");
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_anisotropy, -0.2..=0.85)
+                        .text("Scattering anisotropy"));
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_scattering_albedo, 0.05..=1.0)
+                        .text("Scattering albedo"));
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_ambient_strength, 0.0..=2.0)
+                        .text("Sky / ambient scattering"));
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_multiple_scattering, 0.0..=1.0)
+                        .text("Multiple scattering approximation"));
                 });
         }
         if changed_effects {
@@ -754,6 +766,10 @@ impl Raywatcher {
             "volumetric_fog_regions={}",
             u8::from(self.settings.volumetric_fog_regions)
         );
+        let _ = writeln!(out, "volumetric_fog_anisotropy={}", self.settings.volumetric_fog_anisotropy);
+        let _ = writeln!(out, "volumetric_fog_scattering_albedo={}", self.settings.volumetric_fog_scattering_albedo);
+        let _ = writeln!(out, "volumetric_fog_ambient_strength={}", self.settings.volumetric_fog_ambient_strength);
+        let _ = writeln!(out, "volumetric_fog_multiple_scattering={}", self.settings.volumetric_fog_multiple_scattering);
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),
@@ -870,6 +886,18 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_fog_regions").and_then(parse_flag) {
             s.volumetric_fog_regions = v;
         }
+        if let Some(v) = get("volumetric_fog_anisotropy").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_anisotropy = v;
+        }
+        if let Some(v) = get("volumetric_fog_scattering_albedo").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_scattering_albedo = v;
+        }
+        if let Some(v) = get("volumetric_fog_ambient_strength").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_ambient_strength = v;
+        }
+        if let Some(v) = get("volumetric_fog_multiple_scattering").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_multiple_scattering = v;
+        }
         if let Some(v) = get("camera_light_enabled").and_then(parse_flag) {
             s.camera_light_enabled = v;
         }
@@ -898,6 +926,10 @@ impl Raywatcher {
             || s.volumetric_fog_wind_speed != self.settings.volumetric_fog_wind_speed
             || s.volumetric_fog_weather != self.settings.volumetric_fog_weather
             || s.volumetric_fog_regions != self.settings.volumetric_fog_regions
+            || s.volumetric_fog_anisotropy != self.settings.volumetric_fog_anisotropy
+            || s.volumetric_fog_scattering_albedo != self.settings.volumetric_fog_scattering_albedo
+            || s.volumetric_fog_ambient_strength != self.settings.volumetric_fog_ambient_strength
+            || s.volumetric_fog_multiple_scattering != self.settings.volumetric_fog_multiple_scattering
             || s.debug_view != self.settings.debug_view;
         self.settings = s;
         if reset {
