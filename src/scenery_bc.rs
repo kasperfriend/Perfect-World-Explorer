@@ -460,4 +460,72 @@ mod tests {
         assert_eq!(bc3.format, AtlasFormat::Bc3);
         assert_eq!(bc3.total_bytes, 16);
     }
+
+    #[test]
+    fn streamed_tile_hashes_match_full_bc1_and_bc3_mip_encoding() {
+        use sha2::{Digest, Sha256};
+
+        let (width, height) = (512usize, 512usize);
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[
+                    ((x * 3 + y * 7) & 255) as u8,
+                    ((x * 11 + y * 5) & 255) as u8,
+                    ((x * 13 + y * 17) & 255) as u8,
+                    [0, 64, 128, 192, 255][(x + y) % 5],
+                ]);
+            }
+        }
+
+        // Independent reference: retain the full authored mip chain just as the
+        // previous implementation did, then hash each encoding in level order.
+        let mut levels = vec![(width as u32, height as u32, rgba.clone())];
+        let (mut w, mut h) = (width, height);
+        for _ in 1..8 {
+            let (nw, nh) = (w / 2, h / 2);
+            let previous = &levels.last().unwrap().2;
+            let mut next = vec![0u8; nw * nh * 4];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let a = (2 * y * w + 2 * x) * 4;
+                    let b = a + w * 4;
+                    let dst = (y * nw + x) * 4;
+                    for c in 0..4 {
+                        next[dst + c] = ((previous[a + c] as u32
+                            + previous[a + 4 + c] as u32
+                            + previous[b + c] as u32
+                            + previous[b + 4 + c] as u32
+                            + 2)
+                            >> 2) as u8;
+                    }
+                }
+            }
+            levels.push((nw as u32, nh as u32, next));
+            w = nw;
+            h = nh;
+        }
+
+        let reference_hash = |format: AtlasFormat| -> [u8; 32] {
+            let mut hash = Sha256::new();
+            hash.update(b"PWE-encoded-atlas-tile-v1");
+            hash.update((width as u32).to_le_bytes());
+            hash.update((height as u32).to_le_bytes());
+            hash.update([match format {
+                AtlasFormat::Bc1 => 1,
+                AtlasFormat::Bc3 => 3,
+            }]);
+            for (lw, lh, pixels) in &levels {
+                hash.update(lw.to_le_bytes());
+                hash.update(lh.to_le_bytes());
+                hash.update(encode_level(*lw, *lh, pixels, format).unwrap());
+            }
+            hash.finalize().into()
+        };
+
+        let actual = encoded_tile_hashes(&rgba, width as u32, height as u32).unwrap();
+        assert_eq!(actual.0, reference_hash(AtlasFormat::Bc1));
+        assert_eq!(actual.1, reference_hash(AtlasFormat::Bc3));
+    }
+
 }
