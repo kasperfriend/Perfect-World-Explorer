@@ -28,6 +28,23 @@ struct Settings {
     areas: [u32; 4],
     light: [u32; 4],
 }
+/// Per-mask byte-stream layout. Bit depths 0/1/4 use a lossless palette;
+/// depth 8 stores the original mask samples verbatim.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskInfoGpu {
+    offset: u32,
+    row_stride: u32,
+    bits: u32,
+    palette_offset: u32,
+}
+#[derive(Clone, Debug)]
+struct MaskEncoding {
+    bits: u32,
+    palette: Vec<u8>,
+    row_stride: usize,
+}
+
 pub struct TerrainGpu {
     pipeline: wgpu::RenderPipeline,
     far_pipeline: wgpu::RenderPipeline,
@@ -114,6 +131,8 @@ struct MaskResources {
     mv: wgpu::TextureView,
     area_buffer: crate::mem_stats::TrackedGpuBuffer,
     layer_buffer: crate::mem_stats::TrackedGpuBuffer,
+    info_buffer: crate::mem_stats::TrackedGpuBuffer,
+    palette_buffer: crate::mem_stats::TrackedGpuBuffer,
 }
 impl MaterialBindings {
     fn bind(
@@ -138,6 +157,8 @@ impl MaterialBindings {
             mv,
             area_buffer,
             layer_buffer,
+            info_buffer,
+            palette_buffer,
             ..
         } = masks;
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -161,6 +182,8 @@ impl MaterialBindings {
                 entry(5, wgpu::BindingResource::Sampler(mask_sampler)),
                 entry(6, area_buffer.as_entire_binding()),
                 entry(7, layer_buffer.as_entire_binding()),
+                entry(17, info_buffer.as_entire_binding()),
+                entry(18, palette_buffer.as_entire_binding()),
             ],
         })
     }
@@ -170,6 +193,7 @@ struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:
 struct Settings { params:vec4<f32>, areas:vec4<u32>, light:vec4<u32> };
 struct Area { start:u32,count:u32,pad:vec2<u32> };
 struct Layer { tex:u32,axis:u32,mask:u32,pad:u32,uv:vec2<f32>,pad2:vec2<f32> };
+struct MaskInfo { offset:u32,row_stride:u32,bits:u32,palette_offset:u32 };
 @group(0) @binding(0) var<uniform> camera:Camera;
 @group(0) @binding(1) var<uniform> settings:Settings;
 @group(0) @binding(2) var terrain:texture_2d_array<f32>;
@@ -187,6 +211,8 @@ struct Layer { tex:u32,axis:u32,mask:u32,pad:u32,uv:vec2<f32>,pad2:vec2<f32> };
 @group(0) @binding(5) var mask_sampler:sampler;
 @group(0) @binding(6) var<storage,read> area_data:array<Area>;
 @group(0) @binding(7) var<storage,read> layers:array<Layer>;
+@group(0) @binding(17) var<storage,read> mask_info:array<MaskInfo>;
+@group(0) @binding(18) var<storage,read> mask_palette:array<u32>;
 struct In {@location(0) pos:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) color:vec4<f32>,@location(4) kind:f32};
 struct FarIn {@location(0) pos:vec3<f32>, @location(1) normal:vec4<f32>};
 struct Out {@builtin(position) pos:vec4<f32>,@location(0) world:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) @interpolate(flat) distant:f32,@location(3) refraction:vec2<f32>};
@@ -209,6 +235,53 @@ fn terrain_vertex(world:vec3<f32>,normal:vec3<f32>,distant:f32)->Out {
 // D3D8 filters authored texture bytes in encoded space. The texture arrays
 // use UNORM views; return linear RGB to the viewer's sRGB render target.
 fn to_linear(c:vec3<f32>)->vec3<f32>{return select(c/12.92,pow((max(c,vec3<f32>(0.))+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));}
+
+// The mask atlas is a linear byte stream spread across 4096x4096 R8 array
+// layers. Sampling is decoded manually so packed 1/4-bit masks retain the
+// same bilinear interpolation as the former R8Unorm hardware sample.
+fn mask_byte(index:u32)->u32 {
+ let dimensions=textureDimensions(masks);
+ let plane=dimensions.x*dimensions.y;
+ let page=index/plane;
+ let within=index%plane;
+ let xy=vec2<i32>(i32(within%dimensions.x),i32(within/dimensions.x));
+ return u32(round(textureLoad(masks,xy,i32(page),0).r*255.0));
+}
+fn mask_texel(mask:u32,x:u32,y:u32)->f32 {
+ let info=mask_info[mask];
+ if info.bits==0u {
+  return f32(mask_palette[info.palette_offset]&255u)/255.0;
+ }
+ var sample_value=0u;
+ if info.bits==1u {
+  let packed=mask_byte(info.offset+y*info.row_stride+x/8u);
+  let palette_index=(packed>>(x&7u))&1u;
+  let palette_word=mask_palette[info.palette_offset+palette_index/4u];
+  sample_value=(palette_word>>((palette_index&3u)*8u))&255u;
+ } else if info.bits==4u {
+  let packed=mask_byte(info.offset+y*info.row_stride+x/2u);
+  let palette_index=(packed>>((x&1u)*4u))&15u;
+  let palette_word=mask_palette[info.palette_offset+palette_index/4u];
+  sample_value=(palette_word>>((palette_index&3u)*8u))&255u;
+ } else {
+  sample_value=mask_byte(info.offset+y*info.row_stride+x);
+ }
+ return f32(sample_value)/255.0;
+}
+fn sample_mask(mask:u32,coordinate:vec2<f32>)->f32 {
+ let side=settings.areas.y;
+ let side_f=f32(side);
+ let local=clamp(fract(coordinate)*side_f,vec2<f32>(0.5),vec2<f32>(side_f-0.5));
+ let pixel=local-vec2<f32>(0.5);
+ let p0=vec2<u32>(floor(pixel));
+ let p1=min(p0+vec2<u32>(1u),vec2<u32>(side-1u));
+ let weight=fract(pixel);
+ let a=mask_texel(mask,p0.x,p0.y);
+ let b=mask_texel(mask,p1.x,p0.y);
+ let c=mask_texel(mask,p0.x,p1.y);
+ let d=mask_texel(mask,p1.x,p1.y);
+ return mix(mix(a,b,weight.x),mix(c,d,weight.x),weight.y);
+}
 fn fog_view_depth(world:vec3<f32>)->f32 {
  // Re-evaluate clip-space W from the perspective-correct world position.
  // This is the camera-space forward depth, independent of fragment builtin W.
@@ -271,7 +344,7 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  else if kind==2u {tex=textureSampleGrad(terrain_full,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  else if kind==1u {tex=textureSampleGrad(terrain,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  else {tex=textureSampleGrad(terrain_small,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
- var alpha=1.;if k>0u {let slot=l.mask%settings.areas.w;let page=l.mask/settings.areas.w;let side=f32(settings.areas.y);let xy=vec2<f32>(f32(slot%settings.areas.z),f32(slot/settings.areas.z))*side;let local=clamp(fract(coord)*side,vec2<f32>(0.5),vec2<f32>(side-0.5));alpha=textureSampleLevel(masks,mask_sampler,(xy+local)/4096.,i32(page),0.).r;}
+ var alpha=1.;if k>0u {alpha=sample_mask(l.mask,coord);}
  if !lightmapped {tex=to_linear(tex);}
  color=mix(color,tex,alpha);}
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
@@ -312,10 +385,6 @@ impl TerrainGpu {
         };
         let per_row = MASK_PAGE / mask_side;
         let per_page = per_row * per_row;
-        let pages = ((masks_count + per_page - 1) / per_page).max(1);
-        if pages > device.limits().max_texture_array_layers as usize {
-            return Err("GPU terrain mask layer limit exceeded".into());
-        }
         // Keep authored BC1 blocks intact and convert DXT3 colour blocks to
         // BC1 exactly (terrain never samples DXT3 alpha). No RGB recompression,
         // mip regeneration, or downscaling; unusual shapes/formats use fallback.
@@ -637,11 +706,9 @@ impl TerrainGpu {
         let sampler = crate::terrain_upload::color_sampler(device);
         // The mask/lightmap atlas is a packed page grid, not a tiled texture:
         // the fragment shader already clamps each tile's local UV to half a
-        // texel inside its slot, so this sampler must never wrap or mirror
-        // across slot borders. The client samples the mask in the layer pass
-        // with the same point-clamped lookup, and terrain lightmaps are read at
-        // exactly one texel per fragment (0x7c1a54: `texld r0, t1, s1` after
-        // the atlas address is computed on the CPU).
+        // Terrain masks now decode their packed R8 byte stream and perform the
+        // same clamp-to-edge bilinear interpolation in WGSL. This sampler stays
+        // for authored terrain lightmaps, which retain the original atlas path.
         let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -723,6 +790,16 @@ impl TerrainGpu {
                 ),
                 buf(
                     7,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf(
+                    17,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
+                buf(
+                    18,
                     wgpu::ShaderStages::FRAGMENT,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
@@ -1104,6 +1181,85 @@ fn run_records(runs: &[(u32, u32)]) -> Vec<crate::indirect_args::DrawIndexedArgs
         .map(|&(start, count)| crate::indirect_args::record(start..start + count, 0..1))
         .collect()
 }
+
+/// Resample using the old nearest-neighbour rule before measuring distinct
+/// values. Packing therefore describes exactly the bytes the prior R8 atlas
+/// would have uploaded, rather than the higher-resolution archive payload.
+fn resample_mask(
+    decoded: &[u8],
+    source_side: usize,
+    target_side: usize,
+) -> Result<Vec<u8>, String> {
+    if source_side == 0
+        || target_side == 0
+        || decoded.len() != source_side.checked_mul(source_side).ok_or("mask source size overflow")?
+    {
+        return Err("invalid decoded terrain mask dimensions".into());
+    }
+    let mut values = vec![0u8; target_side * target_side];
+    for y in 0..target_side {
+        let sy = y * source_side / target_side;
+        for x in 0..target_side {
+            let sx = x * source_side / target_side;
+            values[y * target_side + x] = decoded[sy * source_side + sx];
+        }
+    }
+    Ok(values)
+}
+
+fn inspect_mask(values: &[u8], side: usize) -> MaskEncoding {
+    let mut seen = [false; 256];
+    for &value in values {
+        seen[value as usize] = true;
+    }
+    let palette = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(value, &present)| present.then_some(value as u8))
+        .collect::<Vec<_>>();
+    let bits = match palette.len() {
+        0 | 1 => 0,
+        2 => 1,
+        3..=16 => 4,
+        _ => 8,
+    };
+    MaskEncoding {
+        bits,
+        palette: if bits == 8 { Vec::new() } else { palette },
+        row_stride: (side * bits as usize).div_ceil(8),
+    }
+}
+
+fn pack_mask(values: &[u8], side: usize, encoding: &MaskEncoding) -> Result<Vec<u8>, String> {
+    if values.len() != side * side {
+        return Err("terrain mask pack input size mismatch".into());
+    }
+    let mut packed = vec![0u8; encoding.row_stride * side];
+    match encoding.bits {
+        0 => {}
+        8 => packed.copy_from_slice(values),
+        bits @ (1 | 4) => {
+            let mut lookup = [u8::MAX; 256];
+            for (index, &value) in encoding.palette.iter().enumerate() {
+                lookup[value as usize] = index as u8;
+            }
+            for y in 0..side {
+                for x in 0..side {
+                    let value = values[y * side + x];
+                    let index = lookup[value as usize];
+                    if index == u8::MAX {
+                        return Err("terrain mask palette changed between survey and pack".into());
+                    }
+                    let bit = x * bits as usize;
+                    packed[y * encoding.row_stride + bit / 8] |= index << (bit % 8);
+                }
+            }
+        }
+        _ => return Err("unsupported terrain mask bit depth".into()),
+    }
+    Ok(packed)
+}
+
 fn upload_masks(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1120,18 +1276,107 @@ fn upload_masks(
     } else {
         256
     };
-    let per_row = MASK_PAGE / mask_side;
-    let per_page = per_row * per_row;
-    let pages = ((masks_count + per_page - 1) / per_page).max(1);
-    if pages > device.limits().max_texture_array_layers as usize {
-        return Err("GPU terrain mask layer limit exceeded".into());
+
+    // Pass one is the complete, actual terrain-mask corpus survey. A single-
+    // value mask costs only its palette entry, binary masks use 1bpp, masks
+    // with <=16 values use 4bpp, and all remaining masks retain exact R8 bytes.
+    struct SurveyMask {
+        gpu: MaskInfoGpu,
+        encoding: MaskEncoding,
     }
+    let mut survey = Vec::with_capacity(masks_count);
+    let mut palettes = Vec::<u32>::new();
+    let mut total_bytes = 0usize;
+    let mut constant_count = 0usize;
+    let mut binary_count = 0usize;
+    let mut palette4_count = 0usize;
+    let mut raw8_count = 0usize;
+    let raw_bytes_per_mask = mask_side
+        .checked_mul(mask_side)
+        .ok_or("terrain mask byte count overflow")?;
+    let mut raw_bytes = 0usize;
+
+    for area in &m.areas {
+        for layer in area.layers.iter().skip(1) {
+            let decoded = layer.mask.decode(layer.mask_size)?;
+            let values = resample_mask(&decoded, layer.mask_size, mask_side)?;
+            let encoding = inspect_mask(&values, mask_side);
+            let offset = u32::try_from(total_bytes)
+                .map_err(|_| "terrain packed mask stream exceeds 4 GiB")?;
+            let palette_offset = u32::try_from(palettes.len())
+                .map_err(|_| "terrain mask palette is too large")?;
+            for chunk in encoding.palette.chunks(4) {
+                let mut bytes = [0u8; 4];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                palettes.push(u32::from_le_bytes(bytes));
+            }
+            let mask_bytes = encoding
+                .row_stride
+                .checked_mul(mask_side)
+                .ok_or("packed terrain mask size overflow")?;
+            total_bytes = total_bytes
+                .checked_add(mask_bytes)
+                .ok_or("terrain packed mask stream size overflow")?;
+            raw_bytes = raw_bytes
+                .checked_add(raw_bytes_per_mask)
+                .ok_or("terrain raw mask size overflow")?;
+            match encoding.bits {
+                0 => constant_count += 1,
+                1 => binary_count += 1,
+                4 => palette4_count += 1,
+                8 => raw8_count += 1,
+                _ => unreachable!(),
+            }
+            survey.push(SurveyMask {
+                gpu: MaskInfoGpu {
+                    offset,
+                    row_stride: encoding.row_stride as u32,
+                    bits: encoding.bits,
+                    palette_offset,
+                },
+                encoding,
+            });
+        }
+    }
+    if survey.len() != masks_count {
+        return Err("terrain mask survey count changed during traversal".into());
+    }
+    let page_bytes = MASK_PAGE * MASK_PAGE;
+    let empty = total_bytes == 0;
+    let pages = if empty {
+        1
+    } else {
+        total_bytes.div_ceil(page_bytes)
+    };
+    if pages > device.limits().max_texture_array_layers as usize {
+        return Err(format!(
+            "losslessly packed terrain masks need {pages} texture-array layers, adapter limit is {}",
+            device.limits().max_texture_array_layers
+        ));
+    }
+    let (atlas_width, atlas_height, allocated_bytes) = if empty {
+        (4usize, 4usize, 16usize)
+    } else {
+        (
+            MASK_PAGE,
+            MASK_PAGE,
+            pages.checked_mul(page_bytes).ok_or("terrain mask atlas size overflow")?,
+        )
+    };
+    eprintln!(
+        "[MEM] terrain mask corpus: {masks_count} masks; constant={constant_count}, 1bpp={binary_count}, 4bpp={palette4_count}, raw8={raw8_count}; source={:.2} MiB, packed={:.2} MiB, palettes={:.2} MiB, R8 texture allocation={:.2} MiB",
+        raw_bytes as f64 / (1024.0 * 1024.0),
+        total_bytes as f64 / (1024.0 * 1024.0),
+        palettes.len() as f64 * 4.0 / (1024.0 * 1024.0),
+        allocated_bytes as f64 / (1024.0 * 1024.0),
+    );
+
     let masktex = crate::mem_stats::TrackedGpuTexture::estimated(
         device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("terrain layer masks"),
+            label: Some("losslessly packed terrain masks"),
             size: wgpu::Extent3d {
-                width: MASK_PAGE as u32,
-                height: MASK_PAGE as u32,
+                width: atlas_width as u32,
+                height: atlas_height as u32,
                 depth_or_array_layers: pages as u32,
             },
             mip_level_count: 1,
@@ -1149,12 +1394,16 @@ fn upload_masks(
         }),
         crate::mem_stats::Category::Other,
     );
-    let mut areas = Vec::new();
-    let mut layers = Vec::new();
-    let mut page = vec![0u8; MASK_PAGE * MASK_PAGE];
-    let mut layer_id = 0usize;
+
+    // Pass two re-decodes one mask at a time and streams the packed byte stream
+    // through one 16 MiB page buffer. It never builds a second full-world mask
+    // staging allocation on the CPU.
+    let mut page = vec![0u8; page_bytes];
+    let mut page_fill = 0usize;
     let mut page_id = 0usize;
-    let upload_page = |page: &[u8], id: usize| {
+    let mut stream_offset = 0usize;
+    let mut survey_id = 0usize;
+    let flush_page = |page: &[u8], id: usize| {
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &masktex,
@@ -1177,58 +1426,82 @@ fn upload_masks(
                 height: MASK_PAGE as u32,
                 depth_or_array_layers: 1,
             },
-        )
+        );
     };
-    for a in &m.areas {
+
+    let mut areas = Vec::new();
+    let mut layers = Vec::new();
+    for area in &m.areas {
         areas.push(Area {
             start: layers.len() as u32,
-            count: a.layers.len() as u32,
+            count: area.layers.len() as u32,
             _pad: [0; 2],
         });
-        for (j, l) in a.layers.iter().enumerate() {
-            let id = if j == 0 {
+        for (layer_index, layer) in area.layers.iter().enumerate() {
+            let mask_id = if layer_index == 0 {
                 u32::MAX
             } else {
-                if layer_id / per_page != page_id {
-                    upload_page(&page, page_id);
-                    // Prevent queued 16 MiB mask pages from accumulating
-                    // alongside decoded terrain images and lightmaps.
-                    if page_id % 2 == 1 {
-                        queue.submit(std::iter::empty());
-                        device.poll(wgpu::Maintain::Wait);
-                    }
-                    page.fill(0);
-                    page_id += 1;
+                let surveyed = survey
+                    .get(survey_id)
+                    .ok_or("terrain mask survey index out of range")?;
+                if surveyed.gpu.offset as usize != stream_offset {
+                    return Err("terrain mask stream offset differs from survey".into());
                 }
-                let slot = layer_id % per_page;
-                let ox = slot % per_row * mask_side;
-                let oy = slot / per_row * mask_side;
-                let decoded_mask = l.mask.decode(l.mask_size)?;
-                for y in 0..mask_side {
-                    for x in 0..mask_side {
-                        let sx = x * l.mask_size / mask_side;
-                        let sy = y * l.mask_size / mask_side;
-                        page[(oy + y) * MASK_PAGE + ox + x] = decoded_mask[sy * l.mask_size + sx];
+                let decoded = layer.mask.decode(layer.mask_size)?;
+                let values = resample_mask(&decoded, layer.mask_size, mask_side)?;
+                let packed = pack_mask(&values, mask_side, &surveyed.encoding)?;
+                let expected = surveyed.encoding.row_stride * mask_side;
+                if packed.len() != expected {
+                    return Err("terrain packed mask differs from surveyed row layout".into());
+                }
+                let mut src = 0usize;
+                while src < packed.len() {
+                    let count = (page_bytes - page_fill).min(packed.len() - src);
+                    page[page_fill..page_fill + count]
+                        .copy_from_slice(&packed[src..src + count]);
+                    page_fill += count;
+                    src += count;
+                    stream_offset += count;
+                    if page_fill == page_bytes {
+                        flush_page(&page, page_id);
+                        page_id += 1;
+                        page.fill(0);
+                        page_fill = 0;
+                        if page_id % 2 == 0 {
+                            queue.submit(std::iter::empty());
+                            device.poll(wgpu::Maintain::Wait);
+                        }
                     }
                 }
-                let id = layer_id as u32;
-                layer_id += 1;
+                let id = survey_id as u32;
+                survey_id += 1;
                 id
             };
             layers.push(Layer {
-                tex: tex_map[l.texture],
-                axis: l.axis as u32,
-                mask: id,
+                tex: tex_map[layer.texture],
+                axis: layer.axis as u32,
+                mask: mask_id,
                 _pad: 0,
-                uv: [l.u, l.v],
+                uv: [layer.u, layer.v],
                 _pad2: [0.; 2],
             });
         }
     }
-    upload_page(&page, page_id);
-    queue.submit(std::iter::empty());
-    device.poll(wgpu::Maintain::Wait);
-    drop(page);
+    if stream_offset != total_bytes || survey_id != masks_count {
+        return Err("terrain packed-mask stream did not consume the surveyed corpus".into());
+    }
+    if page_fill != 0 {
+        flush_page(&page, page_id);
+        page_id += 1;
+    }
+    if page_id != if empty { 0 } else { pages } {
+        return Err("terrain packed-mask upload page count mismatch".into());
+    }
+    if page_id != 0 {
+        queue.submit(std::iter::empty());
+        device.poll(wgpu::Maintain::Wait);
+    }
+
     let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("terrain areas"),
@@ -1242,8 +1515,8 @@ fn upload_masks(
         }),
         crate::mem_stats::Category::Other,
     );
-    // A camera outside the map can have no resident layers. Keep the storage
-    // binding valid even though there are no terrain triangles to sample it.
+    // Storage bindings cannot be zero-sized. A zero-mask window never samples
+    // this sentinel; real masks retain their global sequential IDs.
     if layers.is_empty() {
         layers.push(Layer::zeroed());
     }
@@ -1260,18 +1533,54 @@ fn upload_masks(
         }),
         crate::mem_stats::Category::Other,
     );
+    let mut info_data: Vec<_> = survey.iter().map(|mask| mask.gpu).collect();
+    if info_data.is_empty() {
+        info_data.push(MaskInfoGpu::zeroed());
+    }
+    let info_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain mask packing descriptors"),
+            contents: bytemuck::cast_slice(&info_data),
+            usage: wgpu::BufferUsages::STORAGE
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+        }),
+        crate::mem_stats::Category::Other,
+    );
+    if palettes.is_empty() {
+        palettes.push(0);
+    }
+    let palette_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain mask palettes"),
+            contents: bytemuck::cast_slice(&palettes),
+            usage: wgpu::BufferUsages::STORAGE
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mv = masktex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
     Ok(MaskResources {
         texture: masktex,
-        bytes: pages * MASK_PAGE * MASK_PAGE,
+        bytes: allocated_bytes,
         mv,
         area_buffer,
         layer_buffer,
+        info_buffer,
+        palette_buffer,
     })
 }
+
 fn buf(
     binding: u32,
     visibility: wgpu::ShaderStages,
