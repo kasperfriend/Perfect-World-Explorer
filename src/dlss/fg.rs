@@ -202,9 +202,7 @@ impl FrameLatencyWaitable {
         // keep the handle active and try again on the next redraw.
         const WAIT_TIMEOUT_MS: u32 = 250;
         let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
-        if result != WAIT_OBJECT_0
-            && !self.wait_warning_reported.replace(true)
-        {
+        if result != WAIT_OBJECT_0 && !self.wait_warning_reported.replace(true) {
             crate::dlss::diag(&format!(
                 "[DLSS FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); continuing and retaining the DXGI queue cap"
             ));
