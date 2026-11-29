@@ -371,8 +371,16 @@ impl RayParams {
             fog_controls: [
                 plan.volumetric_fog_density_milli as f32 / 1000.0,
                 plan.volumetric_fog_wind_speed_centi as f32 / 100.0,
-                if plan.volumetric_fog_weather { 1.0 } else { 0.0 },
-                if plan.volumetric_fog_regions { 1.0 } else { 0.0 },
+                if plan.volumetric_fog_weather {
+                    1.0
+                } else {
+                    0.0
+                },
+                if plan.volumetric_fog_regions {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
             fog_history_meta: [0.0, 0.0, MAX_FOG_HISTORY_SAMPLES as f32, 0.0],
         }
@@ -496,13 +504,19 @@ fn create_fog_history_buffers(
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
-    let size = if enabled { required } else { FOG_HISTORY_BYTES_PER_PIXEL };
-    let make = |label| device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: size.max(FOG_HISTORY_BYTES_PER_PIXEL),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let size = if enabled {
+        required
+    } else {
+        FOG_HISTORY_BYTES_PER_PIXEL
+    };
+    let make = |label| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size.max(FOG_HISTORY_BYTES_PER_PIXEL),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
     (
         [
             make("raywatcher volumetric fog history A"),
@@ -4130,31 +4144,32 @@ impl Pipelines {
                 storage_texture_entry(10, wgpu::StorageTextureAccess::WriteOnly, GUIDE_FORMAT),
             ],
         });
-        let fog_history_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("raywatcher temporal volumetric fog history"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let fog_history_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher temporal volumetric fog history"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
+                ],
+            });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
             bind_group_layouts: &[&trace_layout, &screen_raster_layout, &fog_history_layout],
@@ -5184,7 +5199,6 @@ impl RaywatcherGpu {
             ],
         })
     }
-
 
     fn fog_history_binding(
         device: &wgpu::Device,
