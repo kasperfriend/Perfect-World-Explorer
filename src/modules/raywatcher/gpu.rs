@@ -7299,7 +7299,7 @@ mod shader_optimization_regression_tests {
     #[test]
     fn native_water_volume_is_composited_only_before_rr() {
         let rr_passthrough = COMPOSITE_SHADER
-            .find("if (comp_params.y > 0.5) {\\n            return native_water_rt;")
+            .find("if (comp_params.y > 0.5) {\n            return native_water_rt;")
             .expect("already-composited water must pass through");
         let layered_composite = COMPOSITE_SHADER
             .find("let transmittance = clamp(native_water_rt.a, 0.0, 1.0);")
