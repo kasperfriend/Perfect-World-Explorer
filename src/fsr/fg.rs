@@ -694,7 +694,9 @@ impl FrameGeneration {
                     (*swapchain2).Release();
                     None
                 } else {
-                    super::diag("[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)");
+                    super::diag(
+                        "[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)",
+                    );
                     let handle = (*swapchain2).GetFrameLatencyWaitableObject();
                     (*swapchain2).Release();
                     if handle.is_null() {
@@ -1347,7 +1349,11 @@ impl FrameGeneration {
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
         if dispatch_ms >= 5.0 {
-            crate::diag!(TimingFrame, "[FSR FG] SDK dispatch CPU {:.2} ms", dispatch_ms);
+            crate::diag!(
+                TimingFrame,
+                "[FSR FG] SDK dispatch CPU {:.2} ms",
+                dispatch_ms
+            );
         }
         if rc != super::imp::FFX_API_RETURN_OK {
             drop(backbuffer);
