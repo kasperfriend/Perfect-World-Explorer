@@ -1322,14 +1322,24 @@ impl FrameGeneration {
             },
             frame_id: self.frame_index,
         };
+        let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if dispatch_ms >= 1.0 {
+            crate::diag!(TimingFrame, "[FSR FG] SDK dispatch CPU {:.2} ms", dispatch_ms);
+        }
         if rc != super::imp::FFX_API_RETURN_OK {
             drop(backbuffer);
             return Err(format!("ffxDispatch frame generation failed (0x{rc:x})"));
         }
 
         // --- Present through the proxy (frame pacing + interpolation).
+        let present_started = std::time::Instant::now();
         let hr = unsafe { (*sc).Present(1, 0) };
+        let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+        if present_ms >= 1.0 {
+            crate::diag!(TimingFrame, "[FSR FG] proxy Present CPU {:.2} ms", present_ms);
+        }
         if hr < 0 {
             super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
         }
