@@ -279,6 +279,8 @@ pub struct Effects {
     pub moonlit_night: bool,
     /// Physical sunset/twilight sky & horizon scattering (Rayleigh/Mie) feeding RT reflections & GI.
     pub twilight_sky: bool,
+    /// World-space, ray-marched atmospheric scattering from the active sun or moon.
+    pub volumetric_god_rays: bool,
 }
 
 impl Default for Effects {
@@ -295,6 +297,7 @@ impl Default for Effects {
             contact_shadows: true,
             moonlit_night: true,
             twilight_sky: true,
+            volumetric_god_rays: true,
         }
     }
 }
@@ -311,6 +314,7 @@ impl Effects {
             self.contact_shadows,
             self.moonlit_night,
             self.twilight_sky,
+            self.volumetric_god_rays,
         ]
         .iter()
         .filter(|on| **on)
@@ -519,6 +523,7 @@ impl Plan {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_god_rays: false,
         },
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
@@ -705,6 +710,7 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_god_rays: false,
         };
         assert!(!s.replaces_effects());
         assert_eq!(
@@ -722,6 +728,7 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
+            volumetric_god_rays: false,
             };
             match enable {
                 0 => e.shadows = true,
@@ -736,6 +743,28 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn volumetric_god_rays_are_an_independent_raywatcher_effect() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects {
+            shadows: false,
+            lighting: false,
+            reflections: false,
+            ambient_occlusion: false,
+            global_illumination: false,
+            contact_shadows: false,
+            moonlit_night: false,
+            twilight_sky: false,
+            volumetric_god_rays: true,
+        };
+        assert!(s.replaces_effects());
+        let plan = Plan::decide(&s, (1280, 720), false, |_| true);
+        assert!(plan.trace);
+        assert!(plan.effects.volumetric_god_rays);
+        assert_eq!(plan.effects.count(), 1);
     }
 
     #[test]
