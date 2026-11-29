@@ -1595,7 +1595,8 @@ impl FrameGenMethod {
 ///   the frame is submitted as late as possible without losing throughput.
 ///   Present stays vsync'd with sync interval 1 — Intel requires exactly that
 ///   while low-latency mode is on — so this is a latency improvement *relative
-///   to VSync*, not a replacement for it.
+///   to VSync*, not a replacement for it. Standalone mode is Intel-Arc-only;
+///   XeSS-FG owns the same required context on supported non-Intel GPUs too.
 ///
 /// Standalone XeLL is Intel Arc-only when Frame Generation is Off. XeSS-FG
 /// owns its required XeLL context on Intel and supported non-Intel SM 6.4
@@ -1857,12 +1858,51 @@ pub fn multiplier_support_for_refresh(
     base
 }
 
+/// Choose a safe effective multiplier for persisted settings. Unsupported
+/// cross-vendor XeSS MFG and over-budget DLSS x6 requests fall back to x4 when
+/// that provider/device supports it, otherwise to the universally supported x2.
+pub fn effective_frame_multiplier(
+    method: FrameGenMethod,
+    requested: FrameMultiplier,
+    gpu: &GpuFacts,
+    sdk: &SdkReport,
+    refresh_rate_millihertz: Option<u32>,
+) -> FrameMultiplier {
+    if multiplier_support_for_refresh(method, requested, gpu, sdk, refresh_rate_millihertz)
+        .is_available()
+    {
+        return requested;
+    }
+
+    let x4_is_supported = matches!(method, FrameGenMethod::Dlss | FrameGenMethod::Xess)
+        && multiplier_support(method, FrameMultiplier::X4, gpu, sdk).is_available()
+        && multiplier_support_for_refresh(
+            method,
+            FrameMultiplier::X4,
+            gpu,
+            sdk,
+            refresh_rate_millihertz,
+        )
+        .is_available();
+
+    if x4_is_supported {
+        FrameMultiplier::X4
+    } else {
+        FrameMultiplier::X2
+    }
+}
+
 /// Standalone XeLL is Intel Arc-only. XeSS 3 also supports XeLL on non-Intel
 /// devices, but only as the required part of a supported XeSS-FG session.
 /// FSR/DLSS frame-generation pacing must not be stacked with an independent
 /// wait-based XeLL session.
 fn xell_hardware_supported(gpu: &GpuFacts, frame_generation: FrameGenMethod) -> bool {
-    !gpu.cpu_fallback && (frame_generation == FrameGenMethod::Xess || gpu.is_intel_arc())
+    !gpu.cpu_fallback
+        && if frame_generation == FrameGenMethod::Xess {
+            !gpu.is_intel() || gpu.is_intel_arc()
+        } else {
+            gpu.is_intel_arc()
+        }
 }
 
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
@@ -2261,6 +2301,11 @@ pub fn support_framegen(
                 Support::Disabled(
                     "Requires a real Direct3D 12 GPU with Shader Model 6.4 support (software adapter detected)".into(),
                 )
+            } else if gpu.is_intel() && !gpu.is_intel_arc() {
+                Support::Disabled(format!(
+                    "Intel XeSS Frame Generation requires an Intel Arc GPU (detected: {})",
+                    gpu.name
+                ))
             } else if matches!(
                 pairing(upscale, FrameGenMethod::Xess),
                 PairingVerdict::Unsupported(_)
@@ -2315,7 +2360,7 @@ pub fn pairing(upscale: UpscaleMethod, frame_generation: FrameGenMethod) -> Pair
             | UpscaleMethod::Fsr2
             | UpscaleMethod::Fsr3
             | UpscaleMethod::Fsr4 => PairingVerdict::Unsupported(
-                "Intel documents XeSS Frame Generation for use with XeSS only",
+                "Intel documents XeSS Frame Generation with XeSS upscaling or native input only",
             ),
         },
     }
@@ -2757,6 +2802,24 @@ mod tests {
             &full_sdk()
         )
         .is_available());
+
+        let intel_uhd = GpuFacts::from_parts(
+            VENDOR_INTEL,
+            0x46a8,
+            "Intel UHD Graphics 770",
+            "dx12",
+            false,
+        );
+        let unsupported_intel = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Xess,
+            &intel_uhd,
+            &full_sdk(),
+        );
+        assert!(unsupported_intel
+            .reason()
+            .unwrap()
+            .contains("Intel Arc"));
 
         let unsupported_pair = support_framegen(
             FrameGenMethod::Xess,
@@ -3468,6 +3531,51 @@ mod tests {
             &sdk
         )
         .is_available());
+    }
+
+    #[test]
+    fn effective_multiplier_falls_back_to_highest_supported_mode() {
+        let sdk = full_sdk();
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Dlss,
+                FrameMultiplier::X6,
+                &nvidia_rtx5090(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X4
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Xess,
+                FrameMultiplier::X6,
+                &intel_arc_a770(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X4
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Xess,
+                FrameMultiplier::X4,
+                &nvidia_rtx4070(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X2
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Fsr,
+                FrameMultiplier::X3,
+                &amd_rx9070(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X2
+        );
     }
 
     /// The direct NGX presenter consumes one VSync interval per generated
