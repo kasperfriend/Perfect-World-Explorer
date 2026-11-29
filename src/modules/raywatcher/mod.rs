@@ -611,7 +611,10 @@ impl Raywatcher {
             );
         }
         if let Some(error) = &self.gpu_init_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("Raywatcher GPU initialization failed: {error}"));
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                format!("Raywatcher GPU initialization failed: {error}"),
+            );
         }
         if let Some(note) = &self.hardware_note {
             ui.colored_label(egui::Color32::YELLOW, note);
