@@ -192,7 +192,7 @@ pub(crate) struct FsrMvParams {
 pub(crate) struct FsrMotionVectorPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
+    params: crate::mem_stats::TrackedGpuBuffer,
 }
 
 impl FsrMotionVectorPass {
@@ -285,12 +285,15 @@ impl FsrMotionVectorPass {
             multisample: Default::default(),
             multiview: None,
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fsr motion vector params"),
-            size: std::mem::size_of::<FsrMvParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fsr motion vector params"),
+                size: std::mem::size_of::<FsrMvParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             pipeline,
             layout,

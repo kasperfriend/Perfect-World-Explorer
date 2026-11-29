@@ -405,7 +405,7 @@ struct LineVertex {
 
 struct Ruler {
     pipeline: wgpu::RenderPipeline,
-    buffer: wgpu::Buffer,
+    buffer: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     vertices: u32,
 }
@@ -537,12 +537,15 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
             count: None,
         }],
     });
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("effect preview ruler matrix"),
-        size: 64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effect preview ruler matrix"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let matrix = shot.matrix();
     let mut words = [0f32; 16];
     for (row, values) in matrix.iter().enumerate() {
@@ -616,12 +619,15 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         multiview: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("effect preview ruler vertices"),
-        size: (vertices.len() * std::mem::size_of::<LineVertex>()) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effect preview ruler vertices"),
+            size: (vertices.len() * std::mem::size_of::<LineVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&vertices));
     (
         Ruler {
@@ -664,7 +670,7 @@ fn capture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     };
-    let color = device.create_texture(&color_descriptor);
+    let color = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&color_descriptor), crate::mem_stats::Category::RenderTarget);
     let depth_descriptor = wgpu::TextureDescriptor {
         label: Some("effect preview depth"),
         size: extent,
@@ -675,7 +681,7 @@ fn capture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     };
-    let depth = device.create_texture(&depth_descriptor);
+    let depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&depth_descriptor), crate::mem_stats::Category::RenderTarget);
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     // The effect pipelines are built with the world's compare function, so a
@@ -726,7 +732,7 @@ fn capture(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     };
-    let readback = device.create_buffer(&readback_descriptor);
+    let readback = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&readback_descriptor), crate::mem_stats::Category::Other);
     let source = wgpu::ImageCopyTexture {
         texture: &color,
         mip_level: 0,
