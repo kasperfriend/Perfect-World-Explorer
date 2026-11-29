@@ -97,19 +97,25 @@ impl Draw {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("static GFX decal frame constants"),
-            contents: bytemuck::bytes_of(&Params {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                clip_plane: [0.; 4],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static GFX decal frame constants"),
+                contents: bytemuck::bytes_of(&Params {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    clip_plane: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
-        let indices = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native GFX quad indices"),
-            contents: bytemuck::cast_slice(&[0u16, 1, 2, 2, 1, 3]),
-            usage: wgpu::BufferUsages::INDEX,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
+        let indices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("native GFX quad indices"),
+                contents: bytemuck::cast_slice(&[0u16, 1, 2, 2, 1, 3]),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let binding_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("static GFX decal binding layout"),
             entries: &[
@@ -203,11 +209,14 @@ impl Draw {
                 idx
             };
             let vertices: [Vertex; 4] = std::array::from_fn(|i| Vertex::from(&quad.vertices[i]));
-            let vertices = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("native static GFX decal quad"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            }), crate::mem_stats::Category::Other);
+            let vertices = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("native static GFX decal quad"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             gpu_quads.push(Quad {
                 key,
                 texture: quad.texture.clone(),
