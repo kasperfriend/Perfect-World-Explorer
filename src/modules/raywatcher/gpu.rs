@@ -6985,7 +6985,10 @@ mod phase_r1_tests {
         };
         let config = super::super::shade::TransportConfig::new(lighting, 1.0, 1.0, 0.4, 0.002);
         let packed = RayParams::pack(&frame, &plan, &config, [0, 0, 0], &[]);
-        assert_eq!(packed.celestial_direction[3], VOLUMETRIC_FOG_MAX_CAMERA_RANGE);
+        assert_eq!(
+            packed.celestial_direction[3],
+            VOLUMETRIC_FOG_MAX_CAMERA_RANGE
+        );
         assert_eq!(packed.celestial_radiance[3], 0.0);
     }
 
@@ -7576,8 +7579,11 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("(march_end - fog_start) > 140.0 || pl_count > 0u"));
         assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
         assert!(dxr.contains("ign(pixel, step_index * 13u)"));
-        assert!(RAY_SHADER.contains("let camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
-        assert!(dxr.contains("float camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
+        assert!(RAY_SHADER
+            .contains("let camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)"));
+        assert!(
+            dxr.contains("float camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0)")
+        );
         assert!(RAY_SHADER.contains("let march_end = min(max_distance, volume_end)"));
         assert!(dxr.contains("float march_end = min(max_distance, volume_end)"));
         assert!(RAY_SHADER.contains("range_fade_start, volume_end, sample_distance"));
@@ -7819,7 +7825,8 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("radiance -= best_radiance * (1.0 - visibility)"));
         assert!(RAY_SHADER.contains("select(8u, 12u"));
         assert!(RAY_SHADER.contains("mix(previous_local_radiance, sampled_local_radiance, 0.75)"));
-        assert!(DXR_SHADER_SOURCE.contains("lerp(previous_local_radiance, sampled_local_radiance, 0.75)"));
+        assert!(DXR_SHADER_SOURCE
+            .contains("lerp(previous_local_radiance, sampled_local_radiance, 0.75)"));
         assert!(DXR_SHADER_SOURCE.contains("? 12u : 8u"));
         assert!(!RAY_SHADER.contains("transmittance < 0.015"));
         assert!(!DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
