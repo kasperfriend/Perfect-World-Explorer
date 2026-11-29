@@ -575,13 +575,13 @@ const STAGE_NAMES: [&str; STAGE_COUNT] = [
     "rest",
 ];
 
-/// Fold elapsed time into one stage and move the cursor.
-fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Instant) {
-    // Stage timing is optional instrumentation. The atomic channel check is
-    // cheaper than taking an Instant at every draw-stage boundary.
-    if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+/// Fold elapsed time into one stage and move the cursor. `None` means the
+/// optional timing channel was off when this frame began, so no clock reads
+/// are taken at any of the stage boundaries.
+fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Option<Instant>) {
+    let Some(at) = at.as_mut() else {
         return;
-    }
+    };
     let now = Instant::now();
     stage_ms[stage] += now.duration_since(*at).as_secs_f64() * 1000.;
     *at = now;
@@ -669,6 +669,13 @@ fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
     }
     let rank = ((sorted.len() as f64) * percentile.clamp(0.0, 1.0)).ceil() as usize;
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// CPU phase timings are opt-in. Avoid constructing an Instant when the
+/// TimingFrame channel is disabled; the rendered-frame clock used by temporal
+/// vendors is independent and is still sampled every frame.
+fn elapsed_ms(started: Option<Instant>) -> f64 {
+    started.map_or(0.0, |at| at.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Preserve the actual elapsed time for temporal vendor inputs. Camera
@@ -6162,7 +6169,8 @@ impl Renderer {
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
         let mut stage_ms = [0f64; STAGE_COUNT];
-        let mut lap_at = Instant::now();
+        let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+            .then(Instant::now);
         self.scene_passes = 1;
         self.water_scissored = 0;
         self.water_scissor_cover = 0.;
@@ -7067,11 +7075,17 @@ impl Renderer {
     /// Close one frame's stage samples: whatever the last stage did not claim is
     /// "rest" (the encoder finish, the present-side work and the branches this
     /// frame skipped), then the budget decides whether a second has passed.
-    fn end_frame(&mut self, mut stage_ms: [f64; STAGE_COUNT], lap_at: Instant) {
+    fn end_frame(&mut self, mut stage_ms: [f64; STAGE_COUNT], lap_at: Option<Instant>) {
         if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             self.frame_budget.reset();
             return;
         }
+        let Some(lap_at) = lap_at else {
+            // The channel was enabled after this renderer pass began; start a
+            // fresh window on the next frame rather than mixing partial timings.
+            self.frame_budget.reset();
+            return;
+        };
         stage_ms[STAGE_REST] += lap_at.elapsed().as_secs_f64() * 1000.;
         let pages = self.world_pages.len();
         let passes = self.scene_passes;
@@ -8656,8 +8670,13 @@ pub fn run(
                     if let Some(encode)=present_encode.as_mut() {encode.resize(&renderer.device,s.width,s.height);}
                 }
                 WindowEvent::RedrawRequested => {
-                    let frame_started = Instant::now();
-                    let pacing_wait_started = Instant::now();
+                    // Read the diagnostics mask once. All timing-only clocks
+                    // below are optional, so ordinary rendering avoids creating
+                    // and sampling Instants for values it will immediately drop.
+                    let timing_enabled =
+                        crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+                    let frame_started = timing_enabled.then(Instant::now);
+                    let pacing_wait_started = timing_enabled.then(Instant::now);
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -8680,7 +8699,7 @@ pub fn run(
                     if let Some(session) = latency.as_mut() {
                         session.begin_frame();
                     }
-                    let pacing_wait_ms = pacing_wait_started.elapsed().as_secs_f64() * 1000.0;
+                    let pacing_wait_ms = elapsed_ms(pacing_wait_started);
                     // Graphics -> Latency also answers "who paces presents".
                     // Both strategies ask for Fifo (XeLL requires sync interval
                     // 1), but the swapchain is reconfigured when it changes so
@@ -9380,7 +9399,7 @@ pub fn run(
                             world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
                         } else {world_started_at=None;world_status=String::from("Off");}
                     }
-                let world_upload_started = Instant::now();
+                let world_upload_started = timing_enabled.then(Instant::now);
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
                     // preload, but keep the default upload slice to 4 ms so
@@ -9524,7 +9543,7 @@ pub fn run(
                         }
                     }
                 }
-                let world_upload_cpu_ms = world_upload_started.elapsed().as_secs_f64() * 1000.0;
+                let world_upload_cpu_ms = elapsed_ms(world_upload_started);
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
                     // Time pass: the client's own clock, replayed on wall-clock
                     // time. `sky_time::advance` is 1/600 authored hour per real
@@ -9622,7 +9641,7 @@ pub fn run(
                     // Acquire the frame. Frame generation owns presentation:
                     // no wgpu swapchain exists in that mode, so there is
                     // nothing to acquire — the pipeline presents instead.
-                    let surface_acquire_started = Instant::now();
+                    let surface_acquire_started = timing_enabled.then(Instant::now);
                     let frame = if framegen.is_some()
                         || xess_framegen.is_some()
                         || dlss_framegen.is_some()
@@ -9648,8 +9667,7 @@ pub fn run(
                         eprintln!("surface: presentation unavailable (no swapchain)");
                         None
                     };
-                    let surface_acquire_cpu_ms =
-                        surface_acquire_started.elapsed().as_secs_f64() * 1000.0;
+                    let surface_acquire_cpu_ms = elapsed_ms(surface_acquire_started);
                     if framegen.is_some() || xess_framegen.is_some() || dlss_framegen.is_some() || frame.is_some() {
                             // Begin both clocks only after a valid render target is
                             // available. Failed redraws must not shorten the next
@@ -9800,7 +9818,7 @@ pub fn run(
                             // Raywatcher decides before the world pass which
                             // original effects to leave off, so a replaced
                             // effect never draws twice (or at all).
-                            let raywatcher_plan_started = Instant::now();
+                            let raywatcher_plan_started = timing_enabled.then(Instant::now);
                             renderer
                                 .modules
                                 .raywatcher_mut()
@@ -9808,12 +9826,11 @@ pub fn run(
                             let ray_overrides = renderer
                                 .raywatcher_plan(world_extent, camera_jumped);
                             renderer.raywatcher_overrides = ray_overrides;
-                            let raywatcher_plan_cpu_ms =
-                                raywatcher_plan_started.elapsed().as_secs_f64() * 1000.0;
+                            let raywatcher_plan_cpu_ms = elapsed_ms(raywatcher_plan_started);
                             let gpu_timestamp_queries = gpu_frame_profiler
                                 .as_ref()
                                 .and_then(|profiler| profiler.query_set(gpu_timestamp_slot));
-                            let scene_cpu_started = Instant::now();
+                            let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,
                                 &world_raw_view,
@@ -9824,8 +9841,8 @@ pub fn run(
                                 gpu_timestamp_queries,
                                 camera_jumped,
                             );
-                            let scene_cpu_ms = scene_cpu_started.elapsed().as_secs_f64() * 1000.0;
-                            let raywatcher_cpu_started = Instant::now();
+                            let scene_cpu_ms = elapsed_ms(scene_cpu_started);
+                            let raywatcher_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
                                 profiler.mark(
                                     &renderer.device,
@@ -9871,8 +9888,8 @@ pub fn run(
                                 );
                             }
                             let raywatcher_cpu_ms = raywatcher_plan_cpu_ms
-                                + raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
-                            let upscaler_cpu_started = Instant::now();
+                                + elapsed_ms(raywatcher_cpu_started);
+                            let upscaler_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
@@ -9916,8 +9933,7 @@ pub fn run(
                             } else {
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness);
                             }
-                            let upscaler_cpu_ms =
-                                upscaler_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let upscaler_cpu_ms = elapsed_ms(upscaler_cpu_started);
                             // When frame generation separates the UI from the scene,
                             // finish any gamma ramp / UNORM encode into `final_view`
                             // (`fg.compose_view()`) *before* `fg.prepare` copies it to
@@ -9957,7 +9973,7 @@ pub fn run(
                             // Frame generation prepare: raw depth + motion
                             // vectors and the FG PrepareV2 dispatch, before the
                             // UI and the present encode write anything.
-                            let fg_prepare_started = Instant::now();
+                            let fg_prepare_started = timing_enabled.then(Instant::now);
                             if let Some(fg) = framegen.as_mut() {
                                 let d = camera.direction();
                                 let (yaw_s, yaw_c) = camera.yaw.sin_cos();
@@ -10048,7 +10064,7 @@ pub fn run(
                                     }
                                 }
                             }
-                            let fg_prepare_cpu_ms = fg_prepare_started.elapsed().as_secs_f64() * 1000.0;
+                            let fg_prepare_cpu_ms = elapsed_ms(fg_prepare_started);
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
                                 profiler.mark(
                                     &renderer.device,
@@ -10707,7 +10723,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     "UI and minimap GPU timestamp end",
                                 );
                             }
-                            let present_cpu_started = Instant::now();
+                            let present_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(session) = latency.as_mut() {
                                 session.present_start();
                             }
@@ -10795,7 +10811,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     gpu_timestamp_slot,
                                 );
                             }
-                            let present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let present_cpu_ms = elapsed_ms(present_cpu_started);
                             frame_pacing.add(
                                 frame_interval_ms,
                                 pacing_wait_ms,
@@ -10807,7 +10823,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 surface_acquire_cpu_ms,
                                 present_cpu_ms,
                                 frame_started.elapsed().as_secs_f64() * 1000.0,
-                                crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame),
+                                timing_enabled,
                             );
                             let active_frame_generation = if framegen.is_some() {
                                 crate::FrameGenMethod::Fsr
