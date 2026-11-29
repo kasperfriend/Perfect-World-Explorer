@@ -874,7 +874,9 @@ float4 integrate_volumetric_fog(
     float transmittance = 1.0;
     float3 in_scatter = float3(0.0, 0.0, 0.0);
     float directional_visibility = 1.0;
+    float previous_directional_visibility = 1.0;
     float3 local_radiance = float3(0.0, 0.0, 0.0);
+    float3 previous_local_radiance = float3(0.0, 0.0, 0.0);
 
     [loop]
     for (uint step_index = 0u; step_index < volume_steps; ++step_index) {
@@ -886,6 +888,8 @@ float4 integrate_volumetric_fog(
         float3 sample_position = origin + ray_direction * sample_distance;
 
         if ((step_index & 1u) == 0u) {
+            previous_directional_visibility = directional_visibility;
+            previous_local_radiance = local_radiance;
             directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
                 bool blocked = occluded_opacity(
@@ -905,6 +909,11 @@ float4 integrate_volumetric_fog(
                 shadows_enabled,
                 opaque_offset,
                 tri_count);
+        } else if (step_index > 1u) {
+            // Blend neighbouring expensive evaluations over the intervening
+            // segment rather than holding a hard two-step lighting edge.
+            directional_visibility = lerp(previous_directional_visibility, directional_visibility, 0.75);
+            local_radiance = lerp(previous_local_radiance, local_radiance, 0.75);
         }
 
         // Exponential height falloff keeps upper air clearer than valleys.
