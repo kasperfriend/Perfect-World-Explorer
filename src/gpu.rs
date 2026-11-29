@@ -702,18 +702,18 @@ fn framegen_base_rate_warning(
 }
 
 impl FramePacingBudget {
-    /// Peek at the interval since the last frame that actually entered the
-    /// render/present path. A failed surface acquisition must not advance this
-    /// clock, or the next successful frame hides the time it skipped.
-    fn begin_frame(&self, now: Instant) -> f64 {
+    /// Record the start of a frame that has a valid render/present target.
+    /// Call only after surface acquisition succeeds (or an FG presenter owns
+    /// the window), so failed redraws do not advance the frame clock.
+    fn begin_frame(&mut self, now: Instant) -> f64 {
         self.last_redraw
+            .replace(now)
             .map(|last| now.duration_since(last).as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
     }
 
     fn add(
         &mut self,
-        frame_started: Instant,
         interval_ms: f64,
         wait_ms: f64,
         world_upload_ms: f64,
@@ -748,10 +748,6 @@ impl FramePacingBudget {
         {
             *maximum = maximum.max(value);
         }
-        // Commit the interval clock only after this redraw reached the
-        // render/present accounting path. Redraw requests that fail surface
-        // acquisition deliberately leave the prior successful frame intact.
-        self.last_redraw = Some(frame_started);
         self.frames += 1;
         self.worst_total_ms = self.worst_total_ms.max(total_ms);
         if valid_interval {
@@ -8177,10 +8173,11 @@ pub fn run(
     let mut latency_failed = false;
     let mut latency_fail_reason: Option<String> = None;
     let mut surface: Option<wgpu::Surface<'static>> = Some(surface);
-    let mut last_fsr_camera_pos = camera.pos;
-    // The direction the previous frame was rendered with, for the discontinuity
-    // test below. `direction()` is unit length by construction.
-    let mut last_fsr_camera_dir = camera.direction();
+    // These are sampled after every simulation update, not every render.
+    // A cut is held pending until a valid frame can consume the history reset.
+    let mut last_simulation_camera_pos = camera.pos;
+    let mut last_simulation_camera_dir = camera.direction();
+    let mut camera_cut_pending = false;
     // Settings the sticky failure flags are keyed to (see below).
     let mut applied_upscaling = settings.upscaling;
     let mut applied_frame_gen = settings.frame_generation;
@@ -8505,10 +8502,6 @@ pub fn run(
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
-    // Separate from the simulation clock: surface acquisition can skip a
-    // redraw, but temporal frame generation needs the interval between frames
-    // actually submitted to its history.
-    let mut last_temporal_frame_started = Instant::now();
     let mut frame_pacing = FramePacingBudget::default();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
@@ -8643,7 +8636,6 @@ pub fn run(
                 }
                 WindowEvent::RedrawRequested => {
                     let frame_started = Instant::now();
-                    let frame_interval_ms = frame_pacing.begin_frame(frame_started);
                     let pacing_wait_started = Instant::now();
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
@@ -9193,27 +9185,6 @@ pub fn run(
                     let dt = simulation_elapsed_seconds.clamp(0.0, 0.1);
                     let movement_speed = settings.camera_speed
                         * if keys.contains(&KeyCode::ShiftLeft) { settings.boost } else { 1.0 };
-                    let camera_jumped = camera_cut_detected(
-                        last_fsr_camera_pos,
-                        camera.pos,
-                        last_fsr_camera_dir,
-                        camera.direction(),
-                        dt,
-                        movement_speed,
-                    );
-                    if camera_jumped {
-                        if let Some(fsr) = fsr_upscaler.as_mut() {
-                            fsr.reset_history();
-                        }
-                        if let Some(xess) = xess_upscaler.as_mut() {
-                            xess.reset_history();
-                        }
-                        if let Some(dlss) = dlss_upscaler.as_mut() {
-                            dlss.reset_history();
-                        }
-                    }
-                    last_fsr_camera_pos = camera.pos;
-                    last_fsr_camera_dir = camera.direction();
                     if settings != saved_settings && last_settings_save.elapsed().as_secs_f32() >= 1. {
                         if let Err(e)=settings.save(){eprintln!("Settings save: {e}");} else {saved_settings=settings.clone();}
                         last_settings_save=Instant::now();
@@ -9272,6 +9243,19 @@ pub fn run(
                     if active_keys.contains(&KeyCode::ArrowDown) {
                         camera.pitch = (camera.pitch - dt).max(-1.5)
                     }
+                    // Compare after movement/input updates. Keep any detected cut
+                    // pending across failed surface acquisitions; otherwise the
+                    // next successful render would inherit stale temporal history.
+                    camera_cut_pending |= camera_cut_detected(
+                        last_simulation_camera_pos,
+                        camera.pos,
+                        last_simulation_camera_dir,
+                        camera.direction(),
+                        dt,
+                        movement_speed,
+                    );
+                    last_simulation_camera_pos = camera.pos;
+                    last_simulation_camera_dir = camera.direction();
                     if streaming {
                         match result_rx.try_recv() {
                             Ok(Ok(mesh)) => {
@@ -9655,13 +9639,25 @@ pub fn run(
                     let surface_acquire_cpu_ms =
                         surface_acquire_started.elapsed().as_secs_f64() * 1000.0;
                     if framegen.is_some() || xess_framegen.is_some() || dlss_framegen.is_some() || frame.is_some() {
-                            // This is the elapsed time between frames that really
-                            // enter rendering, not merely redraw events. A failed
-                            // get_current_texture must not shorten vendor FG's
-                            // frame delta for the following submitted input.
+                            // Begin both clocks only after a valid render target is
+                            // available. Failed redraws must not shorten the next
+                            // temporal-input delta or hide a missed output interval.
+                            let rendered_frame_started = Instant::now();
+                            let frame_interval_ms = frame_pacing.begin_frame(rendered_frame_started);
                             let rendered_frame_elapsed_seconds =
-                                frame_started.duration_since(last_temporal_frame_started).as_secs_f32();
-                            last_temporal_frame_started = frame_started;
+                                (frame_interval_ms / 1000.0) as f32;
+                            let camera_jumped = std::mem::take(&mut camera_cut_pending);
+                            if camera_jumped {
+                                if let Some(fsr) = fsr_upscaler.as_mut() {
+                                    fsr.reset_history();
+                                }
+                                if let Some(xess) = xess_upscaler.as_mut() {
+                                    xess.reset_history();
+                                }
+                                if let Some(dlss) = dlss_upscaler.as_mut() {
+                                    dlss.reset_history();
+                                }
+                            }
                             let gpu_timestamp_slot = gpu_frame_profiler
                                 .as_mut()
                                 .and_then(|profiler| profiler.begin_frame(&renderer.device, &renderer.queue));
@@ -10789,7 +10785,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             }
                             let present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
                             frame_pacing.add(
-                                frame_started,
                                 frame_interval_ms,
                                 pacing_wait_ms,
                                 world_upload_cpu_ms,
@@ -12301,7 +12296,8 @@ mod frame_pacing_budget_tests {
     fn first_redraw_has_no_sampled_interval() {
         let mut budget = FramePacingBudget::default();
         let first_frame = Instant::now();
-        budget.add(first_frame, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0);
+        assert_eq!(budget.begin_frame(first_frame), 0.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0);
         assert_eq!(
             budget.frames, 1,
             "the first rendered frame still counts for FPS"
@@ -12310,11 +12306,9 @@ mod frame_pacing_budget_tests {
         assert!(budget.interval_samples.is_empty());
         assert_eq!(budget.totals_ms[0], 0.0);
 
-        budget.add(
-            first_frame + Duration::from_millis(16),
-            16.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0,
-        );
+        let second_frame = first_frame + Duration::from_millis(16);
+        assert!((budget.begin_frame(second_frame) - 16.0).abs() < 0.01);
+        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![16.0]);
@@ -12335,7 +12329,7 @@ mod frame_pacing_budget_tests {
         let mut budget = FramePacingBudget::default();
         let start = Instant::now();
         assert_eq!(budget.begin_frame(start), 0.0);
-        budget.add(start, 0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25);
+        budget.add(0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25);
 
         // A redraw that could not acquire a surface is not committed. The next
         // successful render therefore sees the full interval from the first.
@@ -12345,7 +12339,8 @@ mod frame_pacing_budget_tests {
         let interval = budget.begin_frame(second_frame);
         assert!((interval - 32.0).abs() < 0.01);
 
-        budget.add(second_frame, interval, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25);
+        assert!((budget.begin_frame(second_frame) - 32.0).abs() < 0.01);
+        budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![32.0]);
@@ -12368,10 +12363,10 @@ mod frame_pacing_budget_tests {
         let start = Instant::now();
         let first_frame = start;
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(first_frame, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let next_frame = start + Duration::from_millis(33);
         let interval = budget.begin_frame(next_frame);
-        budget.add(next_frame, interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0);
+        budget.add(interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0);
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[2], 3.0);
