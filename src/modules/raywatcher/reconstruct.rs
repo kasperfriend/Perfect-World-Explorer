@@ -235,7 +235,7 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
     // round trip cannot safely re-import that access chain on the wgpu path.
     let xy = vec2<f32>(
         select(-1.0, 3.0, idx == 1u),
-        select(1.0, -3.0, idx == 0u),
+        select(1.0, -3.0, idx == 0u)
     );
     var out: VOut;
     out.pos = vec4<f32>(xy, 0.0, 1.0);
@@ -1505,7 +1505,9 @@ mod persistent_shader_cache_tests {
     #[test]
     fn dlss_ray_reconstruction_prep_survives_the_spirv_round_trip() {
         let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
-            .expect("DLSS Ray Reconstruction prep shader must parse, emit and re-import as valid SPIR-V");
+            .expect(
+                "DLSS Ray Reconstruction prep shader must parse, emit and re-import as valid SPIR-V",
+            );
         assert_eq!(words.first().copied(), Some(0x0723_0203));
     }
 }
