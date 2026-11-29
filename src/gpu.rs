@@ -1025,9 +1025,9 @@ impl GpuFrameProfiler {
         if elapsed < 1.0 {
             return;
         }
-        if !self.queue_span_samples_ms.is_empty()
-            && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
-        {
+        let timing_enabled =
+            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        if !self.queue_span_samples_ms.is_empty() && timing_enabled {
             self.queue_span_samples_ms.sort_by(f64::total_cmp);
             self.scene_samples_ms.sort_by(f64::total_cmp);
             let queue_avg = self.queue_span_samples_ms.iter().sum::<f64>()
@@ -1055,6 +1055,13 @@ impl GpuFrameProfiler {
                 scene_avg,
                 scene_p95,
                 scene_max,
+                self.skipped_samples,
+                self.failed_samples
+            );
+        } else if timing_enabled && (self.skipped_samples > 0 || self.failed_samples > 0) {
+            crate::diag!(
+                TimingFrame,
+                "GPU timestamps: no completed samples this interval; skipped {}, failed {}",
                 self.skipped_samples,
                 self.failed_samples
             );
