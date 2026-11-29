@@ -181,6 +181,11 @@ impl Raywatcher {
             || settings.volumetric_fog_scattering_albedo != self.settings.volumetric_fog_scattering_albedo
             || settings.volumetric_fog_ambient_strength != self.settings.volumetric_fog_ambient_strength
             || settings.volumetric_fog_multiple_scattering != self.settings.volumetric_fog_multiple_scattering
+            || settings.volumetric_fog_absorption_tint != self.settings.volumetric_fog_absorption_tint
+            || settings.volumetric_fog_emission_colour != self.settings.volumetric_fog_emission_colour
+            || settings.volumetric_fog_emission_strength != self.settings.volumetric_fog_emission_strength
+            || settings.volumetric_fog_light_radius_scale != self.settings.volumetric_fog_light_radius_scale
+            || settings.volumetric_fog_local_light_strength != self.settings.volumetric_fog_local_light_strength
             || settings.debug_view != self.settings.debug_view
         {
             self.pending_reset = true;
@@ -487,6 +492,24 @@ impl Raywatcher {
                         .text("Sky / ambient scattering"));
                     ui.add(egui::Slider::new(&mut settings.volumetric_fog_multiple_scattering, 0.0..=1.0)
                         .text("Multiple scattering approximation"));
+                    ui.separator();
+                    ui.label("Absorption tint (RGB)");
+                    for (channel, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                        ui.add(egui::Slider::new(&mut settings.volumetric_fog_absorption_tint[channel], 0.05..=4.0)
+                            .text(label));
+                    }
+                    ui.label("Fog self-emission (RGB)");
+                    for (channel, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                        ui.add(egui::Slider::new(&mut settings.volumetric_fog_emission_colour[channel], 0.0..=4.0)
+                            .text(label));
+                    }
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_emission_strength, 0.0..=4.0)
+                        .text("Emission strength"));
+                    ui.separator();
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_light_radius_scale, 0.25..=4.0)
+                        .text("Volumetric light source radius"));
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_local_light_strength, 0.0..=4.0)
+                        .text("Local-light scattering"));
                 });
         }
         if changed_effects {
@@ -770,6 +793,15 @@ impl Raywatcher {
         let _ = writeln!(out, "volumetric_fog_scattering_albedo={}", self.settings.volumetric_fog_scattering_albedo);
         let _ = writeln!(out, "volumetric_fog_ambient_strength={}", self.settings.volumetric_fog_ambient_strength);
         let _ = writeln!(out, "volumetric_fog_multiple_scattering={}", self.settings.volumetric_fog_multiple_scattering);
+        for (axis, value) in ["r", "g", "b"].into_iter().zip(self.settings.volumetric_fog_absorption_tint) {
+            let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");
+        }
+        for (axis, value) in ["r", "g", "b"].into_iter().zip(self.settings.volumetric_fog_emission_colour) {
+            let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");
+        }
+        let _ = writeln!(out, "volumetric_fog_emission_strength={}", self.settings.volumetric_fog_emission_strength);
+        let _ = writeln!(out, "volumetric_fog_light_radius_scale={}", self.settings.volumetric_fog_light_radius_scale);
+        let _ = writeln!(out, "volumetric_fog_local_light_strength={}", self.settings.volumetric_fog_local_light_strength);
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),
@@ -898,6 +930,15 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_fog_multiple_scattering").and_then(|v| v.parse().ok()) {
             s.volumetric_fog_multiple_scattering = v;
         }
+        for (axis, value) in ["r", "g", "b"].into_iter().zip(s.volumetric_fog_absorption_tint.iter_mut()) {
+            if let Some(v) = get(&format!("volumetric_fog_absorption_{axis}")).and_then(|v| v.parse().ok()) { *value = v; }
+        }
+        for (axis, value) in ["r", "g", "b"].into_iter().zip(s.volumetric_fog_emission_colour.iter_mut()) {
+            if let Some(v) = get(&format!("volumetric_fog_emission_{axis}")).and_then(|v| v.parse().ok()) { *value = v; }
+        }
+        if let Some(v) = get("volumetric_fog_emission_strength").and_then(|v| v.parse().ok()) { s.volumetric_fog_emission_strength = v; }
+        if let Some(v) = get("volumetric_fog_light_radius_scale").and_then(|v| v.parse().ok()) { s.volumetric_fog_light_radius_scale = v; }
+        if let Some(v) = get("volumetric_fog_local_light_strength").and_then(|v| v.parse().ok()) { s.volumetric_fog_local_light_strength = v; }
         if let Some(v) = get("camera_light_enabled").and_then(parse_flag) {
             s.camera_light_enabled = v;
         }
@@ -930,6 +971,11 @@ impl Raywatcher {
             || s.volumetric_fog_scattering_albedo != self.settings.volumetric_fog_scattering_albedo
             || s.volumetric_fog_ambient_strength != self.settings.volumetric_fog_ambient_strength
             || s.volumetric_fog_multiple_scattering != self.settings.volumetric_fog_multiple_scattering
+            || s.volumetric_fog_absorption_tint != self.settings.volumetric_fog_absorption_tint
+            || s.volumetric_fog_emission_colour != self.settings.volumetric_fog_emission_colour
+            || s.volumetric_fog_emission_strength != self.settings.volumetric_fog_emission_strength
+            || s.volumetric_fog_light_radius_scale != self.settings.volumetric_fog_light_radius_scale
+            || s.volumetric_fog_local_light_strength != self.settings.volumetric_fog_local_light_strength
             || s.debug_view != self.settings.debug_view;
         self.settings = s;
         if reset {

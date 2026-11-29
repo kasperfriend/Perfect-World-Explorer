@@ -6,6 +6,11 @@
 // visible world is always the exact original game geometry (buildings, trees,
 // terrain, water, sky, effects) — never coarse proxy boxes.
 
+struct FogVolume {
+    float3 scatter;
+    float3 transmittance;
+};
+
 struct Params {
     column_major float4x4 inv_vp;
     column_major float4x4 vp;
@@ -40,6 +45,9 @@ struct Params {
     float4 fog_history_meta;  // x=screen history allocation, y=parity, z=shared history-valid flag, w=froxel inject pass
     float4 fog_scattering;    // x=HG anisotropy, y=scattering albedo, z=ambient/sky, w=multiple scattering
     float4 fog_froxel_meta;   // x=width, y=height, z=log-depth slices, w=allocation valid
+    float4 fog_absorption_tint; // RGB absorption tint, independent of scattering albedo
+    float4 fog_emission;       // RGB emissive medium colour, w=strength
+    float4 fog_light_controls; // x=source radius scale, y=local-light scattering strength
 };
 
 struct Tri {
@@ -813,7 +821,8 @@ float3 volume_local_light(
                 float4 axis_shape = params.point_lights_axis_shape[light_index];
                 float4 source = params.point_lights_source_data[light_index];
                 uint shape = (uint)round(axis_shape.w);
-                float effective_distance = max(light_distance - source.x * 0.35, 0.0);
+                float source_radius = source.x * clamp(params.fog_light_controls.x, 0.25, 4.0);
+                float effective_distance = max(light_distance - source_radius * 0.35, 0.0);
                 float falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 float3 direction = to_light / max(light_distance, 1e-4);
                 float shape_weight = 1.0;
@@ -843,7 +852,7 @@ float3 volume_local_light(
                         shadow_selected_distance = light_distance;
                         shadow_selected_direction = direction;
                         shadow_selected_radiance = contribution;
-                        shadow_selected_source_radius = source.x;
+                        shadow_selected_source_radius = source_radius;
                     }
                     shadow_total_score = updated_total;
                 }
@@ -879,7 +888,9 @@ float3 volume_local_light(
             * visibility;
     }
     float peak = max(radiance.x, max(radiance.y, radiance.z));
-    return max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
+    return max(radiance, float3(0.0, 0.0, 0.0))
+        * min(1.0, 2.5 / max(peak, 1e-5))
+        * clamp(params.fog_light_controls.y, 0.0, 4.0);
 }
 
 float3 ray_direction_for_pixel(uint2 pixel, uint2 extent) {
@@ -1065,28 +1076,37 @@ uint fog_froxel_cell_index(uint x, uint y, uint z) {
 }
 
 float4 fog_froxel_read(uint index, bool previous) {
-    uint base = index * 2u;
+    uint base = index * 3u;
+    uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
+    if (previous) return parity == 0u ? fog_froxels_b[base] : fog_froxels_a[base];
+    return parity == 0u ? fog_froxels_a[base] : fog_froxels_b[base];
+}
+
+float4 fog_froxel_read_extinction(uint index, bool previous) {
+    uint base = index * 3u + 1u;
     uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
     if (previous) return parity == 0u ? fog_froxels_b[base] : fog_froxels_a[base];
     return parity == 0u ? fog_froxels_a[base] : fog_froxels_b[base];
 }
 
 float4 fog_froxel_read_moments(uint index, bool previous) {
-    uint base = index * 2u + 1u;
+    uint base = index * 3u + 2u;
     uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
     if (previous) return parity == 0u ? fog_froxels_b[base] : fog_froxels_a[base];
     return parity == 0u ? fog_froxels_a[base] : fog_froxels_b[base];
 }
 
-void fog_froxel_write(uint index, float4 value, float4 moments) {
-    uint base = index * 2u;
+void fog_froxel_write(uint index, float4 value, float4 extinction, float4 moments) {
+    uint base = index * 3u;
     uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
     if (parity == 0u) {
         fog_froxels_a[base] = value;
-        fog_froxels_a[base + 1u] = moments;
+        fog_froxels_a[base + 1u] = extinction;
+        fog_froxels_a[base + 2u] = moments;
     } else {
         fog_froxels_b[base] = value;
-        fog_froxels_b[base + 1u] = moments;
+        fog_froxels_b[base + 1u] = extinction;
+        fog_froxels_b[base + 2u] = moments;
     }
 }
 
@@ -1146,72 +1166,73 @@ void fog_froxel_inject(uint3 id) {
         + sky * 0.075) * clamp(params.fog_scattering.z, 0.0, 2.0);
     float3 direct = params.celestial_radiance.xyz * (phase * celestial_strength * sun_visibility);
     float albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
-    float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0) * albedo * 0.25;
-    float4 current = float4(max(ambient + direct + local + multiple, 0.0) * albedo, max(sigma_t, 0.0));
+    float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0) * 0.25;
+    float sigma_s = max(sigma_t, 0.0) * albedo;
+    float3 sigma_a = max(sigma_t, 0.0) * (1.0 - albedo) * clamp(params.fog_absorption_tint.xyz, 0.05, 4.0);
+    float4 current = float4(max(ambient + direct + local + multiple, 0.0), sigma_s);
+    float4 current_extinction = float4(max(sigma_s.xxx + sigma_a, 0.0), 1.0);
 
-    // Wind advects the noise in field coordinates; transform the cell by one
-    // frame of velocity before projecting it into the previous camera frustum.
-    bool history_valid = false;
+    // Reproject the wind-advected density into the previous frustum. Density
+    // and lighting histories have independent confidence so a torch change
+    // cannot erase stable density history or leave a bright stale light trail.
     float4 previous_value = 0.0;
+    float4 previous_extinction = 0.0;
     float4 previous_moments = 0.0;
+    bool history_projected = false;
     if (params.fog_history_meta.z > 0.5 && params.fog_froxel_meta.w > 0.5) {
-        float3 wind_step = float3(
-            params.fog_controls.y * 0.012,
-            0.0,
-            params.fog_controls.y * 0.00756);
+        float3 wind_step = float3(params.fog_controls.y * 0.012, 0.0, params.fog_controls.y * 0.00756);
         float3 previous_position = position + wind_step;
         float4 clip = mul(params.prev_vp, float4(previous_position, 1.0));
         if (clip.w > 1e-4) {
             float2 ndc = clip.xy / clip.w;
             float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             float previous_distance = length(previous_position - params.prev_eye.xyz);
-            float slice_f = log(max(previous_distance, fog_start) / fog_start)
-                / max(log_ratio, 1e-5) * float(slices);
-            if (all(uv >= float2(0.0, 0.0)) && all(uv < float2(1.0, 1.0))
-                && slice_f >= 0.0 && slice_f < float(slices)) {
+            float slice_f = log(max(previous_distance, fog_start) / fog_start) / max(log_ratio, 1e-5) * float(slices);
+            if (all(uv >= float2(0.0, 0.0)) && all(uv < float2(1.0, 1.0)) && slice_f >= 0.0 && slice_f < float(slices)) {
                 uint2 old_xy = min(uint2(uv * float2(fw, fh)), uint2(fw - 1u, fh - 1u));
                 uint old_z = min((uint)floor(slice_f), slices - 1u);
                 uint old_index = fog_froxel_cell_index(old_xy.x, old_xy.y, old_z);
                 previous_value = fog_froxel_read(old_index, true);
+                previous_extinction = fog_froxel_read_extinction(old_index, true);
                 previous_moments = fog_froxel_read_moments(old_index, true);
-                float extinction_delta = abs(previous_value.w - current.w);
-                float extinction_limit = max(0.00008, current.w * 0.55);
-                float light_delta = length(previous_value.rgb - current.rgb);
-                float light_limit = max(0.035, length(current.rgb) * 0.65);
-                history_valid = previous_moments.x > 0.0
-                    && extinction_delta <= extinction_limit
-                    && light_delta <= light_limit;
+                history_projected = previous_extinction.w > 0.0 || previous_moments.x > 0.0;
             }
         }
     }
+    float density_delta = max(max(abs(previous_extinction.x - current_extinction.x), abs(previous_extinction.y - current_extinction.y)), abs(previous_extinction.z - current_extinction.z))
+        / max(max(current_extinction.x, max(current_extinction.y, current_extinction.z)), 0.00015);
+    bool density_history_valid = history_projected && previous_extinction.w > 0.0 && density_delta < 0.65;
+    float density_count = min(previous_extinction.w, 63.0);
+    float density_weight = density_history_valid
+        ? clamp(density_count / (density_count + 1.0) * (1.0 - smoothstep(0.08, 0.45, density_delta)), 0.0, 0.94)
+        : 0.0;
 
-    float current_luma = luma(current.rgb);
-    float4 result = current;
-    float4 moments = float4(1.0, current_luma, current_luma * current_luma, 1.0);
-    if (history_valid) {
-        float previous_count = min(previous_moments.x, 63.0);
-        float previous_mean = previous_moments.y;
-        float previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
-        float change = abs(current_luma - previous_mean) / max(previous_mean, 0.04);
-        float variance_response = sqrt(previous_variance) / max(previous_mean, 0.04);
-        float history_weight = clamp(
-            previous_count / (previous_count + 1.0)
-                * (1.0 - smoothstep(0.10, 0.65, change))
-                * (1.0 - 0.35 * smoothstep(0.20, 0.85, variance_response)),
-            0.0,
-            0.92);
-        float3 clamped_history = clamp(
-            previous_value.rgb,
-            current.rgb - max(abs(current.rgb) * 0.75, 0.025),
-            current.rgb + max(abs(current.rgb) * 0.75, 0.025));
-        result = float4(
-            lerp(current.rgb, clamped_history, history_weight),
-            lerp(current.w, previous_value.w, history_weight * 0.5));
-        float new_mean = lerp(current_luma, previous_mean, history_weight);
-        float new_second = lerp(current_luma * current_luma, previous_moments.z, history_weight);
-        moments = float4(min(previous_count + 1.0, 64.0), new_mean, new_second, 1.0);
-    }
-    fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, moments);
+    float current_luma = luma(current.rgb * current.w);
+    float previous_mean = previous_moments.y;
+    float previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
+    float light_change = abs(current_luma - previous_mean) / max(previous_mean, 0.025);
+    float light_delta = length(previous_value.rgb - current.rgb) / max(length(current.rgb), 0.035);
+    float variance_response = sqrt(previous_variance) / max(previous_mean, 0.025);
+    bool lighting_history_valid = history_projected && previous_moments.x > 0.0 && light_delta < 1.5;
+    float lighting_count = min(previous_moments.x, 63.0);
+    // Reactive lighting weights respond immediately to large light changes.
+    float lighting_weight = lighting_history_valid
+        ? clamp(lighting_count / (lighting_count + 1.0)
+            * (1.0 - smoothstep(0.035, 0.24, light_change))
+            * (1.0 - smoothstep(0.25, 0.95, light_delta))
+            * (1.0 - 0.4 * smoothstep(0.15, 0.75, variance_response)), 0.0, 0.90)
+        : 0.0;
+    float3 clamped_history = clamp(previous_value.rgb,
+        current.rgb - max(abs(current.rgb) * 0.65, 0.025),
+        current.rgb + max(abs(current.rgb) * 0.65, 0.025));
+    float4 result = float4(lerp(current.rgb, clamped_history, lighting_weight),
+        lerp(current.w, previous_value.w, density_weight));
+    float4 result_extinction = float4(lerp(current_extinction.xyz, previous_extinction.xyz, density_weight),
+        density_history_valid ? min(density_count + 1.0, 64.0) : 1.0);
+    float4 moments = float4(lighting_history_valid ? min(lighting_count + 1.0, 64.0) : 1.0,
+        lerp(current_luma, previous_mean, lighting_weight),
+        lerp(current_luma * current_luma, previous_moments.z, lighting_weight), 1.0);
+    fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, result_extinction, moments);
 }
 
 float4 fog_froxel_bilinear(float2 xy, uint z) {
@@ -1230,8 +1251,27 @@ float4 fog_froxel_bilinear(float2 xy, uint z) {
     return lerp(a, b, f.y);
 }
 
-float4 fog_froxel_integrate(float3 origin, float3 ray_direction, float max_distance, uint2 pixel) {
-    if (max_distance <= 10.0) return float4(0.0, 0.0, 0.0, 1.0);
+float4 fog_froxel_bilinear_extinction(float2 xy, uint z) {
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    float2 p = clamp(xy, float2(0.0, 0.0), float2(float(fw - 1u), float(fh - 1u)));
+    uint2 p0 = (uint2)floor(p);
+    uint2 p1 = min(p0 + 1u, uint2(fw - 1u, fh - 1u));
+    float2 f = frac(p);
+    float4 a = lerp(
+        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p0.y, z), false),
+        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p0.y, z), false), f.x);
+    float4 b = lerp(
+        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p1.y, z), false),
+        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p1.y, z), false), f.x);
+    return lerp(a, b, f.y);
+}
+
+FogVolume fog_froxel_integrate(float3 origin, float3 ray_direction, float max_distance, uint2 pixel) {
+    if (max_distance <= 10.0) {
+        FogVolume empty = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
+        return empty;
+    }
     uint fw = max((uint)params.fog_froxel_meta.x, 1u);
     uint fh = max((uint)params.fog_froxel_meta.y, 1u);
     uint slices = max((uint)params.fog_froxel_meta.z, 1u);
@@ -1243,10 +1283,16 @@ float4 fog_froxel_integrate(float3 origin, float3 ray_direction, float max_dista
     if (params.fog.y > params.fog.x && params.fog.x >= 0.0) fog_end = params.fog.y;
     float volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
     float integration_end = min(max_distance, volume_end);
-    if (integration_end <= fog_start) return float4(0.0, 0.0, 0.0, 1.0);
+    if (integration_end <= fog_start) {
+        FogVolume empty = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
+        return empty;
+    }
     float log_ratio = max(log(volume_end / fog_start), 1e-5);
-    float transmittance = 1.0;
+    float3 transmittance = float3(1.0, 1.0, 1.0);
     float3 in_scatter = float3(0.0, 0.0, 0.0);
+    float albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
+    float3 emission_colour = max(params.fog_emission.xyz, 0.0);
+    float emission_strength = max(params.fog_emission.w, 0.0);
     [loop]
     for (uint z = 0u; z < slices; ++z) {
         float slice_near = fog_start * exp(log_ratio * (float(z) / float(slices)));
@@ -1255,19 +1301,22 @@ float4 fog_froxel_integrate(float3 origin, float3 ray_direction, float max_dista
         float segment_end = min(slice_far, integration_end);
         if (segment_end > segment_start) {
             float4 medium = fog_froxel_bilinear(froxel_xy, z);
-            float segment_transmittance = exp(-max(medium.w, 0.0) * (segment_end - segment_start));
-            in_scatter += medium.rgb * (transmittance * (1.0 - segment_transmittance));
-            transmittance *= segment_transmittance;
-            if (transmittance < 0.015) break;
+            float3 extinction = max(fog_froxel_bilinear_extinction(froxel_xy, z).xyz, 0.0);
+            if (max(extinction.r, max(extinction.g, extinction.b)) > 1e-7) {
+                float3 segment_transmittance = exp(-max(extinction, 1e-7) * (segment_end - segment_start));
+                float3 emission_coefficient = emission_colour * (emission_strength * medium.w / albedo);
+                float3 source = (medium.rgb * medium.w + emission_coefficient) / max(extinction, 1e-6);
+                in_scatter += transmittance * source * (1.0 - segment_transmittance);
+                transmittance *= segment_transmittance;
+                if (luma(transmittance) < 0.012) break;
+            }
         }
     }
-    float4 raw = float4(clamp(in_scatter, 0.0, 1.8), saturate(transmittance));
-    float3 representative_position = origin + ray_direction * ((fog_start + integration_end) * 0.5);
-    float lighting_fingerprint = luma(in_scatter) / max(1.0 - transmittance, 0.025);
-    return fog_temporal_accumulate(raw, representative_position, max_distance, lighting_fingerprint, pixel);
+    FogVolume result = { clamp(in_scatter, 0.0, 2.0), saturate(transmittance) };
+    return result;
 }
 
-float4 integrate_volumetric_fog(
+FogVolume integrate_volumetric_fog(
     float3 origin,
     float3 ray_direction,
     float max_distance,
@@ -1279,9 +1328,10 @@ float4 integrate_volumetric_fog(
     if (params.fog_froxel_meta.w > 0.5) {
         return fog_froxel_integrate(origin, ray_direction, max_distance, pixel);
     }
-    // Return in-scattered radiance and view transmittance.
+    // Fallback raymarch returns scalar extinction replicated across RGB.
     if (max_distance <= 10.0) {
-        return float4(0.0, 0.0, 0.0, 1.0);
+        FogVolume empty = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
+        return empty;
     }
     float fog_start = 10.0;
     float fog_end = 500.0;
@@ -1297,7 +1347,8 @@ float4 integrate_volumetric_fog(
     float volume_end = min(fog_end, camera_volume_end);
     float march_end = min(max_distance, volume_end);
     if (march_end <= fog_start + 1.0) {
-        return float4(0.0, 0.0, 0.0, 1.0);
+        FogVolume empty = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
+        return empty;
     }
 
     float range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
@@ -1407,8 +1458,10 @@ float4 integrate_volumetric_fog(
         saturate(transmittance));
     float3 representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
     float lighting_fingerprint = dot(in_scatter, float3(0.2126, 0.7152, 0.0722)) / max(1.0 - transmittance, 0.025);
-    return fog_temporal_accumulate(
+    float4 filtered = fog_temporal_accumulate(
         raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
+    FogVolume result = { filtered.rgb, filtered.aaa };
+    return result;
 }
 
 float3 ggx_sample(float3 normal, float roughness, float u1, float u2) {
@@ -1741,7 +1794,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         bool sky_enabled = ((sky_effects & 8192u) != 0u) && uint(round(params.counts.w)) == 0u;
         bool sky_shadows = true;
         uint sky_pl_count = min(uint(round(params.point_light_meta.x)), 128u);
-        float4 sky_volume = float4(0.0, 0.0, 0.0, 1.0);
+        FogVolume sky_volume = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
         if (sky_enabled) {
             float3 sky_direction = ray_direction_for_pixel(id.xy, extent);
             sky_volume = integrate_volumetric_fog(
@@ -1749,10 +1802,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 sky_pl_count, sky_shadows,
                 uint(round(params.fog.w)), uint(params.counts.x));
         }
+        float sky_transmittance = dot(sky_volume.transmittance, float3(0.2126, 0.7152, 0.0722));
         float3 sky_output = layered_sky
-            ? sky_volume.rgb
-            : sky_rgb * sky_volume.a + sky_volume.rgb;
-        float4 sky_out = float4(sky_output, layered_sky ? sky_volume.a : 1.0);
+            ? sky_volume.scatter
+            : sky_rgb * sky_volume.transmittance + sky_volume.scatter;
+        float4 sky_out = float4(sky_output, layered_sky ? sky_transmittance : 1.0);
         out_colour[id.xy] = sky_out;
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, 0.0, 0.0);
@@ -1803,16 +1857,17 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     // Keep native water when RT reflections are disabled, but still scatter
     // volumetric light over the water plane and attenuate its raster base.
     if (is_water && !trace_water_reflection) {
-        float4 water_volume = float4(0.0, 0.0, 0.0, 1.0);
+        FogVolume water_volume = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
         if (bits_volumetric_fog && uint(round(params.counts.w)) == 0u) {
             water_volume = integrate_volumetric_fog(
                 params.eye.xyz, view_dir, dist, id.xy, pl_count,
                 true, opaque_offset, tri_count);
         }
+        float water_transmittance = dot(water_volume.transmittance, float3(0.2126, 0.7152, 0.0722));
         float3 water_output = layered
-            ? water_volume.rgb
-            : raster_rgb * water_volume.a + water_volume.rgb;
-        out_colour[id.xy] = float4(water_output, layered ? water_volume.a : 1.0);
+            ? water_volume.scatter
+            : raster_rgb * water_volume.transmittance + water_volume.scatter;
+        out_colour[id.xy] = float4(water_output, layered ? water_transmittance : 1.0);
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness);
         }
@@ -1879,7 +1934,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     }
 
     uint debug_mode_early = uint(round(params.counts.w));
-    float4 volume = float4(0.0, 0.0, 0.0, 1.0);
+    FogVolume volume = { float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0) };
     if (bits_volumetric_fog && debug_mode_early == 0u) {
         volume = integrate_volumetric_fog(
             params.eye.xyz, view_dir, dist, id.xy, pl_count,
@@ -1890,7 +1945,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, dist, 1.0);
         }
-        out_reflection[id.xy] = float4(volume.rgb, 1.0);
+        out_reflection[id.xy] = float4(volume.scatter, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
             out_albedo[id.xy] = float4(raster_rgb, roughness);
@@ -2917,15 +2972,16 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     }
 
     if (debug_mode_early == 0u && bits_volumetric_fog) {
+        float volume_transmittance = dot(volume.transmittance, float3(0.2126, 0.7152, 0.0722));
         if (is_water) {
-            out_rgb = volume.rgb;
-            out_lf = layered ? volume.a : 1.0;
+            out_rgb = volume.scatter;
+            out_lf = layered ? volume_transmittance : 1.0;
         } else if (layered) {
-            out_rgb *= volume.a;
-            out_lf *= volume.a;
-            store_refl += volume.rgb;
+            out_rgb *= volume.transmittance;
+            out_lf *= volume_transmittance;
+            store_refl += volume.scatter;
         } else {
-            out_rgb = out_rgb * volume.a + volume.rgb;
+            out_rgb = out_rgb * volume.transmittance + volume.scatter;
             out_lf = 1.0;
         }
     } else if (is_water && debug_mode_early == 0u) {

@@ -93,6 +93,12 @@ pub struct RayParams {
     pub fog_scattering: [f32; 4],
     /// x=froxel width, y=froxel height, z=log depth slices, w=volume allocation valid.
     pub fog_froxel_meta: [f32; 4],
+    /// RGB absorption tint; applied independently from the scattering coefficient.
+    pub fog_absorption_tint: [f32; 4],
+    /// RGB self-emission colour and scalar emission strength.
+    pub fog_emission: [f32; 4],
+    /// x=finite-source radius scale, y=local-light scattering strength.
+    pub fog_light_controls: [f32; 4],
 }
 
 /// Compact 6-word (24-byte) record per pixel: RGBA32F + packed depth/light + count/valid.
@@ -102,8 +108,9 @@ pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
 /// 3D camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
 pub const FOG_FROXEL_DIVISOR: u32 = 16;
 pub const FOG_FROXEL_SLICES: u32 = 16;
-/// Two float4 records per cell: radiance/extinction and temporal moments/confidence.
-pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 32;
+/// Three float4 records per cell: source/scattering, RGB extinction/density confidence,
+/// and independent lighting variance/confidence.
+pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 48;
 
 pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
     (
@@ -430,6 +437,24 @@ impl RayParams {
                 plan.volumetric_fog_multiple_scattering_milli as f32 / 1000.0,
             ],
             fog_froxel_meta: [0.0; 4],
+            fog_absorption_tint: [
+                plan.volumetric_fog_absorption_tint_milli[0] as f32 / 1000.0,
+                plan.volumetric_fog_absorption_tint_milli[1] as f32 / 1000.0,
+                plan.volumetric_fog_absorption_tint_milli[2] as f32 / 1000.0,
+                0.0,
+            ],
+            fog_emission: [
+                plan.volumetric_fog_emission_colour_milli[0] as f32 / 1000.0,
+                plan.volumetric_fog_emission_colour_milli[1] as f32 / 1000.0,
+                plan.volumetric_fog_emission_colour_milli[2] as f32 / 1000.0,
+                plan.volumetric_fog_emission_strength_milli as f32 / 1000.0,
+            ],
+            fog_light_controls: [
+                plan.volumetric_fog_light_radius_scale_milli as f32 / 1000.0,
+                plan.volumetric_fog_local_light_strength_milli as f32 / 1000.0,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -573,15 +598,16 @@ fn create_fog_froxel_buffers(
     let cells = u64::from(extent.0)
         .saturating_mul(u64::from(extent.1))
         .saturating_mul(u64::from(extent.2));
-    // Each parity stores two float4 records per cell. Store both parities in
-    // one buffer to keep the trace stage within conservative WebGPU limits.
+    // Each parity stores three float4 records per cell: incoming scattering,
+    // RGB extinction/density confidence, and independent lighting moments.
+    // Both ping-pong parities share one buffer to stay within binding limits.
     let required = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL).saturating_mul(2);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
     let size = if enabled { required.max(32) } else { 32 };
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("raywatcher two-parity froxel medium history"),
+        label: Some("raywatcher three-record two-parity froxel medium history"),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
@@ -867,6 +893,14 @@ struct Params {
     fog_history_meta: vec4<f32>,
     fog_scattering: vec4<f32>,
     fog_froxel_meta: vec4<f32>,
+    fog_absorption_tint: vec4<f32>,
+    fog_emission: vec4<f32>,
+    fog_light_controls: vec4<f32>,
+};
+
+struct FogVolume {
+    scatter: vec3<f32>,
+    transmittance: vec3<f32>,
 };
 
 struct RestirReservoir {
@@ -1560,7 +1594,8 @@ fn volume_local_light(
                 let axis_shape = params.point_lights_axis_shape[light_index];
                 let source = params.point_lights_source_data[light_index];
                 let shape = u32(round(axis_shape.w));
-                let effective_distance = max(light_distance - source.x * 0.35, 0.0);
+                let source_radius = source.x * clamp(params.fog_light_controls.x, 0.25, 4.0);
+                let effective_distance = max(light_distance - source_radius * 0.35, 0.0);
                 let falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 let ci = params.point_lights_col_int[light_index];
                 let direction = to_light / max(light_distance, 1e-4);
@@ -1591,7 +1626,7 @@ fn volume_local_light(
                         shadow_selected_distance = light_distance;
                         shadow_selected_direction = direction;
                         shadow_selected_radiance = contribution;
-                        shadow_selected_source_radius = source.x;
+                        shadow_selected_source_radius = source_radius;
                     }
                     shadow_total_score = updated_total;
                 }
@@ -1631,7 +1666,9 @@ fn volume_local_light(
             * visibility;
     }
     let peak = max(radiance.x, max(radiance.y, radiance.z));
-    return max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
+    return max(radiance, vec3<f32>(0.0))
+        * min(1.0, 2.5 / max(peak, 1e-5))
+        * clamp(params.fog_light_controls.y, 0.0, 4.0);
 }
 
 fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
@@ -1799,35 +1836,36 @@ fn fog_froxel_cell_index(x: u32, y: u32, z: u32) -> u32 {
     return (z * fh + y) * fw + x;
 }
 
-fn fog_froxel_read(index: u32, previous: bool) -> vec4<f32> {
+fn fog_froxel_parity_stride() -> u32 {
     let fw = max(u32(params.fog_froxel_meta.x), 1u);
     let fh = max(u32(params.fog_froxel_meta.y), 1u);
     let slices = max(u32(params.fog_froxel_meta.z), 1u);
-    let parity_stride = fw * fh * slices * 2u;
+    return fw * fh * slices * 3u;
+}
+
+fn fog_froxel_read(index: u32, previous: bool) -> vec4<f32> {
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
     let selected_parity = select(parity, 1u - parity, previous);
-    return fog_froxels[selected_parity * parity_stride + index * 2u];
+    return fog_froxels[selected_parity * fog_froxel_parity_stride() + index * 3u];
+}
+
+fn fog_froxel_read_extinction(index: u32, previous: bool) -> vec4<f32> {
+    let parity = u32(round(params.fog_history_meta.y)) & 1u;
+    let selected_parity = select(parity, 1u - parity, previous);
+    return fog_froxels[selected_parity * fog_froxel_parity_stride() + index * 3u + 1u];
 }
 
 fn fog_froxel_read_moments(index: u32, previous: bool) -> vec4<f32> {
-    let fw = max(u32(params.fog_froxel_meta.x), 1u);
-    let fh = max(u32(params.fog_froxel_meta.y), 1u);
-    let slices = max(u32(params.fog_froxel_meta.z), 1u);
-    let parity_stride = fw * fh * slices * 2u;
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
     let selected_parity = select(parity, 1u - parity, previous);
-    return fog_froxels[selected_parity * parity_stride + index * 2u + 1u];
+    return fog_froxels[selected_parity * fog_froxel_parity_stride() + index * 3u + 2u];
 }
 
-fn fog_froxel_write(index: u32, value: vec4<f32>, moments: vec4<f32>) {
-    let fw = max(u32(params.fog_froxel_meta.x), 1u);
-    let fh = max(u32(params.fog_froxel_meta.y), 1u);
-    let slices = max(u32(params.fog_froxel_meta.z), 1u);
-    let parity_stride = fw * fh * slices * 2u;
-    let parity = u32(round(params.fog_history_meta.y)) & 1u;
-    let base = parity * parity_stride + index * 2u;
+fn fog_froxel_write(index: u32, value: vec4<f32>, extinction: vec4<f32>, moments: vec4<f32>) {
+    let base = (u32(round(params.fog_history_meta.y)) & 1u) * fog_froxel_parity_stride() + index * 3u;
     fog_froxels[base] = value;
-    fog_froxels[base + 1u] = moments;
+    fog_froxels[base + 1u] = extinction;
+    fog_froxels[base + 2u] = moments;
 }
 
 fn fog_froxel_inject(id: vec3<u32>) {
@@ -1894,81 +1932,65 @@ fn fog_froxel_inject(id: vec3<u32>) {
     let multi = ambient * clamp(params.fog_scattering.w, 0.0, 1.0)
         * clamp(params.fog_scattering.y, 0.05, 1.0) * 0.25;
     let albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
-    let current = vec4<f32>(
-        max(ambient + direct + local + multi, vec3<f32>(0.0)) * albedo,
-        max(sigma_t, 0.0),
-    );
+    let absorption_tint = clamp(params.fog_absorption_tint.xyz, vec3<f32>(0.05), vec3<f32>(4.0));
+    let sigma_s = max(sigma_t, 0.0) * albedo;
+    let sigma_a = max(sigma_t, 0.0) * (1.0 - albedo) * absorption_tint;
+    let current = vec4<f32>(max(ambient + direct + local + multi, vec3<f32>(0.0)), sigma_s);
+    let current_extinction = vec4<f32>(max(vec3<f32>(sigma_s) + sigma_a, vec3<f32>(0.0)), 1.0);
 
-    // Reproject the moving medium into the previous camera frustum. fog_density
-    // advects noise with +wind in field coordinates, so the old feature position
-    // is current world position + one frame of wind displacement.
-    var history_valid = false;
+    // Reproject the wind-advected medium into the previous camera frustum. Density
+    // and illumination have independent confidence so a light change does not
+    // erase stable density history, and a density disocclusion cannot preserve a
+    // stale lighting sample. The current frame remains authoritative on either.
     var previous_value = vec4<f32>(0.0);
+    var previous_extinction = vec4<f32>(0.0);
     var previous_moments = vec4<f32>(0.0);
+    var history_projected = false;
     if (params.fog_history_meta.z > 0.5 && params.fog_froxel_meta.w > 0.5) {
-        let wind_step = vec3<f32>(
-            params.fog_controls.y * 0.012,
-            0.0,
-            params.fog_controls.y * 0.00756,
-        );
+        let wind_step = vec3<f32>(params.fog_controls.y * 0.012, 0.0, params.fog_controls.y * 0.00756);
         let previous_position = position + wind_step;
         let clip = params.prev_vp * vec4<f32>(previous_position, 1.0);
         if (clip.w > 1e-4) {
             let ndc = clip.xy / clip.w;
             let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
             let previous_distance = length(previous_position - params.prev_eye.xyz);
-            let slice_f = log(max(previous_distance, fog_start) / fog_start)
-                / max(log_ratio, 1e-5) * f32(slices);
-            if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))
-                && slice_f >= 0.0 && slice_f < f32(slices)) {
+            let slice_f = log(max(previous_distance, fog_start) / fog_start) / max(log_ratio, 1e-5) * f32(slices);
+            if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && slice_f >= 0.0 && slice_f < f32(slices)) {
                 let old_xy = min(vec2<u32>(uv * vec2<f32>(f32(fw), f32(fh))), vec2<u32>(fw - 1u, fh - 1u));
                 let old_z = min(u32(floor(slice_f)), slices - 1u);
                 let old_index = fog_froxel_cell_index(old_xy.x, old_xy.y, old_z);
                 previous_value = fog_froxel_read(old_index, true);
+                previous_extinction = fog_froxel_read_extinction(old_index, true);
                 previous_moments = fog_froxel_read_moments(old_index, true);
-                let extinction_delta = abs(previous_value.w - current.w);
-                let extinction_limit = max(0.00008, current.w * 0.55);
-                let light_delta = length(previous_value.xyz - current.xyz);
-                let light_limit = max(0.035, length(current.xyz) * 0.65);
-                history_valid = previous_moments.x > 0.0
-                    && extinction_delta <= extinction_limit
-                    && light_delta <= light_limit;
+                history_projected = previous_extinction.w > 0.0 || previous_moments.x > 0.0;
             }
         }
     }
+    let density_delta = max(max(abs(previous_extinction.x - current_extinction.x), abs(previous_extinction.y - current_extinction.y)), abs(previous_extinction.z - current_extinction.z))
+        / max(max(current_extinction.x, max(current_extinction.y, current_extinction.z)), 0.00015);
+    let density_history_valid = history_projected && previous_extinction.w > 0.0 && density_delta < 0.65;
+    let density_count = min(previous_extinction.w, 63.0);
+    let density_weight = select(0.0, clamp(density_count / (density_count + 1.0) * (1.0 - smoothstep(0.08, 0.45, density_delta)), 0.0, 0.94), density_history_valid);
 
-    let current_luma = luminance(current.xyz);
-    var result = current;
-    var moments = vec4<f32>(1.0, current_luma, current_luma * current_luma, 1.0);
-    if (history_valid) {
-        let previous_count = min(previous_moments.x, 63.0);
-        let previous_mean = previous_moments.y;
-        let previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
-        let change = abs(current_luma - previous_mean) / max(previous_mean, 0.04);
-        let variance_response = sqrt(previous_variance) / max(previous_mean, 0.04);
-        // Abrupt lighting/density changes decay quickly; stable low-variance cells
-        // accumulate more history. A 64-sample cap avoids stale volumetric trails.
-        let history_weight = clamp(
-            previous_count / (previous_count + 1.0)
-                * (1.0 - smoothstep(0.10, 0.65, change))
-                * (1.0 - 0.35 * smoothstep(0.20, 0.85, variance_response)),
-            0.0,
-            0.92,
-        );
-        let clamped_history = clamp(
-            previous_value.xyz,
-            current.xyz - max(abs(current.xyz) * 0.75, vec3<f32>(0.025)),
-            current.xyz + max(abs(current.xyz) * 0.75, vec3<f32>(0.025)),
-        );
-        result = vec4<f32>(
-            mix(current.xyz, clamped_history, history_weight),
-            mix(current.w, previous_value.w, history_weight * 0.5),
-        );
-        let new_mean = mix(current_luma, previous_mean, history_weight);
-        let new_second = mix(current_luma * current_luma, previous_moments.z, history_weight);
-        moments = vec4<f32>(min(previous_count + 1.0, 64.0), new_mean, new_second, 1.0);
-    }
-    fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, moments);
+    let current_luma = luminance(current.xyz * current.w);
+    let previous_mean = previous_moments.y;
+    let previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
+    let light_change = abs(current_luma - previous_mean) / max(previous_mean, 0.025);
+    let light_delta = length(previous_value.xyz - current.xyz) / max(length(current.xyz), 0.035);
+    let variance_response = sqrt(previous_variance) / max(previous_mean, 0.025);
+    let lighting_history_valid = history_projected && previous_moments.x > 0.0 && light_delta < 1.5;
+    let lighting_count = min(previous_moments.x, 63.0);
+    // Reactive rejection makes lighting respond quickly to moving torches/portals,
+    // avoiding bright temporal trails without discarding the stable density field.
+    let lighting_weight = select(0.0, clamp(lighting_count / (lighting_count + 1.0)
+        * (1.0 - smoothstep(0.035, 0.24, light_change))
+        * (1.0 - smoothstep(0.25, 0.95, light_delta))
+        * (1.0 - 0.4 * smoothstep(0.15, 0.75, variance_response)), 0.0, 0.90), lighting_history_valid);
+    let clamped_history = clamp(previous_value.xyz, current.xyz - max(abs(current.xyz) * 0.65, vec3<f32>(0.025)), current.xyz + max(abs(current.xyz) * 0.65, vec3<f32>(0.025)));
+    let result = vec4<f32>(mix(current.xyz, clamped_history, lighting_weight), mix(current.w, previous_value.w, density_weight));
+    let result_extinction = vec4<f32>(mix(current_extinction.xyz, previous_extinction.xyz, density_weight), select(1.0, min(density_count + 1.0, 64.0), density_history_valid));
+    let moments = vec4<f32>(select(1.0, min(lighting_count + 1.0, 64.0), lighting_history_valid), mix(current_luma, previous_mean, lighting_weight), mix(current_luma * current_luma, previous_moments.z, lighting_weight), 1.0);
+    fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, result_extinction, moments);
 }
 
 fn fog_froxel_bilinear(xy: vec2<f32>, z: u32) -> vec4<f32> {
@@ -1991,28 +2013,47 @@ fn fog_froxel_bilinear(xy: vec2<f32>, z: u32) -> vec4<f32> {
     return mix(a, b, f.y);
 }
 
+fn fog_froxel_bilinear_extinction(xy: vec2<f32>, z: u32) -> vec4<f32> {
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let p = clamp(xy, vec2<f32>(0.0), vec2<f32>(f32(fw - 1u), f32(fh - 1u)));
+    let p0 = vec2<u32>(floor(p));
+    let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(fw - 1u, fh - 1u));
+    let f = fract(p);
+    let a = mix(
+        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p0.y, z), false),
+        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p0.y, z), false), f.x);
+    let b = mix(
+        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p1.y, z), false),
+        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p1.y, z), false), f.x);
+    return mix(a, b, f.y);
+}
+
 fn fog_froxel_integrate(
     origin: vec3<f32>,
     ray_direction: vec3<f32>,
     max_distance: f32,
     pixel: vec2<u32>,
-) -> vec4<f32> {
-    if (max_distance <= 10.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+) -> FogVolume {
+    if (max_distance <= 10.0) { return FogVolume(vec3<f32>(0.0), vec3<f32>(1.0)); }
     let fw = max(u32(params.fog_froxel_meta.x), 1u);
     let fh = max(u32(params.fog_froxel_meta.y), 1u);
     let slices = max(u32(params.fog_froxel_meta.z), 1u);
     let grid = max(vec2<f32>(params.extents.xy), vec2<f32>(1.0));
     let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / grid;
     let froxel_xy = uv * vec2<f32>(f32(fw), f32(fh)) - vec2<f32>(0.5);
-    var fog_start = max(params.fog.x * 0.18, 10.0);
+    let fog_start = max(params.fog.x * 0.18, 10.0);
     var fog_end = 500.0;
     if (params.fog.y > params.fog.x && params.fog.x >= 0.0) { fog_end = params.fog.y; }
     let volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
     let integration_end = min(max_distance, volume_end);
-    if (integration_end <= fog_start) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    if (integration_end <= fog_start) { return FogVolume(vec3<f32>(0.0), vec3<f32>(1.0)); }
     let log_ratio = max(log(volume_end / fog_start), 1e-5);
-    var transmittance = 1.0;
+    var transmittance = vec3<f32>(1.0);
     var in_scatter = vec3<f32>(0.0);
+    let albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
+    let emission_colour = max(params.fog_emission.xyz, vec3<f32>(0.0));
+    let emission_strength = max(params.fog_emission.w, 0.0);
     for (var z = 0u; z < slices; z = z + 1u) {
         let slice_near = fog_start * exp(log_ratio * (f32(z) / f32(slices)));
         let slice_far = fog_start * exp(log_ratio * (f32(z + 1u) / f32(slices)));
@@ -2020,17 +2061,24 @@ fn fog_froxel_integrate(
         let segment_end = min(slice_far, integration_end);
         if (segment_end > segment_start) {
             let medium = fog_froxel_bilinear(froxel_xy, z);
-            let segment_transmittance = exp(-max(medium.w, 0.0) * (segment_end - segment_start));
-            let segment_scattering = (1.0 - segment_transmittance);
-            in_scatter = in_scatter + medium.xyz * (transmittance * segment_scattering);
+            let extinction = max(fog_froxel_bilinear_extinction(froxel_xy, z).xyz, vec3<f32>(0.0));
+            let sigma_t = max(extinction, vec3<f32>(1e-7));
+            let ds = segment_end - segment_start;
+            let segment_transmittance = exp(-sigma_t * ds);
+            // medium.w is sigma_s, so divide the source by sigma_t to obtain
+            // the analytic homogeneous-segment solution. Emission is tied to
+            // medium density, not albedo, and remains independently controllable.
+            let emission_coefficient = emission_colour * (emission_strength * medium.w / albedo);
+            let source = (medium.xyz * medium.w + emission_coefficient) / sigma_t;
+            in_scatter = in_scatter + transmittance * source * (vec3<f32>(1.0) - segment_transmittance);
             transmittance = transmittance * segment_transmittance;
-            if (transmittance < 0.015) { break; }
+            if (luminance(transmittance) < 0.012) { break; }
         }
     }
-    let raw = vec4<f32>(clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(1.8)), clamp(transmittance, 0.0, 1.0));
-    let representative_position = origin + ray_direction * ((fog_start + integration_end) * 0.5);
-    let lighting_fingerprint = luminance(in_scatter) / max(1.0 - transmittance, 0.025);
-    return fog_temporal_accumulate(raw, representative_position, max_distance, lighting_fingerprint, pixel);
+    return FogVolume(
+        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(2.0)),
+        clamp(transmittance, vec3<f32>(0.0), vec3<f32>(1.0)),
+    );
 }
 
 fn integrate_volumetric_fog(
@@ -2040,13 +2088,13 @@ fn integrate_volumetric_fog(
     pixel: vec2<u32>,
     pl_count: u32,
     shadows_enabled: bool,
-) -> vec4<f32> {
+) -> FogVolume {
     if (params.fog_froxel_meta.w > 0.5) {
         return fog_froxel_integrate(origin, ray_direction, max_distance, pixel);
     }
-    // The return value is (in-scattered radiance, view transmittance).
+    // Fallback path returns scalar extinction replicated across RGB.
     if (max_distance <= 10.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return FogVolume(vec3<f32>(0.0), vec3<f32>(1.0));
     }
     var fog_start = 10.0;
     var fog_end = 500.0;
@@ -2062,7 +2110,7 @@ fn integrate_volumetric_fog(
     let volume_end = min(fog_end, camera_volume_end);
     let march_end = min(max_distance, volume_end);
     if (march_end <= fog_start + 1.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return FogVolume(vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     let range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
@@ -2179,7 +2227,8 @@ fn integrate_volumetric_fog(
     );
     let representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
     let lighting_fingerprint = luminance(in_scatter) / max(1.0 - transmittance, 0.025);
-    return fog_temporal_accumulate(raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
+    let filtered = fog_temporal_accumulate(raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
+    return FogVolume(filtered.xyz, vec3<f32>(filtered.w));
 }
 
 fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32) -> vec3<f32> {
@@ -2498,7 +2547,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let sky_enabled = (sky_effects & 8192u) != 0u && sky_debug == 0u;
         let sky_shadows = true;
         let sky_pl_count = min(u32(round(params.point_light_meta.x)), 128u);
-        var sky_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        var sky_volume = FogVolume(vec3<f32>(0.0), vec3<f32>(1.0));
         if (sky_enabled) {
             let sky_direction = ray_direction_for_pixel(id.xy, extent);
             sky_volume = integrate_volumetric_fog(
@@ -2510,14 +2559,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 sky_shadows,
             );
         }
+        let sky_transmittance = dot(sky_volume.transmittance, vec3<f32>(0.2126, 0.7152, 0.0722));
         let sky_output = select(
-            sky_rgb * sky_volume.a + sky_volume.rgb,
-            sky_volume.rgb,
+            sky_rgb * sky_volume.transmittance + sky_volume.scatter,
+            sky_volume.scatter,
             layered,
         );
-        let sky_alpha = select(1.0, sky_volume.a, layered);
+        let sky_alpha = select(1.0, sky_transmittance, layered);
         textureStore(out_colour, ip, vec4<f32>(sky_output, sky_alpha));
-        textureStore(out_guide, ip, vec4<f32>(sky_volume.a, 1.0, 0.0, 0.0));
+        textureStore(out_guide, ip, vec4<f32>(sky_transmittance, 1.0, 0.0, 0.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(0.0, 1.0, 0.0, 1.0));
         textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.04));
@@ -2556,18 +2606,19 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     // Keep native water when RT reflections are disabled, but still scatter
     // volumetric light over it and attenuate the raster base by view transmittance.
     if (is_water && !trace_water_reflection) {
-        var water_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        var water_volume = FogVolume(vec3<f32>(0.0), vec3<f32>(1.0));
         if (bits_volumetric_fog && u32(round(params.counts.w)) == 0u) {
             water_volume = integrate_volumetric_fog(
                 params.eye.xyz, view_dir, dist, id.xy, pl_count, true,
             );
         }
+        let water_transmittance = dot(water_volume.transmittance, vec3<f32>(0.2126, 0.7152, 0.0722));
         let water_output = select(
-            raster_rgb * water_volume.a + water_volume.rgb,
-            water_volume.rgb,
+            raster_rgb * water_volume.transmittance + water_volume.scatter,
+            water_volume.scatter,
             layered,
         );
-        let water_alpha = select(1.0, water_volume.a, layered);
+        let water_alpha = select(1.0, water_transmittance, layered);
         textureStore(out_colour, ip, vec4<f32>(water_output, water_alpha));
         textureStore(out_guide, ip, vec4<f32>(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
@@ -2596,7 +2647,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let debug_mode_early = u32(round(params.counts.w));
-    var volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    var volume = FogVolume(vec3<f32>(0.0), vec3<f32>(1.0));
     if (bits_volumetric_fog && debug_mode_early == 0u) {
         volume = integrate_volumetric_fog(
             params.eye.xyz, view_dir, dist, id.xy, pl_count, true,
@@ -2605,7 +2656,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
         textureStore(out_colour, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
-        textureStore(out_reflection, ip, vec4<f32>(volume.rgb, 1.0));
+        textureStore(out_reflection, ip, vec4<f32>(volume.scatter, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
         textureStore(out_albedo, ip, vec4<f32>(raster_rgb, roughness));
         restir_clear(reservoir_index);
@@ -3512,18 +3563,19 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let spec_f0 = select(select(0.02, 0.06, is_glossy_trim), 0.18, is_water);
     if (debug_mode_early == 0u && bits_volumetric_fog) {
+        let volume_transmittance = dot(volume.transmittance, vec3<f32>(0.2126, 0.7152, 0.0722));
         if (is_water) {
             // Water is composed without diffuse-albedo recovery.
-            out_rgb = volume.rgb;
-            out_lf = select(1.0, volume.a, layered);
+            out_rgb = volume.scatter;
+            out_lf = select(1.0, volume_transmittance, layered);
         } else if (layered) {
-            // Add scattering after receiver-albedo recovery so air radiance
-            // is not multiplied by the terrain/building surface texture.
-            out_rgb = out_rgb * volume.a;
-            out_lf = out_lf * volume.a;
-            store_refl = store_refl + volume.rgb;
+            // Per-channel Beer-Lambert attenuation preserves coloured extinction.
+            // Layer alpha remains scalar for the later raster composition.
+            out_rgb = out_rgb * volume.transmittance;
+            out_lf = out_lf * volume_transmittance;
+            store_refl = store_refl + volume.scatter;
         } else {
-            out_rgb = out_rgb * volume.a + volume.rgb;
+            out_rgb = out_rgb * volume.transmittance + volume.scatter;
             out_lf = 1.0;
         }
     } else if (is_water && debug_mode_early == 0u) {
@@ -8521,8 +8573,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("FOG_HISTORY_WORDS_PER_PIXEL = 6u"));
         assert!(RAY_SHADER.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(dxr.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
-        assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
-        assert!(dxr.contains("store_refl += volume.rgb"));
+        assert!(RAY_SHADER.contains("store_refl = store_refl + volume.scatter"));
+        assert!(dxr.contains("store_refl += volume.scatter"));
         assert!(COMPOSITE_SHADER.contains("raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb"));
         assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_rt, src_samp, i.uv, 0.0)"));
         assert!(COMPOSITE_SHADER.contains("if (comp_params.y > 0.5) {\n            return sky_rt;"));
@@ -8781,6 +8833,19 @@ mod persistent_shader_cache_tests {
         assert!(RAY_SHADER.contains("@group(2) @binding(0) var<storage, read_write> fog_history"));
         assert!(dxr.contains("RWStructuredBuffer<float4> fog_froxels_a : register(u9)"));
         assert!(dxr.contains("RWStructuredBuffer<float4> fog_froxels_b : register(u10)"));
+        assert_eq!(FOG_FROXEL_BYTES_PER_CELL, 48);
+        assert!(RAY_SHADER.contains("return fw * fh * slices * 3u;"));
+        assert!(dxr.contains("uint base = index * 3u + 1u;"));
+        assert!(RAY_SHADER.contains("fog_froxel_read_extinction"));
+        assert!(dxr.contains("fog_froxel_read_extinction"));
+        assert!(RAY_SHADER.contains("struct FogVolume"));
+        assert!(dxr.contains("struct FogVolume"));
+        assert!(RAY_SHADER.contains("fog_absorption_tint"));
+        assert!(dxr.contains("fog_absorption_tint"));
+        assert!(RAY_SHADER.contains("fog_emission"));
+        assert!(dxr.contains("fog_emission"));
+        assert!(!RAY_SHADER.contains("return fog_temporal_accumulate(raw, representative_position"));
+        assert!(!dxr.contains("return fog_temporal_accumulate(raw, representative_position"));
         for token in [
             "shape == 1u",
             "shape == 2u",

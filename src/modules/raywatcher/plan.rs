@@ -346,6 +346,16 @@ pub struct Settings {
     pub volumetric_fog_ambient_strength: f32,
     /// Approximate second-order multiple-scattering contribution.
     pub volumetric_fog_multiple_scattering: f32,
+    /// Per-channel absorption coefficient tint (relative RGB extinction).
+    pub volumetric_fog_absorption_tint: [f32; 3],
+    /// Emissive fog colour; strength is specified separately.
+    pub volumetric_fog_emission_colour: [f32; 3],
+    /// Fog self-emission strength, in radiance units.
+    pub volumetric_fog_emission_strength: f32,
+    /// Scales the effective radius of finite volumetric light sources.
+    pub volumetric_fog_light_radius_scale: f32,
+    /// Scales local point/spot/area/effect-light scattering contribution.
+    pub volumetric_fog_local_light_strength: f32,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
     pub bounces: u32,
@@ -431,6 +441,11 @@ impl Default for Settings {
             volumetric_fog_scattering_albedo: 0.88,
             volumetric_fog_ambient_strength: 0.72,
             volumetric_fog_multiple_scattering: 0.18,
+            volumetric_fog_absorption_tint: [1.0, 1.0, 1.0],
+            volumetric_fog_emission_colour: [1.0, 0.42, 0.12],
+            volumetric_fog_emission_strength: 0.0,
+            volumetric_fog_light_radius_scale: 1.0,
+            volumetric_fog_local_light_strength: 1.0,
             bounces: 2,
             samples: 1,
             denoise_iterations: 2,
@@ -493,6 +508,18 @@ impl Settings {
             finite_or(self.volumetric_fog_ambient_strength, 0.72).clamp(0.0, 2.0);
         self.volumetric_fog_multiple_scattering =
             finite_or(self.volumetric_fog_multiple_scattering, 0.18).clamp(0.0, 1.0);
+        for component in &mut self.volumetric_fog_absorption_tint {
+            *component = finite_or(*component, 1.0).clamp(0.05, 4.0);
+        }
+        for component in &mut self.volumetric_fog_emission_colour {
+            *component = finite_or(*component, 1.0).clamp(0.0, 4.0);
+        }
+        self.volumetric_fog_emission_strength =
+            finite_or(self.volumetric_fog_emission_strength, 0.0).clamp(0.0, 4.0);
+        self.volumetric_fog_light_radius_scale =
+            finite_or(self.volumetric_fog_light_radius_scale, 1.0).clamp(0.25, 4.0);
+        self.volumetric_fog_local_light_strength =
+            finite_or(self.volumetric_fog_local_light_strength, 1.0).clamp(0.0, 4.0);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
     }
@@ -546,6 +573,11 @@ pub struct Plan {
     pub volumetric_fog_albedo_milli: u32,
     pub volumetric_fog_ambient_milli: u32,
     pub volumetric_fog_multiple_scattering_milli: u32,
+    pub volumetric_fog_absorption_tint_milli: [u32; 3],
+    pub volumetric_fog_emission_colour_milli: [u32; 3],
+    pub volumetric_fog_emission_strength_milli: u32,
+    pub volumetric_fog_light_radius_scale_milli: u32,
+    pub volumetric_fog_local_light_strength_milli: u32,
     /// The reconstruction provider this frame will actually try. When the
     /// provider's SDK is missing the plan already says `Off`, so the renderer
     /// and the UI cannot disagree about which one produced the pixels.
@@ -594,6 +626,11 @@ impl Plan {
         volumetric_fog_albedo_milli: 880,
         volumetric_fog_ambient_milli: 720,
         volumetric_fog_multiple_scattering_milli: 180,
+        volumetric_fog_absorption_tint_milli: [1000, 1000, 1000],
+        volumetric_fog_emission_colour_milli: [1000, 420, 120],
+        volumetric_fog_emission_strength_milli: 0,
+        volumetric_fog_light_radius_scale_milli: 1000,
+        volumetric_fog_local_light_strength_milli: 1000,
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
         render: (0, 0),
@@ -674,6 +711,11 @@ impl Plan {
             volumetric_fog_albedo_milli: (settings.volumetric_fog_scattering_albedo * 1000.0).round() as u32,
             volumetric_fog_ambient_milli: (settings.volumetric_fog_ambient_strength * 1000.0).round() as u32,
             volumetric_fog_multiple_scattering_milli: (settings.volumetric_fog_multiple_scattering * 1000.0).round() as u32,
+            volumetric_fog_absorption_tint_milli: settings.volumetric_fog_absorption_tint.map(|v| (v * 1000.0).round() as u32),
+            volumetric_fog_emission_colour_milli: settings.volumetric_fog_emission_colour.map(|v| (v * 1000.0).round() as u32),
+            volumetric_fog_emission_strength_milli: (settings.volumetric_fog_emission_strength * 1000.0).round() as u32,
+            volumetric_fog_light_radius_scale_milli: (settings.volumetric_fog_light_radius_scale * 1000.0).round() as u32,
+            volumetric_fog_local_light_strength_milli: (settings.volumetric_fog_local_light_strength * 1000.0).round() as u32,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,

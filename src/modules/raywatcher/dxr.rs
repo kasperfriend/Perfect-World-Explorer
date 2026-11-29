@@ -868,7 +868,7 @@ mod imp {
         fog_history_enabled: bool,
         /// Fog temporal state is independent of the ReSTIR reservoir validity.
         fog_history_valid: bool,
-        /// Camera-frustum froxel history, one float4 (source radiance + extinction) per cell.
+        /// Camera-frustum froxel history: three float4 records per cell (source/scattering, RGB extinction/confidence, lighting moments).
         fog_froxels: [RawBuffer; 2],
         fog_froxel_enabled: bool,
         fog_froxel_extent: (u32, u32, u32),
@@ -1039,7 +1039,7 @@ mod imp {
             let fog_froxel_bytes = froxel_cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
             let fog_froxel_enabled = fog_froxel_bytes <= device.limits().max_buffer_size
                 && fog_froxel_bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                && froxel_cells.saturating_mul(2) <= u64::from(UINT::MAX);
+                && froxel_cells.saturating_mul(3) <= u64::from(UINT::MAX);
             let froxel_allocation = if fog_froxel_enabled {
                 fog_froxel_bytes.max(64)
             } else {
@@ -1871,7 +1871,7 @@ mod imp {
                     self.fog_froxel_extent.0 as u64
                         * self.fog_froxel_extent.1 as u64
                         * self.fog_froxel_extent.2 as u64
-                        * 2
+                        * 3
                 } else {
                     1
                 };
@@ -2369,7 +2369,7 @@ mod imp {
                 let bytes = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
                 self.fog_froxel_enabled = bytes <= device.limits().max_buffer_size
                     && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                    && cells.saturating_mul(2) <= u64::from(UINT::MAX);
+                    && cells.saturating_mul(3) <= u64::from(UINT::MAX);
                 let allocation = if self.fog_froxel_enabled {
                     bytes.max(64)
                 } else {
@@ -2439,10 +2439,10 @@ mod imp {
                     self.fog_froxel_extent.0 as f32,
                     self.fog_froxel_extent.1 as f32,
                     self.fog_froxel_extent.2 as f32,
-                    if self.fog_froxel_enabled { 1.0 } else { 0.0 },
+                    if self.fog_froxel_enabled && (params.effects[1] as u32 & 8192) != 0 { 1.0 } else { 0.0 },
                 ];
                 let mut injection_params = dxr_params;
-                injection_params.fog_history_meta[3] = 1.0;
+                injection_params.fog_history_meta[3] = dxr_params.fog_froxel_meta[3];
                 self.fog_pass_cbvs[slot_idx].write_upload(bytemuck::bytes_of(&injection_params))?;
                 self.cbvs[slot_idx].write_upload(bytemuck::bytes_of(&dxr_params))?;
                 let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
@@ -2573,7 +2573,7 @@ mod imp {
                 (*list).SetPipelineState(self.pso);
                 (*list).SetComputeRootDescriptorTable(1, self.gpu_handle(0));
                 (*list).SetComputeRootDescriptorTable(2, self.gpu_handle(9));
-                if self.fog_froxel_enabled {
+                if dxr_params.fog_froxel_meta[3] > 0.5 {
                     (*list)
                         .SetComputeRootConstantBufferView(0, self.fog_pass_cbvs[slot_idx].gpu_va);
                     (*list).Dispatch(
