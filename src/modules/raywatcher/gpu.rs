@@ -7305,12 +7305,8 @@ mod shader_optimization_regression_tests {
             .find("let transmittance = clamp(native_water_rt.a, 0.0, 1.0);")
             .expect("layered native water must apply volume transmittance");
         assert!(rr_passthrough < layered_composite);
-        assert!(COMPOSITE_SHADER.contains(
-            "raster.rgb * transmittance + native_water_rt.rgb"
-        ));
-        assert!(COMPOSITE_SHADER.contains(
-            "textureSampleLevel(src_rt, src_samp, i.uv, 0.0)"
-        ));
+        assert!(COMPOSITE_SHADER.contains("raster.rgb * transmittance + native_water_rt.rgb"));
+        assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_rt, src_samp, i.uv, 0.0)"));
     }
 
     #[test]
