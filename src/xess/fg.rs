@@ -1007,6 +1007,7 @@ impl XessFrameGeneration {
         queue: &wgpu::Queue,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         view: &Mat4,
         projection: &Mat4,
         unjittered_vp: &Mat4,
@@ -1069,6 +1070,10 @@ impl XessFrameGeneration {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });

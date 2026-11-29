@@ -505,6 +505,7 @@ impl DlssFrameGeneration {
         queue: &wgpu::Queue,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
         reset: bool,
         lens: crate::fsr::CameraLens,
@@ -561,6 +562,10 @@ impl DlssFrameGeneration {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
