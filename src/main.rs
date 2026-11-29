@@ -1188,6 +1188,12 @@ impl GpuFacts {
         self.vendor == VENDOR_INTEL
     }
 
+    /// XeLL and XeSS-FG require Intel Arc hardware with XMX support, not merely
+    /// an Intel vendor ID (e.g. UHD/Iris adapters are not sufficient).
+    pub fn is_intel_arc(&self) -> bool {
+        self.is_intel() && self.name.to_ascii_lowercase().contains("arc")
+    }
+
     /// Heuristic for DLSS Multi Frame Generation (more than one interpolated
     /// frame per present).
     ///
@@ -1868,29 +1874,21 @@ pub fn support_latency(
                 Support::Disabled(
                     "XeLL's additional wait-based latency reduction must not be combined with FSR/DLSS frame-generation pacing; Intel's XeLL guide requires other wait-based limiters to be disabled".to_string(),
                 )
+            } else if !gpu.is_intel_arc() {
+                Support::Disabled(format!(
+                    "Requires Intel Arc A-Series or later for XeLL latency reduction (detected: {})",
+                    gpu.name
+                ))
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
                 match latency_owner(mode, frame_generation) {
                     LatencyOwner::FrameGeneration => Support::Available(
-                        "XeLL runs through XeSS Frame Generation's own context (latency reduction included)",
+                        "XeLL runs through XeSS Frame Generation's own Intel Arc context (latency reduction included)",
                     ),
-                    LatencyOwner::Independent => {
-                        if gpu.is_intel() {
-                            Support::Available(
-                                "XeLL found (xellSleep + per-frame markers; present stays vsync'd)",
-                            )
-                        } else {
-                            // Selectable by request: the session still runs and
-                            // reports markers. Intel only turns the sleep hint
-                            // into real latency reduction on a non-Intel GPU
-                            // while XeSS Frame Generation owns the context, and
-                            // the note says so instead of greying the option.
-                            Support::Available(
-                                "XeLL found; on a non-Intel GPU Intel applies its latency reduction only while XeSS Frame Generation is active — the session still runs xellSleep + per-frame markers",
-                            )
-                        }
-                    }
+                    LatencyOwner::Independent => Support::Available(
+                        "XeLL found (xellSleep + per-frame markers; present stays vsync'd)",
+                    ),
                     LatencyOwner::Vsync => Support::Available("vsync'd present"),
                 }
             }
@@ -2232,7 +2230,12 @@ pub fn support_framegen(
         }
         FrameGenMethod::Xess => {
             if gpu.cpu_fallback {
-                Support::Disabled("Requires an Intel Arc GPU (software adapter detected)".into())
+                Support::Disabled("Requires an Intel Arc GPU with XMX (software adapter detected)".into())
+            } else if !gpu.is_intel_arc() {
+                Support::Disabled(format!(
+                    "Requires Intel Arc GPU with XMX for XeSS Frame Generation (detected: {})",
+                    gpu.name
+                ))
             } else if matches!(
                 pairing(upscale, FrameGenMethod::Xess),
                 PairingVerdict::Unsupported(_)
@@ -2690,6 +2693,13 @@ mod tests {
 
     #[test]
     fn xess_frame_generation_pairing_gate() {
+        let unsupported_gpu = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Xess,
+            &nvidia_rtx4070(),
+            &full_sdk(),
+        );
+        assert!(unsupported_gpu.reason().unwrap().contains("Intel Arc"));
         let support = support_framegen(
             FrameGenMethod::Xess,
             UpscaleMethod::Dlss,
@@ -2753,8 +2763,7 @@ mod tests {
         );
     }
 
-    /// The gate keeps XeLL selectable on every vendor, and reports the
-    /// cross-vendor caveat instead of greying the option out.
+    /// XeLL's latency reduction is supported only on Intel Arc A-Series or later.
     #[test]
     fn latency_support_gate() {
         assert!(support_latency(
@@ -2795,18 +2804,16 @@ mod tests {
             &full_sdk()
         )
         .is_available());
-        // Non-Intel GPU without XeSS-FG: selectable, with Intel's cross-vendor
-        // caveat spelled out.
+        // XeLL's driver latency reduction is Intel Arc-only; SDK presence on
+        // another vendor does not make the feature supported.
         let cross = support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Off,
             &amd_rx7900xtx(),
             &full_sdk(),
         );
-        assert!(cross.is_available());
-        let note = cross.note().unwrap();
-        assert!(note.contains("non-Intel"));
-        assert!(note.contains("XeSS Frame Generation"));
+        assert!(!cross.is_available());
+        assert!(cross.reason().unwrap().contains("Intel Arc"));
         // FSR and DLSS FG already own their present pacing. Intel says not to
         // stack another wait-based reducer on top of them.
         for frame_generation in [FrameGenMethod::Fsr, FrameGenMethod::Dlss] {
@@ -2819,11 +2826,11 @@ mod tests {
             assert!(!conflict.is_available());
             assert!(conflict.reason().unwrap().contains("wait-based"));
         }
-        // ... but with XeSS-FG selected it is available, through that context.
+        // XeSS-FG owns XeLL on a supported Intel Arc device.
         assert!(support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Xess,
-            &amd_rx7900xtx(),
+            &intel_arc_a770(),
             &full_sdk()
         )
         .is_available());
