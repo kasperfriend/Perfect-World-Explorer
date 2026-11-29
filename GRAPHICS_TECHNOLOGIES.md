@@ -359,9 +359,10 @@ once-per-second reports:
   remaining renderer work. This is CPU time spent inside the world renderer.
 - `End-to-end pacing` spans the full redraw transaction: time between redraw
   starts, vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
-  page-upload CPU time, world-render CPU time, Raywatcher planning/tracing,
-  temporal upscaler CPU submission, frame-generation preparation, swapchain
-  surface acquisition, frame-generation finish/present call, unclassified CPU work (UI and setup),
+  page-upload CPU time (with individual page uploads over 5 ms logged
+  separately), world-render CPU time, Raywatcher planning/tracing, temporal
+  upscaler CPU submission, frame-generation preparation, swapchain surface
+  acquisition, frame-generation finish/present call, unclassified CPU work (UI and setup),
   and total redraw CPU time. Frame-interval and total-redraw samples include p95/p99/max, and each
   CPU phase reports its maximum, so occasional hitches remain visible even when
   averages look healthy. The
