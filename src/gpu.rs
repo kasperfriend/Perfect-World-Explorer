@@ -573,13 +573,11 @@ fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Instant) {
 
 /// One second of frame CPU samples, split by the stage that spent them.
 ///
-/// A world that is fully resident should read a cheap frame, and when it does
-/// not this is the line that says which stage grew: a frame that spends its time
-/// in "extra views" is paying for the water's mirror and refraction, one that
-/// spends it in "main scene" is paying for the pages and the models, and one that
-/// reads a few milliseconds here while the frame rate stays low is bound on the
-/// GPU instead, which is a different fix. The numbers are CPU-side command
-/// recording; they are reported with the page count so two runs can be compared.
+/// A world that is fully resident should read a cheap frame. The breakdown
+/// separates visibility, opaque world draws, models, add-ons, atmosphere/water,
+/// extra water views, post, minimap and remaining renderer work. These are
+/// CPU-side timings around recording/submission calls, not GPU timestamp queries:
+/// a long stage can be command-recording cost or driver/queue back-pressure.
 #[derive(Default)]
 struct FrameBudget {
     stage_ms: [f64; STAGE_COUNT],
