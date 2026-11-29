@@ -542,18 +542,20 @@ struct LodState {
 }
 /// Stages a [`FrameBudget`] sample is split into, in the order the line prints
 /// them.
-const STAGE_COUNT: usize = 9;
+const STAGE_COUNT: usize = 10;
 const STAGE_VISIBILITY: usize = 0;
-const STAGE_OPAQUE: usize = 1;
-const STAGE_MODELS: usize = 2;
-const STAGE_ADDONS: usize = 3;
-const STAGE_ATMOSPHERE: usize = 4;
-const STAGE_EXTRA_VIEWS: usize = 5;
-const STAGE_POST: usize = 6;
-const STAGE_MINIMAP: usize = 7;
-const STAGE_REST: usize = 8;
+const STAGE_SETUP: usize = 1;
+const STAGE_OPAQUE: usize = 2;
+const STAGE_MODELS: usize = 3;
+const STAGE_ADDONS: usize = 4;
+const STAGE_ATMOSPHERE: usize = 5;
+const STAGE_EXTRA_VIEWS: usize = 6;
+const STAGE_POST: usize = 7;
+const STAGE_MINIMAP: usize = 8;
+const STAGE_REST: usize = 9;
 const STAGE_NAMES: [&str; STAGE_COUNT] = [
     "visibility",
+    "frame setup",
     "opaque scene",
     "models",
     "add-ons",
@@ -5944,6 +5946,7 @@ impl Renderer {
         // reconstruction, which only the water surface reads (and only when it is
         // above the plane). No water plane on screen, no reader.
         let water_edge_reads_terrain_depth = has_visible_complex_water;
+        lap(STAGE_SETUP, &mut stage_ms, &mut lap_at);
         self.draw_opaque(
             &mut e,
             "main scene",
