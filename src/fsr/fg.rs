@@ -1325,7 +1325,7 @@ impl FrameGeneration {
         let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
-        if dispatch_ms >= 2.0 {
+        if dispatch_ms >= 5.0 {
             crate::diag!(TimingFrame, "[FSR FG] SDK dispatch CPU {:.2} ms", dispatch_ms);
         }
         if rc != super::imp::FFX_API_RETURN_OK {
