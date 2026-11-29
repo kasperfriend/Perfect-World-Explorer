@@ -8493,8 +8493,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("ground_mist"));
         assert!(RAY_SHADER.contains("celestial_radiance.w, 0.0, 1.0"));
         assert!(dxr.contains("celestial_radiance.w"));
-        assert!(RAY_SHADER.contains("hg_phase(dot(celestial_dir, ray_direction), 0.35)"));
-        assert!(dxr.contains("hg_phase(dot(celestial_dir, ray_direction), 0.35)"));
+        assert!(RAY_SHADER.contains("clamp(params.fog_scattering.x, -0.2, 0.85)"));
+        assert!(dxr.contains("clamp(params.fog_scattering.x, -0.2, 0.85)"));
         assert!(RAY_SHADER.contains("mix(0.22, 0.065, daylight)"));
         assert!(dxr.contains("lerp(0.22, 0.065, daylight)"));
         assert!(RAY_SHADER.contains("sampled_directional_visibility"));
