@@ -1096,8 +1096,8 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
-            volumetric_fog: false,
         };
+        s.volumetric_fog = false;
         m.set_settings(s);
         let none = m.status((640, 360), false);
         assert!(!none.active);
