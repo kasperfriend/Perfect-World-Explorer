@@ -1113,6 +1113,22 @@ fn volumetric_god_rays(
         vec2<f32>(0.0, 0.65),
         vec2<f32>(0.0, -0.65)
     );
+    // The source-disc directions are constant for this pixel. Normalize them
+    // once rather than rebuilding four directions at every blocked march step.
+    let disc_directions = array<vec3<f32>, 4>(
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[0].x * rotation_cos - disc_offsets[0].y * rotation_sin,
+                      disc_offsets[0].x * rotation_sin + disc_offsets[0].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[1].x * rotation_cos - disc_offsets[1].y * rotation_sin,
+                      disc_offsets[1].x * rotation_sin + disc_offsets[1].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[2].x * rotation_cos - disc_offsets[2].y * rotation_sin,
+                      disc_offsets[2].x * rotation_sin + disc_offsets[2].y * rotation_cos) * angular_radius, 0.0)),
+        normalize(light_dir + light_basis * vec3<f32>(
+            vec2<f32>(disc_offsets[3].x * rotation_cos - disc_offsets[3].y * rotation_sin,
+                      disc_offsets[3].x * rotation_sin + disc_offsets[3].y * rotation_cos) * angular_radius, 0.0))
+    );
 
     var optical_depth = 0.0;
     var scattered = vec3<f32>(0.0);
@@ -1137,18 +1153,13 @@ fn volumetric_god_rays(
             visible_fraction = 0.0;
             for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
                 // Naga requires constant indexing for this local array.
-                var offset = vec2<f32>(0.0);
+                var light_sample_dir = disc_directions[0];
                 switch disc_index {
-                    case 0u: { offset = disc_offsets[0]; }
-                    case 1u: { offset = disc_offsets[1]; }
-                    case 2u: { offset = disc_offsets[2]; }
-                    default: { offset = disc_offsets[3]; }
+                    case 0u: { light_sample_dir = disc_directions[0]; }
+                    case 1u: { light_sample_dir = disc_directions[1]; }
+                    case 2u: { light_sample_dir = disc_directions[2]; }
+                    default: { light_sample_dir = disc_directions[3]; }
                 }
-                let rotated = vec2<f32>(
-                    offset.x * rotation_cos - offset.y * rotation_sin,
-                    offset.x * rotation_sin + offset.y * rotation_cos
-                );
-                let light_sample_dir = normalize(light_dir + light_basis * vec3<f32>(rotated * angular_radius, 0.0));
                 let blocked = occluded(
                     sample_pos + light_sample_dir * 0.18,
                     light_sample_dir,
@@ -7363,10 +7374,12 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("if (source_facing <= 0.001)"));
         assert!(RAY_SHADER.contains("let rotation_cos = cos(rotation);"));
         assert!(RAY_SHADER.contains("let rotation_sin = sin(rotation);"));
+        assert!(RAY_SHADER.contains("let disc_directions = array<vec3<f32>, 4>("));
         assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(dxr.contains("if (source_facing <= 0.001)"));
         assert!(dxr.contains("float rotation_cos = cos(rotation);"));
         assert!(dxr.contains("float rotation_sin = sin(rotation);"));
+        assert!(dxr.contains("float3 disc_directions[4]"));
         assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
         assert!(dxr.contains("float density = 0.0012 * height_density;"));
         assert!(!RAY_SHADER.contains("broad_phase"));
