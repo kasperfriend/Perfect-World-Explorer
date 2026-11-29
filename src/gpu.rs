@@ -7166,6 +7166,7 @@ pub fn run(
     }
     let (adapter, device, queue) = adapter_result?;
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(&device);
     window.set_title(&format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name
@@ -7224,6 +7225,9 @@ pub fn run(
     // Nothing is uploaded yet, so the first build always materialises the atlas.
     // The whole-world preload has not started either, so the local scenery is
     // part of this first mesh (`skip_local_scenery: false`).
+    crate::mem_stats::report("world-load-start");
+    memory_monitor.sample();
+    memory_monitor.log("world-load-start");
     let m = build(
         &mut t,
         camera.pos.x,
@@ -7244,6 +7248,9 @@ pub fn run(
         &mut t,
         vegetation_authored_mips,
     )?;
+    memory_monitor.sample();
+    crate::mem_stats::report("world-load-end");
+    memory_monitor.log("world-load-end");
     // Resolution scaling: the world renders into an offscreen target at a
     // scaled extent and is bilinearly blitted to the full-size composition
     // view each frame. `applied_extent` is tracked so a window resize or a
@@ -7669,6 +7676,8 @@ pub fn run(
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
+    let mut last_mem_sample = Instant::now();
+    let mut last_mem_report = Instant::now();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
     event_loop
@@ -8477,6 +8486,9 @@ pub fn run(
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
                         world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;
                         if world_enabled {
+                         crate::mem_stats::report("world-load-start");
+                         memory_monitor.sample();
+                         memory_monitor.log("world-load-start");
                          let (tx, rx) = std::sync::mpsc::sync_channel(
                              if crate::objects::unbounded_textures() { 8 } else { 2 },
                          );
@@ -8580,6 +8592,9 @@ pub fn run(
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
                                 renderer.world_done = true;
+                                memory_monitor.sample();
+                                crate::mem_stats::report("world-load-end");
+                                memory_monitor.log("world-load-end");
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
@@ -9844,6 +9859,16 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
+                if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
+                    memory_monitor.sample();
+                    last_mem_sample = Instant::now();
+                }
+                if last_mem_report.elapsed() >= std::time::Duration::from_secs(5) {
+                    crate::mem_stats::report("play");
+                    memory_monitor.log("play");
+                    crate::mem_stats::report_dynamic_reallocations();
+                    last_mem_report = Instant::now();
+                }
                 // Handoff/recovery messages are polled outside egui, so the
                 // non-interactive loading overlay cannot swallow them.
                 if let Some(rx) = handoff_rx.take() {

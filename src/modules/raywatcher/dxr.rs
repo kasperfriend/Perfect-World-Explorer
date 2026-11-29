@@ -181,6 +181,7 @@ mod imp {
     use winapi::um::d3dcommon::ID3DBlob;
 
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
+    use crate::mem_stats::{Allocation, Category};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
         RayParams, RestirReservoir, COLOUR_FORMAT, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
@@ -580,6 +581,7 @@ mod imp {
         gpu_va: u64,
         size: u64,
         mapped: *mut u8,
+        _allocation: Allocation,
     }
 
     impl Drop for RawBuffer {
@@ -600,6 +602,17 @@ mod imp {
             heap_type: d12::D3D12_HEAP_TYPE,
             flags: d12::D3D12_RESOURCE_FLAGS,
             initial_state: d12::D3D12_RESOURCE_STATES,
+        ) -> Result<Self, String> {
+            Self::create_with_category(device, size, heap_type, flags, initial_state, Category::Other)
+        }
+
+        unsafe fn create_with_category(
+            device: *mut d12::ID3D12Device,
+            size: u64,
+            heap_type: d12::D3D12_HEAP_TYPE,
+            flags: d12::D3D12_RESOURCE_FLAGS,
+            initial_state: d12::D3D12_RESOURCE_STATES,
+            category: Category,
         ) -> Result<Self, String> {
             let size = size.max(256);
             let heap = d12::D3D12_HEAP_PROPERTIES {
@@ -645,6 +658,7 @@ mod imp {
                 gpu_va,
                 size,
                 mapped: null_mut(),
+                _allocation: Allocation::new(category, size),
             })
         }
 
@@ -1485,12 +1499,13 @@ mod imp {
                             .into(),
                     );
                 }
-                let blas = RawBuffer::create(
+                let blas = RawBuffer::create_with_category(
                     dev_ptr,
                     align256(blas_info.result_data_max_size_in_bytes),
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Category::Blas,
                 )?;
 
                 // Opt #22: Reuse persistent mapped instance_desc upload buffer across rebuilds.
@@ -1523,12 +1538,13 @@ mod imp {
                             .into(),
                     );
                 }
-                let tlas = RawBuffer::create(
+                let tlas = RawBuffer::create_with_category(
                     dev_ptr,
                     align256(tlas_info.result_data_max_size_in_bytes),
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Category::Tlas,
                 )?;
 
                 let compacted_size_buffer = RawBuffer::create(
@@ -1568,13 +1584,14 @@ mod imp {
                     // scratch_size is already 256-byte aligned; avoid keeping
                     // an unused growth cushion in this long-lived GPU allocation.
                     let new_cap = scratch_size;
-                    let buf = RawBuffer::create(
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         new_cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )?;
+                        Category::Dynamic,
+                )?;
                     *reusable_scratch = Some((new_cap, buf));
                 }
                 let scratch_gpu_va = reusable_scratch.as_ref().unwrap().1.gpu_va;
@@ -1647,13 +1664,14 @@ mod imp {
                 let (blas_for_scene, compacted_from) = if compacted_size > 0
                     && compacted_size < blas.size
                 {
-                    let compacted = RawBuffer::create(
+                    let compacted = RawBuffer::create_with_category(
                         dev_ptr,
                         align256(compacted_size),
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                    )?;
+                        Category::Blas,
+                )?;
                     eprintln!(
                         "[Raywatcher] Static BLAS compaction: {} -> {} bytes ({:.1}% smaller)",
                         blas.size,
@@ -2113,13 +2131,14 @@ mod imp {
                     // exactly when it changes instead of reserving 25% slack in
                     // each of the three upload buffers.
                     let cap = align256(vbytes.max(32 * 1024));
-                    let mut buf = RawBuffer::create(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
-                    )?;
+                        Category::Dynamic,
+                )?;
                     buf.map_persistent()?;
                     self.dyn_verts[s] = Some((cap, buf));
                 }
@@ -2175,13 +2194,14 @@ mod imp {
                     }
                     // bsize is already aligned; avoid retaining unused growth slack.
                     let cap = bsize;
-                    let buf = RawBuffer::create(
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                    )?;
+                        Category::Dynamic,
+                )?;
                     self.dyn_blas[s] = Some((cap, buf));
                 }
                 let blas_gpu_va = self.dyn_blas[s].as_ref().unwrap().1.gpu_va;
@@ -2276,13 +2296,14 @@ mod imp {
                     }
                     // tsize is already aligned; avoid retaining unused growth slack.
                     let cap = tsize;
-                    let buf = RawBuffer::create(
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                    )?;
+                        Category::Dynamic,
+                )?;
                     self.dyn_tlas[s] = Some((cap, buf));
                 }
                 let tlas_gpu_va = self.dyn_tlas[s].as_ref().unwrap().1.gpu_va;

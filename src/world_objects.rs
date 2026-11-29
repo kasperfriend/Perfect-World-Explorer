@@ -1469,6 +1469,9 @@ pub struct GpuPage {
     normal: Arc<wgpu::BindGroup>,
     reflected: Arc<wgpu::BindGroup>,
     atlas_thumb: AtlasThumb,
+    atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
+    _vertex_allocation: crate::mem_stats::Allocation,
+    _index_allocation: crate::mem_stats::Allocation,
     atlas_format: wgpu::TextureFormat,
     placements: Vec<PlacementRange>,
     bounds: Vec<PlacementBounds>,
@@ -1617,6 +1620,12 @@ impl GpuPage {
                 height /= 2;
             }
         }
+        let atlas_bytes = compressed
+            .map(|atlas| atlas.total_bytes)
+            .unwrap_or_else(|| page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>());
+        let atlas_allocation = std::sync::Arc::new(crate::mem_stats::Allocation::new(
+            crate::mem_stats::Category::ScenerAtlas, atlas_bytes as u64,
+        ));
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1653,7 +1662,7 @@ impl GpuPage {
         } else {
             Arc::new((SIDE, page.used_height, page.atlas.clone()))
         };
-        Self::geometry(device, page, normal, reflected, atlas_thumb, atlas_format)
+        Self::geometry(device, page, normal, reflected, atlas_thumb, atlas_format, atlas_allocation)
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
     /// original texture/view alive; no second allocation or texture upload.
@@ -1678,6 +1687,7 @@ impl GpuPage {
                 Arc::clone(&source.reflected),
                 Arc::clone(&source.atlas_thumb),
                 source.atlas_format,
+                Arc::clone(&source.atlas_allocation),
             )
         } else {
             Self::upload(device, queue, layout, sampler, normal, reflected, page)
@@ -1711,6 +1721,7 @@ impl GpuPage {
         reflected: Arc<wgpu::BindGroup>,
         atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
+        atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
@@ -1744,6 +1755,8 @@ impl GpuPage {
             contents: bytemuck::cast_slice(&page.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let vertex_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
+        let index_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
         Self {
             vertex,
             index,
@@ -1751,6 +1764,9 @@ impl GpuPage {
             normal,
             reflected,
             atlas_thumb,
+            atlas_allocation,
+            _vertex_allocation: vertex_allocation,
+            _index_allocation: index_allocation,
             atlas_format,
             placements: page.placements,
             bounds: page.bounds,

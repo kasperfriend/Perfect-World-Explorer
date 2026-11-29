@@ -118,6 +118,31 @@ fn append_mip(
     Ok(())
 }
 
+use std::ops::Deref;
+
+pub struct TrackedTexture {
+    texture: wgpu::Texture,
+    _allocation: crate::mem_stats::Allocation,
+}
+impl Deref for TrackedTexture {
+    type Target = wgpu::Texture;
+    fn deref(&self) -> &Self::Target { &self.texture }
+}
+fn rgba_mip_storage_bytes(mut width: u32, mut height: u32) -> u64 {
+    let mut bytes=0u64;
+    loop { bytes=bytes.saturating_add(width as u64 * height as u64 * 4);
+        if width==1 && height==1 { break; }
+        width=(width/2).max(1); height=(height/2).max(1); }
+    bytes
+}
+fn bc_mip_storage_bytes(mut width: u32, mut height: u32, block_bytes: u32) -> u64 {
+    let mut bytes=0u64;
+    loop { bytes=bytes.saturating_add(width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * block_bytes as u64);
+        if width==1 && height==1 { break; }
+        width=(width/2).max(1); height=(height/2).max(1); }
+    bytes
+}
+
 fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool), String> {
     let image = match image::load_from_memory(bytes) {
         Ok(image) => image,
@@ -476,7 +501,7 @@ fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     bytes: &[u8],
-) -> Result<(wgpu::Texture, bool), String> {
+) -> Result<(TrackedTexture, bool), String> {
     let (image, alpha_texture) = decode_rgba(bytes)?;
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
@@ -501,6 +526,9 @@ fn upload_image(
         view_formats: &[],
     });
 
+    let allocation = crate::mem_stats::Allocation::new(
+        crate::mem_stats::Category::ModelTexture, rgba_mip_storage_bytes(width, height),
+    );
     // Move, do not clone, the decoded base level. Each next level replaces
     // its parent only after the queue has consumed the parent's bytes.
     let mut current = image.into_raw();
@@ -512,7 +540,7 @@ fn upload_image(
         current = next;
         (mip_width, mip_height) = (next_width, next_height);
     }
-    Ok((texture, alpha_texture))
+    Ok((TrackedTexture { texture, _allocation: allocation }, alpha_texture))
 }
 
 /// Upload one model texture and retain the channel metadata used by native
@@ -523,7 +551,7 @@ pub fn upload_with_alpha(
     queue: &wgpu::Queue,
     bytes: &[u8],
     mode: UploadMode,
-) -> Result<(wgpu::Texture, bool), String> {
+) -> Result<(TrackedTexture, bool), String> {
     if bytes.starts_with(b"DDS ") {
         upload_dds(device, queue, bytes, mode)
     } else {
@@ -536,7 +564,7 @@ pub fn upload(
     queue: &wgpu::Queue,
     bytes: &[u8],
     mode: UploadMode,
-) -> Result<wgpu::Texture, String> {
+) -> Result<TrackedTexture, String> {
     upload_with_alpha(device, queue, bytes, mode).map(|(texture, _)| texture)
 }
 
@@ -629,7 +657,7 @@ fn upload_dds(
     queue: &wgpu::Queue,
     bytes: &[u8],
     mode: UploadMode,
-) -> Result<(wgpu::Texture, bool), String> {
+) -> Result<(TrackedTexture, bool), String> {
     let d = Dds::parse(bytes)?;
     let first = &d.mips[0];
     if first.width.max(first.height) > device.limits().max_texture_dimension_2d {
@@ -688,6 +716,12 @@ fn upload_dds(
         view_formats: &[],
     });
 
+    let allocation_bytes = if native {
+        bc_mip_storage_bytes(first.width, first.height, bc_block_bytes(d.format))
+    } else {
+        rgba_mip_storage_bytes(first.width, first.height)
+    };
+    let allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::ModelTexture, allocation_bytes);
     if native {
         for (mip_level, mip) in d.mips.iter().enumerate() {
             write_bc_mip(
@@ -762,7 +796,7 @@ fn upload_dds(
             }
         }
     }
-    Ok((texture, d.format.alpha_texture()))
+    Ok((TrackedTexture { texture, _allocation: allocation }, d.format.alpha_texture()))
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@ use std::{collections::HashMap, sync::Arc};
 pub struct Renderer {
     sampler: wgpu::Sampler,
     receivers: model_draw_gpu::ReceiverCache,
-    textures: HashMap<String, (Arc<wgpu::Texture>, bool)>,
-    content_textures: HashMap<[u8; 32], (std::sync::Weak<wgpu::Texture>, bool)>,
+    textures: HashMap<String, (Arc<model_texture_gpu::TrackedTexture>, bool)>,
+    content_textures: HashMap<[u8; 32], (std::sync::Weak<model_texture_gpu::TrackedTexture>, bool)>,
 }
 
 impl Renderer {
