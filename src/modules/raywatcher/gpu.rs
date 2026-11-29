@@ -4223,7 +4223,7 @@ impl RaywatcherGpu {
             }), crate::mem_stats::Category::Other)
         };
         let temporal_uniforms = mk_denoise_buf("raywatcher temporal params");
-        let atrous_uniforms: Vec<wgpu::Buffer> = (0..MAX_PASSES)
+        let atrous_uniforms: Vec<crate::mem_stats::TrackedGpuBuffer> = (0..MAX_PASSES)
             .map(|_| mk_denoise_buf("raywatcher atrous params"))
             .collect();
         let scene_geom = scene.clone();

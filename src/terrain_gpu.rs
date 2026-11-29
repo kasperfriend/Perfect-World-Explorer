@@ -889,7 +889,7 @@ impl TerrainGpu {
     pub fn edge_mesh(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, u32)> {
         self.far
             .as_ref()
-            .map(|far| (&far.vertex, &far.index, far.count))
+            .map(|far| (&*far.vertex, &*far.index, far.count))
     }
     pub fn update_residency(
         &mut self,

@@ -1472,18 +1472,18 @@ mod tests {
         let motion_view = motion.create_view(&Default::default());
         let depth_view = depth.create_view(&Default::default());
         let colour = harness.target.create_view(&Default::default());
-        let pixels = harness.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+        let pixels = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion readback"),
             size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        }), crate::mem_stats::Category::Other);
-        let depths = harness.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
+        });
+        let depths = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion depth readback"),
             size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        }), crate::mem_stats::Category::Other);
+        });
         let mut encoder = harness.device.create_command_encoder(&Default::default());
         // The colour pass first, as in the renderer: its own pass, its own
         // attachments, and it leaves depth untouched because a quad slot has no
