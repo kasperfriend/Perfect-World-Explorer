@@ -1593,6 +1593,12 @@ impl FrameGenMethod {
 /// Generation needs its own XeLL context, and Intel's cross-vendor rule is that
 /// a non-Intel GPU only gets XeLL latency reduction while XeSS-FG is running;
 /// [`support_latency`] and [`latency_owner`] encode both rules.
+///
+/// The former experimental "Reflex" option was removed: it was a fixed-rate
+/// CPU sleep layered on top of VSync, not NVIDIA Reflex/Streamline. Its guessed
+/// 60 Hz period and present-return timing were wrong for high-refresh displays
+/// and multi-present frame-generation groups. Legacy "reflex" settings migrate
+/// to VSync rather than silently retaining that extra wait.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LatencyMode {
     /// Vsync'd present, no latency library (the previous behaviour).
@@ -1601,20 +1607,14 @@ pub enum LatencyMode {
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
     Xell,
-    /// NVIDIA-style low latency without Streamline: the CPU is held back so a
-    /// frame is submitted just before the display is ready for it, instead of a
-    /// frame or two early. Decoupled from frame generation and from the
-    /// upscaler, and it needs no vendor library.
-    Reflex,
 }
 
 impl LatencyMode {
-    pub const ALL: [Self; 3] = [Self::Vsync, Self::Reflex, Self::Xell];
+    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Vsync => "VSync",
-            Self::Reflex => "Reflex (decoupled CPU pacing)",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
         }
     }
@@ -1622,7 +1622,6 @@ impl LatencyMode {
     pub fn token(self) -> &'static str {
         match self {
             Self::Vsync => "vsync",
-            Self::Reflex => "reflex",
             Self::Xell => "xell",
         }
     }
@@ -1630,8 +1629,7 @@ impl LatencyMode {
     /// Persisted spelling; anything else keeps the default instead of guessing.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "vsync" | "vsync (on)" => Some(Self::Vsync),
-            "reflex" | "reflex (decoupled)" => Some(Self::Reflex),
+            "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
             _ => None,
         }
@@ -1646,9 +1644,9 @@ impl LatencyMode {
     /// whenever it changes, so the setting is wired rather than decorative.
     pub fn present_mode(self) -> wgpu::PresentMode {
         match self {
-            // Reflex only moves the CPU wake-up, XeLL needs sync interval 1;
-            // all three latency modes present with vsync.
-            Self::Vsync | Self::Reflex | Self::Xell => wgpu::PresentMode::Fifo,
+            // XeLL requires sync interval 1; ordinary VSync uses the same FIFO
+            // presentation mode without an additional CPU-side wait.
+            Self::Vsync | Self::Xell => wgpu::PresentMode::Fifo,
         }
     }
 }
@@ -1672,9 +1670,6 @@ pub enum LatencyOwner {
 pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> LatencyOwner {
     match mode {
         LatencyMode::Vsync => LatencyOwner::Vsync,
-        // Reflex-style pacing is the viewer's own: no vendor library, and no
-        // interaction with the frame generator's own present queue.
-        LatencyMode::Reflex => LatencyOwner::Independent,
         LatencyMode::Xell => match frame_generation {
             FrameGenMethod::Xess => LatencyOwner::FrameGeneration,
             _ => LatencyOwner::Independent,
@@ -1807,6 +1802,42 @@ pub fn multiplier_support(
     }
 }
 
+/// Apply NVIDIA's published DLSS-G/VSync multiplier guidance to the
+/// monitor that currently owns the window. The in-tree NGX path presents each
+/// generated frame at sync interval 1, so a high multiplier can queue several
+/// refreshes per rendered frame. NVIDIA documents x4 as the safe ceiling at
+/// 60 Hz and x5 at 75 Hz. This viewer exposes x2/x3/x4/x6 (not x5), so x6 is
+/// allowed only above 75 Hz. Unknown monitor timing uses the conservative 60 Hz
+/// ceiling rather than guessing that a high-refresh display is attached.
+pub fn multiplier_support_for_refresh(
+    method: FrameGenMethod,
+    multiplier: FrameMultiplier,
+    gpu: &GpuFacts,
+    sdk: &SdkReport,
+    refresh_rate_millihertz: Option<u32>,
+) -> Support {
+    let base = multiplier_support(method, multiplier, gpu, sdk);
+    if !base.is_available() || method != FrameGenMethod::Dlss {
+        return base;
+    }
+
+    let refresh = refresh_rate_millihertz.unwrap_or(60_000);
+    let max_safe_multiplier = if refresh <= 60_000 {
+        4
+    } else if refresh <= 75_000 {
+        5
+    } else {
+        6
+    };
+    if multiplier.multiplier() > max_safe_multiplier {
+        return Support::Disabled(format!(
+            "NVIDIA's DLSS-G guidance sets x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; this viewer has no x5 preset, so x6 requires a monitor above 75 Hz (detected: {:.2} Hz)",
+            refresh as f32 / 1000.0
+        ));
+    }
+    base
+}
+
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
 ///
 /// XeLL itself — the library, the per-frame markers, `xellSleep` — loads and
@@ -1827,18 +1858,6 @@ pub fn support_latency(
 ) -> Support {
     match mode {
         LatencyMode::Vsync => Support::Available("vsync'd present, no latency library"),
-        LatencyMode::Reflex => {
-            if gpu.cpu_fallback {
-                Support::Disabled("Requires a real GPU (software adapter detected)".to_string())
-            } else {
-                // No SDK and no vendor check: the pacer only needs a present
-                // cadence to lock onto, so it works on every GPU, with or
-                // without frame generation, and with any upscaler.
-                Support::Available(
-                    "CPU pacing to the present cadence (NVIDIA's Reflex algorithm, no Streamline)",
-                )
-            }
-        }
         LatencyMode::Xell => {
             if !cfg!(windows) {
                 Support::Disabled(
@@ -2695,7 +2714,7 @@ mod tests {
         for mode in LatencyMode::ALL {
             assert_eq!(LatencyMode::parse(mode.token()), Some(mode));
             assert_eq!(LatencyMode::parse(&mode.token().to_uppercase()), Some(mode));
-            // All three present on the display refresh.
+            // Both strategies retain display-synchronised FIFO presentation.
             assert_eq!(mode.present_mode(), wgpu::PresentMode::Fifo);
         }
         // Unknown spellings keep the default instead of guessing.
@@ -2705,6 +2724,11 @@ mod tests {
         // view_settings tests cover the file format itself).
         assert_eq!(LatencyMode::parse("xell"), Some(LatencyMode::Xell));
         assert_eq!(LatencyMode::parse("vsync"), Some(LatencyMode::Vsync));
+        // Old settings files used the experimental "reflex" token. It was not
+        // NVIDIA Reflex and included an unsafe extra sleep, so migrate it.
+        assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Vsync));
+        assert_eq!(LatencyMode::parse("reflex (decoupled)"), Some(LatencyMode::Vsync));
+        assert_eq!(LatencyMode::ALL, [LatencyMode::Vsync, LatencyMode::Xell]);
         // VSync never involves XeLL, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
             assert_eq!(latency_owner(LatencyMode::Vsync, fg), LatencyOwner::Vsync);
@@ -3276,34 +3300,34 @@ mod tests {
         .is_available());
     }
 
-    /// Reflex is the viewer's own pacer: independent of the frame generator,
-    /// and available without any vendor library.
+    /// The direct NGX presenter consumes one VSync interval per generated
+    /// frame. Keep the published low-refresh multiplier limits in the runtime
+    /// gate, including the conservative fallback when monitor timing is absent.
     #[test]
-    fn reflex_is_an_independent_latency_owner() {
-        for frame_generation in FrameGenMethod::ALL {
-            assert_eq!(
-                latency_owner(LatencyMode::Reflex, frame_generation),
-                LatencyOwner::Independent
-            );
-            let support = support_latency(
-                LatencyMode::Reflex,
-                frame_generation,
-                &amd_rx9070(),
-                &no_sdk(),
-            );
-            assert!(support.is_available());
-        }
-        assert!(!support_latency(
-            LatencyMode::Reflex,
-            FrameGenMethod::Off,
-            &software(),
-            &no_sdk()
-        )
-        .is_available());
-        assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Reflex));
-        assert_eq!(LatencyMode::Reflex.token(), "reflex");
-        assert_eq!(LatencyMode::Reflex.present_mode(), wgpu::PresentMode::Fifo);
+    fn dlss_multiplier_respects_vsync_refresh_budget() {
+        let sdk = full_sdk();
+        let gpu = nvidia_rtx5090();
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Dlss, FrameMultiplier::X4, &gpu, &sdk, Some(60_000)
+        ).is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(60_000)
+        ).is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(75_000)
+        ).is_available());
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(76_000)
+        ).is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, None
+        ).is_available());
+        // Other vendors retain their own SDK-reported maximum and pacing model.
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Xess, FrameMultiplier::X6, &gpu, &sdk, Some(60_000)
+        ).is_available());
     }
+
 }
 
 // ----------------------------------------------------------------
