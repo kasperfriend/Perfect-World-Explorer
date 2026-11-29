@@ -497,10 +497,24 @@ fn full_mip_count(width: u32, height: u32) -> u32 {
     32 - width.max(height).leading_zeros()
 }
 
+fn has_fractional_alpha(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4)
+        .any(|pixel| pixel[3] != 0 && pixel[3] != u8::MAX)
+}
+
+fn image_bc_format(rgba: &[u8]) -> Format {
+    if has_fractional_alpha(rgba) {
+        Format::Dxt5
+    } else {
+        Format::Dxt1
+    }
+}
+
 fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     bytes: &[u8],
+    mode: UploadMode,
 ) -> Result<(TrackedTexture, bool), String> {
     let (image, alpha_texture) = decode_rgba(bytes)?;
     let (width, height) = image.dimensions();
@@ -511,8 +525,32 @@ fn upload_image(
         return Err("model image exceeds device texture dimensions".into());
     }
     let mip_count = full_mip_count(width, height);
+    // Keep odd-sized images on the exact RGBA8 fallback path: wgpu's BC texture
+    // base extent must be block aligned, and not every adapter enables BC.
+    let bc_format = if matches!(mode, UploadMode::Auto)
+        && width % 4 == 0
+        && height % 4 == 0
+        && device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        Some(image_bc_format(image.as_raw()))
+    } else {
+        None
+    };
+    let texture_format = match bc_format {
+        Some(Format::Dxt1) => wgpu::TextureFormat::Bc1RgbaUnorm,
+        Some(Format::Dxt5) => wgpu::TextureFormat::Bc3RgbaUnorm,
+        Some(Format::Dxt3) => wgpu::TextureFormat::Bc3RgbaUnorm,
+        Some(Format::Uncompressed(_)) => unreachable!("image encoder only selects BC formats"),
+        None => wgpu::TextureFormat::Rgba8Unorm,
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("model image with generated mip chain"),
+        label: Some(match bc_format {
+            Some(Format::Dxt1) => "model image BC1 mip chain",
+            Some(Format::Dxt5) => "model image BC3 mip chain",
+            Some(Format::Dxt3) => "model image BC3 mip chain",
+            Some(Format::Uncompressed(_)) => unreachable!("image encoder only selects BC formats"),
+            None => "model image RGBA8 mip chain",
+        }),
         size: wgpu::Extent3d {
             width,
             height,
@@ -521,24 +559,61 @@ fn upload_image(
         mip_level_count: mip_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: texture_format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
 
+    let rgba_bytes = rgba_mip_storage_bytes(width, height);
+    let gpu_bytes = match bc_format {
+        Some(format) => bc_mip_storage_bytes(width, height, bc_block_bytes(format)),
+        None => rgba_bytes,
+    };
     let allocation = crate::mem_stats::Allocation::new(
-        crate::mem_stats::Category::ModelTexture, rgba_mip_storage_bytes(width, height),
+        crate::mem_stats::Category::ModelTexture,
+        gpu_bytes,
     );
     // Move, do not clone, the decoded base level. Each next level replaces
     // its parent only after the queue has consumed the parent's bytes.
     let mut current = image.into_raw();
-    write_rgba_mip(queue, &texture, 0, width, height, &current);
     let (mut mip_width, mut mip_height) = (width, height);
-    for mip_level in 1..mip_count {
-        let (next_width, next_height, next) = rgba_mip_next(mip_width, mip_height, &current);
-        write_rgba_mip(queue, &texture, mip_level, next_width, next_height, &next);
-        current = next;
-        (mip_width, mip_height) = (next_width, next_height);
+    if let Some(format) = bc_format {
+        let encoded = encode_dxt_mip(format, mip_width, mip_height, &current);
+        write_bc_mip(queue, &texture, 0, mip_width, mip_height, format, &encoded);
+        for mip_level in 1..mip_count {
+            let (next_width, next_height, next) =
+                rgba_mip_next(mip_width, mip_height, &current);
+            let encoded = encode_dxt_mip(format, next_width, next_height, &next);
+            write_bc_mip(queue, &texture, mip_level, next_width, next_height, format, &encoded);
+            current = next;
+            (mip_width, mip_height) = (next_width, next_height);
+        }
+    } else {
+        eprintln!(
+            "[MEM] model_texture class=RGBA8 fallback bytes_rgba8={rgba_bytes} bytes_gpu={gpu_bytes} saved=0 reason={}",
+            if !matches!(mode, UploadMode::Auto) {
+                "decoded-mode"
+            } else if width % 4 != 0 || height % 4 != 0 {
+                "unaligned-dimensions"
+            } else {
+                "BC-unsupported"
+            }
+        );
+        write_rgba_mip(queue, &texture, 0, width, height, &current);
+        for mip_level in 1..mip_count {
+            let (next_width, next_height, next) =
+                rgba_mip_next(mip_width, mip_height, &current);
+            write_rgba_mip(queue, &texture, mip_level, next_width, next_height, &next);
+            current = next;
+            (mip_width, mip_height) = (next_width, next_height);
+        }
+    }
+    if let Some(format) = bc_format {
+        let class = if format == Format::Dxt1 { "BC1" } else { "BC3" };
+        eprintln!(
+            "[MEM] model_texture class={class} bytes_rgba8={rgba_bytes} bytes_gpu={gpu_bytes} saved={}",
+            rgba_bytes.saturating_sub(gpu_bytes)
+        );
     }
     Ok((TrackedTexture { texture, _allocation: allocation }, alpha_texture))
 }
@@ -555,7 +630,7 @@ pub fn upload_with_alpha(
     if bytes.starts_with(b"DDS ") {
         upload_dds(device, queue, bytes, mode)
     } else {
-        upload_image(device, queue, bytes)
+        upload_image(device, queue, bytes, mode)
     }
 }
 
@@ -801,6 +876,16 @@ fn upload_dds(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ordinary_image_bc_format_matches_fractional_alpha() {
+        let opaque = [12, 34, 56, 255, 78, 90, 12, 255];
+        let binary_alpha = [12, 34, 56, 0, 78, 90, 12, 255];
+        let partial_alpha = [12, 34, 56, 127, 78, 90, 12, 255];
+        assert_eq!(image_bc_format(&opaque), Format::Dxt1);
+        assert_eq!(image_bc_format(&binary_alpha), Format::Dxt1);
+        assert_eq!(image_bc_format(&partial_alpha), Format::Dxt5);
+    }
 
     #[test]
     fn streamed_mips_match_the_full_chain_byte_for_byte() {
