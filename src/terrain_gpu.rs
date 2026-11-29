@@ -316,9 +316,9 @@ impl TerrainGpu {
         if pages > device.limits().max_texture_array_layers as usize {
             return Err("GPU terrain mask layer limit exceeded".into());
         }
-        // Keep BC1/BC2 blocks in their authored GPU representation when the
-        // adapter supports it. No recompression, no mip regeneration, no
-        // downscaling. Unusual shapes/formats retain the decoded fallback.
+        // Keep authored BC1 blocks intact and convert DXT3 colour blocks to
+        // BC1 exactly (terrain never samples DXT3 alpha). No RGB recompression,
+        // mip regeneration, or downscaling; unusual shapes/formats use fallback.
         let native_groups: Vec<Option<usize>> = m
             .textures
             .iter()
@@ -335,8 +335,25 @@ impl TerrainGpu {
         for group in native_groups.iter().flatten() {
             native_counts[*group] += 1;
         }
-        eprintln!("Terrain native BC upload: {} textures; {} decoded fallback textures (original resolution and authored mips retained)",
-            native_counts.iter().sum::<usize>(), m.textures.len() - native_counts.iter().sum::<usize>());
+        let converted_dxt3 = m
+            .textures
+            .iter()
+            .enumerate()
+            .filter(|(index, image)| {
+                native_groups[*index].is_some_and(|group| group < 3)
+                    && matches!(
+                        crate::terrain_sampling::parse_terrain_dds(&image.source)
+                            .map(|info| info.format),
+                        Ok(crate::terrain_sampling::DxtFormat::Dxt3)
+                    )
+            })
+            .count();
+        eprintln!(
+            "Terrain native BC upload: {} textures; {} decoded fallback textures; {} exact DXT3-to-BC1 RGB conversions (authored resolution/mips retained)",
+            native_counts.iter().sum::<usize>(),
+            m.textures.len() - native_counts.iter().sum::<usize>(),
+            converted_dxt3
+        );
         let native_textures: Vec<_> = (0..6)
             .map(|group| {
                 let side = if native_counts[group] == 0 {
