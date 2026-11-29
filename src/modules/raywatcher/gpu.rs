@@ -952,6 +952,9 @@ struct Material {
 // Dedicated two-frame volumetric history; parity selects previous/read and current/write.
 @group(2) @binding(0) var<storage, read_write> fog_history_a: array<u32>;
 @group(2) @binding(1) var<storage, read_write> fog_history_b: array<u32>;
+// Each froxel owns two float4s: source radiance/extinction and temporal moments.
+@group(3) @binding(0) var<storage, read_write> fog_froxels_a: array<vec4<f32>>;
+@group(3) @binding(1) var<storage, read_write> fog_froxels_b: array<vec4<f32>>;
 // Full render-resolution raster colour: keep reflected trees/buildings crisp even
 // when the tracing G-buffer is deliberately downsampled for performance.
 @group(1) @binding(0) var src_screen_raster: texture_2d<f32>;
@@ -1560,6 +1563,7 @@ fn volume_local_light(
     var shadow_selected_distance = 0.0;
     var shadow_selected_direction = vec3<f32>(0.0, 1.0, 0.0);
     var shadow_selected_radiance = vec3<f32>(0.0);
+    var shadow_selected_source_radius = 0.0;
     var all_radiance = vec3<f32>(0.0);
 
     loop {
@@ -1578,25 +1582,44 @@ fn volume_local_light(
                 let light_pos_rad = params.point_lights_pos_rad[light_index];
                 let to_light = light_pos_rad.xyz - position;
                 let light_distance = length(to_light);
-                let falloff = point_light_falloff(light_distance, light_pos_rad.w);
+                let axis_shape = params.point_lights_axis_shape[light_index];
+                let source = params.point_lights_source_data[light_index];
+                let shape = u32(round(axis_shape.w));
+                let effective_distance = max(light_distance - source.x * 0.35, 0.0);
+                let falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 let ci = params.point_lights_col_int[light_index];
-                let score = luminance(ci.xyz) * ci.w * falloff;
-                if (falloff <= 0.0 || score <= 0.0) { continue; }
                 let direction = to_light / max(light_distance, 1e-4);
-                let phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
-                let contribution = ci.xyz * (ci.w * falloff * phase * 0.18);
+                var shape_weight = 1.0;
+                if (shape == 1u) {
+                    let cone_cos = dot(normalize(axis_shape.xyz), -direction);
+                    shape_weight = smoothstep(source.z, max(source.y, source.z + 1e-3), cone_cos);
+                } else if (shape == 2u) {
+                    // One-sided area emitter; source radius later widens its penumbra.
+                    shape_weight = max(dot(normalize(axis_shape.xyz), -direction), 0.0);
+                }
+                let phase = hg_phase(
+                    dot(direction, ray_direction),
+                    clamp(params.fog_scattering.x, -0.2, 0.85),
+                ) * 12.5663706;
+                let contribution = ci.xyz * (ci.w * falloff * shape_weight * phase * 0.18);
+                let score = luminance(ci.xyz) * ci.w * falloff * shape_weight;
+                if (falloff <= 0.0 || score <= 0.0) { continue; }
                 all_radiance = all_radiance + contribution;
 
-                // Weighted reservoir sampling: P(select this light) = score / total.
-                let updated_total = shadow_total_score + score;
-                if (ign(vec2<u32>(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
-                    shadow_selected_index = light_index;
-                    shadow_selected_score = score;
-                    shadow_selected_distance = light_distance;
-                    shadow_selected_direction = direction;
-                    shadow_selected_radiance = contribution;
+                // Only genuine shadow-casting emitters enter the shadow reservoir.
+                // Emissive surfaces and particle sources remain luminous but cheap.
+                if (source.w > 0.5) {
+                    let updated_total = shadow_total_score + score;
+                    if (ign(vec2<u32>(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
+                        shadow_selected_index = light_index;
+                        shadow_selected_score = score;
+                        shadow_selected_distance = light_distance;
+                        shadow_selected_direction = direction;
+                        shadow_selected_radiance = contribution;
+                        shadow_selected_source_radius = source.x;
+                    }
+                    shadow_total_score = updated_total;
                 }
-                shadow_total_score = updated_total;
             }
         } else {
             let left = node_index + 1u;
@@ -1614,7 +1637,12 @@ fn volume_local_light(
         && shadow_selected_index != 0xffffffffu
         && shadow_selected_distance > 0.8)
     {
-        let penumbra = clamp(shadow_selected_distance * 0.0012, 0.006, 0.055);
+        let penumbra = clamp(
+            shadow_selected_distance * 0.0012
+                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0),
+            0.006,
+            0.12,
+        );
         let visibility = fog_soft_point_visibility(
             position,
             shadow_selected_direction,
