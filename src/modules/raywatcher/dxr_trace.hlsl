@@ -489,6 +489,20 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         float2(0.65, 0.0), float2(-0.65, 0.0),
         float2(0.0, 0.65), float2(0.0, -0.65)
     };
+    // Precompute the four normalized source-disc directions once per pixel;
+    // blocked volume samples reuse them instead of repeating normalization.
+    float3 disc_directions[4];
+    [unroll]
+    for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+        float2 offset = disc_offsets[disc_index];
+        float2 rotated = float2(
+            offset.x * rotation_cos - offset.y * rotation_sin,
+            offset.x * rotation_sin + offset.y * rotation_cos
+        );
+        disc_directions[disc_index] = normalize(
+            light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius
+        );
+    }
 
     uint opaque_offset = uint(round(params.fog.w));
     uint tri_count = uint(params.counts.x);
@@ -515,12 +529,7 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
             visible_fraction = 0.0;
             [unroll]
             for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
-                float2 offset = disc_offsets[disc_index];
-                float2 rotated = float2(
-                    offset.x * rotation_cos - offset.y * rotation_sin,
-                    offset.x * rotation_sin + offset.y * rotation_cos
-                );
-                float3 light_sample_dir = normalize(light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius);
+                float3 light_sample_dir = disc_directions[disc_index];
                 bool blocked = occluded_fast(
                     sample_pos + light_sample_dir * 0.18,
                     light_sample_dir,
