@@ -5489,6 +5489,11 @@ impl Renderer {
                 16_384,
             );
         }
+        // Raywatcher consumes the same shared object-motion surfaces as the
+        // upscalers. Both precipitation and blended GFX sheets write them; do
+        // not skip the copy just because the weather override is clear.
+        let has_object_motion = (main_weather.rain || main_weather.snow)
+            || self.models.as_ref().is_some_and(|models| models.effect_quad_count() > 0);
         gpu.record(
             &self.device,
             &self.queue,
@@ -5504,7 +5509,7 @@ impl Renderer {
             &active_water,
             &active_point_lights,
             unjittered_vp,
-            camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+            has_object_motion,
             walker_pos,
             &self.raywatcher_dyn_rt_verts,
         );
@@ -5557,7 +5562,7 @@ impl Renderer {
                         &self.object_mv,
                         &self.object_coverage,
                         unjittered_vp,
-                        camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+                        has_object_motion,
                     );
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
