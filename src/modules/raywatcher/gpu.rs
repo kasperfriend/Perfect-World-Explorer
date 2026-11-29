@@ -7310,7 +7310,9 @@ mod shader_optimization_regression_tests {
         // must be placed into the compositor's independent additive lane.
         assert!(RAY_SHADER.contains("store_refl += god_ray_scattering;"));
         assert!(dxr.contains("store_refl += god_ray_scattering;"));
-        assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_reflection, src_samp, i.uv, 0.0)"));
+        assert!(
+            COMPOSITE_SHADER.contains("textureSampleLevel(src_reflection, src_samp, i.uv, 0.0)")
+        );
         assert!(COMPOSITE_SHADER.contains("raster.rgb + sky_volume"));
         assert!(COMPOSITE_SHADER.contains("if (comp_params.w > 0.5)"));
         assert!(COMPOSITE_SHADER.contains("rt.rgb + additive"));
