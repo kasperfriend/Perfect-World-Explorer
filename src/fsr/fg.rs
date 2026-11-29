@@ -428,7 +428,8 @@ impl FrameGeneration {
         // CreateSwapChainForHwnd until DXGI accepts a description, and returns
         // that description plus a factory parented to our device's adapter.
         let (width, height) = display_extent;
-        let prepared = super::swapchain::prepare(device, hwnd, width, height, backbuffer_format)?;
+        let prepared =
+            super::swapchain::prepare(device, hwnd, width, height, backbuffer_format, 2)?;
         let factory = prepared.factory;
         let mut desc1 = prepared.desc;
         let mut fullscreen = prepared.fullscreen;
