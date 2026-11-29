@@ -40,8 +40,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1634 | `ok-question` | **probe** | `file.seek(SeekFrom::Start(end - 4)).ok()?;` |
 | `src/client_detect.rs` | 1636 | `ok-question` | **probe** | `file.read_exact(&mut word).ok()?;` |
 | `src/direct_storage.rs` | 195 | `let-underscore` | **unreachable** | `let _ = (file, ranges);` |
-| `src/dlss/fg.rs` | 200 | `let-underscore` | **unreachable** | `let _ = queue;` |
-| `src/dlss/fg.rs` | 305 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");` |
 | `src/dlss/imp.rs` | 415 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/dlss/imp.rs` | 539 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS");` |
 | `src/dlss/imp.rs` | 912 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
