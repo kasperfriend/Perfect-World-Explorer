@@ -710,7 +710,7 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
-            volumetric_god_rays: false,
+                volumetric_god_rays: false,
         };
         assert!(!s.replaces_effects());
         assert_eq!(
@@ -728,7 +728,7 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
-            volumetric_god_rays: false,
+                volumetric_god_rays: false,
             };
             match enable {
                 0 => e.shadows = true,
