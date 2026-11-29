@@ -725,6 +725,8 @@ struct Params {
     terrain_map_bounds: vec4<f32>,
     prev_vp: mat4x4<f32>,
     restir: vec4<f32>,
+    celestial_dir: vec4<f32>,
+    celestial_radiance: vec4<f32>,
 };
 
 struct RestirReservoir {
@@ -3355,14 +3357,18 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         ddim - vec2<i32>(1),
     );
     let z_center = textureLoad(src_depth, dpx, 0);
-    // Sky is already passed through by the reconstruction prep stage. Keep
-    // that exact result when this compositor is only restoring native water.
+    // Raywatcher stores aerial scattering in src_rt.rgb and view
+    // transmittance in src_rt.a for layered reconstruction. Restore the
+    // raster sky here; replace-raster mode already contains the full result.
     if (z_center <= 0.0) {
         let sky_rt = textureLoad(src_rt, px, 0);
         if (comp_params.y > 0.5) {
-            return sky_rt;
+            return vec4<f32>(
+                raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb,
+                raster.a,
+            );
         }
-        return vec4<f32>(raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb, raster.a);
+        return sky_rt;
     }
 
     let n_center_coord = clamp(
@@ -3375,17 +3381,24 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz / n_len, n_len > 1e-4);
     let center_roughness = norm_raw.w;
     let is_water = center_roughness <= 0.12;
-    // Keep the native water byte-for-byte unless an RT reflection was actually
-    // traced. In active mode its raster base/refraction stays and RT adds only mirror radiance.
+    // Native water bypasses reflection rays, but still receives aerial
+    // scattering. Layered mode stores (scatter, transmittance); replace-raster
+    // mode stores the already-composited water colour.
     if (is_water && comp_params.z <= 0.5) {
         let native_water_rt = textureLoad(src_rt, px, 0);
         if (comp_params.y > 0.5) {
-            return native_water_rt;
+            let transmittance = clamp(native_water_rt.a, 0.0, 1.0);
+            if (transmittance >= 0.99999
+                && all(abs(native_water_rt.rgb) <= vec3<f32>(1e-6)))
+            {
+                return raster;
+            }
+            return vec4<f32>(
+                raster.rgb * transmittance + native_water_rt.rgb,
+                raster.a,
+            );
         }
-        return vec4<f32>(
-            raster.rgb * clamp(native_water_rt.a, 0.0, 1.0) + native_water_rt.rgb,
-            raster.a,
-        );
+        return native_water_rt;
     }
     // In this mode the ray image is already composited. DLSS RR in layered mode
     // includes the raster base; explicit replace-raster mode does not.
@@ -6871,7 +6884,7 @@ mod phase_r1_tests {
 
     #[test]
     fn volumetric_fog_uses_a_dedicated_effect_bit_and_moon_payload() {
-        let effects = super::super::plan::Effects::default();
+        let mut effects = super::super::plan::Effects::default();
         assert_ne!(RayParams::effect_bits(effects, true) & 8192, 0);
         assert_eq!(RayParams::effect_bits(effects, false) & 8192, 0);
 
