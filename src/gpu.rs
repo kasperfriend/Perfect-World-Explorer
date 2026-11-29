@@ -4178,9 +4178,7 @@ impl Renderer {
             self.raywatcher_scene = None;
             self.raywatcher_gpu_init_failed = false;
             self.raywatcher_gpu_init_failed_hardware = false;
-            self.modules
-                .raywatcher_mut()
-                .set_gpu_init_error(None);
+            self.modules.raywatcher_mut().set_gpu_init_error(None);
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
@@ -4525,7 +4523,9 @@ impl Renderer {
             // Do not restart a failed shader/PSO setup for every new scene
             // snapshot while the camera moves. Toggle Raywatcher off/on or
             // change backend to explicitly retry the same device setup.
-            self.modules.raywatcher_mut().set_hardware_initializing(false);
+            self.modules
+                .raywatcher_mut()
+                .set_hardware_initializing(false);
             return;
         }
         if self.raywatcher_gpu_init_failed {
@@ -4644,7 +4644,9 @@ impl Renderer {
                         self.raywatcher_scene = Some(scene.clone());
                         self.modules
                             .raywatcher_mut()
-                            .set_gpu_init_error(Some(format!("Could not start GPU initialization worker: {err}")));
+                            .set_gpu_init_error(Some(format!(
+                                "Could not start GPU initialization worker: {err}"
+                            )));
                         self.modules
                             .raywatcher_mut()
                             .set_hardware_initializing(false);
@@ -4707,9 +4709,9 @@ impl Renderer {
                     self.raywatcher_gpu_init_failed = true;
                     self.raywatcher_gpu_init_failed_hardware = hardware_mode;
                     self.raywatcher_scene = Some(scene.clone());
-                    self.modules
-                        .raywatcher_mut()
-                        .set_gpu_init_error(Some("GPU initialization worker disconnected before returning a result".into()));
+                    self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                        "GPU initialization worker disconnected before returning a result".into(),
+                    ));
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
