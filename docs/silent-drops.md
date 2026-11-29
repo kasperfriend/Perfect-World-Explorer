@@ -62,9 +62,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/fsr/imp.rs` | 1179 | `let-underscore` | **unreachable** | `let _ = self` |
 | `src/fsr/imp.rs` | 1316 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/imp.rs` | 1441 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/gfx_effect_gpu.rs` | 621 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
-| `src/gfx_effect_gpu.rs` | 819 | `else-continue` | **named** | `else {` |
-| `src/gfx_effect_gpu.rs` | 899 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 626 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
+| `src/gfx_effect_gpu.rs` | 824 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 904 | `else-continue` | **named** | `else {` |
 | `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` |
 | `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` |
 | `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` |
