@@ -1652,7 +1652,7 @@ fn fog_temporal_accumulate(
                 vec2<i32>(extent) - vec2<i32>(1),
             );
             let old_index = u32(old_pixel.y) * extent.x + u32(old_pixel.x);
-            let old_base = old_index * FOG_HISTORY_WORDS_PER_PIXEL as u32;
+            let old_base = old_index * FOG_HISTORY_WORDS_PER_PIXEL;
             if (parity == 0u) {
                 previous = vec4<f32>(
                     bitcast<f32>(fog_history_b[old_base]),
@@ -1699,7 +1699,7 @@ fn fog_temporal_accumulate(
         result = mix(current, clamped_history, history_weight);
         new_count = min(old_count + 1u, MAX_FOG_HISTORY_SAMPLES);
     }
-    let current_base = current_index * FOG_HISTORY_WORDS_PER_PIXEL as u32;
+    let current_base = current_index * FOG_HISTORY_WORDS_PER_PIXEL;
     let packed_depth_lighting = fog_pack_depth_lighting(receiver_depth, lighting_fingerprint);
     let packed_meta = 0x80000000u | new_count;
     if (parity == 0u) {
