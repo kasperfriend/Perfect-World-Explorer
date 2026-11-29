@@ -1135,7 +1135,7 @@ fn export_height_png(
 // is what made Quality look blurry next to FSR),
 // `xess_sharpness=<0..1>` (the viewer's own RCAS-style pass after XeSS, whose
 // SDK has no sharpening control),
-// `latency=vsync|reflex|xell`, `upscale_sdk_dir=<path>`.
+// `latency=vsync|xell` (legacy `reflex` migrates to `vsync`), `upscale_sdk_dir=<path>`.
 //
 // This logic is intentionally free of GPU and windowing dependencies so it
 // can be unit-tested headless. The provider FFI lives in gpu.rs.
