@@ -7334,6 +7334,17 @@ mod reflection_sampling_regression_tests {
         assert!(GPU_SOURCE.contains("let history_moments = filter_moments_a_tex.create_view"));
         assert!(GPU_SOURCE.contains("filter colour A / temporal history"));
         assert!(GPU_SOURCE.contains("filter moments A / temporal history"));
+        assert!(GPU_SOURCE.contains("resource: wgpu::BindingResource::TextureView(history_colour)"));
+        assert!(GPU_SOURCE.contains("resource: wgpu::BindingResource::TextureView(history_moments)"));
+        assert!(GPU_SOURCE.contains("let write = i % 2;"));
+        assert!(GPU_SOURCE.contains("resource: wgpu::BindingResource::TextureView(&colour[write])"));
+        let temporal_dispatch = GPU_SOURCE
+            .find("label: Some(\"raywatcher temporal\"),\n                timestamp_writes: None,")
+            .expect("temporal dispatch");
+        let atrous_dispatch = GPU_SOURCE
+            .find("label: Some(\"raywatcher atrous\"),\n                timestamp_writes: None,")
+            .expect("à-trous dispatch");
+        assert!(temporal_dispatch < atrous_dispatch, "temporal must consume the old A surface before à-trous pass 0 overwrites it");
         assert!(!GPU_SOURCE.contains("_history_colour_tex"));
         assert!(!GPU_SOURCE.contains("_history_moments_tex"));
         assert!(!GPU_SOURCE.contains("texture: &self.filter_colour_tex[0]"));
