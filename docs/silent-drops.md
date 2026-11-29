@@ -4,7 +4,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 8 |
+| named | 7 |
 | unreachable | 112 |
 | fix | 0 |
 | ? | 0 |
@@ -89,7 +89,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gpu.rs` | 5809 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
 | `src/gpu.rs` | 7981 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
 | `src/gpu.rs` | 8074 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 8957 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
 | `src/gpu.rs` | 9875 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
 | `src/gpu.rs` | 10030 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
 | `src/gpu.rs` | 10335 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
