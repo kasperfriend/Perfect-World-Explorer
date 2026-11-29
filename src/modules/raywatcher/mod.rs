@@ -1243,6 +1243,26 @@ mod tests {
     }
 
     #[test]
+    fn fog_control_changes_invalidate_temporal_history() {
+        let mut m = module();
+        assert!(m.take_history_reset());
+        let mut settings = m.settings().clone();
+        settings.mode = RayTracingMode::Software;
+        m.set_settings(settings);
+        assert!(m.take_history_reset(), "enabling the RT mode resets history");
+
+        let mut settings = m.settings().clone();
+        settings.volumetric_fog_density = 1.6;
+        m.set_settings(settings);
+        assert!(m.take_history_reset(), "density changes reset fog accumulation");
+
+        let mut settings = m.settings().clone();
+        settings.volumetric_fog_weather = true;
+        m.set_settings(settings);
+        assert!(m.take_history_reset(), "weather changes reset fog accumulation");
+    }
+
+    #[test]
     fn the_history_reset_is_consumed_once() {
         let mut m = module();
         assert!(m.take_history_reset(), "the first frame starts clean");
