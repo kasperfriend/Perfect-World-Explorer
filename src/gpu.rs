@@ -1976,10 +1976,11 @@ struct Renderer {
     /// startup and retained independently of scene/target resources. Toggling
     /// Raywatcher therefore reuses the same native pipeline objects.
     raywatcher_pipelines: Option<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>>,
-    raywatcher_pipelines_init: Option<std::sync::mpsc::Receiver<Result<
-        std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>,
-        String,
-    >>>,
+    raywatcher_pipelines_init: Option<
+        std::sync::mpsc::Receiver<
+            Result<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>, String>,
+        >,
+    >,
     raywatcher_pipelines_init_failed: bool,
     /// First-use GPU state is created on a worker; raster remains visible until ready.
     raywatcher_gpu_init: Option<
@@ -4081,9 +4082,9 @@ impl Renderer {
                 .spawn(move || {
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        std::sync::Arc::new(
-                            crate::modules::raywatcher::gpu::Pipelines::new(&worker_device),
-                        )
+                        std::sync::Arc::new(crate::modules::raywatcher::gpu::Pipelines::new(
+                            &worker_device,
+                        ))
                     }))
                     .map_err(|payload| {
                         let detail = payload
@@ -4106,9 +4107,11 @@ impl Renderer {
                 Ok(_) => self.raywatcher_pipelines_init = Some(rx),
                 Err(error) => {
                     self.raywatcher_pipelines_init_failed = true;
-                    self.modules.raywatcher_mut().set_gpu_init_error(Some(format!(
-                        "Could not start Raywatcher pipeline prewarm: {error}"
-                    )));
+                    self.modules
+                        .raywatcher_mut()
+                        .set_gpu_init_error(Some(format!(
+                            "Could not start Raywatcher pipeline prewarm: {error}"
+                        )));
                     eprintln!("[Raywatcher] could not start pipeline prewarm ({error})");
                 }
             }
