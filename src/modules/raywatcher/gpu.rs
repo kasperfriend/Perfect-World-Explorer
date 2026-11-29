@@ -6099,7 +6099,7 @@ impl RaywatcherGpu {
         let mut traced_hw = false;
         // Clear both temporal parities on invalid reprojection before either
         // backend can attempt to reuse records from a previous camera state.
-        if plan.volumetric_fog && params.history_valid == 0 {
+        if plan.volumetric_fog && (self.frames == 0 || params.history_valid == 0) {
             encoder.clear_buffer(&self.fog_history_buffers[0], 0, None);
             encoder.clear_buffer(&self.fog_history_buffers[1], 0, None);
         }
