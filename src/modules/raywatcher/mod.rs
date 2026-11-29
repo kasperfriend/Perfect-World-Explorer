@@ -1303,6 +1303,11 @@ mod tests {
         s.volumetric_fog_scattering_albedo = 0.71;
         s.volumetric_fog_ambient_strength = 1.35;
         s.volumetric_fog_multiple_scattering = 0.42;
+        s.volumetric_fog_absorption_tint = [0.75, 1.25, 2.0];
+        s.volumetric_fog_emission_colour = [0.2, 0.6, 1.1];
+        s.volumetric_fog_emission_strength = 0.8;
+        s.volumetric_fog_light_radius_scale = 1.75;
+        s.volumetric_fog_local_light_strength = 2.2;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
@@ -1337,6 +1342,12 @@ mod tests {
             "volumetric_fog_scattering_albedo" => Some("-1".into()),
             "volumetric_fog_ambient_strength" => Some("NaN".into()),
             "volumetric_fog_multiple_scattering" => Some("99".into()),
+            "volumetric_fog_absorption_r" => Some("99".into()),
+            "volumetric_fog_absorption_g" => Some("NaN".into()),
+            "volumetric_fog_emission_b" => Some("-1".into()),
+            "volumetric_fog_emission_strength" => Some("99".into()),
+            "volumetric_fog_light_radius_scale" => Some("0".into()),
+            "volumetric_fog_local_light_strength" => Some("NaN".into()),
             _ => None,
         });
         let s = m.settings();
@@ -1354,6 +1365,11 @@ mod tests {
         assert_eq!(s.volumetric_fog_scattering_albedo, 0.05);
         assert_eq!(s.volumetric_fog_ambient_strength, 0.72);
         assert_eq!(s.volumetric_fog_multiple_scattering, 1.0);
+        assert_eq!(s.volumetric_fog_absorption_tint, [4.0, 1.0, 1.0]);
+        assert_eq!(s.volumetric_fog_emission_colour, [1.0, 0.42, 0.0]);
+        assert_eq!(s.volumetric_fog_emission_strength, 4.0);
+        assert_eq!(s.volumetric_fog_light_radius_scale, 0.25);
+        assert_eq!(s.volumetric_fog_local_light_strength, 1.0);
     }
 
     #[test]
