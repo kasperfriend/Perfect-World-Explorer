@@ -52,11 +52,16 @@ use crate::fsr::{
 };
 use glam::Mat4;
 use std::ffi::c_void;
-use winapi::shared::dxgi::{IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::IDXGISwapChain1;
+use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
 use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::handleapi::CloseHandle;
+use winapi::um::synchapi::WaitForSingleObject;
+use winapi::um::winbase::{INFINITE, WAIT_FAILED};
+use winapi::um::winnt::HANDLE;
 // Provides `uuidof()` on the COM interfaces.
 use winapi::Interface;
 
@@ -123,6 +128,76 @@ const P_CAMERA_FOV: &str = "DLSSG.CameraFOV";
 const P_CAMERA_ASPECT: &str = "DLSSG.CameraAspectRatio";
 const P_MVEC_DILATED: &str = "DLSSG.MvecDilated";
 
+/// RAII wrapper for the DXGI frame-latency event. DLSS-G is a direct NGX
+/// integration (not Streamline), so this application owns and consumes the
+/// waitable object itself.
+struct FrameLatencyWaitable(Option<HANDLE>);
+
+impl FrameLatencyWaitable {
+    fn new(swapchain: *mut IDXGISwapChain1) -> Self {
+        unsafe {
+            let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
+            let query_hr = (*swapchain).QueryInterface(
+                &IDXGISwapChain2::uuidof(),
+                &mut swapchain2 as *mut *mut IDXGISwapChain2 as *mut *mut c_void,
+            );
+            if query_hr < 0 || swapchain2.is_null() {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] IDXGISwapChain2 query failed (HRESULT 0x{query_hr:08x}); DXGI queue wait unavailable"
+                ));
+                return Self(None);
+            }
+
+            // Two presents can be queued at once: enough for a real/generated
+            // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
+            // are paced by Present back-pressure as the queue drains.
+            let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+            if latency_hr < 0 {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
+                ));
+                (*swapchain2).Release();
+                return Self(None);
+            }
+            let handle = (*swapchain2).GetFrameLatencyWaitableObject();
+            (*swapchain2).Release();
+            if handle.is_null() {
+                crate::dlss::diag(
+                    "[DLSS FG] DXGI returned no frame-latency waitable object; queue wait unavailable",
+                );
+                Self(None)
+            } else {
+                crate::dlss::diag(
+                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
+                );
+                Self(Some(handle))
+            }
+        }
+    }
+
+    fn wait(&self) {
+        let Some(handle) = self.0 else {
+            return;
+        };
+        let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if result == WAIT_FAILED {
+            crate::dlss::diag(
+                "[DLSS FG] WaitForSingleObject(frame-latency waitable) failed; continuing without CPU queue wait",
+            );
+        }
+    }
+}
+
+impl Drop for FrameLatencyWaitable {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// The NGX handle owner plus everything the frame loop needs.
 pub struct DlssFrameGeneration {
     api: NgxApi,
@@ -132,6 +207,8 @@ pub struct DlssFrameGeneration {
     ring: NativeCommandRing,
     /// Our own flip-model swapchain for the window.
     swapchain: *mut IDXGISwapChain1,
+    /// DXGI queue bound; waits before each app-rendered frame.
+    frame_latency_waitable: FrameLatencyWaitable,
     buffer_count: u32,
     /// Frames NGX interpolates per rendered frame (`MultiFrameCount`).
     generated_frames: u32,
@@ -235,8 +312,8 @@ impl DlssFrameGeneration {
         let factory = prepared.factory;
         let mut desc = prepared.desc;
         let handover = prepared.report;
-        // Two presents per app frame: no waitable object, see the module docs.
-        desc.Flags &= !DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        // The shared descriptor includes DXGI's waitable-object flag. This
+        // direct NGX integration owns the handle and caps the queue at two.
         // `prepare` already probed this exact buffer count. Do not silently
         // increase it after the probe: the SDK must receive a description that
         // DXGI actually accepted.
@@ -264,6 +341,7 @@ impl DlssFrameGeneration {
             ));
         }
         let buffer_count = desc.BufferCount.max(2);
+        let frame_latency_waitable = FrameLatencyWaitable::new(swapchain);
 
         // NGX Core (`nvngx.dll`, from the driver) initialises once for the
         // device and loads the vendored `nvngx_dlssg.dll` itself; the snippet is
@@ -436,6 +514,7 @@ impl DlssFrameGeneration {
             queue: raw_queue,
             ring,
             swapchain,
+            frame_latency_waitable,
             buffer_count,
             generated_frames,
             display_extent,
@@ -507,6 +586,12 @@ impl DlssFrameGeneration {
     /// Real frames presented (generated ones add another present each).
     pub fn frames_presented(&self) -> u64 {
         self.presents
+    }
+
+    /// Wait until DXGI has presented a frame and freed queue capacity.
+    /// This runs before rendering (including the first frame), not after Present.
+    pub fn wait_for_frame_latency(&self) {
+        self.frame_latency_waitable.wait();
     }
 
     /// No per-frame marker API: DLSS-G is driven entirely by `EvaluateFeature`.
