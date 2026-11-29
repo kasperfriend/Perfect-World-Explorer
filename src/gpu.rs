@@ -542,16 +542,22 @@ struct LodState {
 }
 /// Stages a [`FrameBudget`] sample is split into, in the order the line prints
 /// them.
-const STAGE_COUNT: usize = 6;
+const STAGE_COUNT: usize = 9;
 const STAGE_VISIBILITY: usize = 0;
-const STAGE_MAIN: usize = 1;
-const STAGE_EXTRA_VIEWS: usize = 2;
-const STAGE_POST: usize = 3;
-const STAGE_MINIMAP: usize = 4;
-const STAGE_REST: usize = 5;
+const STAGE_OPAQUE: usize = 1;
+const STAGE_MODELS: usize = 2;
+const STAGE_ADDONS: usize = 3;
+const STAGE_ATMOSPHERE: usize = 4;
+const STAGE_EXTRA_VIEWS: usize = 5;
+const STAGE_POST: usize = 6;
+const STAGE_MINIMAP: usize = 7;
+const STAGE_REST: usize = 8;
 const STAGE_NAMES: [&str; STAGE_COUNT] = [
     "visibility",
-    "main scene",
+    "opaque scene",
+    "models",
+    "add-ons",
+    "clouds/weather/water",
     "extra views",
     "post",
     "minimap",
@@ -5898,6 +5904,7 @@ impl Renderer {
             &frustum,
             None,
         );
+        lap(STAGE_OPAQUE, &mut stage_ms, &mut lap_at);
         let model_target = self.water.scene_raw();
         self.draw_models(
             &mut e,
@@ -5910,6 +5917,7 @@ impl Renderer {
             &frustum,
             unjittered_vp,
         );
+        lap(STAGE_MODELS, &mut stage_ms, &mut lap_at);
         self.draw_addons(
             &mut e,
             &model_target,
@@ -5918,6 +5926,7 @@ impl Renderer {
             camera,
             Pass::Main,
         );
+        lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
         if let Some(cloud) = &self.cloud {
             cloud.draw(
                 &self.queue,
@@ -5978,7 +5987,7 @@ impl Renderer {
         }
         self.water.blit(&mut e, scene_target);
         self.queue.submit(Some(e.finish()));
-        lap(STAGE_MAIN, &mut stage_ms, &mut lap_at);
+        lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
             if use_post {
@@ -11173,7 +11182,7 @@ mod frame_budget_tests {
     fn sample(visibility: f64, main: f64) -> [f64; STAGE_COUNT] {
         let mut sample = [0.; STAGE_COUNT];
         sample[STAGE_VISIBILITY] = visibility;
-        sample[STAGE_MAIN] = main;
+        sample[STAGE_OPAQUE] = main;
         sample
     }
 
@@ -11225,7 +11234,7 @@ mod frame_budget_tests {
         let mut budget = FrameBudget::default();
         budget.note(STAGE_MINIMAP, Instant::now() - Duration::from_millis(4));
         assert!(budget.stage_ms[STAGE_MINIMAP] >= 4.);
-        assert_eq!(budget.stage_ms[STAGE_MAIN], 0.);
+        assert_eq!(budget.stage_ms[STAGE_OPAQUE], 0.);
         assert_eq!(budget.frames, 0, "the minimap is a stage, not a frame");
     }
 }
