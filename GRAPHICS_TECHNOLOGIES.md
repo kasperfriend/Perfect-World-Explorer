@@ -363,8 +363,8 @@ once-per-second reports:
   The reported redraw rate is the application-rendered rate; frame generation
   may display additional frames.
 
-D3D12 native command-ring fence waits above 0.25 ms are also logged with
-their subsystem tag. Slow vendor calls are identified separately too: FSR's
+D3D12 native command-ring fence waits above 1 ms are also logged with
+their subsystem tag. Vendor calls exceeding 5 ms are identified separately too: FSR's
 frame-generation dispatch, DLSS-G's NGX evaluation calls, and XeSS-FG's proxy
 resource/command preparation. This helps distinguish SDK CPU overhead from
 allocator-reuse stalls and the VSync time spent in Present.
