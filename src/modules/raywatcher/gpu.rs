@@ -8502,12 +8502,10 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("shadow_selected_index"));
         assert!(RAY_SHADER.contains("shadow_selected_radiance"));
         assert!(dxr.contains("shadow_selected_radiance"));
-        assert!(
-            RAY_SHADER.contains("max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
-        );
-        assert!(
-            dxr.contains("max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
-        );
+        assert!(RAY_SHADER.contains("clamp(params.fog_light_controls.y, 0.0, 4.0);"));
+        assert!(dxr.contains("clamp(params.fog_light_controls.y, 0.0, 4.0);"));
+        assert!(RAY_SHADER.contains("source.x * clamp(params.fog_light_controls.x, 0.25, 4.0)"));
+        assert!(dxr.contains("source.x * clamp(params.fog_light_controls.x, 0.25, 4.0)"));
         assert!(RAY_SHADER.contains("shadow_selected_direction"));
         assert!(dxr.contains("shadow_selected_direction"));
         assert!(RAY_SHADER.contains("updated_total"));
