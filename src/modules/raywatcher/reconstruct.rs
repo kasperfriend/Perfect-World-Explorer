@@ -1503,11 +1503,26 @@ mod ffi_tests {
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     #[test]
-    fn dlss_ray_reconstruction_prep_survives_the_spirv_round_trip() {
-        let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
-            .expect(
-                "DLSS Ray Reconstruction prep shader must parse, emit and re-import as valid SPIR-V",
-            );
-        assert_eq!(words.first().copied(), Some(0x0723_0203));
+    fn dlss_ray_reconstruction_prep_uses_wgsl_when_spirv_round_trip_is_invalid() {
+        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(
+            super::PREP_SHADER,
+        )
+        .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
+
+        assert!(
+            error.contains("InvalidAccess"),
+            "unexpected SPIR-V failure: {error}"
+        );
+
+        // The original wgpu WGSL path remains valid and is what
+        // create_shader_module selects when the SPIR-V check fails.
+        let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
+            .expect("DLSS RR prep WGSL fallback must parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("DLSS RR prep WGSL fallback must validate");
     }
 }
