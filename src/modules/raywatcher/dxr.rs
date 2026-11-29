@@ -183,7 +183,8 @@ mod imp {
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
-        RayParams, RestirReservoir, COLOUR_FORMAT, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
+        RayParams, RestirReservoir, COLOUR_FORMAT, FOG_HISTORY_BYTES_PER_PIXEL,
+        FOG_HISTORY_WORDS_PER_PIXEL, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
         TERRAIN_MAP_SIZE,
     };
 
@@ -860,6 +861,9 @@ mod imp {
         restir_reservoirs: RawBuffer,
         restir_reservoirs_enabled: bool,
         restir_history_valid: bool,
+        /// Dedicated two-frame, six-word-per-pixel volumetric fog accumulation.
+        fog_history: [RawBuffer; 2],
+        fog_history_enabled: bool,
         targets: DxrTargets,
         /// Opt #22: Reusable grow-only DXR AS scratch buffer (avoids per-rebuild WDDM allocs).
         reusable_scratch: Option<(u64, RawBuffer)>,
@@ -888,8 +892,9 @@ mod imp {
     // 3: t3 world position; 4: t4 normal; 5: t5 ray-grid raster colour
     // 6: t6 sky/cloud atlas; 7: t7 terrain albedo; 8: t8 full-resolution raster colour
     // 9..13: u0..u4 output planes; 14: u5 radiance cache; 15: u6 ReSTIR reservoirs
+    // 16..17: u7/u8 dedicated temporal volumetric fog histories.
     const RADIANCE_CACHE_CELLS: u32 = 1;
-    const HEAP_SLOTS: u32 = 16;
+    const HEAP_SLOTS: u32 = 18;
 
     impl Drop for DxrTracer {
         fn drop(&mut self) {
@@ -1045,7 +1050,7 @@ mod imp {
         > {
             // Root parameter 0: CBV at b0
             // Root parameter 1: Descriptor table with 9 SRVs (t0..t8)
-            // Root parameter 2: Descriptor table with 7 UAVs (u0..u6)
+            // Root parameter 2: Descriptor table with 9 UAVs (u0..u8)
             let srv_range = d12::D3D12_DESCRIPTOR_RANGE {
                 RangeType: d12::D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                 NumDescriptors: 9,
@@ -1055,7 +1060,7 @@ mod imp {
             };
             let uav_range = d12::D3D12_DESCRIPTOR_RANGE {
                 RangeType: d12::D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 7,
+                NumDescriptors: 9,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
