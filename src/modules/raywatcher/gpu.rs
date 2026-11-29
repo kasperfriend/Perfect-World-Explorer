@@ -7297,6 +7297,23 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
+    fn native_water_volume_is_composited_only_before_rr() {
+        let rr_passthrough = COMPOSITE_SHADER
+            .find("if (comp_params.y > 0.5) {\\n            return native_water_rt;")
+            .expect("already-composited water must pass through");
+        let layered_composite = COMPOSITE_SHADER
+            .find("let transmittance = clamp(native_water_rt.a, 0.0, 1.0);")
+            .expect("layered native water must apply volume transmittance");
+        assert!(rr_passthrough < layered_composite);
+        assert!(COMPOSITE_SHADER.contains(
+            "raster.rgb * transmittance + native_water_rt.rgb"
+        ));
+        assert!(COMPOSITE_SHADER.contains(
+            "textureSampleLevel(src_rt, src_samp, i.uv, 0.0)"
+        ));
+    }
+
+    #[test]
     fn composite_keeps_native_water_until_rt_reflections_are_ready() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(COMPOSITE_SHADER.contains("if (is_water && comp_params.z <= 0.5)"));
