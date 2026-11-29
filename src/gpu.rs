@@ -8917,18 +8917,10 @@ pub fn run(
                         latency_failed = false;
                         latency_fail_reason = None;
                     }
-                    // A persisted multiplier this GPU cannot serve (an RTX 40
-                    // card that once saw `x6`, or FSR with `x3`) degrades to
-                    // x2 here instead of failing the frame generator: the
-                    // combo greys those entries out, but a settings file can
-                    // still carry one.
-                    let requested_multiplier_supported = crate::multiplier_support(
-                        settings.frame_generation,
-                        settings.frame_multiplier,
-                        &gpu_facts,
-                        &sdk_report,
-                    )
-                    .is_available();
+                    // A persisted multiplier this GPU cannot serve (for
+                    // example x6 on a 60 Hz DLSS setup or cross-vendor XeSS MFG)
+                    // degrades to the highest supported preset instead of
+                    // failing the frame generator.
                     let effective_multiplier_support = crate::multiplier_support_for_refresh(
                         settings.frame_generation,
                         settings.frame_multiplier,
