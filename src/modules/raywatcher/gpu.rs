@@ -7810,6 +7810,93 @@ mod phase_r1_tests {
     }
 
     #[test]
+    fn froxel_grid_scales_independently_of_the_ray_grid() {
+        assert_eq!(fog_froxel_extent((3440, 1440)), (215, 90, FOG_FROXEL_SLICES));
+        assert_eq!(fog_froxel_extent((1, 1)), (1, 1, FOG_FROXEL_SLICES));
+        assert_eq!(fog_froxel_extent((1920, 1080)), (120, 68, FOG_FROXEL_SLICES));
+    }
+
+    #[test]
+    fn typed_volumetric_sources_are_packed_for_both_shaders() {
+        use super::super::frame::{PointLight, VolumetricLightShape};
+        let lights = [
+            PointLight::spot(
+                glam::Vec3::ZERO,
+                glam::Vec3::new(0.0, 0.0, -2.0),
+                32.0,
+                glam::Vec3::ONE,
+                4.0,
+                0.55,
+                0.82,
+            ),
+            PointLight::area(
+                glam::Vec3::new(1.0, 2.0, 3.0),
+                glam::Vec3::Y,
+                24.0,
+                1.5,
+                glam::Vec3::splat(0.8),
+                2.0,
+            ),
+            PointLight::emissive(
+                glam::Vec3::new(4.0, 0.0, 2.0),
+                18.0,
+                0.75,
+                glam::Vec3::new(1.0, 0.3, 0.1),
+                5.0,
+            ),
+            PointLight::particle(
+                glam::Vec3::new(0.0, 4.0, 0.0),
+                10.0,
+                0.25,
+                glam::Vec3::new(0.2, 0.4, 1.0),
+                3.0,
+            ),
+        ];
+        let mut settings = super::super::plan::Settings::default();
+        settings.volumetric_fog_anisotropy = 0.62;
+        settings.volumetric_fog_scattering_albedo = 0.73;
+        settings.volumetric_fog_ambient_strength = 1.25;
+        settings.volumetric_fog_multiple_scattering = 0.42;
+        let plan = super::super::plan::Plan::decide(&settings, (640, 360), false, |_| false);
+        let lighting = super::super::frame::LightingRecord::default();
+        let frame = super::super::frame::FrameParams {
+            eye: glam::Vec3::ZERO,
+            inv_view_projection: glam::Mat4::IDENTITY,
+            view_projection: glam::Mat4::IDENTITY,
+            extent: (640, 360),
+            grid: (640, 360),
+            near: 0.1,
+            far: 1000.0,
+            jitter: (0.0, 0.0),
+            frame: 0,
+            history_valid: 0,
+            sun: super::super::frame::Sun::from_lighting(&lighting),
+            lighting,
+            bounces: 1,
+            samples: 1,
+        };
+        let packed = RayParams::pack(
+            &frame,
+            &plan,
+            &super::super::shade::TransportConfig::default(),
+            [0, 0, 0],
+            &lights,
+        );
+        assert_eq!(packed.point_light_meta[0], 4.0);
+        assert_eq!(packed.point_lights_axis_shape[0][3], VolumetricLightShape::Spot as u32 as f32);
+        assert_eq!(packed.point_lights_axis_shape[1][3], VolumetricLightShape::Area as u32 as f32);
+        assert_eq!(packed.point_lights_axis_shape[2][3], VolumetricLightShape::Emissive as u32 as f32);
+        assert_eq!(packed.point_lights_axis_shape[3][3], VolumetricLightShape::Particle as u32 as f32);
+        assert!((packed.point_lights_source_data[0][1] - 0.82).abs() < 1e-6);
+        assert!((packed.point_lights_source_data[0][2] - 0.55).abs() < 1e-6);
+        assert_eq!(packed.point_lights_source_data[0][3], 1.0);
+        assert_eq!(packed.point_lights_source_data[1][3], 1.0);
+        assert_eq!(packed.point_lights_source_data[2][3], 0.0);
+        assert_eq!(packed.point_lights_source_data[3][3], 0.0);
+        assert_eq!(packed.fog_scattering, [0.62, 0.73, 1.25, 0.42]);
+    }
+
+    #[test]
     fn restir_di_packs_up_to_128_point_and_effect_lights() {
         let lights: Vec<super::super::frame::PointLight> = (0..150)
             .map(|i| super::super::frame::PointLight::point(
@@ -8664,6 +8751,37 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("volume_steps = 32u;"));
         assert!(RAY_SHADER.contains("transmittance < 0.015"));
         assert!(DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
+    }
+
+    #[test]
+    fn froxel_and_physical_scattering_paths_match_in_both_backends() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        for token in [
+            "fog_froxel_inject",
+            "fog_froxel_integrate",
+            "variance_response",
+            "previous_position = position + wind_step",
+            "params.fog_scattering.x",
+            "params.fog_scattering.y",
+            "params.fog_scattering.z",
+            "params.fog_scattering.w",
+        ] {
+            assert!(RAY_SHADER.contains(token), "software shader lacks {token}");
+            assert!(dxr.contains(token), "DXR shader lacks {token}");
+        }
+        assert!(RAY_SHADER.contains("@group(3) @binding(0) var<storage, read_write> fog_froxels"));
+        assert!(RAY_SHADER.contains("@group(2) @binding(0) var<storage, read_write> fog_history"));
+        assert!(dxr.contains("RWStructuredBuffer<float4> fog_froxels_a : register(u9)"));
+        assert!(dxr.contains("RWStructuredBuffer<float4> fog_froxels_b : register(u10)"));
+        for token in [
+            "shape == 1u",
+            "shape == 2u",
+            "source.w > 0.5",
+            "shadow_selected_source_radius",
+        ] {
+            assert!(RAY_SHADER.contains(token), "software shader lacks light support {token}");
+            assert!(dxr.contains(token), "DXR shader lacks light support {token}");
+        }
     }
 
     #[test]
