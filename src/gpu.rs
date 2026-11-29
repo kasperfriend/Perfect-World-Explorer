@@ -11753,7 +11753,7 @@ mod frame_percentile_tests {
     use super::*;
 
     #[test]
-    fn frame_generation_warns_below_vendor_input_rate_floors() {
+    fn frame_generation_warns_below_low_input_rate_thresholds() {
         assert!(framegen_base_rate_warning(crate::FrameGenMethod::Off, 10.0).is_none());
         assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9).is_some());
         assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 40.0).is_none());
