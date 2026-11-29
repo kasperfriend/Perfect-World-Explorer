@@ -903,15 +903,25 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         source[84..88].copy_from_slice(fourcc);
         for mip in 0..9 {
             let blocks = (256u32 >> mip).max(1).div_ceil(4) as usize;
+            let mip_start = source.len();
             for _ in 0..blocks * blocks {
                 if fourcc == b"DXT3" {
                     source.extend_from_slice(&[0xa5; 8]); // discarded explicit alpha
                 }
                 // c0 > c1 keeps this in BC1 four-colour mode, so the exact
                 // stored BC2 colour block is also the exact BC1 output block.
-                source.extend_from_slice(&[0xff, 0xff, 0, 0, (mip + 1) as u8, (mip + 1) as u8, (mip + 1) as u8, (mip + 1) as u8]);
+                source.extend_from_slice(&[
+                    0xff,
+                    0xff,
+                    0,
+                    0,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                ]);
             }
-            assert_eq!(source.len() - 128, (256u32 >> mip).max(1).div_ceil(4).pow(2) as usize * source_block + 0);
+            assert_eq!(source.len() - mip_start, blocks * blocks * source_block);
         }
         assert!(terrain_upload::native_group(&source, true).is_some());
         let texture = device.create_texture(&wgpu::TextureDescriptor {
