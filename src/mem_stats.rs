@@ -102,6 +102,19 @@ impl TrackedGpuTexture {
             _allocation: Allocation::new(category, bytes),
         }
     }
+
+    pub fn estimated(texture: wgpu::Texture, category: Category) -> Self {
+        let extent = texture.size();
+        let bytes = texture_allocation_bytes(
+            texture.format(),
+            extent.width,
+            extent.height,
+            extent.depth_or_array_layers,
+            texture.mip_level_count(),
+            texture.sample_count(),
+        );
+        Self::new(texture, category, bytes)
+    }
 }
 
 impl std::ops::Deref for TrackedGpuTexture {
