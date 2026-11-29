@@ -12312,6 +12312,24 @@ mod frame_pacing_budget_tests {
     }
 
     #[test]
+    fn diagnostics_disabled_skips_statistics_without_stopping_the_render_clock() {
+        let mut budget = FramePacingBudget::default();
+        let first_frame = Instant::now();
+        assert_eq!(budget.begin_frame(first_frame), 0.0);
+        budget.add(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 36.0, false);
+        assert_eq!(budget.frames, 0);
+        assert_eq!(budget.totals_ms, [0.0; 10]);
+
+        let next_frame = first_frame + Duration::from_millis(16);
+        let interval = budget.begin_frame(next_frame);
+        assert!((interval - 16.0).abs() < 0.01);
+        budget.add(interval, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 52.0, true);
+        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.totals_ms[0], 16.0);
+    }
+
+    #[test]
     fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
         assert_eq!(parse_world_upload_budget_ms(None), 4);
         assert_eq!(parse_world_upload_budget_ms(Some("8")), 8);
