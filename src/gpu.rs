@@ -816,6 +816,194 @@ impl FramePacingBudget {
     }
 }
 
+/// Optional GPU queue-span sampling. Timestamp queries are requested only
+/// when the adapter advertises them; the renderer never depends on this feature.
+/// Samples are asynchronous and deliberately sparse so readback does not
+/// serialize every frame or turn measurement into a new pacing bottleneck.
+struct GpuFrameTimestampSlot {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    busy: bool,
+}
+
+struct GpuFrameProfiler {
+    slots: Vec<GpuFrameTimestampSlot>,
+    next_slot: usize,
+    sample_counter: u64,
+    timestamp_period_ns: f64,
+    completed_rx: std::sync::mpsc::Receiver<(usize, bool)>,
+    completed_tx: std::sync::mpsc::Sender<(usize, bool)>,
+    samples_ms: Vec<f64>,
+    skipped_samples: u32,
+    failed_samples: u32,
+    since: Instant,
+}
+
+impl GpuFrameProfiler {
+    const SLOT_COUNT: usize = 4;
+    const SAMPLE_EVERY: u64 = 4;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        let slots = (0..Self::SLOT_COUNT)
+            .map(|index| {
+                let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("frame pacing GPU timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                });
+                let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("frame pacing timestamp resolve"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("frame pacing timestamp readback"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let _ = index;
+                GpuFrameTimestampSlot {
+                    queries,
+                    resolve,
+                    readback,
+                    busy: false,
+                }
+            })
+            .collect();
+        Some(Self {
+            slots,
+            next_slot: 0,
+            sample_counter: 0,
+            timestamp_period_ns: f64::from(queue.get_timestamp_period()),
+            completed_rx,
+            completed_tx,
+            samples_ms: Vec::with_capacity(64),
+            skipped_samples: 0,
+            failed_samples: 0,
+            since: Instant::now(),
+        })
+    }
+
+    /// Process completed asynchronous mappings without waiting for the GPU.
+    fn poll(&mut self, device: &wgpu::Device) {
+        device.poll(wgpu::Maintain::Poll);
+        while let Ok((index, success)) = self.completed_rx.try_recv() {
+            let Some(slot) = self.slots.get_mut(index) else {
+                continue;
+            };
+            if success {
+                let mapped = slot.readback.slice(..).get_mapped_range();
+                let start = u64::from_ne_bytes(mapped[0..8].try_into().unwrap());
+                let end = u64::from_ne_bytes(mapped[8..16].try_into().unwrap());
+                drop(mapped);
+                slot.readback.unmap();
+                let ticks = end.wrapping_sub(start);
+                let milliseconds = ticks as f64 * self.timestamp_period_ns / 1_000_000.0;
+                if milliseconds.is_finite() && milliseconds <= 10_000.0 {
+                    self.samples_ms.push(milliseconds);
+                } else {
+                    self.failed_samples = self.failed_samples.saturating_add(1);
+                }
+            } else {
+                self.failed_samples = self.failed_samples.saturating_add(1);
+            }
+            slot.busy = false;
+        }
+    }
+
+    /// Submit an initial queue timestamp. Returns its slot for the matching
+    /// end marker, or None when sampling is disabled / all readbacks are busy.
+    fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<usize> {
+        self.poll(device);
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return None;
+        }
+        self.sample_counter = self.sample_counter.wrapping_add(1);
+        if self.sample_counter % Self::SAMPLE_EVERY != 0 {
+            return None;
+        }
+        let index = (0..self.slots.len())
+            .map(|offset| (self.next_slot + offset) % self.slots.len())
+            .find(|&index| !self.slots[index].busy);
+        let Some(index) = index else {
+            self.skipped_samples = self.skipped_samples.saturating_add(1);
+            return None;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame pacing GPU timestamp start"),
+        });
+        encoder.write_timestamp(&self.slots[index].queries, 0);
+        queue.submit(Some(encoder.finish()));
+        self.slots[index].busy = true;
+        self.next_slot = (index + 1) % self.slots.len();
+        Some(index)
+    }
+
+    /// Queue an end marker after all rendering, resolve both timestamps, and
+    /// request an asynchronous readback. No wait is performed on the render
+    /// thread; a busy ring slot simply causes a later sample to be skipped.
+    fn finish_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_index: Option<usize>,
+    ) {
+        let Some(index) = slot_index else {
+            return;
+        };
+        let slot = &self.slots[index];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame pacing GPU timestamp resolve"),
+        });
+        encoder.write_timestamp(&slot.queries, 1);
+        encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 16);
+        queue.submit(Some(encoder.finish()));
+        let completed = self.completed_tx.clone();
+        slot.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = completed.send((index, result.is_ok()));
+        });
+    }
+
+    fn report(&mut self) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        if !self.samples_ms.is_empty()
+            && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+        {
+            self.samples_ms.sort_by(f64::total_cmp);
+            let average = self.samples_ms.iter().sum::<f64>() / self.samples_ms.len() as f64;
+            let p95 = frame_percentile(&self.samples_ms, 0.95);
+            let p99 = frame_percentile(&self.samples_ms, 0.99);
+            let worst = self.samples_ms.last().copied().unwrap_or_default();
+            crate::diag!(
+                TimingFrame,
+                "GPU queue span: {} samples, {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; skipped {}, failed {}",
+                self.samples_ms.len(),
+                average,
+                p95,
+                p99,
+                worst,
+                self.skipped_samples,
+                self.failed_samples
+            );
+        }
+        self.samples_ms.clear();
+        self.skipped_samples = 0;
+        self.failed_samples = 0;
+        self.since = Instant::now();
+    }
+}
+
 impl FrameBudget {
     fn add(&mut self, stage_ms: [f64; STAGE_COUNT], passes: u32, scissored: u32, cover: f32) {
         for (total, ms) in self.stage_ms.iter_mut().zip(stage_ms) {
@@ -7555,7 +7743,8 @@ async fn adapter(
                 required_features: a.features()
                     & (wgpu::Features::TEXTURE_COMPRESSION_BC
                         | wgpu::Features::MULTI_DRAW_INDIRECT
-                        | wgpu::Features::INDIRECT_FIRST_INSTANCE),
+                        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TIMESTAMP_QUERY),
                 required_limits,
             },
             None,
