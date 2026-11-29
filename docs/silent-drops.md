@@ -50,7 +50,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1085 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
-| `src/effect_preview.rs` | 749 | `let-underscore` | **named** | `let _ = sender.send(result);` |
+| `src/effect_preview.rs` | 755 | `let-underscore` | **named** | `let _ = sender.send(result);` |
 | `src/far_trees_gpu.rs` | 1740 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/far_trees_gpu.rs` | 1780 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/far_trees_gpu.rs` | 1789 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
