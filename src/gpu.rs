@@ -72,6 +72,7 @@ struct CachedEffectLight {
     colour: glam::Vec3,
     radius: f32,
     intensity: f32,
+    shape: crate::modules::raywatcher::frame::VolumetricLightShape,
     miss_frames: u32,
 }
 
@@ -5187,6 +5188,8 @@ impl Renderer {
                                 f32,
                                 f32,
                                 u32,
+                                u32,
+                                u32,
                             ),
                         > = std::collections::HashMap::with_capacity(64);
                         let max_eff_d = params.far + 64.0;
@@ -5312,6 +5315,8 @@ impl Renderer {
                                 0.0,
                                 0.0,
                                 0,
+                                0,
+                                0,
                             ));
                             let w_col = lum * extent.sqrt();
                             entry.0 += center;
@@ -5322,6 +5327,11 @@ impl Renderer {
                             entry.5 = entry.5.max(radius);
                             entry.6 = entry.6.max(lum);
                             entry.7 += 1;
+                            if is_mesh {
+                                entry.8 += 1;
+                            } else {
+                                entry.9 += 1;
+                            }
                         }
                         // Temporally smooth & holdover effect lights so particle spawn/despawn
                         // gaps and animated flame pulses never cause strobing or flickering.
@@ -5332,8 +5342,10 @@ impl Renderer {
                             } else {
                                 1.0
                             };
-                        for (cell, (pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt)) in
-                            grid
+                        for (
+                            cell,
+                            (pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt, mesh_count, particle_count),
+                        ) in grid
                         {
                             if cnt == 0 || col_w <= 1e-5 {
                                 continue;
@@ -5351,6 +5363,11 @@ impl Renderer {
                             let size_boost = (1.0 + span * 0.03).min(1.45);
                             let intensity = ((1.60 + max_lum * 2.00) * size_boost * night_boost)
                                 .clamp(1.60, 5.0);
+                            let shape = if mesh_count >= particle_count {
+                                crate::modules::raywatcher::frame::VolumetricLightShape::Emissive
+                            } else {
+                                crate::modules::raywatcher::frame::VolumetricLightShape::Particle
+                            };
                             seen_cells.insert(cell);
                             self.raywatcher_eff_light_cache
                                 .entry(cell)
@@ -5359,6 +5376,7 @@ impl Renderer {
                                     c.colour = c.colour.lerp(colour, 0.18);
                                     c.radius = c.radius + (radius - c.radius) * 0.18;
                                     c.intensity = c.intensity + (intensity - c.intensity) * 0.18;
+                                    c.shape = shape;
                                     c.miss_frames = 0;
                                 })
                                 .or_insert(CachedEffectLight {
@@ -5366,6 +5384,7 @@ impl Renderer {
                                     colour,
                                     radius,
                                     intensity: intensity * 0.40,
+                                    shape,
                                     miss_frames: 0,
                                 });
                         }
@@ -5394,12 +5413,25 @@ impl Renderer {
                                 }
                                 Some((
                                     dist_sq,
-                                    crate::modules::raywatcher::frame::PointLight::point(
-                                        c.pos,
-                                        c.radius,
-                                        c.colour,
-                                        c.intensity,
-                                    ),
+                                    {
+                                        use crate::modules::raywatcher::frame::{
+                                            PointLight, VolumetricLightShape,
+                                        };
+                                        let source_radius = (c.radius * 0.12).clamp(0.5, 6.0);
+                                        match c.shape {
+                                            VolumetricLightShape::Emissive => {
+                                                let mut light = PointLight::emissive(
+                                                    c.pos, c.radius, source_radius, c.colour, c.intensity,
+                                                );
+                                                light.casts_shadow = true;
+                                                light
+                                            }
+                                            VolumetricLightShape::Particle => PointLight::particle(
+                                                c.pos, c.radius, source_radius, c.colour, c.intensity,
+                                            ),
+                                            _ => PointLight::point(c.pos, c.radius, c.colour, c.intensity),
+                                        }
+                                    },
                                 ))
                             })
                             .collect();
