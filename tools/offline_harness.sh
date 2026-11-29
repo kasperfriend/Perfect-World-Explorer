@@ -87,19 +87,31 @@ RUSTC_VERSION=1.88.0
 mkdir -p "$OUT"
 
 toolchain() {
-    if [ ! -d "$RT/node_modules/@rustbin" ]; then
+    # rust-cache can restore the namespace directory while omitting or
+    # partially restoring its npm package payload. Validate the actual files,
+    # not merely node_modules/@rustbin, before treating the cache as complete.
+    local rustc_package="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE"
+    local std_package="$RT/node_modules/@rustbin/rust-std-$RUSTC_VERSION-$TRIPLE"
+    local fmt_package="$RT/node_modules/@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE"
+    local rustc_bin="$rustc_package/rustc/bin/rustc"
+    local stdlib_dir="$std_package/rust-std-$TRIPLE/lib/rustlib/$TRIPLE/lib"
+    local rustfmt_bin="$fmt_package/rustfmt-preview/bin/rustfmt"
+
+    if [ ! -x "$rustc_bin" ] || [ ! -d "$stdlib_dir" ] || [ ! -x "$rustfmt_bin" ]; then
         mkdir -p "$RT"
         (cd "$RT" && npm install --silent --no-audit --no-fund \
             "@rustbin/rustc-$RUSTC_VERSION-$TRIPLE@$RUSTC_VERSION" \
             "@rustbin/rust-std-$RUSTC_VERSION-$TRIPLE@$RUSTC_VERSION" \
             "@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE@1.8.0")
     fi
-    # The rustc package nests its payload under an extra rustc/ directory.
-    RUSTC="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE/rustc/bin/rustc"
-    export LD_LIBRARY_PATH="$RT/node_modules/@rustbin/rustc-$RUSTC_VERSION-$TRIPLE/rustc/lib"
-    PATH="$RT/node_modules/@rustbin/rustfmt-$RUSTC_VERSION-$TRIPLE/rustfmt-preview/bin:$PATH"
+
+    RUSTC="$rustc_bin"
+    export LD_LIBRARY_PATH="$rustc_package/rustc/lib"
+    PATH="$fmt_package/rustfmt-preview/bin:$PATH"
     export PATH
-    [ -x "$RUSTC" ] || { echo "rustc missing; run: $0 setup" >&2; exit 1; }
+    [ -x "$RUSTC" ] || { echo "rustc missing after toolchain install: $RUSTC" >&2; exit 1; }
+    [ -d "$stdlib_dir" ] || { echo "Rust standard library missing after toolchain install: $stdlib_dir" >&2; exit 1; }
+    [ -x "$rustfmt_bin" ] || { echo "rustfmt missing after toolchain install: $rustfmt_bin" >&2; exit 1; }
 }
 
 sysroot() {
