@@ -351,8 +351,10 @@ double-waited when XeSS-FG already called `xellSleep`. Legacy
 
 ## Frame pacing diagnostics
 
-Enable the `TimingFrame` channel in the Logging tab to get two complementary
-once-per-second reports:
+Enable the `TimingFrame` channel in the Logging tab to get complementary
+once-per-second CPU, end-to-end and asynchronous GPU reports. When this channel
+is off, the renderer skips per-stage clock reads and accumulator writes, so the
+detailed CPU instrumentation does not run in ordinary viewing sessions:
 
 - `CPU frame` splits renderer command recording into visibility, frame setup, opaque scene,
   models, add-ons, clouds/weather/water, extra water views, post, minimap and
