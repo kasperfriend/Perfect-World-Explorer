@@ -192,11 +192,9 @@ pub struct PostGpu {
     /// in `PostGpu::new` so standalone checks (`post-gpu-check`, `bloom-gpu-check`)
     /// continue to work without calling `set_scene_active`.
     scene: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
-    /// Diagnostic-only depth-fog target; allocated only when `plan.fog`.
-    fogged: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
-    /// Lazily allocated only when camera goes underwater (saves 8.3 MiB at
-    /// 1080p / 33 MiB at 4K VRAM during normal above-water exploration).
-    warped: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    /// One full-size transient shared by serial fog and warp passes. Both use
+    /// the same format/extent and never attach it at the same time.
+    intermediate: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     /// Quarter-res glow targets; allocated only when `plan.glow`.
     downsample: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
     blur: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
@@ -214,8 +212,7 @@ pub struct PostGpu {
 impl PostGpu {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
         let scene = std::sync::Mutex::new(Some(texture(device, format, w, h, "post scene")));
-        let fogged = std::sync::Mutex::new(None);
-        let warped = std::sync::Mutex::new(None);
+        let intermediate = std::sync::Mutex::new(None);
         let downsample = std::sync::Mutex::new(None);
         let blur = std::sync::Mutex::new(None);
         let blur_dummy = texture(device, format.remove_srgb_suffix(), 1, 1, "glow blur dummy");
@@ -325,8 +322,7 @@ impl PostGpu {
             sharpen_finish: make("sharpen_finish", format),
             format,
             scene,
-            fogged,
-            warped,
+            intermediate,
             downsample,
             blur,
             blur_dummy,
@@ -395,10 +391,7 @@ impl PostGpu {
             }
         } else {
             *guard = None;
-            if let Ok(mut g) = self.fogged.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.warped.lock() {
+            if let Ok(mut g) = self.intermediate.lock() {
                 *g = None;
             }
             if let Ok(mut g) = self.downsample.lock() {
@@ -421,10 +414,7 @@ impl PostGpu {
         if let Ok(mut guard) = self.composite_target.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.fogged.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.warped.lock() {
+        if let Ok(mut guard) = self.intermediate.lock() {
             *guard = None;
         }
         if let Ok(mut guard) = self.downsample.lock() {
@@ -486,10 +476,7 @@ impl PostGpu {
         });
         if !plan.active() {
             // Nothing writes the frame: release any inactive intermediates.
-            if let Ok(mut g) = self.fogged.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.warped.lock() {
+            if let Ok(mut g) = self.intermediate.lock() {
                 *g = None;
             }
             if let Ok(mut g) = self.downsample.lock() {
@@ -539,34 +526,14 @@ impl PostGpu {
         );
         let raw_format = self.format.remove_srgb_suffix();
         let scene = self.scene_raw_view();
-        let fogged = if plan.fog {
+        // Fog and warp share format and dimensions. Their attachment lifetimes
+        // are serial, so one transient is reused by ping-ponging through scene.
+        let intermediate = if plan.fog || plan.warp {
             Some(Self::ensure_target(
-                &self.fogged,
-                device,
-                raw_format,
-                w,
-                h,
-                "fogged scene",
+                &self.intermediate, device, raw_format, w, h, "fog/warp shared transient",
             ))
         } else {
-            if let Ok(mut g) = self.fogged.lock() {
-                *g = None;
-            }
-            None
-        };
-        let warped = if plan.warp {
-            Some(Self::ensure_target(
-                &self.warped,
-                device,
-                raw_format,
-                w,
-                h,
-                "underwater warped scene",
-            ))
-        } else {
-            if let Ok(mut g) = self.warped.lock() {
-                *g = None;
-            }
+            if let Ok(mut guard) = self.intermediate.lock() { *guard = None; }
             None
         };
         let (downsample, blur) = if plan.glow {
@@ -622,51 +589,41 @@ impl PostGpu {
             })
         };
         let mut encoder = device.create_command_encoder(&Default::default());
-        // Diagnostic depth fog only. Production shading is fogged per material,
-        // so this stage is never part of the shipped chain (`post_plan`).
-        if let Some(ref fogged_view) = fogged {
-            let group = bind(&scene, &scene);
+        let mut input: &wgpu::TextureView = &scene;
+        if plan.fog {
+            let output = intermediate.as_ref().unwrap();
+            let group = bind(input, input);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene fog before glow"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: fogged_view,
+                    view: output,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
+            input = output;
         }
-        let before_warp = fogged.as_ref().unwrap_or(&scene);
-        // 0x40fd33: spacewarp consumes the quantized capture, before glow.
-        if let Some(ref warped_view) = warped {
-            let group = bind(before_warp, before_warp);
+        if plan.warp {
+            let output = if plan.fog { &scene } else { intermediate.as_ref().unwrap() };
+            let group = bind(input, input);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("underwater distortion before glow"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: warped_view,
+                    view: output,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
             });
             pass.set_pipeline(&self.warp_pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
+            input = output;
         }
-        let input = warped.as_ref().unwrap_or(before_warp);
         // 0x40fdb0/0x40f053: quarter-size copy, horizontal blur, then the
         // vertical blur + composite in the finish pass.
         if let Some(ref downsample_view) = downsample {
