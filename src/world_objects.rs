@@ -1670,6 +1670,21 @@ impl GpuPage {
         self.bounds.shrink_to_fit();
     }
 
+    /// Call after all pages using this shared atlas completed RT extraction.
+    /// The thumbnail is shared with Arc, so the final owner releases the pixels.
+    pub fn release_cpu_sources(&mut self) {
+        let bytes = if Arc::strong_count(&self.atlas_thumb) == 1 {
+            self.atlas_thumb.2.capacity()
+        } else {
+            0
+        };
+        self.atlas_thumb = Arc::new((0, 0, Vec::new()));
+        if bytes > 0 {
+            eprintln!("[MEM] scenery RT atlas thumbnail released {:.2} MiB",
+                bytes as f64 / (1024.0 * 1024.0));
+        }
+    }
+
     pub fn upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1956,6 +1971,26 @@ impl GpuPage {
                 page.indices.len()
             );
         }
+        // RT extraction at the top of geometry() and GPU buffer creation are
+        // finished. Keep draw metadata and the compact RT triangles, not the
+        // source arrays needed only for upload.
+        let count = page.indices.len() as u32;
+        let vertex_bytes = page.vertices.capacity() * std::mem::size_of::<Vertex>();
+        let index_bytes = page.indices.capacity() * std::mem::size_of::<u32>();
+        let atlas_bytes = page.atlas.capacity()
+            + page.mips.iter().map(Vec::capacity).sum::<usize>()
+            + page.compressed_atlas.as_ref().map_or(0, |atlas|
+                atlas.levels.iter().map(Vec::capacity).sum::<usize>());
+        drop(page.vertices);
+        drop(page.indices);
+        drop(page.atlas);
+        drop(page.mips);
+        drop(page.compressed_atlas);
+        let released = vertex_bytes + index_bytes + atlas_bytes;
+        if released >= 1024 * 1024 {
+            eprintln!("[MEM] scenery CPU upload sources released {:.2} MiB",
+                released as f64 / (1024.0 * 1024.0));
+        }
         let vertex_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation =
@@ -1965,7 +2000,7 @@ impl GpuPage {
             index,
             index_format,
             index_bytes_saved,
-            count: page.indices.len() as u32,
+            count,
             normal,
             reflected,
             atlas_thumb,

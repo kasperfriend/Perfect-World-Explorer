@@ -2770,7 +2770,7 @@ impl Renderer {
             .local_pages
             .into_iter()
             .map(|page| {
-                crate::world_objects::GpuPage::upload(
+                let mut uploaded = crate::world_objects::GpuPage::upload(
                     &device,
                     &queue,
                     &layout,
@@ -2778,7 +2778,9 @@ impl Renderer {
                     &uniform,
                     &reflected_uniform,
                     page,
-                )
+                );
+                uploaded.release_cpu_sources();
+                uploaded
             })
             .collect();
         // The verified ordinary world queue is enabled by default. Unsupported
@@ -8893,6 +8895,7 @@ pub fn run(
                                     index_bytes_saved as f64 / (1024.0 * 1024.0));
                                 for page in &mut renderer.world_pages {
                                     page.release_cpu_ranges();
+                                    page.release_cpu_sources();
                                 }
                                 renderer.local_pages.clear();
                                 renderer.local_pages.shrink_to_fit();
@@ -10504,6 +10507,9 @@ pub fn preview(
                     stats,
                     world_draw_cmds,
                 } => {
+                    for page in &mut renderer.world_pages {
+                        page.release_cpu_sources();
+                    }
                     eprintln!(
                         "Preview world preload: {processed} objects, {skipped} fallback meshes, {} pages, peak residency {} MiB / {} MiB budget, {} evictions, {} unavailable scenery models{}",
                         stats.pages,
