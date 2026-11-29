@@ -211,7 +211,7 @@ world unit *is* a metre.
 | Off | **Works.** | Always available. |
 | FSR Frame Generation | **Implemented, runtime-unverified.** FFX swapchain (`FrameGenerationSwapChainForHwndDX12`) takes over the window through the shared hand-over (`src/fsr/swapchain.rs`, see `docs/blockers.md` B-10); keeps the HUD out of the interpolated image by handing FFX `HUDLessColor` (see *The HUD is never interpolated* below), `PW_FSRFG_UI_COMPOSITION=1` restoring the old in-composition path; `ffxDispatchDescFrameGeneration` runs on the swapchain's interpolation command list for `numGeneratedFrames = 1`, i.e. 2x. **Independent of the upscaler — works with FSR 1, FSR 2/3/4, the DLSS/XeSS fallback, or Upscaling Off entirely.** The FG context creates with the mandatory `ffxCreateContextDescFrameGenerationVersion` plus the DX12 backend descriptor, and retries the older advertised FG providers before giving up; FFX diagnostic messages are piped to stderr (`[FSR ...]`). When the proxy exposes DXGI's frame-latency waitable object, the viewer sets its maximum frame latency to 2 (one real/generated pair) and waits on it before beginning the next frame; this bounds CPU run-ahead without imposing the one-buffer cap that would prevent the generated frame from being queued, and without replacing FFX's own two-thread presentation pacer. If the app-side wait fails to signal within 250 ms, it is disabled for the rest of that session to avoid repeated long stalls; the two-frame queue cap and FFX presenter remain in place. If setting the two-frame cap itself fails, the app-side wait is not installed, avoiding a waitable-swapchain one-frame queue deadlock. Failure of the FG feature restores the standard present path for the session. | Vendored AMD SDK 2.4.0 (included) + Windows/DX12 + any real GPU. |
 | DLSS Frame Generation | **Implemented, runtime-unverified.** `NVSDK_NGX_Feature_FrameGeneration` from the vendored `nvngx_dlssg.dll`, created through the driver's NGX Core (same bootstrap and module search as DLSS SR) and driven without Streamline: the viewer owns a flip-model swapchain for the window (shared hand-over, `src/fsr/swapchain.rs`), copies the composition into the current backbuffer, then evaluates the feature once per generated frame — `DLSSG.MultiFrameCount` = n, `DLSSG.MultiFrameIndex` = 1..n, `DLSSG.BackbufferFrameID` monotonic — with each generated frame writing into its own backbuffer (`desc.BufferCount = n + 2`). The shared DXGI hand-over probes that exact buffer count (up to DXGI's 16-buffer flip-model limit); it refuses a lower-count fallback instead of silently increasing an untested descriptor. It finally presents the real frame and every generated frame with `Present(1, 0)`. The swapchain retains DXGI's frame-latency waitable object, caps queued presents at two, and the app waits before each rendered frame; larger generated groups are paced by DXGI back-pressure. Presenting the generated frames with sync interval 0 instead lets the next real frame land on the same vblank, which coalesces the group away and reads as stutter. n = 1 on Ada (`DLSSG.MultiFrameCountMax` = 1, the 2x path); **DLSS Multi Frame Generation** (n > 1) needs Blackwell — see *Frame multiplier* below. Every generated frame is presented with sync interval 1, consuming a separate VSync interval; the UI now gates x6 on the current monitor refresh to avoid NVIDIA's documented high-latency queue buildup at 60/75 Hz. Depth and the shared reprojected motion vectors are fed at internal resolution, the unwarped camera matrices as `ClipToPrevClip`/`PrevClipToClip`. **Independent of the upscaler — works with DLSS SR, FSR, XeSS or Upscaling Off, but needs an RTX 40-series or newer GPU** (the setting is gated on the GPU name). The HUD is separated from the interpolated image: the scene goes to NGX as `DLSSG.HUDLess`, the HUD alone as `DLSSG.UI`, and the runtime recomposites the UI onto generated frames (User Interface Recomposition). Any init/create/evaluate failure logs the named `NVSDK_NGX_Result` and restores the standard present path for the session. | Vendored NVIDIA DLSS/NGX (`nvngx_dlssg.dll`, included in `sdk/`) + Windows/DX12 + an RTX 40-series or newer GPU. |
-| XeSS Frame Generation | **Implemented, runtime-unverified.** XeSS-FG proxy swapchain (`xefgSwapChainD3D12InitFromSwapChainDesc`) takes over the window through the same hand-over, exactly like the FSR path. It paces real and interpolated frames, takes the Frame multiplier through `XefgD3D12InitParams.maxInterpolatedFrames` (clamped to the `maxSupportedInterpolations` the SDK reports) and confirms it with `xefgSwapChainSetNumInterpolatedFrames`, and the UI is kept out of the interpolated image by default: `XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS` tags the HUD-less colour and lets the proxy extract the UI from the presented frame (`PW_XEFG_UI_COMPOSITION=0` interpolates everything, `PW_XEFG_UI_MODE=3|5` uses the separate premultiplied-alpha UI texture instead). **Documented pairing: XeSS upscaling or none.** Failure restores the standard present path for the session. | Vendored Intel XeSS SDK 3.0.2 (`libxess_fg.dll` **and** `libxell.dll`, included in `sdk/`) + Windows/DX12 + Intel Arc A-Series or later with XMX. |
+| XeSS Frame Generation | **Implemented, runtime-unverified.** XeSS-FG proxy swapchain (`xefgSwapChainD3D12InitFromSwapChainDesc`) takes over the window through the same hand-over as the FSR path. It paces real and interpolated frames, takes the multiplier through `XefgD3D12InitParams.maxInterpolatedFrames` (clamped to the `maxSupportedInterpolations` the SDK reports), and keeps the HUD out of the interpolated image with `XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS`. **Documented pairing: XeSS upscaling or none.** XeSS 3 supports single-frame x2 FG on compatible non-Intel D3D12 GPUs with SM 6.4 (Intel recommends NVIDIA RTX 3000-series and AMD RX 6000-series or newer); the SDK context creation is the final capability check. Intel hardware additionally supports Multi Frame Generation up to three generated frames (x4); non-Intel devices are x2 only. XeLL is required and owned by the XeSS-FG context on every supported GPU. Failure restores the standard present path for the session. | Vendored Intel XeSS SDK 3.0.2 (`libxess_fg.dll` **and** `libxell.dll`, included in `sdk/`) + Windows/DX12 + supported Intel Arc or non-Intel SM 6.4 GPU. |
 
 **DLSS-G gets the whole parameter set, not a subset.** Three of them decide
 whether the interpolated frame lines up with the real ones. `DLSSG.JitterOffsetX/Y`
@@ -244,19 +244,19 @@ reason on screen.
 | Multiplier | FSR Frame Generation | DLSS Frame Generation | XeSS Frame Generation |
 |---|---|---|---|
 | x2 | **yes** (`numGeneratedFrames = 1`) | **yes** (RTX 40 series and later) | **yes** |
-| x3 | no — greyed out | **yes** on Blackwell (RTX 50 series) | requested; the SDK clamps to the device maximum |
-| x4 | no — greyed out | **yes** on Blackwell | requested; clamped |
-| x6 | no — greyed out | **yes** on Blackwell only above 75 Hz; disabled at 75 Hz and below | requested; clamped |
+| x3 | no — greyed out | **yes** on Blackwell (RTX 50 series) | **Intel hardware only** |
+| x4 | no — greyed out | **yes** on Blackwell | **Intel hardware only** (up to three generated frames) |
+| x6 | no — greyed out | **yes** on Blackwell only above 75 Hz; disabled at 75 Hz and below | no — XeSS 3 maximum is x4 |
 
 * **DLSS** reads `DLSSG.MultiFrameCountMax` from the GPU architecture: the
   runtime reports **1 on Ada**, so a 40-series card cannot interpolate more than
   the single frame that 2x produces, and up to **5 on Blackwell**. Unlocking it
   on Ada would mean patching `nvngx_dlssg.dll`, which this project does not do;
   the option says so instead.
-* **XeSS** has `xefgSwapChainSetNumInterpolatedFrames`, and
-  `xefgSwapChainD3D12GetProperties` reports `maxSupportedInterpolations`. The
-  viewer asks for the setting, clamps to that maximum, and logs both numbers to
-  `session.log`, because Intel refuses an out-of-range count rather than
+* **XeSS 3** supports single-frame x2 generation on compatible non-Intel D3D12
+  GPUs with SM 6.4. Multi Frame Generation (x3/x4, at most three generated
+  frames) is Intel-only. The SDK reports `maxSupportedInterpolations`; the
+  viewer clamps to that value and logs the request and the device maximum.
   clamping it.
 * **FSR** frame generation generates exactly one frame per present
   (`ffxDispatchDescFrameGeneration.numGeneratedFrames`; `outputs[4]` exists in
@@ -271,11 +271,16 @@ available presets are x2/x3/x4/x6 (there is no x5), x6 is enabled only above
 x6 request on a 60/75 Hz display falls back to x4. The limit is re-evaluated
 when the window's current monitor changes.
 
-XeLL (`libxell.dll`) is mandatory for XeSS-FG on supported Intel Arc hardware.
-Intel's XeLL and XeSS-FG guides require an Intel Arc GPU with XMX; the viewer now
-gates both features on that hardware instead of treating DLL presence as proof
-of support. The viewer creates the XeLL context, enables low-latency mode
-(`xellSetSleepMode`) and delivers the simulation / render-submit / present markers
+XeLL (`libxell.dll`) is mandatory for XeSS-FG on every supported device, not
+just Intel GPUs. XeSS 3 supports single-frame FG on Intel Arc and compatible
+non-Intel D3D12 devices with Shader Model 6.4; Intel recommends NVIDIA RTX
+3000-series and AMD RX 6000-series or newer. The XeSS-FG context creation call
+is the authoritative capability check. Intel hardware additionally supports
+Multi Frame Generation (up to three generated frames); non-Intel hardware is
+limited to single-generated-frame x2 mode. Standalone XeLL remains Intel-Arc-
+only. The viewer creates and links the required XeLL context, enables low-latency
+mode (`xellSetSleepMode`) and delivers the simulation / render-submit / present
+markers each frame; XeLL is destroyed after XeSS-FG, as required.
 each frame; the XeLL context is destroyed after the XeSS-FG context, as required.
 
 Depth and motion vectors are always tagged as `XEFG_SWAPCHAIN_RV_ONLY_NOW` on the viewer's own
@@ -326,15 +331,15 @@ composition.
 
 A separate choice next to Upscaling and Frame generation. It selects the
 latency owner, not the reconstruction algorithm. VSync remains the general
-default. XeLL is available only on Intel Arc A-Series or later. It can be used
-independently when Frame Generation is Off, or owned internally by XeSS-FG on
-that same supported hardware.
+default. Standalone XeLL is available only on Intel Arc A-Series or later
+when Frame Generation is Off. XeSS-FG owns its mandatory XeLL context on Intel
+Arc and supported non-Intel D3D12 SM 6.4 devices.
 
 | Entry (Graphics tab) | Status | Gate |
 |---|---|---|
 | VSync | **Works** — the default, and what every build before this setting did. The display paces presents (`PresentMode::Fifo`); no latency library is involved. | Always available. |
 
-| XeLL | **Implemented, runtime-unverified.** Intel Xe Low Latency (`libxell.dll`): `xellSleep` holds the CPU back until the GPU queue is nearly empty (render-queue reduction), and the simulation / render-submit / present markers are delivered every frame so the library can line the end of rendering up with the display's refresh while keeping the wait short. Present stays vsync'd with sync interval 1 — Intel requires exactly that while low-latency mode is on — so this lowers latency *relative to* VSync rather than replacing it. The viewer creates the context itself (`src/latency.rs`), waits for an idle device before `xellSetSleepMode` (SDK requirement), keeps the marker edges ordered, and drops the context when the setting stops asking for it. Any failure logs, shows the reason on the mark, and leaves the vsync'd present path untouched. | Vendored Intel XeSS SDK 3.0.2 (`libxell.dll`, included in `sdk/`) + Windows/DX12 + Intel Arc A-Series or later with XMX. Standalone XeLL is available only when Frame Generation is Off. XeSS-FG creates and owns its mandatory context internally on the same supported Intel Arc hardware. XeLL is disabled alongside FSR/DLSS Frame Generation: Intel's integration guidance requires other wait-based limiters and latency reducers to be disabled, and those presenters already own their pacing. |
+| XeLL | **Implemented, runtime-unverified.** Intel Xe Low Latency (`libxell.dll`) uses `xellSleep` and per-frame simulation / render-submit / present markers to reduce CPU run-ahead. Standalone XeLL is Intel-Arc-only and the viewer creates that context itself (`src/latency.rs`). With XeSS-FG, the frame-generation context owns the mandatory XeLL instance on Intel and supported non-Intel GPUs; the viewer does not create a second context. Any failure logs and leaves the standard present path untouched. | Vendored Intel XeSS SDK 3.0.2 (`libxell.dll`) + Windows/DX12 + Intel Arc for standalone XeLL, or any device accepted by XeSS-FG context creation. XeLL is disabled alongside FSR/DLSS Frame Generation to avoid stacking an independent wait-based reducer over those presenters. |
 
 Ownership: XeSS Frame Generation needs a XeLL context of its own and refuses to
 initialise its proxy swapchain without one, so with `Frame generation = XeSS
