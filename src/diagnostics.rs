@@ -581,8 +581,8 @@ impl Channel {
                  evictions and formats."
             }
             Self::TimingFrame => {
-                "Frame time per stage, once a second: CPU frame, GPU submit, effect \
-                 update, and the frame budget left."
+                "Frame pacing and per-stage CPU/GPU timings, vendor dispatch costs, \
+                 queue waits and presented-frame diagnostics."
             }
             Self::TimingLoad => {
                 "Load timings: world load, terrain build, model preload and the \
@@ -662,7 +662,12 @@ impl Channel {
             | Self::ModelLoads
             | Self::ModelMaterials
             | Self::ModelQueue
-            | Self::TimingLoad => 0,
+            | Self::TimingLoad
+            // TimingFrame reporters already sample themselves once per second.
+            // Do not let one report suppress the other summaries or slow vendor
+            // call diagnostics emitted in the same interval. The channel's token
+            // budget remains the guard against unexpected log volume.
+            | Self::TimingFrame => 0,
             Self::EffectCards
             | Self::EffectUv
             | Self::EffectParticles
@@ -683,8 +688,7 @@ impl Channel {
             | Self::RenderWater
             | Self::RenderPost
             | Self::RenderTextures => 500,
-            Self::TimingFrame
-            | Self::TimingMemory
+            Self::TimingMemory
             | Self::TimingCamera
             | Self::AudioState
             | Self::FogCheck => 1000,
@@ -2400,6 +2404,17 @@ mod tests {
         for (index, channel) in Channel::ALL.iter().enumerate() {
             assert_eq!(channel.index(), index, "{} is out of order", channel.key());
         }
+    }
+
+    #[test]
+    fn timing_frame_reports_do_not_suppress_other_stage_summaries() {
+        // CPU renderer, end-to-end pacing and asynchronous GPU timestamp reports
+        // are emitted independently. Their own sample windows already set the
+        // reporting cadence, so a channel-wide one-second gate would discard all
+        // but whichever report happens to be first.
+        assert_eq!(Channel::TimingFrame.throttle_ms(), 0);
+        // The global token bucket in push() still caps pathological output.
+        assert!(BUDGET_PER_SECOND >= 100.0);
     }
 
     #[test]
