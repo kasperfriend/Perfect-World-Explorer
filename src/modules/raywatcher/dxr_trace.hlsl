@@ -828,15 +828,18 @@ float4 integrate_volumetric_fog(
         fog_end = params.fog.y;
         reference_span = max(fog_end - fog_start, 120.0);
     }
-    float march_end = min(max_distance, min(fog_end, 900.0));
+    // Integrate the complete authored fog interval; do not truncate long-range fog.
+    float march_end = min(max_distance, fog_end);
     if (march_end <= fog_start + 1.0) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float step_length = (march_end - fog_start) / 8.0;
-    float base_density = clamp(1.8 / reference_span, 0.0008, 0.012);
-    // Stable between frames because this additive channel is composited separately.
-    float jitter = ign(pixel, 0u);
+    // Twelve stratified segments reduce visible banding while keeping the
+    // separately-composited radiance channel stable between frames.
+    const uint VOLUME_STEPS = 12u;
+    float step_length = (march_end - fog_start) / float(VOLUME_STEPS);
+    // A moderate optical-depth target avoids turning long views into a solid veil.
+    float base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
     float3 celestial_dir = normalize(params.celestial_dir.xyz);
     // Frame-stable seed: this additive channel bypasses the diffuse SVGF history.
     uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
@@ -845,9 +848,12 @@ float4 integrate_volumetric_fog(
     float directional_visibility = 1.0;
     float3 local_radiance = float3(0.0, 0.0, 0.0);
 
-    [unroll]
-    for (uint step_index = 0u; step_index < 8u; ++step_index) {
-        float centred_jitter = (jitter - 0.5) * 0.22;
+    [loop]
+    for (uint step_index = 0u; step_index < VOLUME_STEPS; ++step_index) {
+        // Per-segment deterministic offsets break up regular marching bands
+        // without introducing temporal shimmer.
+        float sample_jitter = ign(pixel, step_index * 13u);
+        float centred_jitter = (sample_jitter - 0.5) * 0.72;
         float sample_distance = fog_start + (float(step_index) + 0.5 + centred_jitter) * step_length;
         float3 sample_position = origin + ray_direction * sample_distance;
 
@@ -875,7 +881,7 @@ float4 integrate_volumetric_fog(
 
         // Exponential height falloff keeps upper air clearer than valleys.
         float altitude = max(sample_position.y - 10.0, 0.0);
-        float height_density = clamp(exp(-altitude * 0.0014), 0.42, 1.0);
+        float height_density = clamp(exp(-altitude * 0.0018), 0.22, 1.0);
         float sigma_t = base_density * height_density;
         float segment_transmittance = exp(-sigma_t * step_length);
         float segment_scattering = (1.0 - segment_transmittance) * 0.92;
@@ -883,7 +889,7 @@ float4 integrate_volumetric_fog(
         // Forward-biased Mie scattering reveals shadowed sun/moon shafts.
         float phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
         float3 celestial = params.celestial_radiance.xyz * (phase * 0.22 * directional_visibility);
-        float3 ambient = params.ambient.xyz * 0.035 + srgb_to_linear(params.fog_colour.xyz) * 0.006;
+        float3 ambient = params.ambient.xyz * 0.035 + srgb_to_linear(params.fog_colour.xyz) * 0.025;
         float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
