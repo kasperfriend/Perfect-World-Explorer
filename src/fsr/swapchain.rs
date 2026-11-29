@@ -94,9 +94,11 @@ struct Candidate {
     desc: DXGI_SWAP_CHAIN_DESC1,
 }
 
-/// The description both SDKs get first: three buffers, stretching, unspecified
-/// alpha, waitable (XeLL and FSR's own present queue both want the waitable
-/// object, and wgpu's swapchain used the same flag).
+/// The preferred description uses two buffers, stretching, unspecified alpha,
+/// and a waitable object. AMD's FSR swapchain guide says two application-side
+/// buffers are sufficient; extra backbuffers add latency without helping its
+/// internal real swapchain. A three-buffer variant remains as a compatibility
+/// fallback for drivers/SDKs that reject the lower-latency configuration.
 fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -108,7 +110,7 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 3,
+        BufferCount: 2,
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: 0, // DXGI_ALPHA_MODE_UNSPECIFIED
@@ -119,35 +121,34 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
 fn candidates(width: u32, height: u32, format: DXGI_FORMAT) -> Vec<Candidate> {
     let base = base_desc(width, height, format);
     let mut list = vec![Candidate {
-        label: "3 buffers, stretch, alpha unspecified, waitable",
+        label: "2 buffers, stretch, alpha unspecified, waitable",
         desc: base,
     }];
     let mut desc = base;
     desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
-        label: "3 buffers, stretch, alpha unspecified, waitable + allow tearing",
+        label: "2 buffers, stretch, alpha unspecified, waitable + allow tearing",
         desc,
     });
     let mut desc = base;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     list.push(Candidate {
-        label: "3 buffers, stretch, alpha ignore, waitable",
+        label: "2 buffers, stretch, alpha ignore, waitable",
         desc,
     });
     let mut desc = base;
     desc.Scaling = DXGI_SCALING_NONE;
     list.push(Candidate {
-        label: "3 buffers, no scaling, alpha unspecified, waitable",
+        label: "2 buffers, no scaling, alpha unspecified, waitable",
         desc,
     });
     let mut desc = base;
-    desc.BufferCount = 2;
+    desc.BufferCount = 3;
     list.push(Candidate {
-        label: "2 buffers, stretch, alpha unspecified, waitable",
+        label: "3 buffers, stretch, alpha unspecified, waitable compatibility fallback",
         desc,
     });
     let mut desc = base;
-    desc.BufferCount = 2;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
         label: "2 buffers, stretch, alpha unspecified, allow tearing",
