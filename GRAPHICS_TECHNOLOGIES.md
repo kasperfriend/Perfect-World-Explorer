@@ -371,10 +371,11 @@ once-per-second reports:
   low input rates can produce poor pacing/artifacts.
 
 D3D12 native command-ring fence waits above 1 ms are also logged with
-their subsystem tag. Vendor calls exceeding 5 ms are identified separately too: FSR's
-frame-generation dispatch, DLSS-G's NGX evaluation calls, and XeSS-FG's proxy
-resource/command preparation. This helps distinguish SDK CPU overhead from
-allocator-reuse stalls and the VSync time spent in Present.
+their subsystem tag. Vendor calls exceeding 5 ms are identified separately too:
+FSR/DLSS/XeSS upscaler dispatch or execution, FSR frame-generation dispatch,
+DLSS-G NGX evaluation, and XeSS-FG proxy resource/command preparation. This
+helps distinguish SDK CPU overhead from allocator-reuse stalls and the VSync
+time spent in the frame-generation finish/present path.
 
 These are CPU-side timings, not GPU execution timestamps. A long scene or
 upscaler stage can include driver/queue back-pressure, so it is not proof that
