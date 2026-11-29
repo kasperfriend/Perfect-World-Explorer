@@ -2408,7 +2408,7 @@ mod imp {
                             self.gpu_handle(16 + parity as u32),
                             self.cpu_handle(16 + parity as u32),
                             self.fog_history[parity].resource,
-                            clear_values.as_ptr(),
+                            &clear_values as *const [UINT; 4],
                             0,
                             null_mut(),
                         );
