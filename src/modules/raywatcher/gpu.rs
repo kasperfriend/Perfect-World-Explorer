@@ -1480,7 +1480,15 @@ fn integrate_volumetric_fog(
     // Keep the integrated optical depth moderate: the previous 1.8 target
     // over-darkened long views and made the medium read as a solid colour veil.
     let base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
-    let celestial_dir = normalize(params.celestial_dir.xyz);
+    // A missing/disabled celestial source can carry a zero vector. Avoid
+    // normalize(0), which may produce NaNs that contaminate the fog output.
+    let celestial_dir_raw = params.celestial_dir.xyz;
+    let celestial_dir_len2 = dot(celestial_dir_raw, celestial_dir_raw);
+    let celestial_dir = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        celestial_dir_raw * inverseSqrt(max(celestial_dir_len2, 1e-8)),
+        celestial_dir_len2 > 1e-8,
+    );
     // Frame-stable seed: the in-scattered channel is separately composited,
     // so temporal hash changes would appear as shimmer instead of being denoised.
     let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
@@ -1537,6 +1545,10 @@ fn integrate_volumetric_fog(
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
         in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
         transmittance = transmittance * segment_transmittance;
+        // Remaining radiance is below 1.5%; avoid further BVH and shadow work.
+        if (transmittance < 0.015) {
+            break;
+        }
     }
     return vec4<f32>(
         clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(2.4)),
@@ -7511,6 +7523,10 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("point_light_falloff("));
         assert!(RAY_SHADER.contains("step_index < volume_steps"));
         assert!(dxr.contains("step_index < VOLUME_STEPS"));
+        assert!(RAY_SHADER.contains("celestial_dir_len2 > 1e-8"));
+        assert!(dxr.contains("celestial_dir_len2 > 1e-8"));
+        assert!(RAY_SHADER.contains("if (transmittance < 0.015)"));
+        assert!(dxr.contains("if (transmittance < 0.015)"));
         assert!(RAY_SHADER.contains("0.9 / reference_span"));
         assert!(dxr.contains("0.9 / reference_span"));
         assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
