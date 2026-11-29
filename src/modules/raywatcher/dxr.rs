@@ -1037,7 +1037,7 @@ mod imp {
             let fog_froxel_bytes = froxel_cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
             let fog_froxel_enabled = fog_froxel_bytes <= device.limits().max_buffer_size
                 && fog_froxel_bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                && froxel_cells <= u64::from(UINT::MAX);
+                && froxel_cells.saturating_mul(2) <= u64::from(UINT::MAX);
             let froxel_allocation = if fog_froxel_enabled { fog_froxel_bytes.max(64) } else { 64 };
             let fog_froxels = [
                 unsafe {
@@ -2359,7 +2359,7 @@ mod imp {
                 let bytes = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
                 self.fog_froxel_enabled = bytes <= device.limits().max_buffer_size
                     && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                    && cells <= u64::from(UINT::MAX);
+                    && cells.saturating_mul(2) <= u64::from(UINT::MAX);
                 let allocation = if self.fog_froxel_enabled { bytes.max(64) } else { 64 };
                 self.fog_froxels = unsafe {
                     [
