@@ -37,7 +37,7 @@ struct Params {
     float4 celestial_dir;
     float4 celestial_radiance;
     float4 fog_controls;      // x=density, y=wind, z=weather, w=regional variation
-    float4 fog_history_meta;  // x=allocation valid, y=ping-pong parity, z=max history samples, w=froxel inject pass
+    float4 fog_history_meta;  // x=screen history allocation, y=parity, z=shared history-valid flag, w=froxel inject pass
     float4 fog_scattering;    // x=HG anisotropy, y=scattering albedo, z=ambient/sky, w=multiple scattering
     float4 fog_froxel_meta;   // x=width, y=height, z=log-depth slices, w=allocation valid
 };
@@ -979,7 +979,7 @@ float4 fog_temporal_accumulate(
     uint old_count = 0u;
     bool can_reuse = false;
     float4 previous_clip = mul(params.prev_vp, float4(representative_position, 1.0));
-    if (params.frame.w > 0.5 && previous_clip.w > 1e-4) {
+    if (params.fog_history_meta.z > 0.5 && previous_clip.w > 1e-4) {
         float2 ndc = previous_clip.xy / previous_clip.w;
         float2 previous_uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (all(previous_uv >= float2(0.0, 0.0)) && all(previous_uv < float2(1.0, 1.0))) {
@@ -1154,7 +1154,7 @@ void fog_froxel_inject(uint3 id) {
     bool history_valid = false;
     float4 previous_value = 0.0;
     float4 previous_moments = 0.0;
-    if (params.frame.w > 0.5 && params.fog_history_meta.x > 0.5) {
+    if (params.fog_history_meta.z > 0.5 && params.fog_froxel_meta.w > 0.5) {
         float3 wind_step = float3(
             params.fog_controls.y * 0.012,
             0.0,
