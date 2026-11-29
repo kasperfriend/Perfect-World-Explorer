@@ -1053,6 +1053,19 @@ impl GpuFrameProfiler {
         query_index: u32,
         label: &'static str,
     ) {
+        self.mark_many(device, queue, slot_index, &[query_index], label);
+    }
+
+    /// Emit adjacent markers in one submission when no GPU work separates them.
+    /// This keeps optional instrumentation from adding avoidable queue packets.
+    fn mark_many(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_index: Option<usize>,
+        query_indices: &[u32],
+        label: &'static str,
+    ) {
         let Some(index) = slot_index else {
             return;
         };
@@ -1061,7 +1074,9 @@ impl GpuFrameProfiler {
         };
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        encoder.write_timestamp(&slot.queries, query_index);
+        for &query_index in query_indices {
+            encoder.write_timestamp(&slot.queries, query_index);
+        }
         queue.submit(Some(encoder.finish()));
     }
 
@@ -9821,25 +9836,16 @@ pub fn run(
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
-                                profiler.mark(
+                                profiler.mark_many(
                                     &renderer.device,
                                     &renderer.queue,
                                     gpu_timestamp_slot,
-                                    GPU_QUERY_RAYWATCHER_END,
-                                    "raywatcher GPU timestamp end",
+                                    &[GPU_QUERY_RAYWATCHER_END, GPU_QUERY_UPSCALER_START],
+                                    "Raywatcher/upscaler GPU timestamp boundary",
                                 );
                             }
                             let raywatcher_cpu_ms = raywatcher_plan_cpu_ms
                                 + raywatcher_cpu_started.elapsed().as_secs_f64() * 1000.0;
-                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
-                                profiler.mark(
-                                    &renderer.device,
-                                    &renderer.queue,
-                                    gpu_timestamp_slot,
-                                    GPU_QUERY_UPSCALER_START,
-                                    "upscaler GPU timestamp start",
-                                );
-                            }
                             let upscaler_cpu_started = Instant::now();
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
@@ -9911,27 +9917,20 @@ pub fn run(
                                     );
                                 }
                             }
+                            // The upscale phase ends exactly where FG preparation begins,
+                            // so both timestamps can share one lightweight queue submission.
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
-                                profiler.mark(
+                                profiler.mark_many(
                                     &renderer.device,
                                     &renderer.queue,
                                     gpu_timestamp_slot,
-                                    GPU_QUERY_UPSCALER_END,
-                                    "upscaler GPU timestamp end",
+                                    &[GPU_QUERY_UPSCALER_END, GPU_QUERY_FG_PREPARE_START],
+                                    "upscaler/frame-generation GPU timestamp boundary",
                                 );
                             }
                             // Frame generation prepare: raw depth + motion
                             // vectors and the FG PrepareV2 dispatch, before the
                             // UI and the present encode write anything.
-                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
-                                profiler.mark(
-                                    &renderer.device,
-                                    &renderer.queue,
-                                    gpu_timestamp_slot,
-                                    GPU_QUERY_FG_PREPARE_START,
-                                    "frame generation prepare GPU timestamp start",
-                                );
-                            }
                             let fg_prepare_started = Instant::now();
                             if let Some(fg) = framegen.as_mut() {
                                 let d = camera.direction();
