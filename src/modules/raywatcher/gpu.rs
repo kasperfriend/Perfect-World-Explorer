@@ -112,19 +112,6 @@ pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
         FOG_FROXEL_SLICES,
     )
 }
-/// Camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
-pub const FOG_FROXEL_DIVISOR: u32 = 16;
-pub const FOG_FROXEL_SLICES: u32 = 16;
-pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 16;
-
-pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
-    (
-        render_extent.0.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
-        render_extent.1.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
-        FOG_FROXEL_SLICES,
-    )
-}
-
 /// ReSTIR history is only reusable when the host explicitly says this frame
 /// continues the same camera history. Checking only that a previous VP exists
 /// lets reservoirs survive camera cuts even though the denoiser correctly resets.
@@ -548,37 +535,26 @@ fn create_restir_reservoir_buffer(
     (buffer, enabled)
 }
 
-/// Allocate two independent fog-history planes. Keeping each parity in its
-/// own binding avoids per-binding storage-buffer limits at wide resolutions.
+/// One storage binding contains both screen-space history parities. The two
+/// copies live back-to-back, with parity selecting the active word offset.
 fn create_fog_history_buffers(
     device: &wgpu::Device,
     extent: (u32, u32),
-) -> ([wgpu::Buffer; 2], bool) {
+) -> (wgpu::Buffer, bool) {
     let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
-    let required = pixels.saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
+    let parity_bytes = pixels.saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
+    let required = parity_bytes.saturating_mul(2);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
-    let size = if enabled {
-        required
-    } else {
-        FOG_HISTORY_BYTES_PER_PIXEL
-    };
-    let make = |label| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: size.max(FOG_HISTORY_BYTES_PER_PIXEL),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    };
-    (
-        [
-            make("raywatcher volumetric fog history A"),
-            make("raywatcher volumetric fog history B"),
-        ],
-        enabled,
-    )
+    let size = if enabled { required } else { FOG_HISTORY_BYTES_PER_PIXEL * 2 };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raywatcher two-parity volumetric fog history"),
+        size: size.max(FOG_HISTORY_BYTES_PER_PIXEL * 2),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (buffer, enabled)
 }
 
 /// Allocate a camera-frustum-aligned 3D medium. The coarser XY grid and
@@ -586,30 +562,25 @@ fn create_fog_history_buffers(
 fn create_fog_froxel_buffers(
     device: &wgpu::Device,
     render_extent: (u32, u32),
-) -> ([wgpu::Buffer; 2], bool, (u32, u32, u32)) {
+) -> (wgpu::Buffer, bool, (u32, u32, u32)) {
     let extent = fog_froxel_extent(render_extent);
     let cells = u64::from(extent.0)
         .saturating_mul(u64::from(extent.1))
         .saturating_mul(u64::from(extent.2));
-    let required = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
+    // Each parity stores two float4 records per cell. Store both parities in
+    // one buffer to keep the trace stage within conservative WebGPU limits.
+    let required = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL).saturating_mul(2);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
-    let size = if enabled { required.max(16) } else { 16 };
-    let make = |label| device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
+    let size = if enabled { required.max(32) } else { 32 };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("raywatcher two-parity froxel medium history"),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    (
-        [
-            make("raywatcher froxel medium history A"),
-            make("raywatcher froxel medium history B"),
-        ],
-        enabled,
-        extent,
-    )
+    (buffer, enabled, extent)
 }
 
 /// The scene arrays as the shader sees them.
@@ -950,11 +921,9 @@ struct Material {
 @group(0) @binding(15) var<storage, read_write> radiance_cache: array<RadianceCacheCell>;
 @group(0) @binding(16) var<storage, read_write> restir_reservoirs: array<RestirReservoir>;
 // Dedicated two-frame volumetric history; parity selects previous/read and current/write.
-@group(2) @binding(0) var<storage, read_write> fog_history_a: array<u32>;
-@group(2) @binding(1) var<storage, read_write> fog_history_b: array<u32>;
-// Each froxel owns two float4s: source radiance/extinction and temporal moments.
-@group(3) @binding(0) var<storage, read_write> fog_froxels_a: array<vec4<f32>>;
-@group(3) @binding(1) var<storage, read_write> fog_froxels_b: array<vec4<f32>>;
+@group(2) @binding(0) var<storage, read_write> fog_history: array<u32>;
+@group(3) @binding(0) var<storage, read_write> fog_froxels: array<vec4<f32>>;
+// Both ping-pong pairs use parity offsets inside one storage binding each.
 // Full render-resolution raster colour: keep reflected trees/buildings crisp even
 // when the tracing G-buffer is deliberately downsampled for performance.
 @group(1) @binding(0) var src_screen_raster: texture_2d<f32>;
