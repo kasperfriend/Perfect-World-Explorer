@@ -279,7 +279,7 @@ pub struct Effects {
     pub moonlit_night: bool,
     /// Physical sunset/twilight sky & horizon scattering (Rayleigh/Mie) feeding RT reflections & GI.
     pub twilight_sky: bool,
-    /// World-space, ray-marched atmospheric scattering from the active sun or moon.
+    /// World-space, light-space receiver shafts on geometry plus volumetric sky scattering from the active sun or moon.
     pub volumetric_god_rays: bool,
 }
 
