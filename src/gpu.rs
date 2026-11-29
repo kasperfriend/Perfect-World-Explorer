@@ -5111,13 +5111,12 @@ impl Renderer {
                     let intensity = base_int * time_scale;
                     point_lights.push((
                         dist_sq,
-                        crate::modules::raywatcher::frame::PointLight {
-                            position: glam::Vec3::from_array(l.position),
+                        crate::modules::raywatcher::frame::PointLight::point(
+                            glam::Vec3::from_array(l.position),
                             radius,
                             colour,
                             intensity,
-                            casts_shadow: true,
-                        },
+                        ),
                     ));
                 }
                 if let Some(models) = &self.models {
@@ -5156,13 +5155,12 @@ impl Renderer {
                         };
                         point_lights.push((
                             dist_sq,
-                            crate::modules::raywatcher::frame::PointLight {
-                                position: glam::Vec3::from_array(dl.position),
+                            crate::modules::raywatcher::frame::PointLight::point(
+                                glam::Vec3::from_array(dl.position),
                                 radius,
                                 colour,
                                 intensity,
-                                casts_shadow: true,
-                            },
+                            ),
                         ));
                     }
                 }
@@ -5396,13 +5394,12 @@ impl Renderer {
                                 }
                                 Some((
                                     dist_sq,
-                                    crate::modules::raywatcher::frame::PointLight {
-                                        position: c.pos,
-                                        radius: c.radius,
-                                        colour: c.colour,
-                                        intensity: c.intensity,
-                                        casts_shadow: true,
-                                    },
+                                    crate::modules::raywatcher::frame::PointLight::point(
+                                        c.pos,
+                                        c.radius,
+                                        c.colour,
+                                        c.intensity,
+                                    ),
                                 ))
                             })
                             .collect();
@@ -5424,15 +5421,14 @@ impl Renderer {
                     } else {
                         camera.pos + camera.direction() * 1.2
                     };
-                    let cam_light = crate::modules::raywatcher::frame::PointLight {
-                        position: cam_light_pos,
-                        radius: (18.0 + cam_int * 2.4).clamp(22.0, 180.0),
-                        colour: crate::modules::raywatcher::plan::camera_light_rgb(
+                    let cam_light = crate::modules::raywatcher::frame::PointLight::point(
+                        cam_light_pos,
+                        (18.0 + cam_int * 2.4).clamp(22.0, 180.0),
+                        crate::modules::raywatcher::plan::camera_light_rgb(
                             settings.camera_light_warmness,
                         ),
-                        intensity: cam_int,
-                        casts_shadow: true,
-                    };
+                        cam_int,
+                    );
                     final_lights.insert(0, cam_light);
                 }
                 final_lights
