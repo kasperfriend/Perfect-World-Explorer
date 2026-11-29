@@ -11785,13 +11785,20 @@ mod framegen_base_rate_warning_tests {
 
     #[test]
     fn xess_warns_below_the_minimum_and_recommended_input_rates() {
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9)
-            .unwrap()
-            .contains("40 FPS minimum"));
-        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 59.9)
-            .unwrap()
-            .contains("60 FPS recommended"));
-        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 60.0), None);
+        assert!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9)
+                .unwrap()
+                .contains("40 FPS minimum")
+        );
+        assert!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 59.9)
+                .unwrap()
+                .contains("60 FPS recommended")
+        );
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 60.0),
+            None
+        );
     }
 
     #[test]
@@ -11802,14 +11809,23 @@ mod framegen_base_rate_warning_tests {
         assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 29.9)
             .unwrap()
             .contains("absolutely avoided"));
-        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 60.0), None);
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 60.0),
+            None
+        );
     }
 
     #[test]
     fn dlss_warning_is_independent_of_amd_and_intel_guidance() {
         assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 29.9).is_some());
-        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0), None);
-        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Off, 1.0), None);
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0),
+            None
+        );
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Off, 1.0),
+            None
+        );
     }
 }
 
