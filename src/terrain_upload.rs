@@ -31,8 +31,7 @@ pub fn native_group(source: &[u8], enabled: bool) -> Option<usize> {
         return None;
     }
     match info.format {
-        crate::terrain_sampling::DxtFormat::Dxt1
-        | crate::terrain_sampling::DxtFormat::Dxt3 => {
+        crate::terrain_sampling::DxtFormat::Dxt1 | crate::terrain_sampling::DxtFormat::Dxt3 => {
             // DXT3's explicit alpha nibbles are unused by terrain_gpu.wgsl.
             // Its colour block is BC1's four-colour block with the same palette.
             Some(info.width.ilog2() as usize - 8)
@@ -101,7 +100,9 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
         let width = (info.width >> mip).max(1) as usize;
         let height = (info.height >> mip).max(1) as usize;
         let blocks = width.div_ceil(4) * height.div_ceil(4);
-        let src_len = blocks.checked_mul(16).ok_or("terrain DXT3 mip size overflow")?;
+        let src_len = blocks
+            .checked_mul(16)
+            .ok_or("terrain DXT3 mip size overflow")?;
         let src_end = src_offset
             .checked_add(src_len)
             .ok_or("terrain DXT3 payload size overflow")?;
@@ -143,7 +144,9 @@ pub fn upload(
         let len = row
             .checked_mul(blocks_y as usize)
             .ok_or("terrain upload mip size overflow")?;
-        let end = offset.checked_add(len).ok_or("terrain upload offset overflow")?;
+        let end = offset
+            .checked_add(len)
+            .ok_or("terrain upload offset overflow")?;
         let mip_bytes = payload
             .get(offset..end)
             .ok_or_else(|| format!("truncated terrain upload mip level {mip}"))?;
@@ -222,10 +225,8 @@ mod tests {
         let b = decode_565(c1);
         let mut palette = [a, b, [0; 3], [0; 3]];
         for channel in 0..3 {
-            palette[2][channel] =
-                ((2 * u16::from(a[channel]) + u16::from(b[channel])) / 3) as u8;
-            palette[3][channel] =
-                ((u16::from(a[channel]) + 2 * u16::from(b[channel])) / 3) as u8;
+            palette[2][channel] = ((2 * u16::from(a[channel]) + u16::from(b[channel])) / 3) as u8;
+            palette[3][channel] = ((u16::from(a[channel]) + 2 * u16::from(b[channel])) / 3) as u8;
         }
         let selectors = u32::from_le_bytes(block[4..8].try_into().unwrap());
         std::array::from_fn(|pixel| palette[((selectors >> (pixel * 2)) & 3) as usize])
@@ -303,7 +304,10 @@ mod tests {
             original[2..4].copy_from_slice(&endpoint.to_le_bytes());
             original[4..].copy_from_slice(&0xe4e4_e4e4u32.to_le_bytes());
             let converted = dxt3_color_to_bc1(&original);
-            assert_eq!(decode_four_colour(&original), decode_bc1_four_colour(&converted));
+            assert_eq!(
+                decode_four_colour(&original),
+                decode_bc1_four_colour(&converted)
+            );
         }
     }
 
@@ -333,8 +337,7 @@ mod tests {
             let blocks = width.div_ceil(4) * width.div_ceil(4);
             for _ in 0..blocks {
                 let before: [u8; 8] = dds[src_offset + 8..src_offset + 16].try_into().unwrap();
-                let after: [u8; 8] =
-                    converted[dst_offset..dst_offset + 8].try_into().unwrap();
+                let after: [u8; 8] = converted[dst_offset..dst_offset + 8].try_into().unwrap();
                 assert_eq!(decode_four_colour(&before), decode_bc1_four_colour(&after));
                 src_offset += 16;
                 dst_offset += 8;

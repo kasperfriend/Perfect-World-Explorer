@@ -1192,7 +1192,10 @@ fn resample_mask(
 ) -> Result<Vec<u8>, String> {
     if source_side == 0
         || target_side == 0
-        || decoded.len() != source_side.checked_mul(source_side).ok_or("mask source size overflow")?
+        || decoded.len()
+            != source_side
+                .checked_mul(source_side)
+                .ok_or("mask source size overflow")?
     {
         return Err("invalid decoded terrain mask dimensions".into());
     }
@@ -1303,8 +1306,8 @@ fn upload_masks(
             let encoding = inspect_mask(&values, mask_side);
             let offset = u32::try_from(total_bytes)
                 .map_err(|_| "terrain packed mask stream exceeds 4 GiB")?;
-            let palette_offset = u32::try_from(palettes.len())
-                .map_err(|_| "terrain mask palette is too large")?;
+            let palette_offset =
+                u32::try_from(palettes.len()).map_err(|_| "terrain mask palette is too large")?;
             for chunk in encoding.palette.chunks(4) {
                 let mut bytes = [0u8; 4];
                 bytes[..chunk.len()].copy_from_slice(chunk);
@@ -1344,7 +1347,9 @@ fn upload_masks(
     // The WGSL byte-address calculation is u32; reject a corpus whose final
     // byte could wrap even when each individual mask start still fits.
     if total_bytes > u32::MAX as usize {
-        return Err("losslessly packed terrain masks exceed the shader's 32-bit byte address space".into());
+        return Err(
+            "losslessly packed terrain masks exceed the shader's 32-bit byte address space".into(),
+        );
     }
     if palettes.len() > u32::MAX as usize {
         return Err("terrain mask palette exceeds the shader's 32-bit entry address space".into());
@@ -1368,7 +1373,9 @@ fn upload_masks(
         (
             MASK_PAGE,
             MASK_PAGE,
-            pages.checked_mul(page_bytes).ok_or("terrain mask atlas size overflow")?,
+            pages
+                .checked_mul(page_bytes)
+                .ok_or("terrain mask atlas size overflow")?,
         )
     };
     eprintln!(
@@ -1465,8 +1472,7 @@ fn upload_masks(
                 let mut src = 0usize;
                 while src < packed.len() {
                     let count = (page_bytes - page_fill).min(packed.len() - src);
-                    page[page_fill..page_fill + count]
-                        .copy_from_slice(&packed[src..src + count]);
+                    page[page_fill..page_fill + count].copy_from_slice(&packed[src..src + count]);
                     page_fill += count;
                     src += count;
                     stream_offset += count;
@@ -2104,7 +2110,9 @@ mod tests {
             (0..side * side)
                 .map(|i| if (i + i / side) % 3 == 0 { 37 } else { 211 })
                 .collect(),
-            (0..side * side).map(|i| ((i * 7 + i / side) % 16) as u8 * 13).collect(),
+            (0..side * side)
+                .map(|i| ((i * 7 + i / side) % 16) as u8 * 13)
+                .collect(),
             (0..side * side).map(|i| (i % 17) as u8).collect(),
         ];
         let expected_bits = [0u32, 1, 4, 8];
@@ -2244,7 +2252,10 @@ mod tests {
                 let info_base = slot * std::mem::size_of::<MaskInfoGpu>();
                 let info: MaskInfoGpu =
                     bytemuck::pod_read_unaligned(&infos[info_base..info_base + 16]);
-                assert_eq!(info.bits, 0, "constant mask should not allocate pixel bytes");
+                assert_eq!(
+                    info.bits, 0,
+                    "constant mask should not allocate pixel bytes"
+                );
                 let palette_base = info.palette_offset as usize * 4;
                 let packed = u32::from_le_bytes(
                     palettes[palette_base..palette_base + 4].try_into().unwrap(),

@@ -1145,7 +1145,10 @@ fn run(
     if geometry_survey {
         let mesh_uses: usize = mesh_reuse.values().map(|entry| entry.0).sum();
         let repeated_meshes = mesh_reuse.values().filter(|entry| entry.0 > 1).count();
-        let mesh_reuses: usize = mesh_reuse.values().map(|entry| entry.0.saturating_sub(1)).sum();
+        let mesh_reuses: usize = mesh_reuse
+            .values()
+            .map(|entry| entry.0.saturating_sub(1))
+            .sum();
         let duplicate_vertex_bytes: usize = mesh_reuse
             .values()
             .map(|entry| {
@@ -1158,11 +1161,20 @@ fn run(
             .sum();
         let duplicate_index_bytes: usize = mesh_reuse
             .values()
-            .map(|entry| entry.0.saturating_sub(1).saturating_mul(entry.2).saturating_mul(4))
+            .map(|entry| {
+                entry
+                    .0
+                    .saturating_sub(1)
+                    .saturating_mul(entry.2)
+                    .saturating_mul(4)
+            })
             .sum();
         let model_uses: usize = model_reuse.values().sum();
         let repeated_models = model_reuse.values().filter(|&&count| count > 1).count();
-        let model_reuses: usize = model_reuse.values().map(|count| count.saturating_sub(1)).sum();
+        let model_reuses: usize = model_reuse
+            .values()
+            .map(|count| count.saturating_sub(1))
+            .sum();
         eprintln!(
             "[MEM] whole-world geometry survey: meshes={mesh_uses}, unique mesh payloads={}, repeated payloads={repeated_meshes}, reusable mesh instances={mesh_reuses}, duplicate vertex bytes={:.2} MiB, duplicate index bytes={:.2} MiB; models={model_uses}, unique model signatures={}, repeated model signatures={repeated_models}, reusable model placements={model_reuses}",
             mesh_reuse.len(),
