@@ -345,8 +345,18 @@ EOF
 }
 
 real_deps() {
-    if [ ! -d "$DEP/goblin" ]; then
+    # Cache restores can leave a directory without its checkout contents.
+    # Validate every source consumed below, and rebuild the whole proc-macro
+    # dependency set if any one of those checkouts is incomplete.
+    if [ ! -f "$DEP/goblin/src/lib.rs" ] ||
+        [ ! -f "$DEP/scroll/src/lib.rs" ] ||
+        [ ! -f "$DEP/log/src/lib.rs" ] ||
+        [ ! -f "$DEP/syn/src/lib.rs" ] ||
+        [ ! -f "$DEP/quote/src/lib.rs" ] ||
+        [ ! -f "$DEP/proc_macro2/src/lib.rs" ] ||
+        [ ! -f "$DEP/unicode_ident/src/lib.rs" ]; then
         mkdir -p "$DEP"
+        rm -rf "$DEP/goblin" "$DEP/scroll" "$DEP/log" "$DEP/syn" "$DEP/quote" "$DEP/proc_macro2" "$DEP/unicode_ident"
         git clone -q --depth 1 --branch 0.8.2 https://github.com/m4b/goblin "$DEP/goblin"
         git clone -q --depth 1 https://github.com/m4b/scroll "$DEP/scroll"
         git clone -q --depth 1 https://github.com/rust-lang/log "$DEP/log"
@@ -398,8 +408,13 @@ real_deps() {
     # BSData reader needs it too (`stored, raw, zlib` records). It was claimed
     # below but never built, so every `client` run failed on a missing extern.
     if [ ! -f "$OUT/libflate2.rlib" ]; then
-        if [ ! -d "$DEP/flate2" ]; then
+        if [ ! -f "$DEP/flate2/src/lib.rs" ] ||
+            [ ! -f "$DEP/miniz_oxide/miniz_oxide/src/lib.rs" ] ||
+            [ ! -f "$DEP/adler2/src/lib.rs" ] ||
+            [ ! -f "$DEP/crc32fast/src/lib.rs" ] ||
+            [ ! -f "$DEP/cfg_if/src/lib.rs" ]; then
             mkdir -p "$DEP"
+            rm -rf "$DEP/flate2" "$DEP/miniz_oxide" "$DEP/adler2" "$DEP/crc32fast" "$DEP/cfg_if"
             git clone -q --depth 1 https://github.com/rust-lang/flate2-rs "$DEP/flate2"
             git clone -q --depth 1 https://github.com/Frommi/miniz_oxide "$DEP/miniz_oxide"
             git clone -q --depth 1 https://github.com/oyvindln/adler2 "$DEP/adler2"
