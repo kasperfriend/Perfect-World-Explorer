@@ -1483,7 +1483,9 @@ fn integrate_volumetric_fog(
     var transmittance = 1.0;
     var in_scatter = vec3<f32>(0.0);
     var directional_visibility = 1.0;
+    var previous_directional_visibility = 1.0;
     var local_radiance = vec3<f32>(0.0);
+    var previous_local_radiance = vec3<f32>(0.0);
 
     for (var step_index = 0u; step_index < volume_steps; step_index = step_index + 1u) {
         // A different deterministic offset per segment breaks up regular
@@ -1496,6 +1498,8 @@ fn integrate_volumetric_fog(
         // Re-evaluate light visibility once per two segments, which preserves
         // soft volumetric gradients without doubling the RT ray budget.
         if ((step_index & 1u) == 0u) {
+            previous_directional_visibility = directional_visibility;
+            previous_local_radiance = local_radiance;
             directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
                 if (occluded(
@@ -1515,6 +1519,11 @@ fn integrate_volumetric_fog(
                 seed_base ^ (step_index * 0x165667b1u),
                 shadows_enabled,
             );
+        } else if (step_index > 1u) {
+            // Blend the two neighbouring expensive evaluations over the
+            // intervening segment instead of holding a hard two-step edge.
+            directional_visibility = mix(previous_directional_visibility, directional_visibility, 0.75);
+            local_radiance = mix(previous_local_radiance, local_radiance, 0.75);
         }
 
         // A gentle ground-biased density profile lets low-lying mist collect
@@ -7738,6 +7747,8 @@ mod persistent_shader_cache_tests {
         assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
         assert!(DXR_SHADER.contains("radiance -= best_radiance * (1.0 - visibility)"));
         assert!(RAY_SHADER.contains("select(8u, 12u"));
+        assert!(RAY_SHADER.contains("mix(previous_local_radiance, local_radiance, 0.75)"));
+        assert!(DXR_SHADER.contains("lerp(previous_local_radiance, local_radiance, 0.75)"));
         assert!(DXR_SHADER.contains("? 12u : 8u"));
         assert!(!RAY_SHADER.contains("transmittance < 0.015"));
         assert!(!DXR_SHADER.contains("transmittance < 0.015"));
