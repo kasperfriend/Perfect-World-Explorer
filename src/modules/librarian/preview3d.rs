@@ -306,24 +306,27 @@ impl Target {
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
         let texture = |label, format, usage| {
-            crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 512,
-                    height: 512,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: if format == PREVIEW_FORMAT {
-                    &[wgpu::TextureFormat::Rgba8UnormSrgb]
-                } else {
-                    &[]
-                },
-            }), crate::mem_stats::Category::RenderTarget)
+            crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 512,
+                        height: 512,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: if format == PREVIEW_FORMAT {
+                        &[wgpu::TextureFormat::Rgba8UnormSrgb]
+                    } else {
+                        &[]
+                    },
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            )
         };
         let color = texture(
             "Librarian preview",
