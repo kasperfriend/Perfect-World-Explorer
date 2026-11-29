@@ -4098,7 +4098,9 @@ impl Renderer {
                         started.elapsed().as_secs_f32(),
                         result.is_ok()
                     );
-                    let _ = tx.send(result);
+                    if tx.send(result).is_err() {
+                        eprintln!("[Raywatcher] pipeline prewarm receiver was dropped");
+                    }
                 });
             match spawn {
                 Ok(_) => self.raywatcher_pipelines_init = Some(rx),
