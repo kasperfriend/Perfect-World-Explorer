@@ -109,6 +109,7 @@ mod loading_overlay;
 // decode. Declared unconditionally so the path stays tested on every host.
 mod loading_screen;
 mod material;
+mod mem_stats;
 mod model_asset;
 mod model_attachment;
 mod model_dds;
@@ -126,7 +127,6 @@ mod model_receiver_gpu;
 mod model_texture_gpu;
 mod modes;
 mod modules;
-mod mem_stats;
 mod music;
 mod navigation;
 mod objects;
