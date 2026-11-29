@@ -594,6 +594,84 @@ struct FrameBudget {
     scissor_frames: u64,
 }
 
+/// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
+/// complete redraw transaction, including vendor upscalers, FG preparation,
+/// queue waits and the final present call. It deliberately does not claim to
+/// measure GPU execution; those timings require timestamp-query support.
+#[derive(Default)]
+struct FramePacingBudget {
+    since: Option<Instant>,
+    last_redraw: Option<Instant>,
+    frames: u32,
+    /// Interval, pacing wait, world recording, upscaler/post, FG prepare,
+    /// present, and complete redraw duration.
+    totals_ms: [f64; 7],
+    worst_total_ms: f64,
+    max_interval_ms: f64,
+    max_wait_ms: f64,
+}
+
+impl FramePacingBudget {
+    fn begin_frame(&mut self, now: Instant) -> f64 {
+        self.last_redraw
+            .replace(now)
+            .map(|last| now.duration_since(last).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    fn add(
+        &mut self,
+        interval_ms: f64,
+        wait_ms: f64,
+        scene_ms: f64,
+        upscale_ms: f64,
+        fg_prepare_ms: f64,
+        present_ms: f64,
+        total_ms: f64,
+    ) {
+        let values = [interval_ms, wait_ms, scene_ms, upscale_ms, fg_prepare_ms, present_ms, total_ms];
+        for (total, value) in self.totals_ms.iter_mut().zip(values) {
+            *total += value;
+        }
+        self.frames += 1;
+        self.worst_total_ms = self.worst_total_ms.max(total_ms);
+        self.max_interval_ms = self.max_interval_ms.max(interval_ms);
+        self.max_wait_ms = self.max_wait_ms.max(wait_ms);
+    }
+
+    fn report(&mut self) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let elapsed = since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            let n = self.frames as f64;
+            crate::diag!(
+                TimingFrame,
+                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} ms max; wait {:.2} ms avg / {:.2} ms max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} ms worst",
+                n / elapsed,
+                self.totals_ms[0] / n,
+                self.max_interval_ms,
+                self.totals_ms[1] / n,
+                self.max_wait_ms,
+                self.totals_ms[2] / n,
+                self.totals_ms[3] / n,
+                self.totals_ms[4] / n,
+                self.totals_ms[5] / n,
+                self.totals_ms[6] / n,
+                self.worst_total_ms
+            );
+        }
+        self.totals_ms = [0.0; 7];
+        self.frames = 0;
+        self.worst_total_ms = 0.0;
+        self.max_interval_ms = 0.0;
+        self.max_wait_ms = 0.0;
+        self.since = Some(Instant::now());
+    }
+}
+
 impl FrameBudget {
     fn add(&mut self, stage_ms: [f64; STAGE_COUNT], passes: u32, scissored: u32, cover: f32) {
         for (total, ms) in self.stage_ms.iter_mut().zip(stage_ms) {
@@ -7892,6 +7970,7 @@ pub fn run(
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
+    let mut frame_pacing = FramePacingBudget::default();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
     event_loop
@@ -8024,6 +8103,14 @@ pub fn run(
                     if let Some(encode)=present_encode.as_mut() {encode.resize(&renderer.device,s.width,s.height);}
                 }
                 WindowEvent::RedrawRequested => {
+                    let frame_started = Instant::now();
+                    let frame_interval_ms = frame_pacing.begin_frame(frame_started);
+                    let pacing_wait_started = Instant::now();
+                    let mut pacing_wait_ms = 0.0;
+                    let mut scene_cpu_ms = 0.0;
+                    let mut upscale_post_cpu_ms = 0.0;
+                    let mut fg_prepare_cpu_ms = 0.0;
+                    let mut present_cpu_ms = 0.0;
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -8041,6 +8128,7 @@ pub fn run(
                     if let Some(session) = latency.as_mut() {
                         session.begin_frame();
                     }
+                    pacing_wait_ms = pacing_wait_started.elapsed().as_secs_f64() * 1000.0;
                     // Graphics -> Latency also answers "who paces presents".
                     // Both strategies ask for Fifo (XeLL requires sync interval
                     // 1), but the swapchain is reconfigured when it changes so
@@ -9143,6 +9231,7 @@ pub fn run(
                             let ray_overrides = renderer
                                 .raywatcher_plan(world_extent, camera_jumped);
                             renderer.raywatcher_overrides = ray_overrides;
+                            let scene_cpu_started = Instant::now();
                             renderer.render(
                                 &world_view,
                                 &world_raw_view,
@@ -9152,6 +9241,8 @@ pub fn run(
                                 world_extent.1,
                                 camera_jumped,
                             );
+                            scene_cpu_ms = scene_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let upscale_post_started = Instant::now();
                             // Raywatcher: the plan was decided before the world
                             // pass (so the effects it replaces never drew), and
                             // the trace runs now because it consumes the motion
@@ -9221,6 +9312,7 @@ pub fn run(
                             } else {
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness);
                             }
+                            upscale_post_cpu_ms = upscale_post_started.elapsed().as_secs_f64() * 1000.0;
                             // When frame generation separates the UI from the scene,
                             // finish any gamma ramp / UNORM encode into `final_view`
                             // (`fg.compose_view()`) *before* `fg.prepare` copies it to
@@ -9249,6 +9341,7 @@ pub fn run(
                             // Frame generation prepare: raw depth + motion
                             // vectors and the FG PrepareV2 dispatch, before the
                             // UI and the present encode write anything.
+                            let fg_prepare_started = Instant::now();
                             if let Some(fg) = framegen.as_mut() {
                                 let d = camera.direction();
                                 let (yaw_s, yaw_c) = camera.yaw.sin_cos();
@@ -9339,6 +9432,7 @@ pub fn run(
                                     }
                                 }
                             }
+                            fg_prepare_cpu_ms = fg_prepare_started.elapsed().as_secs_f64() * 1000.0;
                             // Refresh the top-down view on every presented frame. The old
                             // 350ms timer capped minimap motion to fewer than 3 FPS.
                             // The realistic minimap is a live top-down render; the
@@ -9979,6 +10073,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             }
                             // XeLL: present phase opens immediately before the
                             // present and closes immediately after it.
+                            let present_cpu_started = Instant::now();
                             if let Some(session) = latency.as_mut() {
                                 session.present_start();
                             }
@@ -10055,6 +10150,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
                             }
+                            present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            frame_pacing.add(
+                                frame_interval_ms,
+                                pacing_wait_ms,
+                                scene_cpu_ms,
+                                upscale_post_cpu_ms,
+                                fg_prepare_cpu_ms,
+                                present_cpu_ms,
+                                frame_started.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            frame_pacing.report();
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
                 }
