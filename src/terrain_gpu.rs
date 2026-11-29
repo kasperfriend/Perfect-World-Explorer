@@ -73,16 +73,22 @@ struct FarGpu {
 impl FarGpu {
     fn upload(device: &wgpu::Device, mesh: &FarMesh) -> Self {
         Self {
-            vertex: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("full-world terrain LOD vertices"),
-                contents: bytemuck::cast_slice(&mesh.0),
-                usage: wgpu::BufferUsages::VERTEX,
-            }), crate::mem_stats::Category::Other),
-            index: crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("full-world terrain LOD indices"),
-                contents: bytemuck::cast_slice(&mesh.1),
-                usage: wgpu::BufferUsages::INDEX,
-            }), crate::mem_stats::Category::Other),
+            vertex: crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("full-world terrain LOD vertices"),
+                    contents: bytemuck::cast_slice(&mesh.0),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                crate::mem_stats::Category::Other,
+            ),
+            index: crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("full-world terrain LOD indices"),
+                    contents: bytemuck::cast_slice(&mesh.1),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+                crate::mem_stats::Category::Other,
+            ),
             count: mesh.1.len() as u32,
             spans: mesh.2.clone(),
         }
@@ -338,31 +344,34 @@ impl TerrainGpu {
                 } else {
                     256u32 << (group % 3)
                 };
-                crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("authored compressed terrain"),
-                    size: wgpu::Extent3d {
-                        width: side,
-                        height: side,
-                        depth_or_array_layers: native_counts[group].max(1) as u32,
-                    },
-                    mip_level_count: side.ilog2() + 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: if device
-                        .features()
-                        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                    {
-                        if group < 3 {
-                            wgpu::TextureFormat::Bc1RgbaUnorm
+                crate::mem_stats::TrackedGpuTexture::estimated(
+                    device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("authored compressed terrain"),
+                        size: wgpu::Extent3d {
+                            width: side,
+                            height: side,
+                            depth_or_array_layers: native_counts[group].max(1) as u32,
+                        },
+                        mip_level_count: side.ilog2() + 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: if device
+                            .features()
+                            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                        {
+                            if group < 3 {
+                                wgpu::TextureFormat::Bc1RgbaUnorm
+                            } else {
+                                wgpu::TextureFormat::Bc2RgbaUnorm
+                            }
                         } else {
-                            wgpu::TextureFormat::Bc2RgbaUnorm
-                        }
-                    } else {
-                        wgpu::TextureFormat::Rgba8Unorm
-                    },
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                }), crate::mem_stats::Category::Other)
+                            wgpu::TextureFormat::Rgba8Unorm
+                        },
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    }),
+                    crate::mem_stats::Category::Other,
+                )
             })
             .collect();
         // Avoid upscaling every 256px source into a 512px array: preserve
@@ -434,21 +443,24 @@ impl TerrainGpu {
         }
         let create_array = |side: usize, count: usize| {
             let side = if count == 0 { 4 } else { side };
-            crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("original terrain texture array"),
-                size: wgpu::Extent3d {
-                    width: side as u32,
-                    height: side as u32,
-                    depth_or_array_layers: count.max(1) as u32,
-                },
-                mip_level_count: side.ilog2() + 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                // D3D8 filters texture bytes in their authored encoded space.
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }), crate::mem_stats::Category::Other)
+            crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("original terrain texture array"),
+                    size: wgpu::Extent3d {
+                        width: side as u32,
+                        height: side as u32,
+                        depth_or_array_layers: count.max(1) as u32,
+                    },
+                    mip_level_count: side.ilog2() + 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    // D3D8 filters texture bytes in their authored encoded space.
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::Other,
+            )
         };
         let small_tex = create_array(256, count_small);
         let tex = create_array(TEX, count_large);
@@ -549,30 +561,33 @@ impl TerrainGpu {
         let masks = upload_masks(device, queue, m, &tex_map)?;
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
             load_lightmaps(device, queue, t, m, mask_side)?;
-        let settings = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain world settings"),
-            contents: bytemuck::bytes_of(&Settings {
-                params: [
-                    m.width as f32,
-                    m.height as f32,
-                    m.spacing,
-                    m.mask_grid as f32,
-                ],
-                areas: [
-                    m.areas_x as u32,
-                    mask_side as u32,
-                    per_row as u32,
-                    per_page as u32,
-                ],
-                light: [
-                    light_side as u32,
-                    light_per_row as u32,
-                    light_per_page as u32,
-                    light_pages as u32,
-                ],
+        let settings = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain world settings"),
+                contents: bytemuck::bytes_of(&Settings {
+                    params: [
+                        m.width as f32,
+                        m.height as f32,
+                        m.spacing,
+                        m.mask_grid as f32,
+                    ],
+                    areas: [
+                        m.areas_x as u32,
+                        mask_side as u32,
+                        per_row as u32,
+                        per_page as u32,
+                    ],
+                    light: [
+                        light_side as u32,
+                        light_per_row as u32,
+                        light_per_page as u32,
+                        light_pages as u32,
+                    ],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
             }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
         let tv = tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -640,11 +655,14 @@ impl TerrainGpu {
                     ),
                 ],
             });
-        let availability = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("authored terrain lightmap availability for grass"),
-            contents: bytemuck::cast_slice(&availability),
-            usage: wgpu::BufferUsages::STORAGE,
-        }), crate::mem_stats::Category::Other);
+        let availability = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("authored terrain lightmap availability for grass"),
+                contents: bytemuck::cast_slice(&availability),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let grass_light_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("grass terrain day/night lightmaps"),
             layout: &grass_light_layout,
@@ -818,12 +836,15 @@ impl TerrainGpu {
         );
         // Start with room for a typical view's runs; `prepare_runs` grows them.
         let run_args = |label| {
-            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: 256 * crate::indirect_args::DRAW_ARGS,
-                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }), crate::mem_stats::Category::Other)
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: 256 * crate::indirect_args::DRAW_ARGS,
+                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            )
         };
         Ok(Self {
             pipeline,
@@ -979,12 +1000,15 @@ impl TerrainGpu {
         let records = runs.len() as u32;
         if records > *capacity {
             *capacity = records.next_power_of_two();
-            *buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: *capacity as u64 * crate::indirect_args::DRAW_ARGS,
-                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }), crate::mem_stats::Category::Other);
+            *buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: *capacity as u64 * crate::indirect_args::DRAW_ARGS,
+                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
         }
         scratch.clear();
         scratch.extend(
