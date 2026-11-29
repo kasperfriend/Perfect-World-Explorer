@@ -467,6 +467,7 @@ impl XessUpscaler {
         color: &wgpu::Texture,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
     ) -> Result<(), String> {
         let (rw, rh) = self.render_extent;
@@ -536,6 +537,10 @@ impl XessUpscaler {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });

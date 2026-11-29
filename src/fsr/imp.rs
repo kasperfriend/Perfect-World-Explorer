@@ -1606,6 +1606,7 @@ impl FsrUpscaler {
         color: &wgpu::Texture,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
         lens: crate::fsr::CameraLens,
         sharpness: f32,
@@ -1685,6 +1686,10 @@ impl FsrUpscaler {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
