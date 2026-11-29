@@ -116,8 +116,16 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
         .validate(&module)
         .map_err(|error| format!("WGSL validation: {error:?}"))?;
     let options = spv::Options::default();
-    let words = spv::write_vec(&module, &info, &options, None)
-        .map_err(|error| format!("SPIR-V emit: {error:?}"))?;
+    spv::write_vec(&module, &info, &options, None)
+        .map_err(|error| format!("SPIR-V emit: {error:?}"))
+}
+
+/// Produce an artifact only when it survives the same Naga SPIR-V import and
+/// validation that wgpu 0.19 performs for ShaderSource::SpirV. Some valid WGSL
+/// constructs currently emitted by Naga 0.19 do not survive this round trip;
+/// those shaders must use the original WGSL source path instead.
+fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
+    let words = compile_wgsl_to_spirv(source)?;
     validate_spirv(&words)?;
     Ok(words)
 }
@@ -215,7 +223,7 @@ pub(super) fn create_shader_module(
     let key = cache_key(source);
     let (words, hit) = match load(&key) {
         Some(words) => (words, true),
-        None => match compile_wgsl_to_spirv(source) {
+        None => match compile_validated_wgsl_to_spirv(source) {
             Ok(words) => {
                 store(&key, &words);
                 (words, false)
