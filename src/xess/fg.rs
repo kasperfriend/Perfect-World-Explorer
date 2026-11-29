@@ -1220,6 +1220,7 @@ impl XessFrameGeneration {
     /// on the default path, where [`Self::ui_in_composition`] tells the caller
     /// to draw the UI into [`Self::compose_view`] instead.
     pub fn finish(&mut self, ui_visible: bool) -> Result<(), String> {
+        let finish_started = std::time::Instant::now();
         let id = self.current_frame_id();
         // Read once: these are `&self` calls, and the command-list borrows below
         // are exclusive of the whole struct.
@@ -1357,6 +1358,14 @@ impl XessFrameGeneration {
             list.resource_barrier(&restore);
         }
         self.ring.retire(slot_index, &self.queue, "XeSS FG")?;
+        let prepare_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
+        if prepare_ms >= 1.0 {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS FG] proxy resource tagging / command preparation CPU {:.2} ms",
+                prepare_ms
+            );
+        }
 
         // --- Present id and markers.
         let rc = unsafe { (self.loader.set_present_id)(self.loader.context, id) };
