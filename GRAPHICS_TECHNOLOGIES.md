@@ -388,25 +388,29 @@ time spent in the frame-generation finish/present path.
 The phase breakdown above is CPU-side. The profiler does no device polling
 or query work unless the `TimingFrame` channel is enabled. When the adapter
 supports `TIMESTAMP_QUERY`, sparse asynchronous GPU timestamp samples (one in
-four application-rendered frames) add two distinct readings:
+four application-rendered frames) add stage-level readings:
 
 - **GPU queue span** runs from a marker submitted before scene work to a marker
-  submitted after upscaling, frame-generation preparation and UI composition,
-  but before the frame-generation finish/present call. It includes gaps where
-  the GPU queue is idle waiting for the CPU to submit more work; it is a
+  submitted after the active frame-generation/present path. It includes gaps
+  where the GPU queue is idle waiting for the CPU to submit more work; it is a
   timeline span, not a measure of continuous shader execution.
 - **GPU main scene** brackets the primary world command encoder itself. It
   excludes the separate water reflection/refraction views, later post/UI
   composition, frame-generation interpolation dispatch and presentation.
+- **Raywatcher**, **upscaler/composition**, **frame-generation preparation**,
+  **UI/minimap composition**, and **frame-generation finish/present** each have
+  their own marker pair. The finish/present interval can include sync-interval
+  back-pressure; compare it with CPU present duration before attributing it to
+  the interpolation shader.
 
-The readback is asynchronous and does not wait for the GPU each frame. If
+The readback is asynchronous and does not wait for the GPU each frame. When
 timestamp queries are unavailable, CPU diagnostics continue unchanged. The
 camera simulation delta remains capped at 100 ms after a pause, but the temporal
 vendor frame-time input receives the actual elapsed interval (bounded to 1 s)
 so FSR/DLSS/XeSS are not told that a long hitch was a shorter frame. A long CPU
-stage or queue span can still reflect driver/queue back-pressure rather than an
-expensive shader alone; compare both GPU readings with utilization and a
-presentation-time capture (FrameView / PresentMon). For DLSS Frame
+stage or GPU queue interval can still reflect driver/queue back-pressure rather
+than an expensive shader alone; compare CPU and GPU timings with utilization and
+a presentation-time capture (FrameView / PresentMon). For DLSS Frame
 Generation, measure displayed-frame cadence rather than relying only on the
 host's `Present()` call interval: the presentation system can delay or drop
 generated frames independently of the host submission cadence.
