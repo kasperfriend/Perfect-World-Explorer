@@ -221,6 +221,7 @@ impl DlssFrameGeneration {
             display_extent.0.max(1),
             display_extent.1.max(1),
             backbuffer_format,
+            generated_frames + 2,
         )?;
         let factory = prepared.factory;
         let mut desc = prepared.desc;
