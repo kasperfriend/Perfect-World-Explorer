@@ -538,6 +538,69 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     return min(scattered, float3(2.5, 2.5, 2.5));
 }
 
+
+// World-space receiver scattering for geometry pixels. This follows the
+// active celestial light through the scene rather than marching from the eye,
+// so side-lit trees/buildings remain illuminated with the source off-screen.
+float3 world_space_surface_shafts(float3 world_pos, float3 normal) {
+    float3 light_dir = normalize(params.sun_dir.xyz);
+    float light_luma = luma(params.sun_colour.xyz);
+    if (light_luma < 0.018 || light_dir.y < 0.015) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 basis_up = (abs(light_dir.y) < 0.999) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 light_tangent = normalize(cross(basis_up, light_dir));
+    float3 light_bitangent = cross(light_dir, light_tangent);
+    float angular_radius = tan(clamp(params.lens.z * 2.0, 0.008726646, 0.08726646));
+    float rotation = 0.78539816339;
+    float rotation_cos = cos(rotation);
+    float rotation_sin = sin(rotation);
+    float2 disc_offsets[4] = {
+        float2(0.65, 0.0), float2(-0.65, 0.0),
+        float2(0.0, 0.65), float2(0.0, -0.65)
+    };
+    float3 disc_directions[4];
+    [unroll]
+    for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+        float2 offset = disc_offsets[disc_index];
+        float2 rotated = float2(
+            offset.x * rotation_cos - offset.y * rotation_sin,
+            offset.x * rotation_sin + offset.y * rotation_cos
+        );
+        disc_directions[disc_index] = normalize(
+            light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius
+        );
+    }
+
+    float max_light_distance = max(min(params.lens.y, 2048.0), 2.0);
+    float visible_fraction = 0.0;
+    [unroll]
+    for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+        bool blocked = occluded_fast(
+            world_pos + disc_directions[disc_index] * 0.35,
+            disc_directions[disc_index],
+            0.08,
+            max_light_distance,
+            uint(round(params.fog.w)),
+            uint(params.counts.x)
+        );
+        visible_fraction += blocked ? 0.0 : 0.25;
+    }
+
+    // Partial source-disc coverage forms the visible shaft/penumbra pattern;
+    // fully open pixels get only a small baseline, avoiding a world-wide wash.
+    float partial_coverage = saturate(4.0 * visible_fraction * (1.0 - visible_fraction));
+    float shaft_strength = visible_fraction * (0.10 + 1.75 * partial_coverage);
+    float height_density = exp(-max(world_pos.y, 0.0) * 0.00105);
+    float density = 0.0024 * height_density;
+    float integrated_medium = 1.0 - exp(-density * 360.0);
+    float receiver_wrap = 0.68 + 0.32 * saturate(dot(normal, light_dir));
+    float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
+    float3 radiance = params.sun_colour.xyz * (integrated_medium * shaft_strength * receiver_wrap * 0.72 * moon_boost);
+    return min(radiance, float3(1.75, 1.75, 1.75));
+}
+
 bool occluded_point_light(float3 origin, float3 dir, float t_min, float t_max, float terrain_skip, float dyn_skip, uint opaque_offset, uint tri_count) {
     RayDesc ray;
     ray.Origin = origin;
@@ -1189,16 +1252,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     bool bits_twilight_sky = (effects & 4096u) != 0u;
     bool bits_god_rays = (effects & 8192u) != 0u;
     uint debug_mode_god_rays = uint(round(params.counts.w));
-    uint god_ray_seed = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu;
     float3 god_ray_scattering = float3(0.0, 0.0, 0.0);
     if (bits_god_rays && debug_mode_god_rays == 0u) {
-        god_ray_scattering = volumetric_god_rays(
-            params.eye.xyz,
-            view_dir,
-            min(dist, 420.0),
-            id.xy,
-            god_ray_seed
-        );
+        god_ray_scattering = world_space_surface_shafts(world_pos, normal);
     }
     bool trace_water_reflection = bits_reflections
         && uint(round(params.counts.w)) == 0u;
