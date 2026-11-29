@@ -33,6 +33,8 @@ struct Params {
     float4 restir; // x=reservoir buffer enabled, y=max adaptive samples, z=spatial reuse count, w=history parity
     float4 celestial_dir;
     float4 celestial_radiance;
+    float4 fog_controls;      // x=density, y=wind, z=weather, w=regional variation
+    float4 fog_history_meta;  // x=allocation valid, y=ping-pong parity, z=max history samples
 };
 
 struct Tri {
@@ -84,12 +86,16 @@ RWTexture2D<float4> out_albedo : register(u4);
 // Feature #6: Persistent 65,536-cell additive atomic radiance cache (1 MB VRAM).
 RWStructuredBuffer<uint4> radiance_cache : register(u5);
 RWStructuredBuffer<RestirReservoir> restir_reservoirs : register(u6);
+RWStructuredBuffer<uint> fog_history_a : register(u7);
+RWStructuredBuffer<uint> fog_history_b : register(u8);
 
 static const float PI = 3.14159265;
 static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
 static const float SKY_ENV_FACE_F = 512.0;
 static const float TERRAIN_MAP_SIZE_F = 512.0;
 static const uint RC_MASK = 65535u;
+static const uint FOG_HISTORY_WORDS_PER_PIXEL = 6u;
+static const uint MAX_FOG_HISTORY_SAMPLES = 32u;
 
 uint hash_u32(inout uint state) {
     uint x = state;
@@ -713,6 +719,48 @@ float hg_phase(float cos_theta, float g) {
 }
 
 
+
+float fog_soft_point_visibility(
+    float3 position, float3 axis, float max_distance, uint seed, float aperture,
+    uint opaque_offset, uint tri_count) {
+    float3 helper = (abs(axis.y) > 0.9) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = normalize(cross(axis, helper));
+    float3 bitangent = cross(axis, tangent);
+    float visible = 0.0;
+    [unroll]
+    for (uint tap = 0u; tap < 2u; ++tap) {
+        float angle = (float(tap) + ign(uint2(seed, tap), seed)) * PI;
+        float3 radial = tangent * cos(angle) + bitangent * sin(angle);
+        float3 direction = normalize(axis + radial * aperture);
+        bool blocked = occluded_point_light(
+            position + axis * 0.35, direction, 0.1,
+            max(max_distance - 0.55, 0.1), 0.0, 0.0,
+            opaque_offset, tri_count);
+        visible += blocked ? 0.0 : 1.0;
+    }
+    return visible * 0.5;
+}
+
+float fog_soft_sun_visibility(
+    float3 position, float3 axis, float max_distance, uint seed, float aperture,
+    uint opaque_offset, uint tri_count) {
+    float3 helper = (abs(axis.y) > 0.9) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = normalize(cross(axis, helper));
+    float3 bitangent = cross(axis, tangent);
+    float visible = 0.0;
+    [unroll]
+    for (uint tap = 0u; tap < 3u; ++tap) {
+        float angle = (float(tap) + ign(uint2(seed, tap + 11u), seed ^ 0x68bc21ebu)) * 2.0943951;
+        float3 radial = tangent * cos(angle) + bitangent * sin(angle);
+        float3 direction = normalize(axis + radial * aperture);
+        bool blocked = occluded_opacity(
+            position + axis * 0.45, direction, 0.1, max_distance,
+            opaque_offset, tri_count);
+        visible += blocked ? 0.0 : 1.0;
+    }
+    return visible / 3.0;
+}
+
 float3 volume_local_light(
     float3 position,
     float3 ray_direction,
@@ -794,20 +842,22 @@ float3 volume_local_light(
     if (best_index != 0xffffffffu) {
         float visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            bool blocked = occluded_point_light(position + best_direction * 0.35,
-                best_direction, 0.1, max(best_distance - 0.55, 0.1), 0.0, 0.0,
+            float penumbra = clamp(best_distance * 0.0012, 0.006, 0.055);
+            visibility = fog_soft_point_visibility(
+                position, best_direction, best_distance,
+                seed ^ (best_index * 0x9e3779b9u), penumbra,
                 opaque_offset, tri_count);
-            visibility = blocked ? 0.0 : 1.0;
         }
         radiance -= best_radiance * (1.0 - visibility);
     }
     if (second_index != 0xffffffffu) {
         float visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            bool blocked = occluded_point_light(position + second_direction * 0.35,
-                second_direction, 0.1, max(second_distance - 0.55, 0.1), 0.0, 0.0,
+            float penumbra = clamp(second_distance * 0.0012, 0.006, 0.055);
+            visibility = fog_soft_point_visibility(
+                position, second_direction, second_distance,
+                seed ^ (second_index * 0x9e3779b9u), penumbra,
                 opaque_offset, tri_count);
-            visibility = blocked ? 0.0 : 1.0;
         }
         radiance -= second_radiance * (1.0 - visibility);
     }
@@ -827,6 +877,167 @@ float3 ray_direction_for_pixel(uint2 pixel, uint2 extent) {
     float3 near_world = near_h.xyz / near_w;
     float3 far_world = far_h.xyz / far_w;
     return normalize(far_world - near_world);
+}
+
+
+uint fog_hash3(int3 cell) {
+    uint h = asuint(cell.x) * 0x8da6b343u
+        ^ asuint(cell.y) * 0xd8163841u
+        ^ asuint(cell.z) * 0xcb1ab31fu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return h ^ (h >> 16u);
+}
+
+float fog_hash_value(int3 cell) {
+    return float(fog_hash3(cell) & 0x00ffffffu) / 16777215.0;
+}
+
+float fog_noise(float3 position) {
+    int3 cell = int3(floor(position));
+    float3 f = frac(position);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float z0 = lerp(
+        lerp(fog_hash_value(cell), fog_hash_value(cell + int3(1, 0, 0)), u.x),
+        lerp(fog_hash_value(cell + int3(0, 1, 0)), fog_hash_value(cell + int3(1, 1, 0)), u.x),
+        u.y);
+    float z1 = lerp(
+        lerp(fog_hash_value(cell + int3(0, 0, 1)), fog_hash_value(cell + int3(1, 0, 1)), u.x),
+        lerp(fog_hash_value(cell + int3(0, 1, 1)), fog_hash_value(cell + int3(1, 1, 1)), u.x),
+        u.y);
+    return lerp(z0, z1, u.z);
+}
+
+// World-space layered medium: ground mist, valley pockets, upper haze, and
+// two low-frequency noise octaves advected by wind.
+float fog_density(float3 position) {
+    float altitude = max(position.y - 10.0, 0.0);
+    float ground_mist = exp(-altitude * 0.075) * 0.62;
+    float valley_layer = exp(-abs(altitude - 24.0) * 0.012) * 0.34;
+    float elevated_layer = smoothstep(32.0, 65.0, altitude)
+        * (1.0 - smoothstep(145.0, 230.0, altitude)) * 0.22;
+    float high_haze = exp(-altitude * 0.0024) * 0.18;
+    float wind_time = params.frame.x * params.fog_controls.y * 0.012;
+    float3 wind = float3(wind_time, 0.0, wind_time * 0.63);
+    float broad = fog_noise(position * 0.0032 + wind);
+    float detail = fog_noise(position * 0.010 + wind * 1.8);
+    float density = (ground_mist + valley_layer + elevated_layer + high_haze)
+        * lerp(0.42, 1.52, broad)
+        * lerp(0.84, 1.16, detail);
+    if (params.fog_controls.w > 0.5) {
+        density *= lerp(0.68, 1.36, fog_noise(position * 0.00055));
+    }
+    if (params.fog_controls.z > 0.5) {
+        density *= lerp(0.92, 1.42, fog_noise(position * 0.0018 + wind * 0.4));
+    }
+    return clamp(density, 0.015, 2.5);
+}
+
+uint fog_pack_depth_lighting(float depth, float lighting) {
+    uint depth_q = (uint)round(saturate(depth / 8192.0) * 65535.0);
+    uint light_q = (uint)round(saturate(lighting / 8.0) * 65535.0);
+    return (depth_q << 16u) | light_q;
+}
+float fog_unpack_depth(uint packed) {
+    return float(packed >> 16u) * (8192.0 / 65535.0);
+}
+float fog_unpack_lighting(uint packed) {
+    return float(packed & 0xffffu) * (8.0 / 65535.0);
+}
+
+float4 fog_temporal_accumulate(
+    float4 current,
+    float3 representative_position,
+    float receiver_depth,
+    float lighting_fingerprint,
+    uint2 pixel) {
+    if (params.fog_history_meta.x < 0.5) return current;
+    uint2 extent = max(uint2(params.extents.xy), uint2(1u, 1u));
+    uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
+    uint current_index = pixel.y * extent.x + pixel.x;
+    float4 previous = 0.0;
+    float previous_depth = 0.0;
+    float previous_lighting = 0.0;
+    uint previous_meta = 0u;
+    uint old_count = 0u;
+    bool can_reuse = false;
+    float4 previous_clip = mul(params.prev_vp, float4(representative_position, 1.0));
+    if (params.frame.w > 0.5 && previous_clip.w > 1e-4) {
+        float2 ndc = previous_clip.xy / previous_clip.w;
+        float2 previous_uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (all(previous_uv >= float2(0.0, 0.0)) && all(previous_uv < float2(1.0, 1.0))) {
+            int2 old_pixel = clamp(
+                int2(floor(previous_uv * float2(extent))),
+                int2(0, 0),
+                int2(extent) - int2(1, 1));
+            uint old_index = uint(old_pixel.y) * extent.x + uint(old_pixel.x);
+            uint old_base = old_index * FOG_HISTORY_WORDS_PER_PIXEL;
+            if (parity == 0u) {
+                previous = float4(
+                    asfloat(fog_history_b[old_base]),
+                    asfloat(fog_history_b[old_base + 1u]),
+                    asfloat(fog_history_b[old_base + 2u]),
+                    asfloat(fog_history_b[old_base + 3u]));
+                uint packed = fog_history_b[old_base + 4u];
+                previous_depth = fog_unpack_depth(packed);
+                previous_lighting = fog_unpack_lighting(packed);
+                previous_meta = fog_history_b[old_base + 5u];
+            } else {
+                previous = float4(
+                    asfloat(fog_history_a[old_base]),
+                    asfloat(fog_history_a[old_base + 1u]),
+                    asfloat(fog_history_a[old_base + 2u]),
+                    asfloat(fog_history_a[old_base + 3u]));
+                uint packed = fog_history_a[old_base + 4u];
+                previous_depth = fog_unpack_depth(packed);
+                previous_lighting = fog_unpack_lighting(packed);
+                previous_meta = fog_history_a[old_base + 5u];
+            }
+            old_count = previous_meta & 0x3fu;
+            bool valid_meta = previous_meta == (0x80000000u | old_count);
+            float depth_error = abs(previous_depth - receiver_depth);
+            float depth_tolerance = max(8.0, receiver_depth * 0.18);
+            float light_error = abs(previous_lighting - lighting_fingerprint);
+            float light_tolerance = max(0.18, max(abs(previous_lighting), abs(lighting_fingerprint)) * 0.35);
+            can_reuse = valid_meta && old_count > 0u && old_count <= MAX_FOG_HISTORY_SAMPLES
+                && previous_depth > 0.0
+                && depth_error <= depth_tolerance
+                && light_error <= light_tolerance;
+        }
+    }
+
+    float4 result = current;
+    uint new_count = 1u;
+    if (can_reuse) {
+        float3 rgb_delta = max(float3(0.025, 0.025, 0.025), abs(current.rgb) * 0.65 + 0.015);
+        float alpha_delta = 0.10 + abs(current.a) * 0.15;
+        float4 clamped_history = float4(
+            clamp(previous.rgb, current.rgb - rgb_delta, current.rgb + rgb_delta),
+            clamp(previous.a, current.a - alpha_delta, current.a + alpha_delta));
+        float history_weight = min(float(old_count) / float(old_count + 1u), 0.90);
+        result = lerp(current, clamped_history, history_weight);
+        new_count = min(old_count + 1u, MAX_FOG_HISTORY_SAMPLES);
+    }
+
+    uint current_base = current_index * FOG_HISTORY_WORDS_PER_PIXEL;
+    uint packed_depth_lighting = fog_pack_depth_lighting(receiver_depth, lighting_fingerprint);
+    uint packed_meta = 0x80000000u | new_count;
+    if (parity == 0u) {
+        fog_history_a[current_base] = asuint(result.r);
+        fog_history_a[current_base + 1u] = asuint(result.g);
+        fog_history_a[current_base + 2u] = asuint(result.b);
+        fog_history_a[current_base + 3u] = asuint(result.a);
+        fog_history_a[current_base + 4u] = packed_depth_lighting;
+        fog_history_a[current_base + 5u] = packed_meta;
+    } else {
+        fog_history_b[current_base] = asuint(result.r);
+        fog_history_b[current_base + 1u] = asuint(result.g);
+        fog_history_b[current_base + 2u] = asuint(result.b);
+        fog_history_b[current_base + 3u] = asuint(result.a);
+        fog_history_b[current_base + 4u] = packed_depth_lighting;
+        fog_history_b[current_base + 5u] = packed_meta;
+    }
+    return result;
 }
 
 float4 integrate_volumetric_fog(
@@ -859,13 +1070,9 @@ float4 integrate_volumetric_fog(
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Spend more samples on the camera-local volume or where local emitters
-    // are present, without extending the march into far-field scenery.
-    uint volume_steps = ((march_end - fog_start) > 140.0 || pl_count > 0u) ? 12u : 8u;
-    float step_length = (march_end - fog_start) / float(volume_steps);
     float range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
-    // A moderate optical-depth target avoids turning long views into a solid veil.
-    float base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
+    float base_density = clamp(0.9 / reference_span, 0.00015, 0.008)
+        * clamp(params.fog_controls.x, 0.1, 3.0);
     // A missing/disabled celestial source can carry a zero vector. Avoid
     // normalize(0), which may produce NaNs that contaminate the fog output.
     float3 celestial_dir_raw = params.celestial_dir.xyz;
@@ -873,8 +1080,22 @@ float4 integrate_volumetric_fog(
     float3 celestial_dir = celestial_dir_len2 > 1e-8
         ? celestial_dir_raw * rsqrt(max(celestial_dir_len2, 1e-8))
         : float3(0.0, 1.0, 0.0);
-    // Frame-stable seed: this additive channel bypasses the diffuse SVGF history.
-    uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu;
+    // The frame-varying jitter is converged by this volume's independent history.
+    uint frame_seed = (uint)round(params.frame.x);
+    uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ frame_seed * 0xc2b2ae35u;
+    float probe_distance = (fog_start + march_end) * 0.5;
+    float3 probe_position = origin + ray_direction * probe_distance;
+    float probe_density = fog_density(probe_position);
+    float density_gradient = max(
+        abs(fog_density(probe_position + float3(0.0, 18.0, 0.0)) - probe_density),
+        abs(fog_density(probe_position - float3(0.0, 18.0, 0.0)) - probe_density));
+    float3 local_probe = volume_local_light(probe_position, ray_direction, pl_count, seed_base, false, opaque_offset, tri_count);
+    float local_peak = max(local_probe.r, max(local_probe.g, local_probe.b));
+    uint volume_steps = 8u;
+    if (probe_density > 0.45 || density_gradient > 0.08) volume_steps = 16u;
+    if (probe_density > 0.75 || density_gradient > 0.16 || local_peak > 0.035) volume_steps = 24u;
+    if (density_gradient > 0.30 || local_peak > 0.16) volume_steps = 32u;
+    float step_length = (march_end - fog_start) / float(volume_steps);
     float transmittance = 1.0;
     float3 in_scatter = float3(0.0, 0.0, 0.0);
     float directional_visibility = 1.0;
@@ -886,9 +1107,8 @@ float4 integrate_volumetric_fog(
 
     [loop]
     for (uint step_index = 0u; step_index < volume_steps; ++step_index) {
-        // Per-segment deterministic offsets break up regular marching bands
-        // without introducing temporal shimmer.
-        float sample_jitter = ign(pixel, step_index * 13u);
+        // Rotate jitter each frame; the dedicated volumetric history removes shimmer.
+        float sample_jitter = ign(pixel, step_index * 13u + frame_seed * 7u);
         float centred_jitter = (sample_jitter - 0.5) * 0.72;
         float sample_distance = fog_start + (float(step_index) + 0.5 + centred_jitter) * step_length;
         float3 sample_position = origin + ray_direction * sample_distance;
@@ -900,14 +1120,14 @@ float4 integrate_volumetric_fog(
             previous_local_radiance = sampled_local_radiance;
             sampled_directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
-                bool blocked = occluded_opacity(
-                    sample_position + celestial_dir * 0.45,
-                    celestial_dir,
-                    0.1,
-                    params.lens.y,
-                    opaque_offset,
-                    tri_count);
-                sampled_directional_visibility = blocked ? 0.0 : 1.0;
+                float aperture = clamp(
+                    params.lens.z * 0.0174533 * 0.75 + sample_distance * 0.00003,
+                    0.002,
+                    0.045);
+                sampled_directional_visibility = fog_soft_sun_visibility(
+                    sample_position, celestial_dir, params.lens.y,
+                    seed_base ^ (step_index * 0x27d4eb2du),
+                    aperture, opaque_offset, tri_count);
             }
             directional_visibility = sampled_directional_visibility;
             sampled_local_radiance = volume_local_light(
@@ -925,11 +1145,10 @@ float4 integrate_volumetric_fog(
             local_radiance = lerp(previous_local_radiance, sampled_local_radiance, 0.75);
         }
 
-        // Stronger height falloff keeps upper air clearer; fade the volume edge.
-        float altitude = max(sample_position.y - 10.0, 0.0);
-        float height_density = clamp(exp(-altitude * 0.0022), 0.12, 1.0);
+        // Sample the wind-advected heterogeneous density field, with ground,
+        // valley and elevated layers plus optional weather/region modulation.
         float range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
-        float sigma_t = base_density * height_density * range_fade;
+        float sigma_t = base_density * fog_density(sample_position) * range_fade;
         float segment_transmittance = exp(-sigma_t * step_length);
         float segment_scattering = (1.0 - segment_transmittance) * 0.92;
 
@@ -943,8 +1162,15 @@ float4 integrate_volumetric_fog(
         float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
+        if (transmittance < 0.015) break;
     }
-    return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.8, 1.8, 1.8)), saturate(transmittance));
+    float4 raw_result = float4(
+        clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.8, 1.8, 1.8)),
+        saturate(transmittance));
+    float3 representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
+    float lighting_fingerprint = luma(in_scatter) / max(1.0 - transmittance, 0.025);
+    return fog_temporal_accumulate(
+        raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
 }
 
 float3 ggx_sample(float3 normal, float roughness, float u1, float u2) {
