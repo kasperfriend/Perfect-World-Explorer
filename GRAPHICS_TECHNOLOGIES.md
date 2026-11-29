@@ -355,10 +355,10 @@ once-per-second reports:
   models, add-ons, clouds/weather/water, extra water views, post, minimap and
   remaining renderer work. This is CPU time spent inside the world renderer.
 - `End-to-end pacing` spans the full redraw transaction: time between redraw
-  starts, vendor pacing waits (DXGI waitable object / XeLL sleep), world-render
-  CPU time, ray/upscaler CPU submission, frame-generation preparation, final
-  present call, unclassified CPU work (surface acquisition, UI, uploads and
-  setup), and total redraw CPU time. Interval and total-redraw samples include
+  starts, vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
+  page-upload CPU time, world-render CPU time, ray/upscaler CPU submission,
+  frame-generation preparation, final present call, unclassified CPU work
+  (surface acquisition, UI and setup), and total redraw CPU time. Interval and total-redraw samples include
   p95/p99/max so occasional hitches remain visible when averages look healthy.
   The reported redraw rate is the application-rendered rate; frame generation
   may display additional frames.
