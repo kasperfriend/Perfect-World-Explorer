@@ -190,14 +190,14 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
 | `src/world_page_cache.rs` | 147 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/world_page_cache.rs` | 275 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
-| `src/world_page_cache.rs` | 273 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
-| `src/world_page_cache.rs` | 281 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
-| `src/world_page_cache.rs` | 284 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 288 | `ok-question` | **probe** | `let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 289 | `ok-question` | **probe** | `let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 291 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 293 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 297 | `ok-question` | **probe** | `let pages_file = File::open(dir.join("pages.bin")).ok()?;` |
+| `src/world_page_cache.rs` | 293 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
+| `src/world_page_cache.rs` | 301 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
+| `src/world_page_cache.rs` | 304 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 308 | `ok-question` | **probe** | `let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 309 | `ok-question` | **probe** | `let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 311 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 313 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 317 | `ok-question` | **probe** | `let pages_file = File::open(dir.join("pages.bin")).ok()?;` |
 | `src/world_page_cache.rs` | 334 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
 | `src/xess/fg.rs` | 416 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.destroy_context)(self.context) };` |
 | `src/xess/fg.rs` | 477 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.loader.destroy_context)(context) };` |
