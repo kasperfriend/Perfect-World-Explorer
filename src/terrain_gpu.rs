@@ -923,9 +923,9 @@ impl TerrainGpu {
         });
         let far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         eprintln!(
-            "Terrain residency: {} masks, {} atlas MiB, {} far indices",
+            "Terrain residency: {} masks, {:.2} mask GPU MiB (packed pixels + descriptors + palettes), {} far indices",
             masks_count,
-            pages * MASK_PAGE * MASK_PAGE / (1024 * 1024),
+            masks.bytes as f64 / (1024.0 * 1024.0),
             far.as_ref().map_or(0, |mesh| mesh.count)
         );
         // Start with room for a typical view's runs; `prepare_runs` grows them.
@@ -1271,7 +1271,7 @@ fn upload_masks(
         .iter()
         .map(|a| a.layers.len().saturating_sub(1))
         .sum::<usize>();
-    let mask_side = if std::env::var_os("PW_SMALL_MASK_ATLAS").is_some() {
+    let mask_side: usize = if std::env::var_os("PW_SMALL_MASK_ATLAS").is_some() {
         128
     } else {
         256
