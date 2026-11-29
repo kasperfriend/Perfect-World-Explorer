@@ -8941,10 +8941,18 @@ pub fn run(
                     // to x2; the UI uses the same gate and explains the limit.
                     let effective_multiplier = if effective_multiplier_support.is_available() {
                         settings.frame_multiplier
-                    } else if requested_multiplier_supported
-                        && settings.frame_generation == crate::FrameGenMethod::Dlss
+                    } else if matches!(
+                        settings.frame_generation,
+                        crate::FrameGenMethod::Dlss | crate::FrameGenMethod::Xess
+                    ) && crate::multiplier_support(
+                        settings.frame_generation,
+                        crate::FrameMultiplier::X4,
+                        &gpu_facts,
+                        &sdk_report,
+                    )
+                    .is_available()
                         && crate::multiplier_support_for_refresh(
-                            crate::FrameGenMethod::Dlss,
+                            settings.frame_generation,
                             crate::FrameMultiplier::X4,
                             &gpu_facts,
                             &sdk_report,
@@ -8952,6 +8960,8 @@ pub fn run(
                         )
                         .is_available()
                     {
+                        // Clamp an unsupported persisted x6 to x4 where the
+                        // selected provider/device actually supports x4.
                         crate::FrameMultiplier::X4
                     } else {
                         crate::FrameMultiplier::X2
