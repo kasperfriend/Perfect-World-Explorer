@@ -314,16 +314,24 @@ mod tests {
         let mut dds = source(side, mip_count, b"DXT3");
         let mut seed = 0x1420_26u32;
         let mut src_offset = 128usize;
-        let mut dst_offset = 0usize;
-        let converted = convert_dxt3_payload(&dds).unwrap();
+        // Populate every authored mip before converting the chain.
         for mip in 0..mip_count {
             let width = (side >> mip).max(1) as usize;
-            let height = width;
-            let blocks = width.div_ceil(4) * height.div_ceil(4);
+            let blocks = width.div_ceil(4) * width.div_ceil(4);
             for _ in 0..blocks {
                 for byte in &mut dds[src_offset..src_offset + 16] {
                     *byte = deterministic_bytes(&mut seed);
                 }
+                src_offset += 16;
+            }
+        }
+        let converted = convert_dxt3_payload(&dds).unwrap();
+        src_offset = 128;
+        let mut dst_offset = 0usize;
+        for mip in 0..mip_count {
+            let width = (side >> mip).max(1) as usize;
+            let blocks = width.div_ceil(4) * width.div_ceil(4);
+            for _ in 0..blocks {
                 let before: [u8; 8] = dds[src_offset + 8..src_offset + 16].try_into().unwrap();
                 let after: [u8; 8] =
                     converted[dst_offset..dst_offset + 8].try_into().unwrap();
