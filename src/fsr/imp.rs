@@ -1180,7 +1180,7 @@ impl NativeCommandRing {
             let wait_started = std::time::Instant::now();
             self.wait_for_fence(retired, tag)?;
             let waited_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
-            if waited_ms >= 0.25 {
+            if waited_ms >= 1.0 {
                 crate::diag!(
                     TimingFrame,
                     "{tag} native command ring waited {:.2} ms for fence {retired}",
