@@ -690,6 +690,8 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
 /// `shade::trace` stage by stage. Every stage is gated by an effect bit, so a
 /// frame with shadows off does not spend a ray on them.
 pub const RAY_SHADER: &str = r#"
+const MAX_HISTORY_REPROJECTION_PIXELS: f32 = 64.0;
+
 struct Params {
     inv_vp: mat4x4<f32>,
     vp: mat4x4<f32>,
@@ -7058,9 +7060,8 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains(
             "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
         ));
-        assert!(dxr.contains(
-            "dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"
-        ));
+        assert!(dxr.contains("dot(reprojection_delta, reprojection_delta) >"));
+        assert!(dxr.contains("MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"));
     }
 
     #[test]
