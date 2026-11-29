@@ -63,7 +63,7 @@ src/weather_gpu.rs:76 unreachable an absent count is the documented default of a
 src/weather_gpu.rs:313 unreachable an absent field is the documented default of a uniform
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
-src/dlss/imp.rs:912 unreachable an absent SDK frame-generation option is the documented default value
+src/dlss/imp.rs:922 unreachable an absent SDK frame-generation option is the documented default value
 src/model_asset.rs:362 unreachable an absent optional field is the documented default of the record
 src/world_audio.rs:108 unreachable an absent optional field is the documented default of the setting
 src/load_status.rs:160 unreachable `reasons` returns Vec; unfit lock gives no reasons, which is the honest empty answer
