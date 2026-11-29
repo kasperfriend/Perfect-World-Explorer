@@ -163,7 +163,10 @@ impl FrameLatencyWaitable {
                     "[DLSS FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
                 ));
                 (*swapchain2).Release();
-                return Self(None);
+                return Self {
+                    handle: None,
+                    wait_warning_reported: Cell::new(false),
+                };
             }
             let handle = (*swapchain2).GetFrameLatencyWaitableObject();
             (*swapchain2).Release();
