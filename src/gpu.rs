@@ -598,13 +598,9 @@ struct FrameBudget {
     scissor_frames: u64,
 }
 
-/// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
-/// complete redraw transaction, including vendor upscalers, FG preparation,
-/// queue waits and the final present call. It deliberately does not claim to
-/// measure GPU execution; those timings require timestamp-query support.
-/// Whole-world page uploads happen on the redraw thread. Keep their default
-/// budget small enough not to consume several refresh intervals; users can
-/// raise it explicitly when faster preload matters more than frame pacing.
+/// Parse the optional whole-world upload slice. The default is deliberately
+/// small because page uploads run on the redraw thread; users can raise it when
+/// faster preload matters more than frame pacing.
 fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
     value
         .and_then(|value| value.parse::<u64>().ok())
@@ -612,6 +608,10 @@ fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
         .unwrap_or(4)
 }
 
+/// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
+/// complete redraw transaction, including vendor upscalers, FG preparation,
+/// queue waits and the final present call. It deliberately does not claim to
+/// measure GPU execution; those timings require timestamp-query support.
 struct FramePacingBudget {
     since: Option<Instant>,
     last_redraw: Option<Instant>,
