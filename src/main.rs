@@ -1188,8 +1188,10 @@ impl GpuFacts {
         self.vendor == VENDOR_INTEL
     }
 
-    /// XeLL and XeSS-FG require Intel Arc hardware with XMX support, not merely
-    /// an Intel vendor ID (e.g. UHD/Iris adapters are not sufficient).
+    /// Standalone XeLL and Intel-only XeSS Multi Frame Generation require Arc
+    /// hardware with XMX support, not merely an Intel vendor ID. Single-frame
+    /// XeSS-FG also supports non-Intel Direct3D 12 devices with Shader Model 6.4;
+    /// the XeSS SDK validates that capability during context creation.
     pub fn is_intel_arc(&self) -> bool {
         self.is_intel() && self.name.to_ascii_lowercase().contains("arc")
     }
@@ -1801,9 +1803,17 @@ pub fn multiplier_support(
             if !base.is_available() {
                 return base;
             }
-            Support::Available(
-                "XeSS Frame Generation sets the count through xefgSwapChainSetNumInterpolatedFrames; the runtime clamps to its own maximum (logged)",
-            )
+            if multiplier == FrameMultiplier::X6 {
+                Support::Disabled("XeSS 3 supports up to three generated frames (x4)".to_string())
+            } else if !gpu.is_intel_arc() {
+                Support::Disabled(
+                    "XeSS Multi Frame Generation is Intel-only; supported non-Intel GPUs use single-frame x2 XeSS-FG".to_string(),
+                )
+            } else {
+                Support::Available(
+                    "XeSS 3 Multi Frame Generation; the SDK reports and enforces the device maximum",
+                )
+            }
         }
     }
 }
@@ -1846,12 +1856,15 @@ pub fn multiplier_support_for_refresh(
     base
 }
 
+/// Standalone XeLL is Intel Arc-only. XeSS 3 also supports XeLL on non-Intel
+/// devices, but only as the required part of a supported XeSS-FG session.
+/// FSR/DLSS frame-generation pacing must not be stacked with an independent
+/// wait-based XeLL session.
+fn xell_hardware_supported(gpu: &GpuFacts, frame_generation: FrameGenMethod) -> bool {
+    !gpu.cpu_fallback && (frame_generation == FrameGenMethod::Xess || gpu.is_intel_arc())
+}
+
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
-///
-/// Intel's XeLL guide limits supported hardware to Intel Arc A-Series or
-/// later and requires other wait-based frame limiters to be disabled. XeSS-FG
-/// owns its mandatory context, while FSR/DLSS-FG are not combined with an
-/// independent XeLL session.
 pub fn support_latency(
     mode: LatencyMode,
     frame_generation: FrameGenMethod,
@@ -1872,22 +1885,29 @@ pub fn support_latency(
                 Support::Disabled(
                     "XeLL's additional wait-based latency reduction must not be combined with FSR/DLSS frame-generation pacing; Intel's XeLL guide requires other wait-based limiters to be disabled".to_string(),
                 )
-            } else if !gpu.is_intel_arc() {
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
                 Support::Disabled(format!(
-                    "Requires Intel Arc A-Series or later for XeLL latency reduction (detected: {})",
+                    "XeLL requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
+            } else if !xell_hardware_supported(gpu, frame_generation) {
+                Support::Disabled(format!(
+                    "Standalone XeLL requires Intel Arc A-Series or later (detected: {})",
                     gpu.name
                 ))
-            } else if frame_generation == FrameGenMethod::Xess && !sdk.xess_frame_generation {
+            } else if frame_generation == FrameGenMethod::Xess
+                && (!sdk.xess_frame_generation || !sdk.xell)
+            {
                 Support::Disabled(sdk_reason(
                     sdk,
-                    "XeSS Frame Generation SDK (libxess_fg.dll)",
+                    "XeSS 3 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
                 ))
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
                 match latency_owner(mode, frame_generation) {
                     LatencyOwner::FrameGeneration => Support::Available(
-                        "XeLL runs through XeSS Frame Generation's own Intel Arc context (latency reduction included)",
+                        "XeLL runs through XeSS Frame Generation's required context (Intel or supported non-Intel GPU)",
                     ),
                     LatencyOwner::Independent => Support::Available(
                         "XeLL found (xellSleep + per-frame markers; present stays vsync'd)",
@@ -2231,15 +2251,15 @@ pub fn support_framegen(
             }
         }
         FrameGenMethod::Xess => {
-            if gpu.cpu_fallback {
-                Support::Disabled(
-                    "Requires an Intel Arc GPU with XMX (software adapter detected)".into(),
-                )
-            } else if !gpu.is_intel_arc() {
+            if !gpu.backend.eq_ignore_ascii_case("dx12") {
                 Support::Disabled(format!(
-                    "Requires Intel Arc GPU with XMX for XeSS Frame Generation (detected: {})",
-                    gpu.name
+                    "XeSS Frame Generation requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
                 ))
+            } else if gpu.cpu_fallback {
+                Support::Disabled(
+                    "Requires a real Direct3D 12 GPU with Shader Model 6.4 support (software adapter detected)".into(),
+                )
             } else if matches!(
                 pairing(upscale, FrameGenMethod::Xess),
                 PairingVerdict::Unsupported(_)
@@ -2250,11 +2270,11 @@ pub fn support_framegen(
             } else if !sdk.xess_frame_generation || !sdk.xell {
                 Support::Disabled(sdk_reason(
                     sdk,
-                    "XeSS 2 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
+                    "XeSS 3 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
                 ))
             } else {
                 Support::Available(
-                    "XeSS 2 Frame Generation SDK found (XeLL latency reduction included)",
+                    "XeSS 3 Frame Generation SDK found; Intel Arc and supported non-Intel SM 6.4 GPUs are eligible (SDK checks device capabilities)",
                 )
             }
         }
@@ -2712,20 +2732,22 @@ mod tests {
 
     #[test]
     fn xess_frame_generation_pairing_gate() {
-        let unsupported_gpu = support_framegen(
+        // XeSS 3 single-frame FG is cross-vendor on compatible DX12 devices.
+        // Shader Model 6.4 support is confirmed by CreateContext at runtime.
+        assert!(support_framegen(
             FrameGenMethod::Xess,
             UpscaleMethod::Xess,
             &nvidia_rtx4070(),
-            &full_sdk(),
-        );
-        assert!(unsupported_gpu.reason().unwrap().contains("Intel Arc"));
-        let support = support_framegen(
+            &full_sdk()
+        )
+        .is_available());
+        assert!(support_framegen(
             FrameGenMethod::Xess,
-            UpscaleMethod::Dlss,
-            &intel_arc_a770(),
-            &full_sdk(),
-        );
-        assert!(support.reason().unwrap().contains("XeSS upscaling"));
+            UpscaleMethod::Off,
+            &amd_rx9070(),
+            &full_sdk()
+        )
+        .is_available());
         assert!(support_framegen(
             FrameGenMethod::Xess,
             UpscaleMethod::Xess,
@@ -2733,6 +2755,46 @@ mod tests {
             &full_sdk()
         )
         .is_available());
+
+        let unsupported_pair = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Dlss,
+            &intel_arc_a770(),
+            &full_sdk(),
+        );
+        assert!(unsupported_pair
+            .reason()
+            .unwrap()
+            .contains("XeSS upscaling or Off"));
+
+        let non_dx12 = GpuFacts::from_parts(
+            VENDOR_NVIDIA,
+            0x2684,
+            "NVIDIA GeForce RTX 4090",
+            "vulkan",
+            false,
+        );
+        let unsupported_backend = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Xess,
+            &non_dx12,
+            &full_sdk(),
+        );
+        assert!(unsupported_backend
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+    }
+
+    #[test]
+    fn xell_hardware_is_available_cross_vendor_only_through_xess_fg() {
+        assert!(xell_hardware_supported(&intel_arc_a770(), FrameGenMethod::Off));
+        assert!(xell_hardware_supported(&intel_arc_a770(), FrameGenMethod::Xess));
+        assert!(!xell_hardware_supported(&nvidia_rtx4070(), FrameGenMethod::Off));
+        assert!(!xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Off));
+        assert!(xell_hardware_supported(&nvidia_rtx4070(), FrameGenMethod::Xess));
+        assert!(xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Xess));
+        assert!(!xell_hardware_supported(&llvmpipe(), FrameGenMethod::Xess));
     }
 
     /// The Latency setting: token round-trip, and the owner rule that decides
@@ -2785,7 +2847,8 @@ mod tests {
         );
     }
 
-    /// XeLL's latency reduction is supported only on Intel Arc A-Series or later.
+    /// Standalone XeLL is Arc-only, while XeSS-FG owns XeLL on supported
+    /// non-Intel Direct3D 12 devices as well.
     #[test]
     fn latency_support_gate() {
         assert!(support_latency(
@@ -2826,8 +2889,8 @@ mod tests {
             &full_sdk()
         )
         .is_available());
-        // XeLL's driver latency reduction is Intel Arc-only; SDK presence on
-        // another vendor does not make the feature supported.
+        // Standalone XeLL remains Intel Arc-only; cross-vendor XeLL is
+        // permitted only when its context is owned by XeSS Frame Generation.
         let cross = support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Off,
@@ -2848,11 +2911,25 @@ mod tests {
             assert!(!conflict.is_available());
             assert!(conflict.reason().unwrap().contains("wait-based"));
         }
-        // XeSS-FG owns XeLL on a supported Intel Arc device.
+        // XeSS-FG owns XeLL on supported Intel and non-Intel devices.
         assert!(support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Xess,
             &intel_arc_a770(),
+            &full_sdk()
+        )
+        .is_available());
+        assert!(support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &nvidia_rtx4070(),
+            &full_sdk()
+        )
+        .is_available());
+        assert!(support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &amd_rx9070(),
             &full_sdk()
         )
         .is_available());
@@ -3324,7 +3401,14 @@ mod tests {
         );
         assert!(!fsr.is_available());
         assert!(fsr.reason().unwrap().contains("exactly one frame"));
-        // XeSS is offered and clamped at runtime.
+        // XeSS 3 Multi Frame Generation offers up to x4 on Intel Arc.
+        assert!(multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X3,
+            &intel_arc_a770(),
+            &sdk
+        )
+        .is_available());
         assert!(multiplier_support(
             FrameGenMethod::Xess,
             FrameMultiplier::X4,
@@ -3332,6 +3416,38 @@ mod tests {
             &sdk
         )
         .is_available());
+        assert!(!multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X6,
+            &intel_arc_a770(),
+            &sdk
+        )
+        .is_available());
+
+        // Cross-vendor XeSS-FG supports single-frame x2, not MFG.
+        assert!(multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X2,
+            &nvidia_rtx4070(),
+            &sdk
+        )
+        .is_available());
+        for multiplier in [FrameMultiplier::X3, FrameMultiplier::X4, FrameMultiplier::X6] {
+            assert!(!multiplier_support(
+                FrameGenMethod::Xess,
+                multiplier,
+                &nvidia_rtx4070(),
+                &sdk
+            )
+            .is_available());
+            assert!(!multiplier_support(
+                FrameGenMethod::Xess,
+                multiplier,
+                &amd_rx9070(),
+                &sdk
+            )
+            .is_available());
+        }
         // Without the SDK the underlying generator is unavailable, and that
         // reason wins over the multiplier-specific one.
         let no_xess = multiplier_support(
@@ -3399,12 +3515,36 @@ mod tests {
             None
         )
         .is_available());
-        // XeSS has its own Intel Arc hardware gate and SDK multiplier model;
-        // NVIDIA's DLSS-G/VSync refresh cap must not be used as its test fixture.
+        // XeSS 3 uses x2 on cross-vendor GPUs and Intel-only MFG up to x4;
+        // DLSS's monitor-refresh cap does not apply to the XeSS proxy swapchain.
         assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X4,
+            &intel_arc_a770(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
             FrameGenMethod::Xess,
             FrameMultiplier::X6,
             &intel_arc_a770(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X2,
+            &nvidia_rtx4070(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X3,
+            &nvidia_rtx4070(),
             &sdk,
             Some(60_000)
         )
