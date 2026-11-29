@@ -326,6 +326,18 @@ pub struct Settings {
     pub effects: Effects,
     /// Enable ray-marched, shadowed volumetric fog in the RT lighting pass.
     pub volumetric_fog: bool,
+    /// Render fog on the shared ray grid at half resolution or lower. Disable for full resolution.
+    pub volumetric_fog_half_resolution: bool,
+    /// Extinction multiplier, clamped to 0.1..=3.0.
+    pub volumetric_fog_density: f32,
+    /// Maximum camera-space fog integration range in world units.
+    pub volumetric_fog_max_range: f32,
+    /// Wind animation rate for the world-space density field.
+    pub volumetric_fog_wind_speed: f32,
+    /// Allow weather to raise and locally modulate fog density.
+    pub volumetric_fog_weather: bool,
+    /// Enable broad regional density modulation.
+    pub volumetric_fog_regions: bool,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
     pub bounces: u32,
@@ -401,6 +413,12 @@ impl Default for Settings {
             reconstruction: RayReconstruction::Off,
             effects: Effects::default(),
             volumetric_fog: true,
+            volumetric_fog_half_resolution: true,
+            volumetric_fog_density: 1.0,
+            volumetric_fog_max_range: 260.0,
+            volumetric_fog_wind_speed: 1.0,
+            volumetric_fog_weather: false,
+            volumetric_fog_regions: true,
             bounces: 2,
             samples: 1,
             denoise_iterations: 2,
@@ -450,6 +468,11 @@ impl Settings {
         self.bounce_strength = finite_or(self.bounce_strength, 1.).clamp(0., 2.);
         self.reflection_roughness_cutoff =
             finite_or(self.reflection_roughness_cutoff, 0.4).clamp(0., 1.);
+        self.volumetric_fog_density = finite_or(self.volumetric_fog_density, 1.0).clamp(0.1, 3.0);
+        self.volumetric_fog_max_range =
+            finite_or(self.volumetric_fog_max_range, 260.0).clamp(80.0, 480.0);
+        self.volumetric_fog_wind_speed =
+            finite_or(self.volumetric_fog_wind_speed, 1.0).clamp(0.0, 4.0);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
     }
@@ -488,6 +511,16 @@ pub struct Plan {
     pub effects: Effects,
     /// Whether the Raywatcher volumetric medium is integrated this frame.
     pub volumetric_fog: bool,
+    /// True when fog uses the reduced shared ray grid.
+    pub volumetric_fog_half_resolution: bool,
+    /// Fog density in thousandths.
+    pub volumetric_fog_density_milli: u32,
+    /// Maximum fog integration range in world units.
+    pub volumetric_fog_max_range: u32,
+    /// Wind speed in hundredths.
+    pub volumetric_fog_wind_speed_centi: u32,
+    pub volumetric_fog_weather: bool,
+    pub volumetric_fog_regions: bool,
     /// The reconstruction provider this frame will actually try. When the
     /// provider's SDK is missing the plan already says `Off`, so the renderer
     /// and the UI cannot disagree about which one produced the pixels.
@@ -526,6 +559,12 @@ impl Plan {
             twilight_sky: false,
         },
         volumetric_fog: false,
+        volumetric_fog_half_resolution: false,
+        volumetric_fog_density_milli: 1000,
+        volumetric_fog_max_range: 260,
+        volumetric_fog_wind_speed_centi: 100,
+        volumetric_fog_weather: false,
+        volumetric_fog_regions: true,
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
         render: (0, 0),
@@ -568,7 +607,21 @@ impl Plan {
             RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
             _ => Self::SOFTWARE_GRID_BUDGET,
         };
-        let ray_scale = grid_scale(render, budget, settings.samples);
+        let budget_scale = grid_scale(render, budget, settings.samples);
+        // Fog is naturally soft, so default to a half-resolution ray grid and
+        // let the compositor's depth/normal-aware joint bilateral filter restore
+        // the full-resolution result. The full-resolution option deliberately
+        // overrides the normal frame budget and applies to all RT effects because
+        // they share one G-buffer and trace dispatch.
+        let ray_scale = if settings.volumetric_fog {
+            if settings.volumetric_fog_half_resolution {
+                budget_scale.max(2)
+            } else {
+                1
+            }
+        } else {
+            budget_scale
+        };
         let mut reconstruction = settings.reconstruction;
         if reconstruction != RayReconstruction::Off && !reconstruction_available(reconstruction) {
             reconstruction = RayReconstruction::Off;
@@ -581,6 +634,12 @@ impl Plan {
             denoise_iterations: settings.denoise_iterations,
             effects: settings.effects,
             volumetric_fog: settings.volumetric_fog,
+            volumetric_fog_half_resolution: settings.volumetric_fog_half_resolution,
+            volumetric_fog_density_milli: (settings.volumetric_fog_density * 1000.0).round() as u32,
+            volumetric_fog_max_range: settings.volumetric_fog_max_range.round() as u32,
+            volumetric_fog_wind_speed_centi: (settings.volumetric_fog_wind_speed * 100.0).round() as u32,
+            volumetric_fog_weather: settings.volumetric_fog_weather,
+            volumetric_fog_regions: settings.volumetric_fog_regions,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
@@ -796,6 +855,7 @@ mod tests {
     #[test]
     fn software_defaults_to_half_resolution_and_hardware_to_full_resolution() {
         let mut s = settings();
+        s.volumetric_fog = false;
         s.mode = RayTracingMode::Software;
         let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
         assert_eq!(plan.ray_scale, 2, "Software traces 960x540 at 1080p");
@@ -804,6 +864,23 @@ mod tests {
         let plan = Plan::decide(&s, (1920, 1080), true, |_| true);
         assert_eq!(plan.ray_scale, 1, "Hardware traces full 1080p");
         assert_eq!(plan.grid, (1920, 1080));
+    }
+
+
+    #[test]
+    fn volumetric_fog_defaults_to_half_grid_and_can_request_full_resolution() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Hardware;
+        let half = Plan::decide(&s, (1920, 1080), true, |_| true);
+        assert!(half.volumetric_fog);
+        assert!(half.volumetric_fog_half_resolution);
+        assert_eq!(half.ray_scale, 2);
+        assert_eq!(half.grid, (960, 540));
+
+        s.volumetric_fog_half_resolution = false;
+        let full = Plan::decide(&s, (1920, 1080), true, |_| true);
+        assert_eq!(full.ray_scale, 1);
+        assert_eq!(full.grid, (1920, 1080));
     }
 
     #[test]
