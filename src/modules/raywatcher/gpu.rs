@@ -853,6 +853,7 @@ struct Material {
 
 const PI: f32 = 3.14159265;
 const FOG_HISTORY_WORDS_PER_PIXEL: u32 = 6u;
+const MAX_FOG_HISTORY_SAMPLES: u32 = 32u;
 
 fn hash_u32(state: ptr<function, u32>) -> u32 {
     *state = *state * 747796405u + 2891336453u;
