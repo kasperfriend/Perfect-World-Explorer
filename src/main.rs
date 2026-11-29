@@ -2300,7 +2300,7 @@ impl PairingVerdict {
 
 /// The pairing table. DLSS Frame Generation (Streamline `sl.dlss_g`) and FSR 3
 /// Frame Generation are documented for use with other temporal upscalers.
-//// XeSS Frame Generation is documented with XeSS upscaling or native input;
+/// XeSS Frame Generation is documented with XeSS upscaling or native input;
 /// its GPU eligibility is cross-vendor for supported Shader Model 6.4 DX12
 /// devices.
 pub fn pairing(upscale: UpscaleMethod, frame_generation: FrameGenMethod) -> PairingVerdict {
