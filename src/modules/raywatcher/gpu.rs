@@ -61,6 +61,10 @@ pub struct RayParams {
     pub point_lights_pos_rad: [[f32; 4]; 128],
     /// Matching light colours: `rgb` colour, `w` intensity.
     pub point_lights_col_int: [[f32; 4]; 128],
+    /// xyz=emitter/spot axis, w=VolumetricLightShape discriminant.
+    pub point_lights_axis_shape: [[f32; 4]; 128],
+    /// x=source radius, y=inner spot cosine, z=outer spot cosine, w=casts shadows.
+    pub point_lights_source_data: [[f32; 4]; 128],
     /// Conservative world-space point-light BVH metadata and nodes. Leaf nodes
     /// reference ranges in point_light_order; internal nodes use left=index+1
     /// and max.w=right-child, matching the scene BVH encoding.
@@ -73,6 +77,8 @@ pub struct RayParams {
     pub terrain_map_bounds: [f32; 4],
     /// Previous frame's view-projection matrix, used to reproject GI reservoirs.
     pub prev_view_projection: [[f32; 4]; 4],
+    /// Previous camera origin for depth-slice-aware froxel reprojection.
+    pub prev_eye: [f32; 4],
     /// x=ReSTIR GI enabled, y=max adaptive samples, z=spatial reuse count, w=history ping-pong parity.
     pub restir: [f32; 4],
     /// Animated sun/moon direction in xyz; w is the camera-relative fog range.
@@ -81,14 +87,30 @@ pub struct RayParams {
     pub celestial_radiance: [f32; 4],
     /// x=density multiplier, y=wind speed, z=weather influence, w=regional variation.
     pub fog_controls: [f32; 4],
-    /// x=history allocation valid, y=ping-pong parity, z=history sample cap, w=reserved.
+    /// x=history allocation valid, y=ping-pong parity, z=history sample cap, w=froxel injection pass.
     pub fog_history_meta: [f32; 4],
+    /// x=phase anisotropy, y=scattering albedo, z=ambient/sky strength, w=multiple-scatter approximation.
+    pub fog_scattering: [f32; 4],
+    /// x=froxel width, y=froxel height, z=log depth slices, w=volume allocation valid.
+    pub fog_froxel_meta: [f32; 4],
 }
 
 /// Compact 6-word (24-byte) record per pixel: RGBA32F + packed depth/light + count/valid.
 pub const FOG_HISTORY_WORDS_PER_PIXEL: u64 = 6;
 pub const FOG_HISTORY_BYTES_PER_PIXEL: u64 = FOG_HISTORY_WORDS_PER_PIXEL * 4;
 pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
+/// Camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
+pub const FOG_FROXEL_DIVISOR: u32 = 16;
+pub const FOG_FROXEL_SLICES: u32 = 16;
+pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 16;
+
+pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
+    (
+        render_extent.0.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
+        render_extent.1.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
+        FOG_FROXEL_SLICES,
+    )
+}
 
 /// ReSTIR history is only reusable when the host explicitly says this frame
 /// continues the same camera history. Checking only that a previous VP exists
@@ -256,6 +278,8 @@ impl RayParams {
         let fog = config.lighting.fog_range;
         let mut pl_pos_rad = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         let mut pl_col_int = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        let mut pl_axis_shape = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        let mut pl_source_data = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         // A light can affect a visible receiver only when its influence sphere intersects
         // the camera's far-distance sphere. This conservative test removes no contributing light.
         let far = params.far.max(0.0);
@@ -274,6 +298,14 @@ impl RayParams {
             }
             pl_pos_rad[pl_count] = [l.position.x, l.position.y, l.position.z, radius];
             pl_col_int[pl_count] = [l.colour.x, l.colour.y, l.colour.z, l.intensity.max(0.0)];
+            let axis = l.direction.normalize_or_zero();
+            pl_axis_shape[pl_count] = [axis.x, axis.y, axis.z, l.shape as u32 as f32];
+            pl_source_data[pl_count] = [
+                l.source_radius.max(0.0),
+                l.inner_cone_cos.clamp(-1.0, 1.0),
+                l.outer_cone_cos.clamp(-1.0, 1.0),
+                if l.casts_shadow { 1.0 } else { 0.0 },
+            ];
             pl_count += 1;
         }
         let (light_bvh_nodes, light_bvh_order) = build_point_light_bvh(&pl_pos_rad, pl_count);
@@ -342,12 +374,15 @@ impl RayParams {
             ],
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
+            point_lights_axis_shape: pl_axis_shape,
+            point_lights_source_data: pl_source_data,
             point_light_bvh_meta: [light_bvh_nodes.len() as f32, 0.0, 0.0, 0.0],
             point_light_bvh_min: light_bvh_min,
             point_light_bvh_max: light_bvh_max,
             point_light_order: light_order,
             terrain_map_bounds: [0.0; 4],
             prev_view_projection: [[0.0; 4]; 4],
+            prev_eye: params.eye.extend(0.0).to_array(),
             restir: [
                 if plan.effects.global_illumination {
                     1.0
@@ -383,6 +418,13 @@ impl RayParams {
                 },
             ],
             fog_history_meta: [0.0, 0.0, MAX_FOG_HISTORY_SAMPLES as f32, 0.0],
+            fog_scattering: [
+                plan.volumetric_fog_anisotropy_milli as f32 / 1000.0,
+                plan.volumetric_fog_albedo_milli as f32 / 1000.0,
+                plan.volumetric_fog_ambient_milli as f32 / 1000.0,
+                plan.volumetric_fog_multiple_scattering_milli as f32 / 1000.0,
+            ],
+            fog_froxel_meta: [0.0; 4],
         }
     }
 }
@@ -788,17 +830,22 @@ struct Params {
     point_light_meta: vec4<f32>,
     point_lights_pos_rad: array<vec4<f32>, 128>,
     point_lights_col_int: array<vec4<f32>, 128>,
+    point_lights_axis_shape: array<vec4<f32>, 128>,
+    point_lights_source_data: array<vec4<f32>, 128>,
     point_light_bvh_meta: vec4<f32>,
     point_light_bvh_min: array<vec4<f32>, 63>,
     point_light_bvh_max: array<vec4<f32>, 63>,
     point_light_order: array<vec4<u32>, 32>,
     terrain_map_bounds: vec4<f32>,
     prev_vp: mat4x4<f32>,
+    prev_eye: vec4<f32>,
     restir: vec4<f32>,
     celestial_dir: vec4<f32>,
     celestial_radiance: vec4<f32>,
     fog_controls: vec4<f32>,
     fog_history_meta: vec4<f32>,
+    fog_scattering: vec4<f32>,
+    fog_froxel_meta: vec4<f32>,
 };
 
 struct RestirReservoir {
