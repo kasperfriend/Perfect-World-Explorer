@@ -45,6 +45,7 @@ use glam::Mat4;
 use std::ffi::c_void;
 use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
+use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
 use winapi::shared::dxgi1_5::IDXGISwapChain4;
 use winapi::shared::dxgiformat::{
@@ -53,6 +54,9 @@ use winapi::shared::dxgiformat::{
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::handleapi::CloseHandle;
+use winapi::um::winbase::{WaitForSingleObject, INFINITE, WAIT_FAILED};
+use winapi::um::winnt::HANDLE;
 use winapi::Interface;
 
 pub(crate) const FFX_FRAMEGENERATION_VERSION: u32 = (4 << 22) | (0 << 12) | 2;
@@ -245,6 +249,10 @@ pub struct FrameGeneration {
     swapchain_context: *mut c_void,
     /// Proxy `IDXGISwapChain4*` handed out by the swapchain context.
     proxy: *mut c_void,
+    /// Independent handle returned by `GetFrameLatencyWaitableObject`.
+    /// AMD recommends waiting on it before starting each frame so the CPU
+    /// cannot build an unbounded queue behind the frame-generation presenter.
+    frame_latency_waitable: Option<HANDLE>,
     /// `true` while the proxy is valid.
     proxy_alive: bool,
     size: (u32, u32),
@@ -300,6 +308,13 @@ impl Drop for FrameGeneration {
                 (self.loader.destroy_context)(&mut self.swapchain_context, std::ptr::null());
             }
             self.swapchain_context = std::ptr::null_mut();
+        }
+        // AMD requires closing this duplicated waitable handle only after both
+        // FidelityFX contexts have been destroyed.
+        if let Some(handle) = self.frame_latency_waitable.take() {
+            unsafe {
+                CloseHandle(handle);
+            }
         }
         if self.proxy_alive {
             unsafe {
@@ -639,6 +654,35 @@ impl FrameGeneration {
         };
         let mv_pass = FsrMotionVectorPass::new(device);
 
+        // The swapchain descriptor normally carries FRAME_LATENCY_WAITABLE_OBJECT.
+        // Query the proxy once (each GetFrameLatencyWaitableObject call returns a
+        // separately owned handle), then wait before the next rendered frame.
+        // A fallback descriptor may omit the flag; that case stays functional
+        // but logs that CPU-side queue limiting is unavailable.
+        let frame_latency_waitable = unsafe {
+            let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
+            let query_hr = (*(proxy as *mut IDXGISwapChain4)).QueryInterface(
+                &IDXGISwapChain2::uuidof(),
+                &mut swapchain2 as *mut *mut IDXGISwapChain2 as *mut *mut c_void,
+            );
+            if query_hr < 0 || swapchain2.is_null() {
+                super::diag(&format!(
+                    "[FSR FG] IDXGISwapChain2 query for frame-latency waitable object failed (HRESULT 0x{query_hr:08x}); CPU queue limiting unavailable"
+                ));
+                None
+            } else {
+                let handle = (*swapchain2).GetFrameLatencyWaitableObject();
+                (*swapchain2).Release();
+                if handle.is_null() {
+                    super::diag("[FSR FG] proxy has no frame-latency waitable object; CPU queue limiting unavailable");
+                    None
+                } else {
+                    super::diag("[FSR FG] DXGI frame-latency waitable object active");
+                    Some(handle)
+                }
+            }
+        };
+
         Ok(FrameGeneration {
             loader,
             raw_device,
@@ -647,6 +691,7 @@ impl FrameGeneration {
             fg_context,
             swapchain_context,
             proxy,
+            frame_latency_waitable,
             proxy_alive: true,
             size: display_extent,
             render_extent,
@@ -664,6 +709,20 @@ impl FrameGeneration {
                 .unwrap_or(false),
             selected_version: created_override,
         })
+    }
+
+    /// Wait until DXGI reports capacity for another frame in the proxy
+    /// swapchain. This is an app-side queue bound, not a second presentation
+    /// pacer: FSR's own swapchain threads still determine real/generated
+    /// presentation timing.
+    pub fn wait_for_frame_latency(&self) {
+        let Some(handle) = self.frame_latency_waitable else {
+            return;
+        };
+        let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if result == WAIT_FAILED {
+            super::diag("[FSR FG] WaitForSingleObject(frame-latency waitable) failed; continuing without the CPU queue wait");
+        }
     }
 
     unsafe fn make_compose(
