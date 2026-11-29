@@ -11032,6 +11032,7 @@ pub fn preview(
                 cam,
                 width,
                 height,
+                None,
                 false,
             );
         };
