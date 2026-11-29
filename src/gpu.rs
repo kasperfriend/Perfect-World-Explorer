@@ -8691,11 +8691,9 @@ pub fn run(
                                 format,
                             ) {
                                 Ok(fg) => {
-                                    // The waitable object is signalled before the
-                                    // first frame too; AMD's integration requires
-                                    // waiting before every render, not only after
-                                    // the first FSR-generated present.
-                                    fg.wait_for_frame_latency();
+                                    // Do not consume the initially-signalled
+                                    // waitable here. The first RedrawRequested
+                                    // waits exactly once, before its first render.
                                     crate::fsr::diag("FSR frame generation active (proxy swapchain on the HWND)");
                                     framegen = Some(fg);
                                 }
