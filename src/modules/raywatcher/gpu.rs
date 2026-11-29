@@ -542,17 +542,18 @@ fn create_restir_reservoir_buffer(
 
 /// One storage binding contains both screen-space history parities. The two
 /// copies live back-to-back, with parity selecting the active word offset.
-fn create_fog_history_buffers(
-    device: &wgpu::Device,
-    extent: (u32, u32),
-) -> (wgpu::Buffer, bool) {
+fn create_fog_history_buffers(device: &wgpu::Device, extent: (u32, u32)) -> (wgpu::Buffer, bool) {
     let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
     let parity_bytes = pixels.saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
     let required = parity_bytes.saturating_mul(2);
     let limits = device.limits();
     let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
         && required <= limits.max_buffer_size;
-    let size = if enabled { required } else { FOG_HISTORY_BYTES_PER_PIXEL * 2 };
+    let size = if enabled {
+        required
+    } else {
+        FOG_HISTORY_BYTES_PER_PIXEL * 2
+    };
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("raywatcher two-parity volumetric fog history"),
         size: size.max(FOG_HISTORY_BYTES_PER_PIXEL * 2),
