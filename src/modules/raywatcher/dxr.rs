@@ -993,6 +993,35 @@ mod imp {
                     d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )?
             };
+            let fog_history_bytes = u64::from(grid_extent.0.max(1))
+                .saturating_mul(u64::from(grid_extent.1.max(1)))
+                .saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
+            let fog_history_enabled = fog_history_bytes <= device.limits().max_buffer_size;
+            let fog_history_allocation = if fog_history_enabled {
+                fog_history_bytes.max(64)
+            } else {
+                FOG_HISTORY_BYTES_PER_PIXEL.max(64)
+            };
+            let fog_history = [
+                unsafe {
+                    RawBuffer::create(
+                        dev_ptr,
+                        fog_history_allocation,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?
+                },
+                unsafe {
+                    RawBuffer::create(
+                        dev_ptr,
+                        fog_history_allocation,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?
+                },
+            ];
 
             let mut tracer = Self {
                 raw_device,
@@ -1011,6 +1040,8 @@ mod imp {
                 restir_reservoirs,
                 restir_reservoirs_enabled,
                 restir_history_valid: false,
+                fog_history,
+                fog_history_enabled,
                 targets,
                 reusable_scratch,
                 reusable_instance_desc,
