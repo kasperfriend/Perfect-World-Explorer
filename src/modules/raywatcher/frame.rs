@@ -470,6 +470,12 @@ pub struct LightingRecord {
     pub diffuse: Vec3,
     /// Day/night factor, 0 at night.
     pub daylight: f32,
+    /// Direction toward the currently visible sun or moon, for aerial scattering.
+    pub celestial_direction: Vec3,
+    /// Active celestial radiance, including its elevation/intensity factor.
+    pub celestial_radiance: Vec3,
+    /// True when the active celestial source is the moon.
+    pub celestial_is_moon: bool,
     /// Fog colour, used as the infinite-distance radiance so a missed ray and
     /// the raster horizon agree.
     pub fog_colour: Vec3,
@@ -480,15 +486,56 @@ pub struct LightingRecord {
 impl Default for LightingRecord {
     fn default() -> Self {
         // The viewer's own defaults: noon, sky-blue ambient, warm sun.
+        let direction = Vec3::new(0.46, 0.8, 0.36).normalize();
+        let diffuse = Vec3::new(1., 0.96, 0.9);
         Self {
-            direction: Vec3::new(0.46, 0.8, 0.36).normalize(),
+            direction,
             ambient: Vec3::new(0.45, 0.55, 0.7),
-            diffuse: Vec3::new(1., 0.96, 0.9),
+            diffuse,
             daylight: 1.,
+            celestial_direction: direction,
+            celestial_radiance: diffuse,
+            celestial_is_moon: false,
             fog_colour: Vec3::new(0.62, 0.72, 0.86),
             fog_range: (0., 0.),
         }
     }
+}
+
+/// Keep the raster/material directional light separate from the animated
+/// celestial source used by volumetric scattering.
+fn material_lighting(
+    hour: f32,
+    daylight: f32,
+    region: Option<&crate::environment::RegionalLight>,
+) -> (Vec3, Vec3, Vec3) {
+    let angle = (hour - 6.0) * std::f32::consts::PI / 12.0;
+    let sun = Vec3::new(angle.cos() * 0.8, angle.sin().max(0.05), 0.46);
+    let ambient_level = 0.17 + 0.38 * daylight;
+    let diffuse_level = 0.07 + 0.38 * daylight;
+    let (direction, diffuse) = match region {
+        Some(light) if region_direction(light).is_some() => {
+            let d = region_direction(light).expect("checked");
+            (
+                d,
+                Vec3::new(
+                    light.diffuse[0] * diffuse_level * 2.6,
+                    light.diffuse[1] * diffuse_level * 2.6,
+                    light.diffuse[2] * diffuse_level * 2.6,
+                ),
+            )
+        }
+        _ => (sun.normalize_or_zero(), {
+            let tint = Vec3::new(sun.x.abs().max(0.35), 0.9, 0.72);
+            tint * diffuse_level * 2.6
+        }),
+    };
+    let ambient = Vec3::new(
+        ambient_level * 0.9,
+        ambient_level * 0.98,
+        ambient_level * 1.1,
+    );
+    (direction, diffuse, ambient)
 }
 
 impl LightingRecord {
@@ -511,36 +558,24 @@ impl LightingRecord {
         fog_colour: Vec3,
         fog_range: (f32, f32),
     ) -> Self {
-        let angle = (hour - 6.0) * std::f32::consts::PI / 12.0;
-        let sun = Vec3::new(angle.cos() * 0.8, angle.sin().max(0.05), 0.46);
-        let ambient_level = 0.17 + 0.38 * daylight;
-        let diffuse_level = 0.07 + 0.38 * daylight;
-        let (direction, diffuse) = match region {
-            Some(light) if region_direction(light).is_some() => {
-                let d = region_direction(light).expect("checked");
-                (
-                    d,
-                    Vec3::new(
-                        light.diffuse[0] * diffuse_level * 2.6,
-                        light.diffuse[1] * diffuse_level * 2.6,
-                        light.diffuse[2] * diffuse_level * 2.6,
-                    ),
-                )
-            }
-            _ => (sun.normalize_or_zero(), {
-                let tint = Vec3::new(sun.x.abs().max(0.35), 0.9, 0.72);
-                tint * diffuse_level * 2.6
-            }),
-        };
+        let (direction, diffuse, ambient) = material_lighting(hour, daylight, region);
+        // Keep surface/material lighting authored, but follow the visible
+        // celestial disc for volumetric scattering and its shadow rays.
+        let authored = region.map(|light| light.toward_sun).unwrap_or([
+            direction.x,
+            direction.y,
+            direction.z,
+        ]);
+        let (celestial_direction, celestial_colour, celestial_intensity, celestial_is_moon) =
+            tracked_celestial_light(hour, authored, region);
         Self {
             direction,
-            ambient: Vec3::new(
-                ambient_level * 0.9,
-                ambient_level * 0.98,
-                ambient_level * 1.1,
-            ),
+            ambient,
             diffuse,
             daylight,
+            celestial_direction,
+            celestial_radiance: celestial_colour * celestial_intensity,
+            celestial_is_moon,
             fog_colour,
             fog_range,
         }
@@ -588,9 +623,11 @@ pub fn tracked_celestial_light(
     region: Option<&crate::environment::RegionalLight>,
 ) -> (Vec3, Vec3, f32, bool) {
     let daylight = crate::environment::daylight(hour);
-    let fallback = LightingRecord::derive(hour, daylight, region, Vec3::ZERO, (0.0, 0.0));
+    // Do not call LightingRecord::derive here: derive asks for this celestial
+    // source. The material fallback is computed independently to avoid a cycle.
+    let (fallback_direction, fallback_diffuse, _) = material_lighting(hour, daylight, region);
     let Some(state) = crate::sky_time::evaluate(hour, authored) else {
-        return (fallback.direction, fallback.diffuse, daylight, false);
+        return (fallback_direction, fallback_diffuse, daylight, false);
     };
     if state.sun_elevation > 0.03 {
         let raw = crate::sky_celestial::direction(state.sun_elevation, state.azimuth);
@@ -623,7 +660,7 @@ pub fn tracked_celestial_light(
     }
     // Moonless astronomical night: pitch black with minimal starlight.
     (
-        fallback.direction,
+        fallback_direction,
         Vec3::new(0.01, 0.015, 0.025),
         0.02,
         true,
@@ -814,6 +851,7 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
+                volumetric_fog: false,
             };
             f(&mut e);
             RasterOverrides::for_effects(e, true)
@@ -1334,6 +1372,13 @@ mod tests {
         assert!(
             moon_int > 0.0 && moon_col.z > moon_col.x,
             "moonlight should be cool-tinted"
+        );
+        let night_record = LightingRecord::derive(0.0, 0.0, None, Vec3::ZERO, (0.0, 0.0));
+        assert!(night_record.celestial_is_moon);
+        assert!(night_record.celestial_direction.y > 0.1);
+        assert!(
+            night_record.celestial_radiance.z > night_record.celestial_radiance.x,
+            "the frame payload must carry the cool moon radiance into Raywatcher"
         );
     }
 

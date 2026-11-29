@@ -439,6 +439,10 @@ impl Raywatcher {
         ] {
             changed_effects |= ui.checkbox(slot, label).changed();
         }
+        changed_effects |= ui
+            .checkbox(&mut effects.volumetric_fog, "Volumetric fog")
+            .on_hover_text("Ray-marches shadowed air scattering from the active sun or moon and nearby scene lights.")
+            .changed();
         if changed_effects {
             settings.effects = effects;
         }
@@ -690,6 +694,7 @@ impl Raywatcher {
             ("contact_shadows", effects.contact_shadows),
             ("moonlit_night", effects.moonlit_night),
             ("twilight_sky", effects.twilight_sky),
+            ("volumetric_fog", effects.volumetric_fog),
         ] {
             let _ = writeln!(out, "{name}={}", u8::from(on));
         }
@@ -770,6 +775,7 @@ impl Raywatcher {
             ("contact_shadows", &mut effects.contact_shadows),
             ("moonlit_night", &mut effects.moonlit_night),
             ("twilight_sky", &mut effects.twilight_sky),
+            ("volumetric_fog", &mut effects.volumetric_fog),
         ] {
             if let Some(v) = get(name).and_then(parse_flag) {
                 *slot = v;
@@ -1089,6 +1095,7 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_fog: false,
         };
         m.set_settings(s);
         let none = m.status((640, 360), false);
@@ -1110,6 +1117,7 @@ mod tests {
         s.effects.reflections = false;
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
+        s.effects.volumetric_fog = false;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();

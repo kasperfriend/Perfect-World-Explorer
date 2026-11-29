@@ -279,6 +279,8 @@ pub struct Effects {
     pub moonlit_night: bool,
     /// Physical sunset/twilight sky & horizon scattering (Rayleigh/Mie) feeding RT reflections & GI.
     pub twilight_sky: bool,
+    /// Integrate shadowed aerial scattering along camera rays.
+    pub volumetric_fog: bool,
 }
 
 impl Default for Effects {
@@ -295,6 +297,7 @@ impl Default for Effects {
             contact_shadows: true,
             moonlit_night: true,
             twilight_sky: true,
+            volumetric_fog: true,
         }
     }
 }
@@ -311,6 +314,7 @@ impl Effects {
             self.contact_shadows,
             self.moonlit_night,
             self.twilight_sky,
+            self.volumetric_fog,
         ]
         .iter()
         .filter(|on| **on)
@@ -519,6 +523,7 @@ impl Plan {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_fog: false,
         },
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
@@ -705,6 +710,7 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_fog: false,
         };
         assert!(!s.replaces_effects());
         assert_eq!(
@@ -712,7 +718,7 @@ mod tests {
             Plan::OFF,
             "no enabled effect must not disable the raster path"
         );
-        for enable in 0..5 {
+        for enable in 0..6 {
             let mut e = Effects {
                 shadows: false,
                 lighting: false,
@@ -722,13 +728,15 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
+                volumetric_fog: false,
             };
             match enable {
                 0 => e.shadows = true,
                 1 => e.lighting = true,
                 2 => e.reflections = true,
                 3 => e.ambient_occlusion = true,
-                _ => e.global_illumination = true,
+                4 => e.global_illumination = true,
+                _ => e.volumetric_fog = true,
             }
             s.effects = e;
             assert!(s.replaces_effects(), "effect {enable} must replace");

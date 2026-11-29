@@ -75,6 +75,9 @@ pub struct RayParams {
     pub prev_view_projection: [[f32; 4]; 4],
     /// x=ReSTIR GI enabled, y=max adaptive samples, z=spatial reuse count, w=history ping-pong parity.
     pub restir: [f32; 4],
+    /// Animated sun/moon source used by the volumetric scattering integral.
+    pub celestial_direction: [f32; 4],
+    pub celestial_radiance: [f32; 4],
 }
 
 /// ReSTIR history is only reusable when the host explicitly says this frame
@@ -194,7 +197,7 @@ fn build_point_light_bvh(
 
 impl RayParams {
     /// Effect bits, mirroring [`super::plan::Effects`]:
-    /// 1 shadows, 2 lighting, 4 reflections, 8 AO, 16 GI
+    /// 1 shadows, 2 lighting, 4 reflections, 8 AO, 16 GI, 8192 volumetric fog
     pub fn effect_bits(effects: super::plan::Effects) -> u32 {
         let mut bits = 0;
         if effects.shadows {
@@ -220,6 +223,9 @@ impl RayParams {
         }
         if effects.twilight_sky {
             bits |= 4096;
+        }
+        if effects.volumetric_fog {
+            bits |= 8192;
         }
         bits
     }
@@ -338,6 +344,8 @@ impl RayParams {
                 4.0,
                 0.0,
             ],
+            celestial_direction: params.lighting.celestial_direction.extend(0.0).to_array(),
+            celestial_radiance: params.lighting.celestial_radiance.extend(0.0).to_array(),
         }
     }
 }
@@ -1300,6 +1308,193 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+fn volume_local_light(
+    position: vec3<f32>,
+    ray_direction: vec3<f32>,
+    pl_count: u32,
+    seed: u32,
+    shadows_enabled: bool,
+) -> vec3<f32> {
+    if (pl_count == 0u || params.point_light_bvh_meta.x < 0.5) {
+        return vec3<f32>(0.0);
+    }
+
+    // Reuse Raywatcher's conservative light BVH. At each pair of march
+    // segments only the strongest nearby emitter needs a visibility ray.
+    var stack: array<u32, 16>;
+    var stack_len = 1u;
+    stack[0] = 0u;
+    var best_index = 0xffffffffu;
+    var best_score = 0.0;
+    var best_falloff = 0.0;
+    var best_distance = 0.0;
+    var best_direction = vec3<f32>(0.0, 1.0, 0.0);
+
+    loop {
+        if (stack_len == 0u) {
+            break;
+        }
+        stack_len = stack_len - 1u;
+        let node_index = stack[stack_len];
+        let node_min = params.point_light_bvh_min[node_index];
+        let node_max = params.point_light_bvh_max[node_index];
+        if (!all(position >= node_min.xyz) || !all(position <= node_max.xyz)) {
+            continue;
+        }
+        if (node_min.w >= 0.0) {
+            let leaf_count = u32(node_min.w);
+            let leaf_first = u32(node_max.w);
+            for (var offset = 0u; offset < leaf_count; offset = offset + 1u) {
+                let light_index = point_light_order_at(leaf_first + offset);
+                if (light_index >= pl_count) {
+                    continue;
+                }
+                let light_pos_rad = params.point_lights_pos_rad[light_index];
+                let to_light = light_pos_rad.xyz - position;
+                let light_distance = length(to_light);
+                let falloff = point_light_falloff(light_distance, light_pos_rad.w);
+                let colour_intensity = params.point_lights_col_int[light_index];
+                let score = luminance(colour_intensity.xyz) * colour_intensity.w * falloff;
+                if (score > best_score && falloff > 0.0) {
+                    best_index = light_index;
+                    best_score = score;
+                    best_falloff = falloff;
+                    best_distance = light_distance;
+                    best_direction = to_light / max(light_distance, 1e-4);
+                }
+            }
+        } else {
+            let left = node_index + 1u;
+            let right = u32(node_max.w);
+            stack[stack_len] = right;
+            stack_len = stack_len + 1u;
+            stack[stack_len] = left;
+            stack_len = stack_len + 1u;
+        }
+    }
+
+    if (best_index == 0xffffffffu) {
+        return vec3<f32>(0.0);
+    }
+    var visibility = 1.0;
+    if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
+        let blocked = occluded_point_light(
+            position + best_direction * 0.35,
+            best_direction,
+            0.1,
+            max(best_distance - 0.55, 0.1),
+            0.0,
+            seed ^ (best_index * 0x9e3779b9u),
+        );
+        if (blocked) {
+            visibility = 0.0;
+        }
+    }
+    let ci = params.point_lights_col_int[best_index];
+    let phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
+    return ci.xyz * (ci.w * best_falloff * phase * 0.10 * visibility);
+}
+
+fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
+    let safe_extent = max(extent, vec2<u32>(1u));
+    let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(safe_extent);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    // Perfect World's camera uses reversed Z: near=1, far=0.
+    let near_h = params.inv_vp * vec4<f32>(ndc, 1.0, 1.0);
+    let far_h = params.inv_vp * vec4<f32>(ndc, 0.0, 1.0);
+    let near_w = select(-max(abs(near_h.w), 1e-8), max(abs(near_h.w), 1e-8), near_h.w >= 0.0);
+    let far_w = select(-max(abs(far_h.w), 1e-8), max(abs(far_h.w), 1e-8), far_h.w >= 0.0);
+    let near_world = near_h.xyz / near_w;
+    let far_world = far_h.xyz / far_w;
+    return normalize(far_world - near_world);
+}
+
+fn integrate_volumetric_fog(
+    origin: vec3<f32>,
+    ray_direction: vec3<f32>,
+    max_distance: f32,
+    pixel: vec2<u32>,
+    pl_count: u32,
+    shadows_enabled: bool,
+) -> vec4<f32> {
+    // The return value is (in-scattered radiance, view transmittance).
+    if (max_distance <= 6.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    var fog_start = 6.0;
+    var fog_end = 500.0;
+    var reference_span = 494.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) {
+        fog_start = max(params.fog.x * 0.18, 6.0);
+        fog_end = params.fog.y;
+        reference_span = max(fog_end - fog_start, 120.0);
+    }
+    let march_end = min(max_distance, min(fog_end, 900.0));
+    if (march_end <= fog_start + 1.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let step_length = (march_end - fog_start) / 6.0;
+    let base_density = clamp(0.55 / reference_span, 0.00025, 0.006);
+    let jitter = ign(pixel, u32(params.frame.x));
+    let celestial_dir = normalize(params.celestial_dir.xyz);
+    let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ u32(params.frame.x);
+    var transmittance = 1.0;
+    var in_scatter = vec3<f32>(0.0);
+    var directional_visibility = 1.0;
+    var local_radiance = vec3<f32>(0.0);
+
+    for (var step_index = 0u; step_index < 6u; step_index = step_index + 1u) {
+        let centred_jitter = (jitter - 0.5) * 0.65;
+        let sample_distance = fog_start + (f32(step_index) + 0.5 + centred_jitter) * step_length;
+        let sample_position = origin + ray_direction * sample_distance;
+
+        // Re-evaluate light visibility once per two segments, which preserves
+        // soft volumetric gradients without doubling the RT ray budget.
+        if ((step_index & 1u) == 0u) {
+            directional_visibility = 1.0;
+            if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
+                if (occluded(
+                    sample_position + celestial_dir * 0.45,
+                    celestial_dir,
+                    0.1,
+                    params.lens.y,
+                    seed_base ^ (step_index * 0x27d4eb2du),
+                )) {
+                    directional_visibility = 0.0;
+                }
+            }
+            local_radiance = volume_local_light(
+                sample_position,
+                ray_direction,
+                pl_count,
+                seed_base ^ (step_index * 0x165667b1u),
+                shadows_enabled,
+            );
+        }
+
+        // A gentle ground-biased density profile lets low-lying mist collect
+        // naturally while leaving high ridges and distant sky clearer.
+        let altitude = max(sample_position.y - 10.0, 0.0);
+        let height_density = clamp(exp(-altitude * 0.0014), 0.42, 1.0);
+        let sigma_t = base_density * height_density;
+        let segment_transmittance = exp(-sigma_t * step_length);
+        let segment_scattering = (1.0 - segment_transmittance) * 0.86;
+
+        let phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
+        let celestial = params.celestial_radiance.xyz * (phase * 0.10 * directional_visibility);
+        let ambient = params.ambient.xyz * 0.10
+            + srgb_to_linear(params.fog_colour.xyz) * 0.025;
+        let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
+        in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
+        transmittance = transmittance * segment_transmittance;
+    }
+    return vec4<f32>(
+        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(1.65)),
+        clamp(transmittance, 0.0, 1.0),
+    );
+}
+
 fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32) -> vec3<f32> {
     var glow_sum = vec3<f32>(0.0);
     let inv_dir = safe_inv_dir(dir);
@@ -1607,8 +1802,31 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let layered = params.effects.w > 0.5;
     if (dist <= 0.0) {
         let sky_rgb = textureLoad(src_gbuf_raster, ip, 0).rgb;
-        textureStore(out_colour, ip, vec4<f32>(select(sky_rgb, vec3<f32>(0.0), layered), 1.0));
-        textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, 0.0, 0.0));
+        let sky_effects = u32(round(params.effects.y));
+        let sky_debug = u32(round(params.counts.w));
+        let sky_enabled = (sky_effects & 8192u) != 0u && sky_debug == 0u;
+        let sky_shadows = (sky_effects & 1u) != 0u;
+        let sky_pl_count = min(u32(round(params.point_light_meta.x)), 128u);
+        var sky_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        if (sky_enabled) {
+            let sky_direction = ray_direction_for_pixel(id.xy, extent);
+            sky_volume = integrate_volumetric_fog(
+                params.eye.xyz,
+                sky_direction,
+                params.lens.y,
+                id.xy,
+                sky_pl_count,
+                sky_shadows,
+            );
+        }
+        let sky_output = select(
+            sky_rgb * sky_volume.a + sky_volume.rgb,
+            sky_volume.rgb,
+            layered,
+        );
+        let sky_alpha = select(1.0, sky_volume.a, layered);
+        textureStore(out_colour, ip, vec4<f32>(sky_output, sky_alpha));
+        textureStore(out_guide, ip, vec4<f32>(sky_volume.a, 1.0, 0.0, 0.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(0.0, 1.0, 0.0, 1.0));
         textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.04));
@@ -1640,11 +1858,26 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let bits_contact_shadows = (effects & 256u) != 0u;
     let bits_moonlit_night = (effects & 512u) != 0u;
     let bits_weather = (effects & 2048u) != 0u;
+    let bits_volumetric_fog = (effects & 8192u) != 0u;
     let trace_water_reflection = bits_reflections
         && u32(round(params.counts.w)) == 0u;
-    // Keep native water only when RT reflections are disabled or a debug view owns the output.
+    let pl_count = min(u32(round(params.point_light_meta.x)), 128u);
+    // Keep native water when RT reflections are disabled, but still scatter
+    // volumetric light over it and attenuate the raster base by view transmittance.
     if (is_water && !trace_water_reflection) {
-        textureStore(out_colour, ip, vec4<f32>(select(raster_rgb, vec3<f32>(0.0), layered), 1.0));
+        var water_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        if (bits_volumetric_fog && u32(round(params.counts.w)) == 0u) {
+            water_volume = integrate_volumetric_fog(
+                params.eye.xyz, view_dir, dist, id.xy, pl_count, bits_shadows,
+            );
+        }
+        let water_output = select(
+            raster_rgb * water_volume.a + water_volume.rgb,
+            water_volume.rgb,
+            layered,
+        );
+        let water_alpha = select(1.0, water_volume.a, layered);
+        textureStore(out_colour, ip, vec4<f32>(water_output, water_alpha));
         textureStore(out_guide, ip, vec4<f32>(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
@@ -1672,9 +1905,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let debug_mode_early = u32(round(params.counts.w));
+    var volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (bits_volumetric_fog && debug_mode_early == 0u) {
+        volume = integrate_volumetric_fog(
+            params.eye.xyz, view_dir, dist, id.xy, pl_count, bits_shadows,
+        );
+    }
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        textureStore(out_colour, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
+        textureStore(out_colour, ip, vec4<f32>(volume.rgb, volume.a));
+        textureStore(out_guide, ip, vec4<f32>(volume.a, 1.0, dist, 1.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
         textureStore(out_albedo, ip, vec4<f32>(raster_rgb, roughness));
@@ -1685,7 +1924,6 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let base_samples = max(u32(params.frame.y), 1u);
     let samples = adaptive_ray_samples(ip, dist, normal, roughness, is_water, base_samples);
     let max_bounces = min(u32(round(params.frame.z)), 6u);
-    let pl_count = min(u32(round(params.point_light_meta.x)), 128u);
     var state = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ u32(params.frame.x) * 0xc2b2ae35u;
     var accum_shadow = 0.0;
     var accum_trans = vec3<f32>(0.0);
@@ -2026,7 +2264,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
+    // Optional aerial transport is integrated after surface lighting so its scattering
+    // remains independent of receiver albedo and shares the same visibility scene.
     var point_light_halos = vec3<f32>(0.0);
 
     // Enhancement #18: Water-to-Wall caustic indirect bounce onto bridges, piers & cliffs.
@@ -2581,7 +2820,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let spec_f0 = select(select(0.02, 0.06, is_glossy_trim), 0.18, is_water);
-    if (is_water && debug_mode_early == 0u) {
+    if (debug_mode_early == 0u && bits_volumetric_fog) {
+        if (is_water) {
+            // Water's base colour remains in the compositor; this is the
+            // additive in-scattered radiance plus its view transmittance.
+            out_rgb = volume.rgb;
+            out_lf = select(1.0, volume.a, layered);
+        } else {
+            // Keep scattering in the temporally/spatially denoised lighting
+            // layer, not the separately filtered reflection contribution.
+            out_rgb = out_rgb * volume.a + volume.rgb;
+            if (layered) {
+                out_lf = out_lf * volume.a;
+            } else {
+                out_lf = 1.0;
+            }
+        }
+    } else if (is_water && debug_mode_early == 0u) {
         out_rgb = vec3<f32>(0.0);
         out_lf = 1.0;
     }
@@ -3103,7 +3358,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Sky is already passed through by the reconstruction prep stage. Keep
     // that exact result when this compositor is only restoring native water.
     if (z_center <= 0.0) {
-        return select(raster, textureLoad(src_rt, px, 0), comp_params.y > 0.5);
+        let sky_rt = textureLoad(src_rt, px, 0);
+        if (comp_params.y > 0.5) {
+            return sky_rt;
+        }
+        return vec4<f32>(raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb, raster.a);
     }
 
     let n_center_coord = clamp(
@@ -3119,7 +3378,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Keep the native water byte-for-byte unless an RT reflection was actually
     // traced. In active mode its raster base/refraction stays and RT adds only mirror radiance.
     if (is_water && comp_params.z <= 0.5) {
-        return raster;
+        let native_water_rt = textureLoad(src_rt, px, 0);
+        if (comp_params.y > 0.5) {
+            return native_water_rt;
+        }
+        return vec4<f32>(
+            raster.rgb * clamp(native_water_rt.a, 0.0, 1.0) + native_water_rt.rgb,
+            raster.a,
+        );
     }
     // In this mode the ray image is already composited. DLSS RR in layered mode
     // includes the raster base; explicit replace-raster mode does not.
@@ -6604,6 +6870,24 @@ mod phase_r1_tests {
     }
 
     #[test]
+    fn volumetric_fog_uses_a_dedicated_effect_bit_and_moon_payload() {
+        let mut effects = super::super::plan::Effects::default();
+        assert_ne!(RayParams::effect_bits(effects) & 8192, 0);
+        effects.volumetric_fog = false;
+        assert_eq!(RayParams::effect_bits(effects) & 8192, 0);
+
+        let lighting = super::super::frame::LightingRecord::derive(
+            0.0,
+            0.0,
+            None,
+            glam::Vec3::ZERO,
+            (0.0, 0.0),
+        );
+        assert!(lighting.celestial_is_moon);
+        assert!(lighting.celestial_radiance.z > lighting.celestial_radiance.x);
+    }
+
+    #[test]
     fn restir_reservoir_matches_the_64_byte_shader_record() {
         assert_eq!(std::mem::size_of::<RestirReservoir>(), 64);
         assert_eq!(std::mem::align_of::<RestirReservoir>(), 4);
@@ -7136,12 +7420,18 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
-    fn sun_moon_volumetric_shafts_stay_disabled_while_celestial_sprites_render() {
+    fn volumetric_fog_is_ray_marched_with_celestial_and_local_light_sources() {
         let dxr = include_str!("dxr_trace.hlsl");
-        assert!(!RAY_SHADER.contains("True World-Space Ray-Marched Volumetric God-Rays"));
-        assert!(!dxr.contains("True World-Space Ray-Marched Volumetric God-Rays"));
-        assert!(RAY_SHADER.contains("point_light_halos"));
-        assert!(dxr.contains("point_light_halos"));
+        assert!(RAY_SHADER.contains("fn integrate_volumetric_fog("));
+        assert!(dxr.contains("float4 integrate_volumetric_fog("));
+        assert!(RAY_SHADER.contains("volume_local_light("));
+        assert!(dxr.contains("volume_local_light("));
+        assert!(RAY_SHADER.contains("params.celestial_radiance.xyz"));
+        assert!(dxr.contains("params.celestial_radiance.xyz"));
+        assert!(RAY_SHADER.contains("occluded("));
+        assert!(dxr.contains("occluded_opacity("));
+        assert!(RAY_SHADER.contains("point_light_falloff("));
+        assert!(dxr.contains("point_light_falloff("));
 
         let sky_source = include_str!("../../sky_gpu.rs");
         let shader = sky_source

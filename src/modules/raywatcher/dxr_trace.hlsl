@@ -31,6 +31,8 @@ struct Params {
     float4 terrain_map_bounds;          // x: min_x, y: max_z, z: inv_diameter, w: valid (>0.5)
     column_major float4x4 prev_vp;
     float4 restir; // x=reservoir buffer enabled, y=max adaptive samples, z=spatial reuse count, w=history parity
+    float4 celestial_dir;
+    float4 celestial_radiance;
 };
 
 struct Tri {
@@ -104,6 +106,17 @@ float rand01(inout uint state) {
 
 float luma(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Decode the authored fog colour before adding it to linear in-scattered radiance.
+float3 srgb_to_linear(float3 c) {
+    float3 x = max(c, float3(0.0, 0.0, 0.0));
+    float3 lo = x / 12.92;
+    float3 hi = pow((x + 0.055) / 1.055, 2.4);
+    return float3(
+        x.r <= 0.04045 ? lo.r : hi.r,
+        x.g <= 0.04045 ? lo.g : hi.g,
+        x.b <= 0.04045 ? lo.b : hi.b);
 }
 
 // Interleaved Gradient Noise for per-pixel decorrelation of shadows, AO, and god rays.
@@ -692,11 +705,187 @@ float3 detail_offscreen_albedo(float3 hit_pos, float3 hit_normal, float3 base_al
 // caustics, or subsurface scattering. The original realistic-water features
 // were removed to match the native client's simple water appearance.
 
-// Feature #1: Henyey-Greenstein forward-scattering phase for volumetric god rays.
+// Henyey-Greenstein phase function for volumetric fog and aerial scattering.
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+}
+
+
+float3 volume_local_light(
+    float3 position,
+    float3 ray_direction,
+    uint pl_count,
+    uint seed,
+    bool shadows_enabled,
+    uint opaque_offset,
+    uint tri_count) {
+    if (pl_count == 0u || params.point_light_bvh_meta.x < 0.5) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    // Reuse the scene's conservative point-light BVH; only the strongest
+    // nearby emitter is visibility-tested at a pair of march segments.
+    uint stack[16];
+    uint stack_len = 1u;
+    stack[0] = 0u;
+    uint best_index = 0xffffffffu;
+    float best_score = 0.0;
+    float best_falloff = 0.0;
+    float best_distance = 0.0;
+    float3 best_direction = float3(0.0, 1.0, 0.0);
+
+    while (stack_len > 0u) {
+        uint node_index = stack[--stack_len];
+        float4 node_min = params.point_light_bvh_min[node_index];
+        float4 node_max = params.point_light_bvh_max[node_index];
+        if (any(position < node_min.xyz) || any(position > node_max.xyz)) {
+            continue;
+        }
+        if (node_min.w >= 0.0) {
+            uint leaf_count = (uint)node_min.w;
+            uint leaf_first = (uint)node_max.w;
+            for (uint offset = 0u; offset < leaf_count; ++offset) {
+                uint light_index = point_light_order_at(leaf_first + offset);
+                if (light_index >= pl_count) {
+                    continue;
+                }
+                float4 light_pos_rad = params.point_lights_pos_rad[light_index];
+                float3 to_light = light_pos_rad.xyz - position;
+                float light_distance = length(to_light);
+                float falloff = point_light_falloff(light_distance, light_pos_rad.w);
+                float4 colour_intensity = params.point_lights_col_int[light_index];
+                float score = luma(colour_intensity.rgb) * colour_intensity.w * falloff;
+                if (score > best_score && falloff > 0.0) {
+                    best_index = light_index;
+                    best_score = score;
+                    best_falloff = falloff;
+                    best_distance = light_distance;
+                    best_direction = to_light / max(light_distance, 1e-4);
+                }
+            }
+        } else {
+            // The builder stores left as index+1 and the right child explicitly.
+            stack[stack_len++] = (uint)node_max.w;
+            stack[stack_len++] = node_index + 1u;
+        }
+    }
+
+    if (best_index == 0xffffffffu) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float visibility = 1.0;
+    if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
+        bool blocked = occluded_point_light(
+            position + best_direction * 0.35,
+            best_direction,
+            0.1,
+            max(best_distance - 0.55, 0.1),
+            0.0,
+            0.0,
+            opaque_offset,
+            tri_count);
+        visibility = blocked ? 0.0 : 1.0;
+    }
+    float4 ci = params.point_lights_col_int[best_index];
+    float phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
+    return ci.rgb * (ci.w * best_falloff * phase * 0.10 * visibility);
+}
+
+float3 ray_direction_for_pixel(uint2 pixel, uint2 extent) {
+    float2 safe_extent = max(float2(extent), float2(1.0, 1.0));
+    float2 uv = (float2(pixel) + 0.5) / safe_extent;
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    // Perfect World's camera uses reversed Z: near=1, far=0.
+    float4 near_h = mul(params.inv_vp, float4(ndc, 1.0, 1.0));
+    float4 far_h = mul(params.inv_vp, float4(ndc, 0.0, 1.0));
+    float near_w = near_h.w < 0.0 ? -max(abs(near_h.w), 1e-8) : max(abs(near_h.w), 1e-8);
+    float far_w = far_h.w < 0.0 ? -max(abs(far_h.w), 1e-8) : max(abs(far_h.w), 1e-8);
+    float3 near_world = near_h.xyz / near_w;
+    float3 far_world = far_h.xyz / far_w;
+    return normalize(far_world - near_world);
+}
+
+float4 integrate_volumetric_fog(
+    float3 origin,
+    float3 ray_direction,
+    float max_distance,
+    uint2 pixel,
+    uint pl_count,
+    bool shadows_enabled,
+    uint opaque_offset,
+    uint tri_count) {
+    // Return in-scattered radiance and view transmittance.
+    if (max_distance <= 6.0) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float fog_start = 6.0;
+    float fog_end = 500.0;
+    float reference_span = 494.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) {
+        fog_start = max(params.fog.x * 0.18, 6.0);
+        fog_end = params.fog.y;
+        reference_span = max(fog_end - fog_start, 120.0);
+    }
+    float march_end = min(max_distance, min(fog_end, 900.0));
+    if (march_end <= fog_start + 1.0) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float step_length = (march_end - fog_start) / 6.0;
+    float base_density = clamp(0.55 / reference_span, 0.00025, 0.006);
+    float jitter = ign(pixel, (uint)params.frame.x);
+    float3 celestial_dir = normalize(params.celestial_dir.xyz);
+    uint seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ (uint)params.frame.x;
+    float transmittance = 1.0;
+    float3 in_scatter = float3(0.0, 0.0, 0.0);
+    float directional_visibility = 1.0;
+    float3 local_radiance = float3(0.0, 0.0, 0.0);
+
+    [unroll]
+    for (uint step_index = 0u; step_index < 6u; ++step_index) {
+        float centred_jitter = (jitter - 0.5) * 0.65;
+        float sample_distance = fog_start + (float(step_index) + 0.5 + centred_jitter) * step_length;
+        float3 sample_position = origin + ray_direction * sample_distance;
+
+        if ((step_index & 1u) == 0u) {
+            directional_visibility = 1.0;
+            if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
+                bool blocked = occluded_opacity(
+                    sample_position + celestial_dir * 0.45,
+                    celestial_dir,
+                    0.1,
+                    params.lens.y,
+                    opaque_offset,
+                    tri_count);
+                directional_visibility = blocked ? 0.0 : 1.0;
+            }
+            local_radiance = volume_local_light(
+                sample_position,
+                ray_direction,
+                pl_count,
+                seed_base ^ (step_index * 0x165667b1u),
+                shadows_enabled,
+                opaque_offset,
+                tri_count);
+        }
+
+        // Exponential height falloff keeps upper air clearer than valleys.
+        float altitude = max(sample_position.y - 10.0, 0.0);
+        float height_density = clamp(exp(-altitude * 0.0014), 0.42, 1.0);
+        float sigma_t = base_density * height_density;
+        float segment_transmittance = exp(-sigma_t * step_length);
+        float segment_scattering = (1.0 - segment_transmittance) * 0.86;
+
+        float phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
+        float3 celestial = params.celestial_radiance.xyz * (phase * 0.10 * directional_visibility);
+        float3 ambient = params.ambient.xyz * 0.10 + srgb_to_linear(params.fog_colour.xyz) * 0.025;
+        float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
+        in_scatter += source_radiance * (transmittance * segment_scattering);
+        transmittance *= segment_transmittance;
+    }
+    return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.65, 1.65, 1.65)), saturate(transmittance));
 }
 
 float3 ggx_sample(float3 normal, float roughness, float u1, float u2) {
@@ -1021,7 +1210,22 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     if (dist <= 0.0) {
         float3 sky_rgb = src_gbuf_raster.Load(int3(id.xy, 0)).rgb;
         bool layered_sky = params.effects.w > 0.5;
-        float4 sky_out = float4(layered_sky ? float3(0.0, 0.0, 0.0) : sky_rgb, 1.0);
+        uint sky_effects = uint(round(params.effects.y));
+        bool sky_enabled = ((sky_effects & 8192u) != 0u) && uint(round(params.counts.w)) == 0u;
+        bool sky_shadows = (sky_effects & 1u) != 0u;
+        uint sky_pl_count = min(uint(round(params.point_light_meta.x)), 128u);
+        float4 sky_volume = float4(0.0, 0.0, 0.0, 1.0);
+        if (sky_enabled) {
+            float3 sky_direction = ray_direction_for_pixel(id.xy, extent);
+            sky_volume = integrate_volumetric_fog(
+                params.eye.xyz, sky_direction, params.lens.y, id.xy,
+                sky_pl_count, sky_shadows,
+                uint(round(params.fog.w)), uint(params.counts.x));
+        }
+        float3 sky_output = layered_sky
+            ? sky_volume.rgb
+            : sky_rgb * sky_volume.a + sky_volume.rgb;
+        float4 sky_out = float4(sky_output, layered_sky ? sky_volume.a : 1.0);
         out_colour[id.xy] = sky_out;
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, 0.0, 0.0);
@@ -1063,11 +1267,25 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     bool bits_moonlit_night = (effects & 512u) != 0u;
     bool bits_weather = (effects & 2048u) != 0u;
     bool bits_twilight_sky = (effects & 4096u) != 0u;
+    bool bits_volumetric_fog = (effects & 8192u) != 0u;
     bool trace_water_reflection = bits_reflections
         && uint(round(params.counts.w)) == 0u;
-    // Keep native water only when RT reflections are disabled or a debug view owns the output.
+    uint opaque_offset = uint(round(params.fog.w));
+    uint tri_count = uint(params.counts.x);
+    uint pl_count = min(uint(round(params.point_light_meta.x)), 128u);
+    // Keep native water when RT reflections are disabled, but still scatter
+    // volumetric light over the water plane and attenuate its raster base.
     if (is_water && !trace_water_reflection) {
-        out_colour[id.xy] = float4(layered ? float3(0.0, 0.0, 0.0) : raster_rgb, 1.0);
+        float4 water_volume = float4(0.0, 0.0, 0.0, 1.0);
+        if (bits_volumetric_fog && uint(round(params.counts.w)) == 0u) {
+            water_volume = integrate_volumetric_fog(
+                params.eye.xyz, view_dir, dist, id.xy, pl_count,
+                bits_shadows, opaque_offset, tri_count);
+        }
+        float3 water_output = layered
+            ? water_volume.rgb
+            : raster_rgb * water_volume.a + water_volume.rgb;
+        out_colour[id.xy] = float4(water_output, layered ? water_volume.a : 1.0);
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness);
         }
@@ -1134,10 +1352,16 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     }
 
     uint debug_mode_early = uint(round(params.counts.w));
+    float4 volume = float4(0.0, 0.0, 0.0, 1.0);
+    if (bits_volumetric_fog && debug_mode_early == 0u) {
+        volume = integrate_volumetric_fog(
+            params.eye.xyz, view_dir, dist, id.xy, pl_count,
+            bits_shadows, opaque_offset, tri_count);
+    }
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        out_colour[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        out_colour[id.xy] = float4(volume.rgb, volume.a);
         if (params.point_light_meta.w > 0.5) {
-            out_guide[id.xy] = float4(1.0, 1.0, dist, 1.0);
+            out_guide[id.xy] = float4(volume.a, 1.0, dist, 1.0);
         }
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
@@ -1151,9 +1375,6 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     uint base_samples = max(uint(params.frame.y), 1u);
     uint samples = adaptive_ray_samples(id.xy, dist, normal, roughness, is_water, base_samples);
     uint max_bounces = min(uint(round(params.frame.z)), 6u);
-    uint opaque_offset = uint(round(params.fog.w));
-    uint tri_count = uint(params.counts.x);
-    uint pl_count = min(uint(round(params.point_light_meta.x)), 128u);
     uint state = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ uint(params.frame.x) * 0xc2b2ae35u;
 
     float accum_shadow = 0.0;
@@ -1586,7 +1807,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
+    // The optional aerial transport pass below contributes directional and local-light
+    // scattering without changing the receiver's surface-light model.
     float3 point_light_halos = float3(0.0, 0.0, 0.0);
 
     // Enhancement #3: Subtle, smooth edge-free Volumetric Light Halos around world lanterns/portals
@@ -2167,7 +2389,23 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         store_refl = float3(0.0, 0.0, 0.0);
     }
 
-    if (is_water && debug_mode_early == 0u) {
+    if (debug_mode_early == 0u && bits_volumetric_fog) {
+        if (is_water) {
+            // Water's base stays in the compositor; this is its in-scattered
+            // radiance and view transmittance.
+            out_rgb = volume.rgb;
+            out_lf = layered ? volume.a : 1.0;
+        } else {
+            // Keep aerial radiance in the temporally/spatially denoised RT
+            // lighting layer rather than the separately filtered reflection.
+            out_rgb = out_rgb * volume.a + volume.rgb;
+            if (layered) {
+                out_lf *= volume.a;
+            } else {
+                out_lf = 1.0;
+            }
+        }
+    } else if (is_water && debug_mode_early == 0u) {
         out_rgb = float3(0.0, 0.0, 0.0);
         out_lf = 1.0;
     }
