@@ -1394,7 +1394,7 @@ fn volume_local_light(
     }
     let ci = params.point_lights_col_int[best_index];
     let phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
-    return ci.xyz * (ci.w * best_falloff * phase * 0.10 * visibility);
+    return ci.xyz * (ci.w * best_falloff * phase * 0.18 * visibility);
 }
 
 fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
@@ -1436,9 +1436,10 @@ fn integrate_volumetric_fog(
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    let step_length = (march_end - fog_start) / 6.0;
-    let base_density = clamp(0.55 / reference_span, 0.00025, 0.006);
-    let jitter = ign(pixel, u32(params.frame.x));
+    let step_length = (march_end - fog_start) / 8.0;
+    let base_density = clamp(1.8 / reference_span, 0.0008, 0.012);
+    // Stable between frames because this additive channel is composited separately.
+    let jitter = ign(pixel, 0u);
     let celestial_dir = normalize(params.celestial_dir.xyz);
     let seed_base = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ u32(params.frame.x);
     var transmittance = 1.0;
@@ -1446,8 +1447,8 @@ fn integrate_volumetric_fog(
     var directional_visibility = 1.0;
     var local_radiance = vec3<f32>(0.0);
 
-    for (var step_index = 0u; step_index < 6u; step_index = step_index + 1u) {
-        let centred_jitter = (jitter - 0.5) * 0.65;
+    for (var step_index = 0u; step_index < 8u; step_index = step_index + 1u) {
+        let centred_jitter = (jitter - 0.5) * 0.22;
         let sample_distance = fog_start + (f32(step_index) + 0.5 + centred_jitter) * step_length;
         let sample_position = origin + ray_direction * sample_distance;
 
@@ -1481,18 +1482,19 @@ fn integrate_volumetric_fog(
         let height_density = clamp(exp(-altitude * 0.0014), 0.42, 1.0);
         let sigma_t = base_density * height_density;
         let segment_transmittance = exp(-sigma_t * step_length);
-        let segment_scattering = (1.0 - segment_transmittance) * 0.86;
+        let segment_scattering = (1.0 - segment_transmittance) * 0.92;
 
+        // Forward-biased Mie scattering reveals the shadowed sun/moon shafts.
         let phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
-        let celestial = params.celestial_radiance.xyz * (phase * 0.10 * directional_visibility);
-        let ambient = params.ambient.xyz * 0.10
-            + srgb_to_linear(params.fog_colour.xyz) * 0.025;
+        let celestial = params.celestial_radiance.xyz * (phase * 0.22 * directional_visibility);
+        let ambient = params.ambient.xyz * 0.035
+            + srgb_to_linear(params.fog_colour.xyz) * 0.006;
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
         in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
         transmittance = transmittance * segment_transmittance;
     }
     return vec4<f32>(
-        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(1.65)),
+        clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(2.4)),
         clamp(transmittance, 0.0, 1.0),
     );
 }
@@ -1807,7 +1809,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let sky_effects = u32(round(params.effects.y));
         let sky_debug = u32(round(params.counts.w));
         let sky_enabled = (sky_effects & 8192u) != 0u && sky_debug == 0u;
-        let sky_shadows = (sky_effects & 1u) != 0u;
+        let sky_shadows = true;
         let sky_pl_count = min(u32(round(params.point_light_meta.x)), 128u);
         var sky_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if (sky_enabled) {
@@ -1870,7 +1872,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         var water_volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if (bits_volumetric_fog && u32(round(params.counts.w)) == 0u) {
             water_volume = integrate_volumetric_fog(
-                params.eye.xyz, view_dir, dist, id.xy, pl_count, bits_shadows,
+                params.eye.xyz, view_dir, dist, id.xy, pl_count, true,
             );
         }
         let water_output = select(
@@ -1910,13 +1912,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     var volume = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (bits_volumetric_fog && debug_mode_early == 0u) {
         volume = integrate_volumetric_fog(
-            params.eye.xyz, view_dir, dist, id.xy, pl_count, bits_shadows,
+            params.eye.xyz, view_dir, dist, id.xy, pl_count, true,
         );
     }
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        textureStore(out_colour, ip, vec4<f32>(volume.rgb, volume.a));
-        textureStore(out_guide, ip, vec4<f32>(volume.a, 1.0, dist, 1.0));
-        textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_colour, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
+        textureStore(out_reflection, ip, vec4<f32>(volume.rgb, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
         textureStore(out_albedo, ip, vec4<f32>(raster_rgb, roughness));
         restir_clear(reservoir_index);
@@ -2824,19 +2826,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let spec_f0 = select(select(0.02, 0.06, is_glossy_trim), 0.18, is_water);
     if (debug_mode_early == 0u && bits_volumetric_fog) {
         if (is_water) {
-            // Water's base colour remains in the compositor; this is the
-            // additive in-scattered radiance plus its view transmittance.
+            // Water is composed without diffuse-albedo recovery.
             out_rgb = volume.rgb;
             out_lf = select(1.0, volume.a, layered);
+        } else if (layered) {
+            // Add scattering after receiver-albedo recovery so air radiance
+            // is not multiplied by the terrain/building surface texture.
+            out_rgb = out_rgb * volume.a;
+            out_lf = out_lf * volume.a;
+            store_refl = store_refl + volume.rgb;
         } else {
-            // Keep scattering in the temporally/spatially denoised lighting
-            // layer, not the separately filtered reflection contribution.
             out_rgb = out_rgb * volume.a + volume.rgb;
-            if (layered) {
-                out_lf = out_lf * volume.a;
-            } else {
-                out_lf = 1.0;
-            }
+            out_lf = 1.0;
         }
     } else if (is_water && debug_mode_early == 0u) {
         out_rgb = vec3<f32>(0.0);
@@ -3357,18 +3358,17 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         ddim - vec2<i32>(1),
     );
     let z_center = textureLoad(src_depth, dpx, 0);
-    // Raywatcher stores aerial scattering in src_rt.rgb and view
-    // transmittance in src_rt.a for layered reconstruction. Restore the
-    // raster sky here; replace-raster mode already contains the full result.
+    // Layered ray output stores only sky scattering/transmittance; DLSS RR
+    // and replace-raster modes already carry a complete sky colour.
     if (z_center <= 0.0) {
         let sky_rt = textureLoad(src_rt, px, 0);
         if (comp_params.y > 0.5) {
-            return vec4<f32>(
-                raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb,
-                raster.a,
-            );
+            return sky_rt;
         }
-        return sky_rt;
+        return vec4<f32>(
+            raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb,
+            raster.a,
+        );
     }
 
     let n_center_coord = clamp(
@@ -3489,13 +3489,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let full_albedo = clamp(raster.rgb * eff_gain, vec3<f32>(0.002), vec3<f32>(0.92));
         // Add volumetric god rays (#1) & subtle calibrated glossy trim reflections (#3)
         // directly without multiplying by wall albedo.
-        let refl_dim = vec2<i32>(textureDimensions(src_reflection));
-        let refl_coord = clamp(
-            vec2<i32>(i.uv * vec2<f32>(refl_dim)),
-            vec2<i32>(0),
-            refl_dim - vec2<i32>(1),
-        );
-        let add_refl = textureLoad(src_reflection, refl_coord, 0).rgb;
+        let add_refl = textureSampleLevel(src_reflection, src_samp, i.uv, 0.0).rgb;
         layered = max(raster.rgb * light_factor + full_albedo * rt.rgb + add_refl, vec3<f32>(0.0));
     }
     return vec4<f32>(layered, raster.a);
@@ -7294,6 +7288,13 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
+    fn layered_sky_restores_raster_and_applies_volume_transmittance() {
+        assert!(COMPOSITE_SHADER.contains("if (z_center <= 0.0)"));
+        assert!(COMPOSITE_SHADER.contains("return sky_rt;"));
+        assert!(COMPOSITE_SHADER.contains("raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb"));
+    }
+
+    #[test]
     fn composite_keeps_native_water_until_rt_reflections_are_ready() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(COMPOSITE_SHADER.contains("if (is_water && comp_params.z <= 0.5)"));
@@ -7444,6 +7445,14 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("occluded_opacity("));
         assert!(RAY_SHADER.contains("point_light_falloff("));
         assert!(dxr.contains("point_light_falloff("));
+        assert!(RAY_SHADER.contains("step_index < 8u"));
+        assert!(dxr.contains("step_index < 8u"));
+        assert!(RAY_SHADER.contains("1.8 / reference_span"));
+        assert!(dxr.contains("1.8 / reference_span"));
+        assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
+        assert!(dxr.contains("store_refl += volume.rgb"));
+        assert!(COMPOSITE_SHADER.contains("raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb"));
+        assert!(COMPOSITE_SHADER.contains("if (comp_params.y > 0.5) {\n            return sky_rt;"));
 
         let sky_source = include_str!("../../sky_gpu.rs");
         let shader = sky_source

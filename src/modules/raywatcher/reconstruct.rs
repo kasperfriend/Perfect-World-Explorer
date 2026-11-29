@@ -282,11 +282,24 @@ fn fs(i: VOut) -> FOut {
         }
     }
 
-    // Sky pixels pass through 100% untouched (with exact sky-dome motion vectors)
-    // so clouds never ghost and rooftop GI never bleeds onto sky in DLSS RR.
+    // Preserve sky depth/motion metadata while carrying the layered sky volume
+    // into DLSS RR instead of discarding the ray-traced scattering.
     var out: FOut;
     if (d <= 1e-6) {
-        out.color = vec4<f32>(raster_rgb, 1.0);
+        let sky_grid_dim = vec2<f32>(textureDimensions(src_colour));
+        let sky_grid_coord = vec2<i32>(clamp(
+            i.uv * sky_grid_dim,
+            vec2<f32>(0.0),
+            sky_grid_dim - vec2<f32>(1.0),
+        ));
+        let sky_ray = textureLoad(src_colour, sky_grid_coord, 0);
+        let layered_sky = prep_u.flags.x > 0.5;
+        let sky_colour = select(
+            sky_ray.rgb,
+            raster_rgb * clamp(sky_ray.a, 0.0, 1.0) + sky_ray.rgb,
+            layered_sky,
+        );
+        out.color = vec4<f32>(sky_colour, 1.0);
         out.depth = 0.0;
         out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
         out.diffuse_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -1426,6 +1439,12 @@ pub use ffi_stub::FfxDenoiser;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_rr_prep_applies_layered_sky_scattering_and_transmittance() {
+        assert!(PREP_SHADER.contains("let sky_ray = textureLoad(src_colour, sky_grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("raster_rgb * clamp(sky_ray.a, 0.0, 1.0) + sky_ray.rgb"));
+    }
 
     #[test]
     fn the_two_provider_dlls_are_named_exactly_as_the_sdks_ship_them() {
