@@ -201,8 +201,23 @@ pub fn distance_scaled_bias(base_bias: f32, distance: f32) -> f32 {
     base_bias.max((distance * 0.0025).max(0.08))
 }
 
-/// One local/point light uploaded from the game's `SceneLights` for Phase 7
-/// shadowed point-light shading.
+/// Volumetric source shape for a local light. All variants share a bounded
+/// influence sphere for BVH culling; shape-specific data is evaluated in the fog
+/// shader. This does not change the game's raster/material lighting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u32)]
+pub enum VolumetricLightShape {
+    #[default]
+    Point = 0,
+    Spot = 1,
+    Area = 2,
+    Emissive = 3,
+    Particle = 4,
+}
+
+/// One local volumetric source supplied by the scene/effect collector. Point is
+/// the backward-compatible default; spot/area/emissive/particle sources can be
+/// authored by effect and world-light systems without changing surface shading.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct PointLight {
     pub position: Vec3,
@@ -210,6 +225,53 @@ pub struct PointLight {
     pub colour: Vec3,
     pub intensity: f32,
     pub casts_shadow: bool,
+    pub shape: VolumetricLightShape,
+    /// Unit direction from a spot source into the scene.
+    pub direction: Vec3,
+    /// Physical emitter radius for area, emissive and particle sources.
+    pub source_radius: f32,
+    /// Cosines of the inner and outer spot cone angles.
+    pub inner_cone_cos: f32,
+    pub outer_cone_cos: f32,
+}
+
+impl PointLight {
+    pub fn point(position: Vec3, radius: f32, colour: Vec3, intensity: f32) -> Self {
+        Self { position, radius, colour, intensity, casts_shadow: true,
+            shape: VolumetricLightShape::Point, direction: Vec3::NEG_Y,
+            source_radius: 0.0, inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    }
+
+    pub fn spot(position: Vec3, direction: Vec3, radius: f32, colour: Vec3,
+        intensity: f32, inner_cone_cos: f32, outer_cone_cos: f32) -> Self {
+        Self { shape: VolumetricLightShape::Spot,
+            direction: direction.normalize_or_zero(), radius, colour, intensity,
+            casts_shadow: true, source_radius: 0.0,
+            inner_cone_cos: inner_cone_cos.clamp(-1.0, 1.0),
+            outer_cone_cos: outer_cone_cos.clamp(-1.0, 1.0) }
+    }
+
+    pub fn area(position: Vec3, direction: Vec3, radius: f32, source_radius: f32,
+        colour: Vec3, intensity: f32) -> Self {
+        Self { shape: VolumetricLightShape::Area,
+            direction: direction.normalize_or_zero(), source_radius: source_radius.max(0.0),
+            radius, colour, intensity, casts_shadow: true,
+            inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    }
+
+    pub fn emissive(position: Vec3, radius: f32, source_radius: f32,
+        colour: Vec3, intensity: f32) -> Self {
+        Self { shape: VolumetricLightShape::Emissive, position, radius, colour,
+            intensity, casts_shadow: false, direction: Vec3::NEG_Y,
+            source_radius: source_radius.max(0.0), inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    }
+
+    pub fn particle(position: Vec3, radius: f32, source_radius: f32,
+        colour: Vec3, intensity: f32) -> Self {
+        Self { shape: VolumetricLightShape::Particle, position, radius, colour,
+            intensity, casts_shadow: false, direction: Vec3::NEG_Y,
+            source_radius: source_radius.max(0.0), inner_cone_cos: 1.0, outer_cone_cos: -1.0 }
+    }
 }
 
 /// Phase 7 smooth windowed inverse-square falloff for local point lights:
