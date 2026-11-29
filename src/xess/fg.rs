@@ -533,6 +533,7 @@ impl XessFrameGeneration {
             display_extent.0,
             display_extent.1,
             backbuffer_format,
+            3,
         )?;
         let mut desc1 = prepared.desc;
         let mut fullscreen = prepared.fullscreen;
