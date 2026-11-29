@@ -852,6 +852,7 @@ struct Material {
 @group(1) @binding(0) var src_screen_raster: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
+const FOG_HISTORY_WORDS_PER_PIXEL: u32 = 6u;
 
 fn hash_u32(state: ptr<function, u32>) -> u32 {
     *state = *state * 747796405u + 2891336453u;
@@ -6096,6 +6097,12 @@ impl RaywatcherGpu {
             && !self.dlss_rr_failed;
 
         let mut traced_hw = false;
+        // Clear both temporal parities on invalid reprojection before either
+        // backend can attempt to reuse records from a previous camera state.
+        if plan.volumetric_fog && params.history_valid == 0 {
+            encoder.clear_buffer(&self.fog_history_buffers[0], 0, None);
+            encoder.clear_buffer(&self.fog_history_buffers[1], 0, None);
+        }
 
         // Track the backend actually used for this frame, not the requested
         // mode. A scene rebuild keeps the previous tracer active, so the
