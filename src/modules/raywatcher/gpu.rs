@@ -3269,7 +3269,16 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             let water_rgb = select(raster.rgb + rt.rgb, rt.rgb, comp_params.w > 0.5);
             return vec4<f32>(max(water_rgb, vec3<f32>(0.0)), raster.a);
         }
-        return textureLoad(src_rt, px, 0);
+        let rt = textureLoad(src_rt, px, 0);
+        // DLSS RR's layered output contains the raster base but does not consume
+        // Raywatcher's independent additive lane for matte land/skyline pixels.
+        // Restore those light shafts here; water was handled above and sky is
+        // handled by the depth<=0 branch because its RT output already contains them.
+        if (comp_params.w > 0.5) {
+            let additive = textureSampleLevel(src_reflection, src_samp, i.uv, 0.0).rgb;
+            return vec4<f32>(max(rt.rgb + additive, vec3<f32>(0.0)), rt.a);
+        }
+        return rt;
     }
 
     // Boost #13: When src_rt is already full-resolution (1:1 with raster), skip the
@@ -7303,6 +7312,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("store_refl += god_ray_scattering;"));
         assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_reflection, src_samp, i.uv, 0.0)"));
         assert!(COMPOSITE_SHADER.contains("raster.rgb + sky_volume"));
+        assert!(COMPOSITE_SHADER.contains("if (comp_params.w > 0.5)"));
+        assert!(COMPOSITE_SHADER.contains("rt.rgb + additive"));
         assert!(RAY_SHADER.contains("let fog_additive_scattering"));
         assert!(dxr.contains("fog_additive_scattering"));
         assert!(RAY_SHADER.contains("point_light_halos"));
