@@ -3984,8 +3984,6 @@ pub struct RaywatcherGpu {
     _history_moments_tex: crate::mem_stats::TrackedGpuTexture,
     temporal_colour: wgpu::TextureView,
     temporal_moments: wgpu::TextureView,
-    _temporal_colour_tex: crate::mem_stats::TrackedGpuTexture,
-    _temporal_moments_tex: crate::mem_stats::TrackedGpuTexture,
     motion: wgpu::TextureView,
     _motion_tex: crate::mem_stats::TrackedGpuTexture,
     motion_coverage: wgpu::TextureView,
@@ -4309,16 +4307,6 @@ impl RaywatcherGpu {
         );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
-        let (filter_colour_tex, filter_colour) = {
-            let (a, av) = plane(device, "raywatcher filter colour a", w, h, COLOUR_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter colour b", w, h, COLOUR_FORMAT);
-            ([a, b], [av, bv])
-        };
-        let (filter_moments_tex, filter_moments) = {
-            let (a, av) = plane(device, "raywatcher filter moments a", w, h, GUIDE_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter moments b", w, h, GUIDE_FORMAT);
-            ([a, b], [av, bv])
-        };
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4334,9 +4322,22 @@ impl RaywatcherGpu {
             GUIDE_FORMAT,
         );
         let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
+            plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
+            plane(device, "raywatcher temporal moments / à-trous moments B", w, h, GUIDE_FORMAT);
+        // The temporal output is read by à-trous pass 0. The B ping-pong plane
+        // is not written until pass 1, after that read has completed. Alias the
+        // exact same size/format textures instead of allocating another pair.
+        let (filter_colour_a_tex, filter_colour_a) =
+            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+        let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
+        let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
+        let filter_colour = [filter_colour_a, filter_colour_b];
+        let (filter_moments_a_tex, filter_moments_a) =
+            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+        let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
+        let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
+        let filter_moments = [filter_moments_a, filter_moments_b];
         let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
         let (motion_coverage_tex, motion_coverage) =
             plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
@@ -4475,8 +4476,6 @@ impl RaywatcherGpu {
             _history_moments_tex: history_moments_tex,
             temporal_colour,
             temporal_moments,
-            _temporal_colour_tex: temporal_colour_tex,
-            _temporal_moments_tex: temporal_moments_tex,
             motion,
             _motion_tex: motion_tex,
             motion_coverage,
@@ -4862,16 +4861,6 @@ impl RaywatcherGpu {
         }
         let pipelines = &self.pipelines;
         self.render_extent = (w, h);
-        let (filter_colour_tex, filter_colour) = {
-            let (a, av) = plane(device, "raywatcher filter colour a", w, h, COLOUR_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter colour b", w, h, COLOUR_FORMAT);
-            ([a, b], [av, bv])
-        };
-        let (filter_moments_tex, filter_moments) = {
-            let (a, av) = plane(device, "raywatcher filter moments a", w, h, GUIDE_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter moments b", w, h, GUIDE_FORMAT);
-            ([a, b], [av, bv])
-        };
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4887,9 +4876,22 @@ impl RaywatcherGpu {
             GUIDE_FORMAT,
         );
         let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
+            plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
         let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
+            plane(device, "raywatcher temporal moments / à-trous moments B", w, h, GUIDE_FORMAT);
+        // The temporal output is read by à-trous pass 0. The B ping-pong plane
+        // is not written until pass 1, after that read has completed. Alias the
+        // exact same size/format textures instead of allocating another pair.
+        let (filter_colour_a_tex, filter_colour_a) =
+            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+        let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
+        let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
+        let filter_colour = [filter_colour_a, filter_colour_b];
+        let (filter_moments_a_tex, filter_moments_a) =
+            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+        let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
+        let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
+        let filter_moments = [filter_moments_a, filter_moments_b];
         let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
         let (motion_coverage_tex, motion_coverage) =
             plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
@@ -4965,8 +4967,6 @@ impl RaywatcherGpu {
         self._history_moments_tex = history_moments_tex;
         self.temporal_colour = temporal_colour;
         self.temporal_moments = temporal_moments;
-        self._temporal_colour_tex = temporal_colour_tex;
-        self._temporal_moments_tex = temporal_moments_tex;
         self.motion = motion;
         self._motion_tex = motion_tex;
         self.motion_coverage = motion_coverage;
