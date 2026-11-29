@@ -12129,7 +12129,10 @@ mod frame_pacing_budget_tests {
     fn first_redraw_has_no_sampled_interval() {
         let mut budget = FramePacingBudget::default();
         budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0);
-        assert_eq!(budget.frames, 1, "the first rendered frame still counts for FPS");
+        assert_eq!(
+            budget.frames, 1,
+            "the first rendered frame still counts for FPS"
+        );
         assert_eq!(budget.valid_intervals, 0);
         assert!(budget.interval_samples.is_empty());
         assert_eq!(budget.totals_ms[0], 0.0);
