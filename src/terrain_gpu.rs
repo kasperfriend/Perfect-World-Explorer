@@ -1109,26 +1109,29 @@ fn upload_masks(
     if pages > device.limits().max_texture_array_layers as usize {
         return Err("GPU terrain mask layer limit exceeded".into());
     }
-    let masktex = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("terrain layer masks"),
-        size: wgpu::Extent3d {
-            width: MASK_PAGE as u32,
-            height: MASK_PAGE as u32,
-            depth_or_array_layers: pages as u32,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | if cfg!(test) {
-                wgpu::TextureUsages::COPY_SRC
-            } else {
-                wgpu::TextureUsages::empty()
+    let masktex = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain layer masks"),
+            size: wgpu::Extent3d {
+                width: MASK_PAGE as u32,
+                height: MASK_PAGE as u32,
+                depth_or_array_layers: pages as u32,
             },
-        view_formats: &[],
-    }), crate::mem_stats::Category::Other);
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | if cfg!(test) {
+                    wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut areas = Vec::new();
     let mut layers = Vec::new();
     let mut page = vec![0u8; MASK_PAGE * MASK_PAGE];
@@ -1209,31 +1212,37 @@ fn upload_masks(
     queue.submit(std::iter::empty());
     device.poll(wgpu::Maintain::Wait);
     drop(page);
-    let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain areas"),
-        contents: bytemuck::cast_slice(&areas),
-        usage: wgpu::BufferUsages::STORAGE
-            | if cfg!(test) {
-                wgpu::BufferUsages::COPY_SRC
-            } else {
-                wgpu::BufferUsages::empty()
-            },
-    }), crate::mem_stats::Category::Other);
+    let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain areas"),
+            contents: bytemuck::cast_slice(&areas),
+            usage: wgpu::BufferUsages::STORAGE
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+        }),
+        crate::mem_stats::Category::Other,
+    );
     // A camera outside the map can have no resident layers. Keep the storage
     // binding valid even though there are no terrain triangles to sample it.
     if layers.is_empty() {
         layers.push(Layer::zeroed());
     }
-    let layer_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain layers"),
-        contents: bytemuck::cast_slice(&layers),
-        usage: wgpu::BufferUsages::STORAGE
-            | if cfg!(test) {
-                wgpu::BufferUsages::COPY_SRC
-            } else {
-                wgpu::BufferUsages::empty()
-            },
-    }), crate::mem_stats::Category::Other);
+    let layer_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain layers"),
+            contents: bytemuck::cast_slice(&layers),
+            usage: wgpu::BufferUsages::STORAGE
+                | if cfg!(test) {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mv = masktex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -1293,25 +1302,38 @@ fn load_lightmaps(
     t: &Terrain,
     m: &crate::material::Materials,
     side: usize,
-) -> Result<(crate::mem_stats::TrackedGpuTexture, usize, usize, usize, usize, Vec<u32>), String> {
+) -> Result<
+    (
+        crate::mem_stats::TrackedGpuTexture,
+        usize,
+        usize,
+        usize,
+        usize,
+        Vec<u32>,
+    ),
+    String,
+> {
     if std::env::var_os("PW_TEST_NO_LIGHTMAPS").is_some() {
         let per_row = 16usize;
         let per_page = 256usize;
         let pages = ((m.areas.len() + per_page - 1) / per_page).max(1);
-        let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("diagnostic neutral lightmaps"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: (pages * 2) as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        }), crate::mem_stats::Category::Other);
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("diagnostic neutral lightmaps"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: (pages * 2) as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         return Ok((
             texture,
             256,
@@ -1367,20 +1389,23 @@ fn load_lightmaps(
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("client terrain day/night lightmaps"),
-        size: wgpu::Extent3d {
-            width: 4096,
-            height: 4096,
-            depth_or_array_layers: (2 * pages) as u32,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    }), crate::mem_stats::Category::Other);
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("client terrain day/night lightmaps"),
+            size: wgpu::Extent3d {
+                width: 4096,
+                height: 4096,
+                depth_or_array_layers: (2 * pages) as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::Other,
+    );
     // Upload each original tile directly into its atlas slot. Building a full
     // CPU copy of all atlas pages duplicates hundreds of MiB during startup.
     // Queue uploads are flushed in bounded groups below; the GPU atlas layout
@@ -1784,12 +1809,15 @@ mod tests {
             queue: &wgpu::Queue,
             source: &wgpu::Buffer,
         ) -> Vec<u8> {
-            let out = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: source.size(),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }), crate::mem_stats::Category::Other);
+            let out = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: source.size(),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             let mut e = device.create_command_encoder(&Default::default());
             e.copy_buffer_to_buffer(source, 0, &out, 0, source.size());
             queue.submit(Some(e.finish()));
@@ -1819,12 +1847,15 @@ mod tests {
                 assert_eq!(layer.axis, 1);
                 assert_eq!(layer.uv, [1., 1.]);
                 // Read every native texel, not just a representative pixel.
-                let out = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: 256 * 256,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }), crate::mem_stats::Category::Other);
+                let out = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: 256 * 256,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
                 let mut e = device.create_command_encoder(&Default::default());
                 e.copy_texture_to_buffer(
                     wgpu::ImageCopyTexture {
