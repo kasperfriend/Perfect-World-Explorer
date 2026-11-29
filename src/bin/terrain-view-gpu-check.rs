@@ -463,7 +463,7 @@ fn main() {
                 buffer: &target.read,
                 layout: wgpu::ImageDataLayout {
                     offset: 0,
-                    bytes_per_row: Some(target.size * PADDED_ROW),
+                    bytes_per_row: Some(PADDED_ROW),
                     rows_per_image: Some(target.size),
                 },
             },
@@ -798,7 +798,9 @@ fn new_target(device: &wgpu::Device, label: &str) -> Target {
     // 128 bytes, so read back through a padded row.
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (size * size * PADDED_ROW) as u64,
+        // One 256-byte-aligned row per image row (32 * 4 = 128 bytes of
+        // pixel data, padded to 256).
+        size: (size * PADDED_ROW) as u64,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
