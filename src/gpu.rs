@@ -602,7 +602,6 @@ struct FrameBudget {
 /// complete redraw transaction, including vendor upscalers, FG preparation,
 /// queue waits and the final present call. It deliberately does not claim to
 /// measure GPU execution; those timings require timestamp-query support.
-#[derive(Default)]
 struct FramePacingBudget {
     since: Option<Instant>,
     last_redraw: Option<Instant>,
@@ -613,6 +612,32 @@ struct FramePacingBudget {
     worst_total_ms: f64,
     max_interval_ms: f64,
     max_wait_ms: f64,
+    interval_samples: Vec<f64>,
+    total_samples: Vec<f64>,
+}
+
+impl Default for FramePacingBudget {
+    fn default() -> Self {
+        Self {
+            since: None,
+            last_redraw: None,
+            frames: 0,
+            totals_ms: [0.0; 7],
+            worst_total_ms: 0.0,
+            max_interval_ms: 0.0,
+            max_wait_ms: 0.0,
+            interval_samples: Vec::with_capacity(256),
+            total_samples: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = (((sorted.len() - 1) as f64) * percentile.clamp(0.0, 1.0)).ceil() as usize;
+    sorted[index.min(sorted.len() - 1)]
 }
 
 impl FramePacingBudget {
@@ -641,6 +666,8 @@ impl FramePacingBudget {
         self.worst_total_ms = self.worst_total_ms.max(total_ms);
         self.max_interval_ms = self.max_interval_ms.max(interval_ms);
         self.max_wait_ms = self.max_wait_ms.max(wait_ms);
+        self.interval_samples.push(interval_ms);
+        self.total_samples.push(total_ms);
     }
 
     fn report(&mut self) {
@@ -651,6 +678,12 @@ impl FramePacingBudget {
         }
         if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             let n = self.frames as f64;
+            self.interval_samples.sort_by(f64::total_cmp);
+            self.total_samples.sort_by(f64::total_cmp);
+            let interval_p95 = frame_percentile(&self.interval_samples, 0.95);
+            let interval_p99 = frame_percentile(&self.interval_samples, 0.99);
+            let total_p95 = frame_percentile(&self.total_samples, 0.95);
+            let total_p99 = frame_percentile(&self.total_samples, 0.99);
             let other_cpu_ms = (self.totals_ms[6]
                 - self.totals_ms[1]
                 - self.totals_ms[2]
@@ -661,9 +694,11 @@ impl FramePacingBudget {
                 / n;
             crate::diag!(
                 TimingFrame,
-                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} ms max; wait {:.2} ms avg / {:.2} ms max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} ms worst",
+                "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; scene CPU {:.2} ms; upscale/post CPU {:.2} ms; FG prepare CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
                 n / elapsed,
                 self.totals_ms[0] / n,
+                interval_p95,
+                interval_p99,
                 self.max_interval_ms,
                 self.totals_ms[1] / n,
                 self.max_wait_ms,
@@ -673,6 +708,8 @@ impl FramePacingBudget {
                 self.totals_ms[5] / n,
                 other_cpu_ms,
                 self.totals_ms[6] / n,
+                total_p95,
+                total_p99,
                 self.worst_total_ms
             );
         }
@@ -681,6 +718,8 @@ impl FramePacingBudget {
         self.worst_total_ms = 0.0;
         self.max_interval_ms = 0.0;
         self.max_wait_ms = 0.0;
+        self.interval_samples.clear();
+        self.total_samples.clear();
         self.since = Some(Instant::now());
     }
 }
@@ -11629,5 +11668,19 @@ mod frame_pacing_budget_tests {
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[6], 33.0);
+    }
+}
+
+#[cfg(test)]
+mod frame_percentile_tests {
+    use super::*;
+
+    #[test]
+    fn frame_percentiles_use_nearest_rank_and_handle_empty_samples() {
+        assert_eq!(frame_percentile(&[], 0.95), 0.0);
+        let samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(frame_percentile(&samples, 0.50), 6.0);
+        assert_eq!(frame_percentile(&samples, 0.95), 10.0);
+        assert_eq!(frame_percentile(&samples, 0.99), 10.0);
     }
 }
