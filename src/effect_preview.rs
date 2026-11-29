@@ -670,7 +670,10 @@ fn capture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     };
-    let color = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&color_descriptor), crate::mem_stats::Category::RenderTarget);
+    let color = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&color_descriptor),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let depth_descriptor = wgpu::TextureDescriptor {
         label: Some("effect preview depth"),
         size: extent,
@@ -681,7 +684,10 @@ fn capture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     };
-    let depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&depth_descriptor), crate::mem_stats::Category::RenderTarget);
+    let depth = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&depth_descriptor),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     // The effect pipelines are built with the world's compare function, so a
@@ -732,7 +738,10 @@ fn capture(
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     };
-    let readback = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&readback_descriptor), crate::mem_stats::Category::Other);
+    let readback = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer(&readback_descriptor),
+        crate::mem_stats::Category::Other,
+    );
     let source = wgpu::ImageCopyTexture {
         texture: &color,
         mip_level: 0,
