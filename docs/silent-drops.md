@@ -129,7 +129,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/terrain_store.rs` | 859 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&target);` |
 | `src/terrain_store.rs` | 861 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&temp);` |
 | `src/terrain_store.rs` | 895 | `else-continue` | **named** | `else {` |
-| `src/terrain_upload.rs` | 24 | `ok-question` | **probe** | `let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;` |
+| `src/terrain_upload.rs` | 26 | `ok-question` | **probe** | `let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
 | `src/weather_gpu.rs` | 68 | `unwrap_or_default` | **unreachable** | `rain.size_variation.unwrap_or_default(),` |
