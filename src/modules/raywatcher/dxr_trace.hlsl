@@ -432,6 +432,89 @@ bool occluded_opacity(float3 origin, float3 dir, float t_min, float t_max, uint 
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
+
+float3 volumetric_view_ray(uint2 pixel) {
+    float2 extent = max(params.extents.xy, float2(1.0, 1.0));
+    float2 uv = (float2(pixel) + 0.5) / extent;
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float4 near_h = mul(params.inv_vp, float4(ndc, 1.0, 1.0));
+    float4 far_h = mul(params.inv_vp, float4(ndc, 0.5, 1.0));
+    float3 near_p = near_h.xyz / max(near_h.w, 1e-6);
+    float3 far_p = far_h.xyz / max(far_h.w, 1e-6);
+    return normalize(far_p - near_p);
+}
+
+float hg_phase(float cos_theta, float anisotropy) {
+    float g = clamp(anisotropy, -0.95, 0.95);
+    float denominator = max(1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0), 0.025);
+    return (1.0 - g * g) / pow(denominator, 1.5);
+}
+
+// True World-Space Ray-Marched Volumetric God-Rays.
+// Every march sample sends an alpha-aware DXR visibility query toward the
+// frame's active celestial source (the sun by day, the moon at night).
+float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_distance, uint2 pixel, uint seed) {
+    float3 light_dir = normalize(params.sun_dir.xyz);
+    float light_luma = luma(params.sun_colour.xyz);
+    if (light_luma < 0.018 || light_dir.y < 0.015 || requested_distance < 2.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float march_distance = min(min(requested_distance, params.lens.y), 420.0);
+    if (march_distance < 2.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float forward_phase = hg_phase(dot(view_dir, light_dir), 0.78);
+    float broad_phase = hg_phase(dot(view_dir, light_dir), 0.28);
+    float phase = forward_phase * 0.012 + broad_phase * 0.11;
+    // Moonlight uses the same traced path but remains cool and restrained.
+    float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
+
+    float3 basis_up = (abs(light_dir.y) < 0.999) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 light_tangent = normalize(cross(basis_up, light_dir));
+    float3 light_bitangent = cross(light_dir, light_tangent);
+    float angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
+    float step_length = march_distance / 10.0;
+    float base_jitter = ign(pixel, 0u);
+
+    uint opaque_offset = uint(round(params.fog.w));
+    uint tri_count = uint(params.counts.x);
+    float optical_depth = 0.0;
+    float3 scattered = float3(0.0, 0.0, 0.0);
+    for (uint step_index = 0u; step_index < 10u; ++step_index) {
+        float step_noise = ign(pixel + uint2(step_index * 13u + 5u, step_index * 7u + 11u), 0u);
+        float t = (float(step_index) + 0.5 + (base_jitter - 0.5) * 0.34) * step_length;
+        float3 sample_pos = origin + view_dir * t;
+
+        // Low-amplitude height and world-space density variation keeps shafts smooth.
+        float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
+        float wisps = 0.94 + 0.06 * sin(dot(sample_pos, float3(0.013, 0.009, 0.011)));
+        float density = 0.00215 * height_density * wisps;
+        float optical_step = density * step_length;
+
+        float angle = float(step_index) * 2.39996323 + step_noise * 6.2831853;
+        float disk_radius = angular_radius * sqrt(step_noise);
+        float3 light_sample_dir = normalize(
+            light_dir + (light_tangent * cos(angle) + light_bitangent * sin(angle)) * disk_radius
+        );
+        bool blocked = occluded_fast(
+            sample_pos + light_sample_dir * 0.18,
+            light_sample_dir,
+            0.08,
+            min(params.lens.y, 2048.0),
+            opaque_offset,
+            tri_count
+        );
+        if (!blocked) {
+            float view_transmittance = exp(-optical_depth);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.28 * moon_boost);
+        }
+        optical_depth += optical_step * 0.58;
+    }
+    return min(scattered, float3(1.5, 1.5, 1.5));
+}
+
 bool occluded_point_light(float3 origin, float3 dir, float t_min, float t_max, float terrain_skip, float dyn_skip, uint opaque_offset, uint tri_count) {
     RayDesc ray;
     ray.Origin = origin;
@@ -1021,7 +1104,23 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     if (dist <= 0.0) {
         float3 sky_rgb = src_gbuf_raster.Load(int3(id.xy, 0)).rgb;
         bool layered_sky = params.effects.w > 0.5;
-        float4 sky_out = float4(layered_sky ? float3(0.0, 0.0, 0.0) : sky_rgb, 1.0);
+        uint sky_effects = uint(round(params.effects.y));
+        uint sky_debug = uint(round(params.counts.w));
+        float3 sky_volume = float3(0.0, 0.0, 0.0);
+        if ((sky_effects & 8192u) != 0u && sky_debug == 0u) {
+            float sky_distance = 420.0;
+            if (params.fog.y > params.fog.x && params.fog.y > 0.0) {
+                sky_distance = clamp(params.fog.y, 160.0, 420.0);
+            }
+            sky_volume = volumetric_god_rays(
+                params.eye.xyz,
+                volumetric_view_ray(id.xy),
+                min(sky_distance, params.lens.y),
+                id.xy,
+                id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu
+            );
+        }
+        float4 sky_out = float4((layered_sky ? float3(0.0, 0.0, 0.0) : sky_rgb) + sky_volume, 1.0);
         out_colour[id.xy] = sky_out;
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, 0.0, 0.0);
@@ -1063,11 +1162,24 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     bool bits_moonlit_night = (effects & 512u) != 0u;
     bool bits_weather = (effects & 2048u) != 0u;
     bool bits_twilight_sky = (effects & 4096u) != 0u;
+    bool bits_god_rays = (effects & 8192u) != 0u;
+    uint debug_mode_god_rays = uint(round(params.counts.w));
+    uint god_ray_seed = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ uint(params.frame.x);
+    float3 god_ray_scattering = float3(0.0, 0.0, 0.0);
+    if (bits_god_rays && debug_mode_god_rays == 0u) {
+        god_ray_scattering = volumetric_god_rays(
+            params.eye.xyz,
+            view_dir,
+            min(dist, 420.0),
+            id.xy,
+            god_ray_seed
+        );
+    }
     bool trace_water_reflection = bits_reflections
         && uint(round(params.counts.w)) == 0u;
     // Keep native water only when RT reflections are disabled or a debug view owns the output.
     if (is_water && !trace_water_reflection) {
-        out_colour[id.xy] = float4(layered ? float3(0.0, 0.0, 0.0) : raster_rgb, 1.0);
+        out_colour[id.xy] = float4((layered ? float3(0.0, 0.0, 0.0) : raster_rgb) + god_ray_scattering, 1.0);
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness);
         }
@@ -1135,7 +1247,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
     uint debug_mode_early = uint(round(params.counts.w));
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        out_colour[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        out_colour[id.xy] = float4(god_ray_scattering, 1.0);
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, dist, 1.0);
         }
@@ -2170,6 +2282,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     if (is_water && debug_mode_early == 0u) {
         out_rgb = float3(0.0, 0.0, 0.0);
         out_lf = 1.0;
+    }
+    if (bits_god_rays && debug_mode_early == 0u) {
+        out_rgb += god_ray_scattering;
     }
     out_colour[id.xy] = float4(out_rgb, out_lf);
     if (params.point_light_meta.w > 0.5) {
