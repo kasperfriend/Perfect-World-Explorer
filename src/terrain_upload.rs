@@ -260,7 +260,7 @@ mod tests {
         }
         assert_eq!(native_group(&source(256, 1, b"DXT1"), true), None);
         assert_eq!(native_group(&source(256, 9, b"DXT5"), true), None);
-        assert_eq!(native_group(&source(256, 9, b"DXT3"), true), None);
+        assert_eq!(native_group(&source(256, 8, b"DXT3"), true), None);
         assert_eq!(native_group(&source(256, 9, b"DXT3"), false), None);
         assert_eq!(native_group(&[], true), None);
     }
