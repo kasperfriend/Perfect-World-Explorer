@@ -124,7 +124,7 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
 /// validation that wgpu 0.19 performs for ShaderSource::SpirV. Some valid WGSL
 /// constructs currently emitted by Naga 0.19 do not survive this round trip;
 /// those shaders must use the original WGSL source path instead.
-fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
+pub(super) fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let words = compile_wgsl_to_spirv(source)?;
     validate_spirv(&words)?;
     Ok(words)
