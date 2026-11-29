@@ -7411,8 +7411,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("bool blocked = occluded_fast("));
         assert!(RAY_SHADER.contains("params.sun_colour.xyz"));
         assert!(dxr.contains("params.sun_colour.xyz"));
-        // Shafts use one narrow, forward-facing celestial phase function; there
-        // is deliberately no broad atmospheric fill lobe.
+        // The sky keeps a forward Mie phase lobe; geometry receivers use
+        // world-space light visibility so their shafts do not depend on camera angle.
         assert!(RAY_SHADER.contains("volumetric_hg_phase(scattering_cosine, 0.35) * 1.8"));
         assert!(dxr.contains("volumetric_hg_phase(scattering_cosine, 0.35) * 1.8"));
         assert!(RAY_SHADER.contains("clamp(dot(view_dir, light_dir), -1.0, 1.0)"));
@@ -7457,14 +7457,35 @@ mod shader_optimization_regression_tests {
         assert!(COMPOSITE_SHADER.contains("rt.rgb + additive"));
         assert!(RAY_SHADER.contains("let fog_additive_scattering"));
         assert!(dxr.contains("fog_additive_scattering"));
-        assert!(RAY_SHADER.contains("world_space_surface_shafts(point: vec3<f32>, normal: vec3<f32>)"));
-        assert!(dxr.contains("world_space_surface_shafts(float3 world_pos, float3 normal)"));
+        assert!(
+            RAY_SHADER.contains("world_space_surface_shafts(point: vec3<f32>, normal: vec3<f32>)")
+        );
+        assert!(dxr.contains(
+            "world_space_surface_shafts(float3 world_pos, float3 normal)"
+        ));
         assert!(RAY_SHADER.contains("world_space_surface_shafts(point, normal)"));
         assert!(dxr.contains("world_space_surface_shafts(world_pos, normal)"));
-        assert!(RAY_SHADER.contains("partial_coverage = clamp(4.0 * visible_fraction"));
-        assert!(dxr.contains("partial_coverage = saturate(4.0 * visible_fraction"));
-        assert!(!RAY_SHADER.contains("god_ray_scattering = volumetric_god_rays(\n            params.eye.xyz,\n            view_dir"));
-        assert!(!dxr.contains("god_ray_scattering = volumetric_god_rays(\n            params.eye.xyz,\n            view_dir"));
+        assert!(RAY_SHADER.contains(
+            "partial_coverage = clamp(4.0 * visible_fraction"
+        ));
+        assert!(dxr.contains(
+            "partial_coverage = saturate(4.0 * visible_fraction"
+        ));
+        let surface_wgsl = RAY_SHADER
+            .split("fn world_space_surface_shafts(")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}\n").next())
+            .expect("world-space WGSL surface shaft function");
+        let surface_hlsl = dxr
+            .split("float3 world_space_surface_shafts(")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}\n").next())
+            .expect("world-space DXR surface shaft function");
+        assert!(!surface_wgsl.contains("view_dir"));
+        assert!(!surface_wgsl.contains("params.eye"));
+        assert!(!surface_hlsl.contains("view_dir"));
+        assert!(!surface_hlsl.contains("params.eye"));
+
         assert!(RAY_SHADER.contains("point_light_halos"));
         assert!(dxr.contains("point_light_halos"));
 
