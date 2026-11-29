@@ -2257,6 +2257,31 @@ mod imp {
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )?
                 };
+                let fog_history_bytes = u64::from(target.0)
+                    .saturating_mul(u64::from(target.1))
+                    .saturating_mul(FOG_HISTORY_BYTES_PER_PIXEL);
+                self.fog_history_enabled = fog_history_bytes <= device.limits().max_buffer_size;
+                let fog_bytes = if self.fog_history_enabled {
+                    fog_history_bytes.max(64)
+                } else {
+                    FOG_HISTORY_BYTES_PER_PIXEL.max(64)
+                };
+                self.fog_history = [
+                    RawBuffer::create(
+                        self.raw_device.as_mut_ptr(),
+                        fog_bytes,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?,
+                    RawBuffer::create(
+                        self.raw_device.as_mut_ptr(),
+                        fog_bytes,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?,
+                ];
             }
             self.restir_history_valid = false;
             self.write_target_descriptors();
@@ -2291,6 +2316,7 @@ mod imp {
                 } else {
                     0.0
                 };
+                dxr_params.fog_history_meta[0] = if self.fog_history_enabled { 1.0 } else { 0.0 };
                 self.cbvs[slot_idx].write_upload(bytemuck::bytes_of(&dxr_params))?;
                 let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
 
@@ -2317,7 +2343,7 @@ mod imp {
                 // Boost #10: Only transition output UAV planes that will actually be copied
                 // back to wgpu; unused planes stay in COMMON/UAV without barrier flushes.
                 let out_used = [true, dst_guide.is_some(), true, true, dst_albedo.is_some()];
-                let mut pre_barriers: [d12::D3D12_RESOURCE_BARRIER; 12] = zeroed();
+                let mut pre_barriers: [d12::D3D12_RESOURCE_BARRIER; 14] = zeroed();
                 let mut pre_count = 0usize;
                 for res in in_resources {
                     let b = &mut pre_barriers[pre_count];
@@ -2357,6 +2383,14 @@ mod imp {
                     pResource: self.restir_reservoirs.resource,
                 };
                 pre_count += 1;
+                for fog_buffer in &self.fog_history {
+                    let fog_barrier = &mut pre_barriers[pre_count];
+                    fog_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    *fog_barrier.u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: fog_buffer.resource,
+                    };
+                    pre_count += 1;
+                }
                 (*list).ResourceBarrier(pre_count as UINT, pre_barriers.as_ptr());
 
                 let mut heaps = [self.desc_heap];
