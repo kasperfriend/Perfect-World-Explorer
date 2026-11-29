@@ -8619,7 +8619,6 @@ pub fn run(
                         match window_hwnd(&window) {
                             Ok(hwnd) => match crate::dlss::DlssFrameGeneration::new(
                                 &renderer.device,
-                                &renderer.queue,
                                 &settings.upscale_sdk_dir,
                                 hwnd,
                                 world_extent,
