@@ -1915,7 +1915,7 @@ fn fog_froxel_inject(id: vec3<u32>) {
                 / max(log_ratio, 1e-5) * f32(slices);
             if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))
                 && slice_f >= 0.0 && slice_f < f32(slices)) {
-                let old_xy = min(vec2<u32>(uv * vec2<f32>(fw, fh)), vec2<u32>(fw - 1u, fh - 1u));
+                let old_xy = min(vec2<u32>(uv * vec2<f32>(f32(fw), f32(fh))), vec2<u32>(fw - 1u, fh - 1u));
                 let old_z = min(u32(floor(slice_f)), slices - 1u);
                 let old_index = fog_froxel_cell_index(old_xy.x, old_xy.y, old_z);
                 previous_value = fog_froxel_read(old_index, true);
@@ -1997,7 +1997,7 @@ fn fog_froxel_integrate(
     let slices = max(u32(params.fog_froxel_meta.z), 1u);
     let grid = max(vec2<f32>(params.extents.xy), vec2<f32>(1.0));
     let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / grid;
-    let froxel_xy = uv * vec2<f32>(fw, fh) - vec2<f32>(0.5);
+    let froxel_xy = uv * vec2<f32>(f32(fw), f32(fh)) - vec2<f32>(0.5);
     var fog_start = max(params.fog.x * 0.18, 10.0);
     var fog_end = 500.0;
     if (params.fog.y > params.fog.x && params.fog.x >= 0.0) { fog_end = params.fog.y; }
@@ -7853,6 +7853,8 @@ mod phase_r1_tests {
             ),
         ];
         let mut settings = super::super::plan::Settings::default();
+        settings.mode = super::super::plan::RayTracingMode::Software;
+        settings.volumetric_fog = true;
         settings.volumetric_fog_anisotropy = 0.62;
         settings.volumetric_fog_scattering_albedo = 0.73;
         settings.volumetric_fog_ambient_strength = 1.25;
