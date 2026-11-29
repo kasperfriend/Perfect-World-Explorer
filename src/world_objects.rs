@@ -20,6 +20,15 @@ pub(crate) const SIDE: usize = 4096;
 const DEFAULT_MAX_VERTICES: usize = 2_000_000;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
 
+fn log_page_bc_summary(bc1_pages: usize, bc3_pages: usize) {
+    eprintln!(
+        "[MEM] world_page_bc bc1_pages={} bc3_pages={} would_be_bc1_if_fractional_alpha_thresholded={}",
+        bc1_pages,
+        bc3_pages,
+        bc1_pages.saturating_add(bc3_pages),
+    );
+}
+
 fn page_vertex_limit() -> usize {
     std::env::var("PW_WORLD_PAGE_VERTICES")
         .ok()
@@ -783,6 +792,7 @@ fn run(
                 }
             }
             if valid {
+                log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
                 let world_draw_cmds = world_culled_commands_from_meta(&metadata);
                 let _ = tx.send(Message::Done {
                     processed: reader.processed,
@@ -1073,6 +1083,7 @@ fn run(
             return Ok(());
         }
     }
+    log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
     if pages > 0 {
         if let Some(writer) = cache.take() {
