@@ -385,9 +385,10 @@ DLSS-G NGX evaluation, and XeSS-FG proxy resource/command preparation. This
 helps distinguish SDK CPU overhead from allocator-reuse stalls and the VSync
 time spent in the frame-generation finish/present path.
 
-The phase breakdown above is CPU-side. When the adapter supports
-`TIMESTAMP_QUERY`, sparse asynchronous GPU timestamp samples (one in four
-application-rendered frames) add two distinct readings:
+The phase breakdown above is CPU-side. The profiler does no device polling
+or query work unless the `TimingFrame` channel is enabled. When the adapter
+supports `TIMESTAMP_QUERY`, sparse asynchronous GPU timestamp samples (one in
+four application-rendered frames) add two distinct readings:
 
 - **GPU queue span** runs from a marker submitted before scene work to a marker
   submitted after upscaling, frame-generation preparation and UI composition,
@@ -399,10 +400,13 @@ application-rendered frames) add two distinct readings:
   composition, frame-generation interpolation dispatch and presentation.
 
 The readback is asynchronous and does not wait for the GPU each frame. If
-timestamp queries are unavailable, CPU diagnostics continue unchanged. A long
-CPU stage or queue span can still reflect driver/queue back-pressure rather
-than an expensive shader alone; compare both GPU readings with utilization and
-a presentation-time capture (FrameView / PresentMon). For DLSS Frame
+timestamp queries are unavailable, CPU diagnostics continue unchanged. The
+camera simulation delta remains capped at 100 ms after a pause, but the temporal
+vendor frame-time input receives the actual elapsed interval (bounded to 1 s)
+so FSR/DLSS/XeSS are not told that a long hitch was a shorter frame. A long CPU
+stage or queue span can still reflect driver/queue back-pressure rather than an
+expensive shader alone; compare both GPU readings with utilization and a
+presentation-time capture (FrameView / PresentMon). For DLSS Frame
 Generation, measure displayed-frame cadence rather than relying only on the
 host's `Present()` call interval: the presentation system can delay or drop
 generated frames independently of the host submission cadence.
