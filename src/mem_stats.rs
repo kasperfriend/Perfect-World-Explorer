@@ -42,83 +42,169 @@ pub fn report_dynamic_reallocations() {
 }
 
 #[cfg(windows)]
-pub struct DxgiMemoryMonitor { adapter: *mut winapi::shared::dxgi1_4::IDXGIAdapter3, last: Option<(u64,u64,u64,u64)> }
+pub struct DxgiMemoryMonitor {
+    adapter: *mut winapi::shared::dxgi1_4::IDXGIAdapter3,
+    last: Option<(Option<u64>, Option<u64>, u64, u64)>,
+}
 
 #[cfg(windows)]
 impl DxgiMemoryMonitor {
-    pub fn new(device: &wgpu::Device) -> Option<Self> {
+    pub fn new(device: &wgpu::Device) -> Self {
         use std::ptr::null_mut;
-        use winapi::shared::dxgi::{CreateDXGIFactory1,DXGI_ADAPTER_DESC1,IDXGIAdapter1,IDXGIFactory1,IID_IDXGIFactory1};
-        use winapi::shared::dxgi1_4::{IDXGIAdapter3,IID_IDXGIAdapter3};
+        use winapi::shared::dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_DESC1, IDXGIAdapter1, IDXGIFactory1,
+            IID_IDXGIFactory1,
+        };
+        use winapi::shared::dxgi1_4::{IDXGIAdapter3, IID_IDXGIAdapter3};
         use winapi::shared::ntdef::LUID;
         use winapi::shared::winerror::DXGI_ERROR_NOT_FOUND;
-        let (raw_device,_)=crate::fsr::raw_dx12(device).ok()?;
-        let wanted:LUID=unsafe{(*raw_device.as_mut_ptr()).GetAdapterLuid()};
+
+        let Ok((raw_device, _)) = crate::fsr::raw_dx12(device) else {
+            return Self { adapter: null_mut(), last: None };
+        };
+        let wanted: LUID = unsafe { (*raw_device.as_mut_ptr()).GetAdapterLuid() };
+
         unsafe {
-            let mut factory:*mut IDXGIFactory1=null_mut();
-            let hr=CreateDXGIFactory1(&IID_IDXGIFactory1,&mut factory as *mut _ as *mut *mut _);
-            if hr<0 || factory.is_null(){return None;}
-            let mut found=None;
+            let mut factory: *mut IDXGIFactory1 = null_mut();
+            let hr = CreateDXGIFactory1(
+                &IID_IDXGIFactory1,
+                &mut factory as *mut _ as *mut *mut _,
+            );
+            if hr < 0 || factory.is_null() {
+                return Self { adapter: null_mut(), last: None };
+            }
+
+            let mut found: *mut IDXGIAdapter3 = null_mut();
             for index in 0..32u32 {
-                let mut adapter1:*mut IDXGIAdapter1=null_mut();
-                let hr=(*factory).EnumAdapters1(index,&mut adapter1);
-                if hr==DXGI_ERROR_NOT_FOUND || adapter1.is_null(){break;}
-                if hr<0{continue;}
-                let mut desc:DXGI_ADAPTER_DESC1=std::mem::zeroed();
-                let matches=(*adapter1).GetDesc1(&mut desc)>=0
-                    && desc.AdapterLuid.LowPart==wanted.LowPart
-                    && desc.AdapterLuid.HighPart==wanted.HighPart;
+                let mut adapter1: *mut IDXGIAdapter1 = null_mut();
+                let hr = (*factory).EnumAdapters1(index, &mut adapter1);
+                if hr == DXGI_ERROR_NOT_FOUND || adapter1.is_null() {
+                    break;
+                }
+                if hr < 0 {
+                    continue;
+                }
+
+                let mut desc: DXGI_ADAPTER_DESC1 = std::mem::zeroed();
+                let matches = (*adapter1).GetDesc1(&mut desc) >= 0
+                    && desc.AdapterLuid.LowPart == wanted.LowPart
+                    && desc.AdapterLuid.HighPart == wanted.HighPart;
                 if matches {
-                    let mut adapter3:*mut IDXGIAdapter3=null_mut();
-                    let qi=(*adapter1).QueryInterface(&IID_IDXGIAdapter3,&mut adapter3 as *mut _ as *mut *mut _);
-                    if qi>=0 && !adapter3.is_null(){found=Some(adapter3);}
+                    let hr = (*adapter1).QueryInterface(
+                        &IID_IDXGIAdapter3,
+                        &mut found as *mut _ as *mut *mut _,
+                    );
+                    if hr < 0 {
+                        found = null_mut();
+                    }
                 }
                 (*adapter1).Release();
-                if found.is_some(){break;}
+                if !found.is_null() {
+                    break;
+                }
             }
             (*factory).Release();
-            found.map(|adapter|Self{adapter,last:None})
+
+            if found.is_null() {
+                eprintln!("[MEM] DXGI adapter matching active D3D12 LUID was not found");
+            }
+            Self { adapter: found, last: None }
         }
     }
+
     /// Refreshes the local DXGI segment and process counters; call once per second.
     pub fn sample(&mut self) {
-        use winapi::shared::dxgi1_4::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL,DXGI_QUERY_VIDEO_MEMORY_INFO};
-        unsafe {
-            let mut info:DXGI_QUERY_VIDEO_MEMORY_INFO=std::mem::zeroed();
-            let dxgi_ok=!self.adapter.is_null() && (*self.adapter).QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&mut info)>=0;
-            let (working,private)=process_memory();
-            self.last=Some((if dxgi_ok{info.CurrentUsage}else{0},if dxgi_ok{info.Budget}else{0},working,private));
+        use winapi::shared::dxgi1_4::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        };
+
+        let (usage, budget) = unsafe {
+            if self.adapter.is_null() {
+                (None, None)
+            } else {
+                let mut info: DXGI_QUERY_VIDEO_MEMORY_INFO = std::mem::zeroed();
+                if (*self.adapter).QueryVideoMemoryInfo(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    &mut info,
+                ) >= 0 {
+                    (Some(info.CurrentUsage), Some(info.Budget))
+                } else {
+                    (None, None)
+                }
+            }
+        };
+        let (working_set, private_bytes) = unsafe { process_memory() };
+        self.last = Some((usage, budget, working_set, private_bytes));
+    }
+
+    pub fn log(&self, label: &str) {
+        let Some((usage, budget, working_set, private_bytes)) = self.last else {
+            eprintln!("[MEM] {label} DXGI/process memory not sampled");
+            return;
+        };
+        let mib = 1024.0 * 1024.0;
+        match (usage, budget) {
+            (Some(usage), Some(budget)) => eprintln!(
+                "[MEM] {label} dxgi_local_usage={:.1} MiB dxgi_local_budget={:.1} MiB working_set={:.1} MiB private_bytes={:.1} MiB",
+                usage as f64 / mib,
+                budget as f64 / mib,
+                working_set as f64 / mib,
+                private_bytes as f64 / mib,
+            ),
+            _ => eprintln!(
+                "[MEM] {label} dxgi_local_usage=unavailable dxgi_local_budget=unavailable working_set={:.1} MiB private_bytes={:.1} MiB",
+                working_set as f64 / mib,
+                private_bytes as f64 / mib,
+            ),
         }
     }
-    pub fn log(&self,label:&str) {
-        if let Some((usage,budget,working,private))=self.last {
-            eprintln!("[MEM] {label} dxgi_local_usage={:.1} MiB dxgi_local_budget={:.1} MiB working_set={:.1} MiB private_bytes={:.1} MiB",
-                usage as f64/(1024.0*1024.0),budget as f64/(1024.0*1024.0),working as f64/(1024.0*1024.0),private as f64/(1024.0*1024.0));
-        } else { eprintln!("[MEM] {label} DXGI/process memory unavailable"); }
+}
+
+#[cfg(windows)]
+unsafe fn process_memory() -> (u64, u64) {
+    use winapi::um::{
+        processthreadsapi::GetCurrentProcess,
+        psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+    };
+
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    if GetProcessMemoryInfo(
+        GetCurrentProcess(),
+        &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+        counters.cb,
+    ) != 0
+    {
+        (
+            counters.WorkingSetSize as u64,
+            counters.PrivateUsage as u64,
+        )
+    } else {
+        (0, 0)
     }
 }
-#[cfg(windows)]
-unsafe fn process_memory()->(u64,u64) {
-    use winapi::um::{processthreadsapi::GetCurrentProcess,psapi::{GetProcessMemoryInfo,PROCESS_MEMORY_COUNTERS,PROCESS_MEMORY_COUNTERS_EX}};
-    let mut c:PROCESS_MEMORY_COUNTERS_EX=std::mem::zeroed();
-    c.cb=std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    if GetProcessMemoryInfo(GetCurrentProcess(),&mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS,c.cb)!=0 {
-        (c.WorkingSetSize as u64,c.PrivateUsage as u64)
-    } else {(0,0)}
-}
+
 #[cfg(windows)]
 impl Drop for DxgiMemoryMonitor {
     fn drop(&mut self) {
-        unsafe { if !self.adapter.is_null(){(*self.adapter).Release();self.adapter=std::ptr::null_mut();} }
+        unsafe {
+            if !self.adapter.is_null() {
+                (*self.adapter).Release();
+                self.adapter = std::ptr::null_mut();
+            }
+        }
     }
 }
+
 #[cfg(not(windows))]
 pub struct DxgiMemoryMonitor;
+
 #[cfg(not(windows))]
 impl DxgiMemoryMonitor {
-    pub fn new(_device:&wgpu::Device)->Option<Self>{Some(Self)}
-    pub fn sample(&mut self){}
-    pub fn log(&self,_label:&str){}
+    pub fn new(_device: &wgpu::Device) -> Self { Self }
+    pub fn sample(&mut self) {}
+    pub fn log(&self, _label: &str) {}
 }
 
 #[cfg(test)]

@@ -9861,6 +9861,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
             Event::AboutToWait => {
                 if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
                     memory_monitor.sample();
+                    memory_monitor.log("sample");
                     last_mem_sample = Instant::now();
                 }
                 if last_mem_report.elapsed() >= std::time::Duration::from_secs(5) {
