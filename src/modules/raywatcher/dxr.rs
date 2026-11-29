@@ -1040,11 +1040,17 @@ mod imp {
             let fog_froxel_enabled = fog_froxel_bytes <= device.limits().max_buffer_size
                 && fog_froxel_bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
                 && froxel_cells.saturating_mul(2) <= u64::from(UINT::MAX);
-            let froxel_allocation = if fog_froxel_enabled { fog_froxel_bytes.max(64) } else { 64 };
+            let froxel_allocation = if fog_froxel_enabled {
+                fog_froxel_bytes.max(64)
+            } else {
+                64
+            };
             let fog_froxels = [
                 unsafe {
                     RawBuffer::create(
-                        dev_ptr, froxel_allocation, d12::D3D12_HEAP_TYPE_DEFAULT,
+                        dev_ptr,
+                        froxel_allocation,
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )?
@@ -2364,11 +2370,16 @@ mod imp {
                 self.fog_froxel_enabled = bytes <= device.limits().max_buffer_size
                     && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
                     && cells.saturating_mul(2) <= u64::from(UINT::MAX);
-                let allocation = if self.fog_froxel_enabled { bytes.max(64) } else { 64 };
+                let allocation = if self.fog_froxel_enabled {
+                    bytes.max(64)
+                } else {
+                    64
+                };
                 self.fog_froxels = unsafe {
                     [
                         RawBuffer::create(
-                            self.raw_device.as_mut_ptr(), allocation,
+                            self.raw_device.as_mut_ptr(),
+                            allocation,
                             d12::D3D12_HEAP_TYPE_DEFAULT,
                             d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                             d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -2563,7 +2574,8 @@ mod imp {
                 (*list).SetComputeRootDescriptorTable(1, self.gpu_handle(0));
                 (*list).SetComputeRootDescriptorTable(2, self.gpu_handle(9));
                 if self.fog_froxel_enabled {
-                    (*list).SetComputeRootConstantBufferView(0, self.fog_pass_cbvs[slot_idx].gpu_va);
+                    (*list)
+                        .SetComputeRootConstantBufferView(0, self.fog_pass_cbvs[slot_idx].gpu_va);
                     (*list).Dispatch(
                         self.fog_froxel_extent.0.div_ceil(8),
                         self.fog_froxel_extent.1.div_ceil(8),
