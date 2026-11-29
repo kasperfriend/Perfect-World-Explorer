@@ -367,11 +367,11 @@ pub struct WeatherGpu {
     /// colour, and never writing depth.
     motion_pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
-    _texture: wgpu::Texture,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
-    _water_areas: wgpu::Buffer,
-    _water_mask: wgpu::Buffer,
+    _water_areas: crate::mem_stats::TrackedGpuBuffer,
+    _water_mask: crate::mem_stats::TrackedGpuBuffer,
     water_area_count: u32,
     clock: WeatherClock,
     ticks: u32,
@@ -396,7 +396,7 @@ impl WeatherGpu {
         for image in images {
             pixels.extend_from_slice(image.as_raw());
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("client rain and snow textures"),
             size: wgpu::Extent3d {
                 width: 64,
@@ -409,7 +409,7 @@ impl WeatherGpu {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::Other);
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -493,23 +493,23 @@ impl WeatherGpu {
                 },
             ],
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world weather parameters"),
             size: std::mem::size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }), crate::mem_stats::Category::Other);
         let (water_area_data, water_mask_data) = pack_water_masks(water_areas);
-        let water_areas_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let water_areas_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("native precipitation water-area bounds"),
             contents: bytemuck::cast_slice(&water_area_data),
             usage: wgpu::BufferUsages::STORAGE,
-        });
-        let water_mask_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        }), crate::mem_stats::Category::Other);
+        let water_mask_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("native precipitation water masks"),
             contents: bytemuck::cast_slice(&water_mask_data),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world weather particle bindings"),
             layout: &layout,

@@ -315,13 +315,13 @@ pub struct CloudGpu {
     tri_cover_pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     tri_bind: wgpu::BindGroup,
-    params: wgpu::Buffer,
-    _instances: wgpu::Buffer,
-    _texture: wgpu::Texture,
+    params: crate::mem_stats::TrackedGpuBuffer,
+    _instances: crate::mem_stats::TrackedGpuBuffer,
+    _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
     instance_count: u32,
-    tri_vertices: wgpu::Buffer,
-    tri_indices: wgpu::Buffer,
+    tri_vertices: crate::mem_stats::TrackedGpuBuffer,
+    tri_indices: crate::mem_stats::TrackedGpuBuffer,
     tri_count: u32,
 }
 
@@ -339,7 +339,7 @@ impl CloudGpu {
         }
         let image = cumulus_texture(element)?;
         let (width, height) = (image.width(), image.height());
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("native cumulus cloud texture"),
             size: wgpu::Extent3d {
                 width,
@@ -354,7 +354,7 @@ impl CloudGpu {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }), crate::mem_stats::Category::Other);
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -384,7 +384,7 @@ impl CloudGpu {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cloud camera and fog"),
             contents: bytemuck::bytes_of(&Params {
                 matrix: Mat4::IDENTITY.to_cols_array_2d(),
@@ -396,12 +396,12 @@ impl CloudGpu {
                 scene: [1., 0.8, 0., 0.],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        }), crate::mem_stats::Category::Other);
+        let instance_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("MOXB cloud elements"),
             contents: bytemuck::cast_slice(&instances),
             usage: wgpu::BufferUsages::STORAGE,
-        });
+        }), crate::mem_stats::Category::Other);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cloud billboard layout"),
             entries: &[
@@ -548,30 +548,30 @@ impl CloudGpu {
         // + per-vertex `atlas_uv` + day/night colors from `CloudVertex`.
         let (tri_verts, tri_idx) = triangle_mesh(surface);
         let tri_vertices = if tri_verts.is_empty() {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("empty cloud triangles"),
                 contents: &[0; 4],
                 usage: wgpu::BufferUsages::VERTEX,
-            })
+            }), crate::mem_stats::Category::Other)
         } else {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MOXB cloud triangle vertices"),
                 contents: bytemuck::cast_slice(&tri_verts),
                 usage: wgpu::BufferUsages::VERTEX,
-            })
+            }), crate::mem_stats::Category::Other)
         };
         let tri_indices = if tri_idx.is_empty() {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("empty cloud indices"),
                 contents: &[0; 4],
                 usage: wgpu::BufferUsages::INDEX,
-            })
+            }), crate::mem_stats::Category::Other)
         } else {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MOXB cloud triangle indices"),
                 contents: bytemuck::cast_slice(&tri_idx),
                 usage: wgpu::BufferUsages::INDEX,
-            })
+            }), crate::mem_stats::Category::Other)
         };
         let tri_count = tri_idx.len() as u32;
         let tri_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
