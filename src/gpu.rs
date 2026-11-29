@@ -10277,7 +10277,16 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 present_cpu_ms,
                                 frame_started.elapsed().as_secs_f64() * 1000.0,
                             );
-                            frame_pacing.report(settings.frame_generation);
+                            let active_frame_generation = if framegen.is_some() {
+                                crate::FrameGenMethod::Fsr
+                            } else if xess_framegen.is_some() {
+                                crate::FrameGenMethod::Xess
+                            } else if dlss_framegen.is_some() {
+                                crate::FrameGenMethod::Dlss
+                            } else {
+                                crate::FrameGenMethod::Off
+                            };
+                            frame_pacing.report(active_frame_generation);
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
                 }
