@@ -4494,55 +4494,31 @@ impl Pipelines {
         });
         let fog_history_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher temporal volumetric fog history"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                label: Some("raywatcher two-parity temporal volumetric fog history"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                    count: None,
+                }],
             });
         let fog_froxel_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher 3D volumetric froxel history"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                label: Some("raywatcher two-parity 3D froxel history"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                    count: None,
+                }],
             });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
@@ -4970,7 +4946,7 @@ pub struct RaywatcherGpu {
     /// Separate immutable parameter snapshot selects the froxel-injection dispatch.
     fog_pass_uniforms: wgpu::Buffer,
     fog_pass_bind_group: wgpu::BindGroup,
-    fog_froxel_buffers: [wgpu::Buffer; 2],
+    fog_froxel_buffers: wgpu::Buffer,
     fog_froxel_enabled: bool,
     fog_froxel_grid: (u32, u32, u32),
     fog_froxel_bind_group: wgpu::BindGroup,
@@ -4984,7 +4960,7 @@ pub struct RaywatcherGpu {
     radiance_cache: wgpu::Buffer,
     restir_reservoirs: wgpu::Buffer,
     restir_reservoirs_enabled: bool,
-    fog_history_buffers: [wgpu::Buffer; 2],
+    fog_history_buffers: wgpu::Buffer,
     fog_history_enabled: bool,
     fog_history_bind_group: wgpu::BindGroup,
     last_scene_albedo_gain: f32,
@@ -5614,36 +5590,30 @@ impl RaywatcherGpu {
     fn fog_history_binding(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        buffers: &[wgpu::Buffer; 2],
+        buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("raywatcher temporal volumetric fog history"),
+            label: Some("raywatcher two-parity temporal volumetric fog history"),
             layout: &pipelines.fog_history_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffers[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buffers[1].as_entire_binding(),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
         })
     }
 
     fn fog_froxel_binding(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        buffers: &[wgpu::Buffer; 2],
+        buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("raywatcher 3D volumetric froxel history"),
+            label: Some("raywatcher two-parity 3D froxel history"),
             layout: &pipelines.fog_froxel_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffers[0].as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: buffers[1].as_entire_binding() },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
         })
     }
 
@@ -6591,11 +6561,9 @@ impl RaywatcherGpu {
         // Clear both temporal parities on invalid reprojection before either
         // backend can attempt to reuse records from a previous camera state.
         if plan.volumetric_fog && (self.frames == 0 || params.history_valid == 0) {
-            encoder.clear_buffer(&self.fog_history_buffers[0], 0, None);
-            encoder.clear_buffer(&self.fog_history_buffers[1], 0, None);
+            encoder.clear_buffer(&self.fog_history_buffers, 0, None);
             if self.fog_froxel_enabled {
-                encoder.clear_buffer(&self.fog_froxel_buffers[0], 0, None);
-                encoder.clear_buffer(&self.fog_froxel_buffers[1], 0, None);
+                encoder.clear_buffer(&self.fog_froxel_buffers, 0, None);
             }
         }
 
