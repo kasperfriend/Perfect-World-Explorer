@@ -230,13 +230,14 @@ struct VOut {
 
 @vertex
 fn vs(@builtin(vertex_index) idx: u32) -> VOut {
-    var p = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(3.0, 1.0),
-        vec2<f32>(-1.0, 1.0),
+    // Keep the fullscreen triangle's vertex positions branch-selected rather
+    // than dynamically indexing a function-local array. Naga 0.19's SPIR-V
+    // round trip cannot safely re-import that access chain on the wgpu path.
+    let xy = vec2<f32>(
+        select(-1.0, 3.0, idx == 1u),
+        select(1.0, -3.0, idx == 0u),
     );
     var out: VOut;
-    let xy = p[idx];
     out.pos = vec4<f32>(xy, 0.0, 1.0);
     out.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
     return out;
@@ -1502,9 +1503,9 @@ mod ffi_tests {
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     #[test]
-    fn dlss_ray_reconstruction_prep_emits_spirv() {
+    fn dlss_ray_reconstruction_prep_survives_the_spirv_round_trip() {
         let words = super::super::shader_cache::compile_wgsl_to_spirv(super::PREP_SHADER)
-            .expect("DLSS Ray Reconstruction prep shader should compile to SPIR-V");
+            .expect("DLSS Ray Reconstruction prep shader must parse, emit and re-import as valid SPIR-V");
         assert_eq!(words.first().copied(), Some(0x0723_0203));
     }
 }
