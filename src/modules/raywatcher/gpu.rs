@@ -3870,6 +3870,36 @@ fn plane(
     (texture, view)
 }
 
+fn copy_texture_plane(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
 fn depth_plane(
     device: &wgpu::Device,
     w: u32,
@@ -4338,9 +4368,14 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
-        let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
-        let (motion_coverage_tex, motion_coverage) =
-            plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
+        let (motion_tex, motion) = copy_texture_plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
+            device,
+            "raywatcher motion coverage",
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+        );
         let (depth_tex, depth) = depth_plane(device, w, h);
         let (screen_raster_tex, screen_raster_view) = plane(
             device,
@@ -4892,9 +4927,14 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
-        let (motion_tex, motion) = plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
-        let (motion_coverage_tex, motion_coverage) =
-            plane(device, "raywatcher motion coverage", w, h, wgpu::TextureFormat::R8Unorm);
+        let (motion_tex, motion) = copy_texture_plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
+            device,
+            "raywatcher motion coverage",
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+        );
         let (depth_tex, depth) = depth_plane(device, w, h);
         let (screen_raster_tex, screen_raster_view) = plane(
             device,
