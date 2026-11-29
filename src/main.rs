@@ -1830,9 +1830,11 @@ pub fn multiplier_support_for_refresh(
         6
     };
     if multiplier.multiplier() > max_safe_multiplier {
+        let refresh_description = refresh_rate_millihertz
+            .map(|rate| format!("{:.2} Hz", rate as f32 / 1000.0))
+            .unwrap_or_else(|| "unknown; using the conservative 60 Hz limit".to_string());
         return Support::Disabled(format!(
-            "NVIDIA's DLSS-G guidance sets x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; this viewer has no x5 preset, so x6 requires a monitor above 75 Hz (detected: {:.2} Hz)",
-            refresh as f32 / 1000.0
+            "NVIDIA's DLSS-G guidance sets x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; this viewer has no x5 preset, so x6 requires a monitor above 75 Hz (display refresh: {refresh_description})"
         ));
     }
     base
@@ -1840,16 +1842,12 @@ pub fn multiplier_support_for_refresh(
 
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
 ///
-/// XeLL itself — the library, the per-frame markers, `xellSleep` — loads and
-/// runs on every vendor; only the driver-side latency *reduction* is gated by
-/// Intel. In the XeLL developer guide that reduction on a third-party GPU is
-/// enabled only while XeSS Frame Generation is active ("application must
-/// ensure that XeSS-FG is enabled if running in cross-vendor mode"). The
-/// option therefore stays selectable on NVIDIA/AMD hardware — the user asked
-/// for it, and a session that starts and reports markers is still useful — but
-/// the reason string says plainly what the driver will and will not do, and
-/// the HUD badge reports a failed session if `xellSleep` is refused at
-/// runtime.
+/// XeLL's SDK can load on every vendor, but the driver-side latency
+/// reduction on non-Intel GPUs is only enabled while XeSS Frame Generation is
+/// active. Intel also requires other wait-based frame limiters to be disabled.
+/// Accordingly standalone XeLL is available only with Frame Generation Off;
+/// XeSS-FG owns its mandatory context, while FSR/DLSS-FG are not combined with
+/// an independent XeLL session.
 pub fn support_latency(
     mode: LatencyMode,
     frame_generation: FrameGenMethod,
