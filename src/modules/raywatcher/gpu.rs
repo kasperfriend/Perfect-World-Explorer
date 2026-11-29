@@ -5832,36 +5832,42 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(fmt, ..)| *fmt != surface_format);
         if need_alloc {
-            let color = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher terrain map scratch color"),
-                size: wgpu::Extent3d {
-                    width: TERRAIN_MAP_SIZE,
-                    height: TERRAIN_MAP_SIZE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: surface_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            }), crate::mem_stats::Category::RenderTarget);
+            let color = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher terrain map scratch color"),
+                    size: wgpu::Extent3d {
+                        width: TERRAIN_MAP_SIZE,
+                        height: TERRAIN_MAP_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: surface_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let color_view = color.create_view(&Default::default());
-            let depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher terrain map scratch depth"),
-                size: wgpu::Extent3d {
-                    width: TERRAIN_MAP_SIZE,
-                    height: TERRAIN_MAP_SIZE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            }), crate::mem_stats::Category::RenderTarget);
+            let depth = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher terrain map scratch depth"),
+                    size: wgpu::Extent3d {
+                        width: TERRAIN_MAP_SIZE,
+                        height: TERRAIN_MAP_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let depth_view = depth.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher terrain map blit"),
@@ -5944,37 +5950,43 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(fmt, ..)| *fmt != sky_format);
         if needs_alloc {
-            let scratch_tex = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher sky env scratch"),
-                size: wgpu::Extent3d {
-                    width: SKY_ENV_FACE,
-                    height: SKY_ENV_FACE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: sky_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            }), crate::mem_stats::Category::RenderTarget);
+            let scratch_tex = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher sky env scratch"),
+                    size: wgpu::Extent3d {
+                        width: SKY_ENV_FACE,
+                        height: SKY_ENV_FACE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: sky_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let scratch_view = scratch_tex.create_view(&Default::default());
-            let scratch_depth = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher sky env depth"),
-                size: wgpu::Extent3d {
-                    width: SKY_ENV_FACE,
-                    height: SKY_ENV_FACE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            }), crate::mem_stats::Category::RenderTarget);
+            let scratch_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher sky env depth"),
+                    size: wgpu::Extent3d {
+                        width: SKY_ENV_FACE,
+                        height: SKY_ENV_FACE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let scratch_depth_view = scratch_depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,
                 ..Default::default()
@@ -6166,20 +6178,23 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(f, e, _, _, _)| *f != fmt || *e != ext);
         if needs_alloc {
-            let tex = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher raster snapshot"),
-                size: wgpu::Extent3d {
-                    width: ext.0,
-                    height: ext.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: fmt,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            }), crate::mem_stats::Category::RenderTarget);
+            let tex = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher raster snapshot"),
+                    size: wgpu::Extent3d {
+                        width: ext.0,
+                        height: ext.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let view = tex.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher composite"),
