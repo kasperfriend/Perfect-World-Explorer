@@ -128,11 +128,16 @@ fn candidates(
     preferred_buffer_count: u32,
 ) -> Vec<Candidate> {
     let preferred_buffer_count = preferred_buffer_count.clamp(2, 16);
-    let fallback_buffer_count = if preferred_buffer_count == 2 { 3 } else if preferred_buffer_count > 3 { 3 } else { 2 };
+    let fallback_buffer_count = if preferred_buffer_count == 2 {
+        3
+    } else if preferred_buffer_count > 3 {
+        3
+    } else {
+        2
+    };
     let base = base_desc(width, height, format, preferred_buffer_count);
-    let preferred_label = format!(
-        "{preferred_buffer_count} buffers, stretch, alpha unspecified, waitable"
-    );
+    let preferred_label =
+        format!("{preferred_buffer_count} buffers, stretch, alpha unspecified, waitable");
     let mut list = vec![Candidate {
         label: preferred_label,
         desc: base,
@@ -148,17 +153,13 @@ fn candidates(
     let mut desc = base;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     list.push(Candidate {
-        label: format!(
-            "{preferred_buffer_count} buffers, stretch, alpha ignore, waitable"
-        ),
+        label: format!("{preferred_buffer_count} buffers, stretch, alpha ignore, waitable"),
         desc,
     });
     let mut desc = base;
     desc.Scaling = DXGI_SCALING_NONE;
     list.push(Candidate {
-        label: format!(
-            "{preferred_buffer_count} buffers, no scaling, alpha unspecified, waitable"
-        ),
+        label: format!("{preferred_buffer_count} buffers, no scaling, alpha unspecified, waitable"),
         desc,
     });
     let mut desc = base;
