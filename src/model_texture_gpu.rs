@@ -124,6 +124,32 @@ pub struct TrackedTexture {
     texture: wgpu::Texture,
     _allocation: crate::mem_stats::Allocation,
 }
+impl TrackedTexture {
+    /// Adopt an existing GPU texture into the model-texture memory accounting.
+    /// Used for fixed fallback textures that do not pass through the image decoder.
+    pub fn track(texture: wgpu::Texture, label: &str) -> Self {
+        let size = texture.size();
+        let bytes = crate::mem_stats::texture_storage_bytes(
+            size.width,
+            size.height,
+            size.depth_or_array_layers,
+            texture.mip_level_count(),
+            texture.sample_count(),
+            texture.format(),
+        );
+        eprintln!(
+            "[MEM] texture_alloc category=model_texture label={} extent={}x{}x{} bytes={}",
+            label, size.width, size.height, size.depth_or_array_layers, bytes
+        );
+        Self {
+            texture,
+            _allocation: crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::ModelTexture,
+                bytes,
+            ),
+        }
+    }
+}
 impl Deref for TrackedTexture {
     type Target = wgpu::Texture;
     fn deref(&self) -> &Self::Target { &self.texture }
