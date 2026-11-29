@@ -364,9 +364,12 @@ once-per-second reports:
   separately), world-render CPU time, Raywatcher planning/tracing, temporal
   upscaler CPU submission, frame-generation preparation, swapchain surface
   acquisition, frame-generation finish/present call, unclassified CPU work (UI and setup),
-  and total redraw CPU time. Frame-interval and total-redraw samples include p95/p99/max, and each
-  CPU phase reports its maximum, so occasional hitches remain visible even when
-  averages look healthy. Whole-world scenery page uploads are limited to a
+  and total redraw CPU time. Frame-interval and total-redraw samples include
+  p95/p99/max, and each CPU phase reports its maximum, so occasional hitches
+  remain visible even when averages look healthy. The CPU-render, end-to-end
+  pacing, GPU timestamp and slow-vendor-call lines are independently sampled;
+  the `TimingFrame` channel does not throttle one report against another.
+  A shared token budget still bounds unexpected log volume. Whole-world scenery page uploads are limited to a
   4 ms slice per redraw by default; `PW_WORLD_UPLOAD_BUDGET_MS` (1–250) trades
   frame pacing for faster preload when explicitly raised. The reported redraw
   rate is the application-rendered rate; frame generation may display
