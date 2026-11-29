@@ -724,12 +724,36 @@ impl Raywatcher {
             "volumetric_fog={}",
             u8::from(self.settings.volumetric_fog)
         );
-        let _ = writeln!(out, "volumetric_fog_half_resolution={}", u8::from(self.settings.volumetric_fog_half_resolution));
-        let _ = writeln!(out, "volumetric_fog_density={}", self.settings.volumetric_fog_density);
-        let _ = writeln!(out, "volumetric_fog_max_range={}", self.settings.volumetric_fog_max_range);
-        let _ = writeln!(out, "volumetric_fog_wind_speed={}", self.settings.volumetric_fog_wind_speed);
-        let _ = writeln!(out, "volumetric_fog_weather={}", u8::from(self.settings.volumetric_fog_weather));
-        let _ = writeln!(out, "volumetric_fog_regions={}", u8::from(self.settings.volumetric_fog_regions));
+        let _ = writeln!(
+            out,
+            "volumetric_fog_half_resolution={}",
+            u8::from(self.settings.volumetric_fog_half_resolution)
+        );
+        let _ = writeln!(
+            out,
+            "volumetric_fog_density={}",
+            self.settings.volumetric_fog_density
+        );
+        let _ = writeln!(
+            out,
+            "volumetric_fog_max_range={}",
+            self.settings.volumetric_fog_max_range
+        );
+        let _ = writeln!(
+            out,
+            "volumetric_fog_wind_speed={}",
+            self.settings.volumetric_fog_wind_speed
+        );
+        let _ = writeln!(
+            out,
+            "volumetric_fog_weather={}",
+            u8::from(self.settings.volumetric_fog_weather)
+        );
+        let _ = writeln!(
+            out,
+            "volumetric_fog_regions={}",
+            u8::from(self.settings.volumetric_fog_regions)
+        );
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),
@@ -1249,17 +1273,26 @@ mod tests {
         let mut settings = m.settings().clone();
         settings.mode = RayTracingMode::Software;
         m.set_settings(settings);
-        assert!(m.take_history_reset(), "enabling the RT mode resets history");
+        assert!(
+            m.take_history_reset(),
+            "enabling the RT mode resets history"
+        );
 
         let mut settings = m.settings().clone();
         settings.volumetric_fog_density = 1.6;
         m.set_settings(settings);
-        assert!(m.take_history_reset(), "density changes reset fog accumulation");
+        assert!(
+            m.take_history_reset(),
+            "density changes reset fog accumulation"
+        );
 
         let mut settings = m.settings().clone();
         settings.volumetric_fog_weather = true;
         m.set_settings(settings);
-        assert!(m.take_history_reset(), "weather changes reset fog accumulation");
+        assert!(
+            m.take_history_reset(),
+            "weather changes reset fog accumulation"
+        );
     }
 
     #[test]
