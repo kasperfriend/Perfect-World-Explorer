@@ -839,27 +839,31 @@ float4 integrate_volumetric_fog(
     uint opaque_offset,
     uint tri_count) {
     // Return in-scattered radiance and view transmittance.
-    if (max_distance <= 6.0) {
+    if (max_distance <= 10.0) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
-    float fog_start = 6.0;
+    float fog_start = 10.0;
     float fog_end = 500.0;
-    float reference_span = 494.0;
+    float reference_span = 490.0;
     if (params.fog.y > params.fog.x && params.fog.x >= 0.0) {
-        fog_start = max(params.fog.x * 0.18, 6.0);
+        fog_start = max(params.fog.x * 0.18, 10.0);
         fog_end = params.fog.y;
         reference_span = max(fog_end - fog_start, 120.0);
     }
-    // Integrate the complete authored fog interval; do not truncate long-range fog.
-    float march_end = min(max_distance, fog_end);
+    // Keep the medium around the camera rather than laying a full-depth veil
+    // over the entire daytime view. Fade the final third to avoid a hard ring.
+    float camera_volume_end = clamp(params.celestial_dir.w, 80.0, 480.0);
+    float volume_end = min(fog_end, camera_volume_end);
+    float march_end = min(max_distance, volume_end);
     if (march_end <= fog_start + 1.0) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Twelve stratified segments reduce visible banding while keeping the
-    // separately-composited radiance channel stable between frames.
-    uint volume_steps = ((march_end - fog_start) > 220.0 || pl_count > 0u) ? 12u : 8u;
+    // Spend more samples on the camera-local volume or where local emitters
+    // are present, without extending the march into far-field scenery.
+    uint volume_steps = ((march_end - fog_start) > 140.0 || pl_count > 0u) ? 12u : 8u;
     float step_length = (march_end - fog_start) / float(volume_steps);
+    float range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
     // A moderate optical-depth target avoids turning long views into a solid veil.
     float base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
     // A missing/disabled celestial source can carry a zero vector. Avoid
@@ -875,8 +879,10 @@ float4 integrate_volumetric_fog(
     float3 in_scatter = float3(0.0, 0.0, 0.0);
     float directional_visibility = 1.0;
     float previous_directional_visibility = 1.0;
+    float sampled_directional_visibility = 1.0;
     float3 local_radiance = float3(0.0, 0.0, 0.0);
     float3 previous_local_radiance = float3(0.0, 0.0, 0.0);
+    float3 sampled_local_radiance = float3(0.0, 0.0, 0.0);
 
     [loop]
     for (uint step_index = 0u; step_index < volume_steps; ++step_index) {
@@ -888,9 +894,11 @@ float4 integrate_volumetric_fog(
         float3 sample_position = origin + ray_direction * sample_distance;
 
         if ((step_index & 1u) == 0u) {
-            previous_directional_visibility = directional_visibility;
-            previous_local_radiance = local_radiance;
-            directional_visibility = 1.0;
+            // Keep raw ray evaluations separate from the interpolated segment
+            // values so previous visibility cannot recursively drift.
+            previous_directional_visibility = sampled_directional_visibility;
+            previous_local_radiance = sampled_local_radiance;
+            sampled_directional_visibility = 1.0;
             if (shadows_enabled && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
                 bool blocked = occluded_opacity(
                     sample_position + celestial_dir * 0.45,
@@ -899,9 +907,10 @@ float4 integrate_volumetric_fog(
                     params.lens.y,
                     opaque_offset,
                     tri_count);
-                directional_visibility = blocked ? 0.0 : 1.0;
+                sampled_directional_visibility = blocked ? 0.0 : 1.0;
             }
-            local_radiance = volume_local_light(
+            directional_visibility = sampled_directional_visibility;
+            sampled_local_radiance = volume_local_light(
                 sample_position,
                 ray_direction,
                 pl_count,
@@ -909,29 +918,33 @@ float4 integrate_volumetric_fog(
                 shadows_enabled,
                 opaque_offset,
                 tri_count);
+            local_radiance = sampled_local_radiance;
         } else if (step_index > 1u) {
-            // Blend neighbouring expensive evaluations over the intervening
-            // segment rather than holding a hard two-step lighting edge.
-            directional_visibility = lerp(previous_directional_visibility, directional_visibility, 0.75);
-            local_radiance = lerp(previous_local_radiance, local_radiance, 0.75);
+            // Interpolate only between the last two actual expensive evaluations.
+            directional_visibility = lerp(previous_directional_visibility, sampled_directional_visibility, 0.75);
+            local_radiance = lerp(previous_local_radiance, sampled_local_radiance, 0.75);
         }
 
-        // Exponential height falloff keeps upper air clearer than valleys.
+        // Stronger height falloff keeps upper air clearer; fade the volume edge.
         float altitude = max(sample_position.y - 10.0, 0.0);
-        float height_density = clamp(exp(-altitude * 0.0018), 0.22, 1.0);
-        float sigma_t = base_density * height_density;
+        float height_density = clamp(exp(-altitude * 0.0022), 0.12, 1.0);
+        float range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
+        float sigma_t = base_density * height_density * range_fade;
         float segment_transmittance = exp(-sigma_t * step_length);
         float segment_scattering = (1.0 - segment_transmittance) * 0.92;
 
-        // Forward-biased Mie scattering reveals shadowed sun/moon shafts.
-        float phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
-        float3 celestial = params.celestial_radiance.xyz * (phase * 0.22 * directional_visibility);
+        // A broader Mie lobe reduces the artificial halo around the sun/moon.
+        // Daylight is restrained while moonlight retains more weight at night.
+        float phase = hg_phase(dot(celestial_dir, ray_direction), 0.35) * 12.5663706;
+        float daylight = saturate(params.celestial_radiance.w);
+        float celestial_strength = lerp(0.22, 0.065, daylight);
+        float3 celestial = params.celestial_radiance.xyz * (phase * celestial_strength * directional_visibility);
         float3 ambient = params.ambient.xyz * 0.035 + srgb_to_linear(params.fog_colour.xyz) * 0.025;
         float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
     }
-    return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(2.4, 2.4, 2.4)), saturate(transmittance));
+    return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.8, 1.8, 1.8)), saturate(transmittance));
 }
 
 float3 ggx_sample(float3 normal, float roughness, float u1, float u2) {
