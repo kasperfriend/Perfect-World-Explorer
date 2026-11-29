@@ -66,13 +66,12 @@ impl Drop for Allocation {
 }
 
 pub fn report(label: &str) {
-    use std::fmt::Write as _;
     let mut total = 0u64;
     let mut fields = String::with_capacity(192);
     for (i, c) in COUNTERS.iter().enumerate() {
         let bytes = c.load(Ordering::Relaxed);
         total = total.saturating_add(bytes);
-        let _ = write!(fields, " {}={:.1}", NAMES[i], bytes as f64 / (1024.0 * 1024.0));
+        fields.push_str(&format!(" {}={:.1}", NAMES[i], bytes as f64 / (1024.0 * 1024.0)));
     }
     eprintln!(
         "[MEM] {label}{} total={:.1} MiB",

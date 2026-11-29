@@ -4,7 +4,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 9 |
+| named | 8 |
 | unreachable | 123 |
 | fix | 0 |
 | ? | 0 |
@@ -104,7 +104,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/loading_screen.rs` | 397 | `ok-question` | **probe** | `let raw = std::env::var("PWE_LOADING_PICTURE").ok()?;` |
 | `src/loading_screen.rs` | 714 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
-| `src/mem_stats.rs` | 75 | `let-underscore` | **named** | `let _ = write!(fields, " {}={:.1}", NAMES[i], bytes as f64 / (1024.0 * 1024.0));` |
 | `src/model_asset.rs` | 362 | `unwrap_or_default` | **unreachable** | `(primary, beside.unwrap_or_default())` |
 | `src/model_dds.rs` | 191 | `let-underscore` | **unreachable** | `let _ = offset;` |
 | `src/model_draw_gpu.rs` | 721 | `else-continue` | **unreachable** | `else {` |
