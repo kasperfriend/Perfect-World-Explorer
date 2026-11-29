@@ -465,14 +465,11 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         return float3(0.0, 0.0, 0.0);
     }
 
-    float forward_alignment = max(dot(view_dir, light_dir), 0.0);
-    float source_facing = smoothstep(0.28, 0.72, forward_alignment);
-    // Keep shafts concentrated around the active celestial source, but allow
-    // oblique views to receive enough forward scattering for visible beams.
-    if (source_facing <= 0.001) {
-        return float3(0.0, 0.0, 0.0);
-    }
-    float phase = volumetric_hg_phase(forward_alignment, 0.82) * 0.38 * source_facing;
+    // Illumination is world-space: a shaft must remain visible when the
+    // camera looks across the light direction or the source is off-screen.
+    // Use one broad directional Mie lobe instead of a camera-facing source gate.
+    float scattering_cosine = clamp(dot(view_dir, light_dir), -1.0, 1.0);
+    float phase = volumetric_hg_phase(scattering_cosine, 0.35) * 1.8;
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
     float3 basis_up = (abs(light_dir.y) < 0.999) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
