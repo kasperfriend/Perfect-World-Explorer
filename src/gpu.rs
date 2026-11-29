@@ -542,6 +542,16 @@ struct LodState {
 }
 /// Stages a [`FrameBudget`] sample is split into, in the order the line prints
 /// them.
+/// A scoped-thread spawn is useful only when both visibility walks have
+/// substantial work. On small instance maps the OS thread creation/join cost
+/// can exceed the culling itself, and this runs once for every rendered view.
+const PARALLEL_TERRAIN_CULL_MIN_SPANS: usize = 1024;
+
+fn parallelize_terrain_culling(near_spans: usize, far_spans: usize) -> bool {
+    near_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
+        && far_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
+}
+
 const STAGE_COUNT: usize = 10;
 const STAGE_VISIBILITY: usize = 0;
 const STAGE_SETUP: usize = 1;
@@ -5762,10 +5772,21 @@ impl Renderer {
         let terrain_runs = &mut self.terrain_runs;
         let terrain_gpu = &self.terrain_gpu;
         let far_terrain_runs = &mut self.far_terrain_runs;
-        std::thread::scope(|s| {
-            s.spawn(|| crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs));
-            s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
-        });
+        let far_span_count = terrain_gpu.far_span_count();
+        if parallelize_terrain_culling(spans.len(), far_span_count) {
+            // Keep the two large culls parallel when both near and far meshes
+            // are substantial; otherwise the scoped OS-thread startup costs
+            // more than running these small linear walks sequentially.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs)
+                });
+                s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
+            });
+        } else {
+            crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs);
+            terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs);
+        }
         // Snapshot counts before releasing the disjoint field borrows; the
         // renderer's following &mut self calls must not overlap these borrows.
         let terrain_run_count = terrain_runs.len();
@@ -11805,5 +11826,33 @@ mod frame_percentile_tests {
         assert_eq!(frame_percentile(&samples, 0.50), 5.0);
         assert_eq!(frame_percentile(&samples, 0.95), 10.0);
         assert_eq!(frame_percentile(&samples, 0.99), 10.0);
+    }
+}
+
+#[cfg(test)]
+mod terrain_culling_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn small_or_one_sided_culls_do_not_spawn_per_frame_threads() {
+        assert!(!parallelize_terrain_culling(0, 0));
+        assert!(!parallelize_terrain_culling(512, 0));
+        assert!(!parallelize_terrain_culling(0, 4096));
+        assert!(!parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS - 1,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS
+        ));
+    }
+
+    #[test]
+    fn large_near_and_far_culls_keep_the_parallel_path() {
+        assert!(parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS
+        ));
+        assert!(parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS * 4,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS * 2
+        ));
     }
 }
