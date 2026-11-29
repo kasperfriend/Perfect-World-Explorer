@@ -725,8 +725,9 @@ float3 volume_local_light(
         return float3(0.0, 0.0, 0.0);
     }
 
-    // Accumulate the two strongest relevant emitters while keeping visibility
-    // work bounded to at most two shadow rays per fog sample.
+    // Accumulate every light intersecting this sample's BVH path. Only the
+    // two strongest contributors receive expensive visibility rays; weaker
+    // contributors remain unshadowed rather than disappearing entirely.
     uint stack[16];
     uint stack_len = 1u;
     stack[0] = 0u;
@@ -734,51 +735,53 @@ float3 volume_local_light(
     uint second_index = 0xffffffffu;
     float best_score = 0.0;
     float second_score = 0.0;
-    float best_falloff = 0.0;
-    float second_falloff = 0.0;
     float best_distance = 0.0;
     float second_distance = 0.0;
     float3 best_direction = float3(0.0, 1.0, 0.0);
     float3 second_direction = float3(0.0, 1.0, 0.0);
+    float3 best_radiance = float3(0.0, 0.0, 0.0);
+    float3 second_radiance = float3(0.0, 0.0, 0.0);
+    float3 all_radiance = float3(0.0, 0.0, 0.0);
 
     while (stack_len > 0u) {
         uint node_index = stack[--stack_len];
         float4 node_min = params.point_light_bvh_min[node_index];
         float4 node_max = params.point_light_bvh_max[node_index];
-        if (any(position < node_min.xyz) || any(position > node_max.xyz)) {
-            continue;
-        }
+        if (any(position < node_min.xyz) || any(position > node_max.xyz)) { continue; }
         if (node_min.w >= 0.0) {
             uint leaf_count = (uint)node_min.w;
             uint leaf_first = (uint)node_max.w;
             for (uint offset = 0u; offset < leaf_count; ++offset) {
                 uint light_index = point_light_order_at(leaf_first + offset);
-                if (light_index >= pl_count) {
-                    continue;
-                }
+                if (light_index >= pl_count) { continue; }
                 float4 light_pos_rad = params.point_lights_pos_rad[light_index];
                 float3 to_light = light_pos_rad.xyz - position;
                 float light_distance = length(to_light);
                 float falloff = point_light_falloff(light_distance, light_pos_rad.w);
-                float4 colour_intensity = params.point_lights_col_int[light_index];
-                float score = luma(colour_intensity.rgb) * colour_intensity.w * falloff;
-                if (falloff > 0.0 && score > best_score) {
+                float4 ci = params.point_lights_col_int[light_index];
+                float score = luma(ci.rgb) * ci.w * falloff;
+                if (falloff <= 0.0 || score <= 0.0) { continue; }
+                float3 direction = to_light / max(light_distance, 1e-4);
+                float phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
+                float3 contribution = ci.rgb * (ci.w * falloff * phase * 0.18);
+                all_radiance += contribution;
+                if (score > best_score) {
                     second_index = best_index;
                     second_score = best_score;
-                    second_falloff = best_falloff;
                     second_distance = best_distance;
                     second_direction = best_direction;
+                    second_radiance = best_radiance;
                     best_index = light_index;
                     best_score = score;
-                    best_falloff = falloff;
                     best_distance = light_distance;
-                    best_direction = to_light / max(light_distance, 1e-4);
-                } else if (falloff > 0.0 && score > second_score && light_index != best_index) {
+                    best_direction = direction;
+                    best_radiance = contribution;
+                } else if (score > second_score && light_index != best_index) {
                     second_index = light_index;
                     second_score = score;
-                    second_falloff = falloff;
                     second_distance = light_distance;
-                    second_direction = to_light / max(light_distance, 1e-4);
+                    second_direction = direction;
+                    second_radiance = contribution;
                 }
             }
         } else {
@@ -787,46 +790,29 @@ float3 volume_local_light(
         }
     }
 
-    float3 radiance = float3(0.0, 0.0, 0.0);
+    float3 radiance = all_radiance;
     if (best_index != 0xffffffffu) {
         float visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            bool blocked = occluded_point_light(
-                position + best_direction * 0.35,
-                best_direction,
-                0.1,
-                max(best_distance - 0.55, 0.1),
-                0.0,
-                0.0,
-                opaque_offset,
-                tri_count);
+            bool blocked = occluded_point_light(position + best_direction * 0.35,
+                best_direction, 0.1, max(best_distance - 0.55, 0.1), 0.0, 0.0,
+                opaque_offset, tri_count);
             visibility = blocked ? 0.0 : 1.0;
         }
-        float4 ci = params.point_lights_col_int[best_index];
-        float phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
-        radiance += ci.rgb * (ci.w * best_falloff * phase * 0.18 * visibility);
+        radiance -= best_radiance * (1.0 - visibility);
     }
     if (second_index != 0xffffffffu) {
         float visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            bool blocked = occluded_point_light(
-                position + second_direction * 0.35,
-                second_direction,
-                0.1,
-                max(second_distance - 0.55, 0.1),
-                0.0,
-                0.0,
-                opaque_offset,
-                tri_count);
+            bool blocked = occluded_point_light(position + second_direction * 0.35,
+                second_direction, 0.1, max(second_distance - 0.55, 0.1), 0.0, 0.0,
+                opaque_offset, tri_count);
             visibility = blocked ? 0.0 : 1.0;
         }
-        float4 ci = params.point_lights_col_int[second_index];
-        float phase = hg_phase(dot(second_direction, ray_direction), 0.28) * 12.5663706;
-        radiance += ci.rgb * (ci.w * second_falloff * phase * 0.18 * visibility);
+        radiance -= second_radiance * (1.0 - visibility);
     }
-    // Clamp the combined contribution to avoid washing out dense light clusters.
     float peak = max(radiance.x, max(radiance.y, radiance.z));
-    return radiance * min(1.0, 2.5 / max(peak, 1e-5));
+    return max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
 }
 
 float3 ray_direction_for_pixel(uint2 pixel, uint2 extent) {
@@ -872,8 +858,8 @@ float4 integrate_volumetric_fog(
 
     // Twelve stratified segments reduce visible banding while keeping the
     // separately-composited radiance channel stable between frames.
-    const uint VOLUME_STEPS = 12u;
-    float step_length = (march_end - fog_start) / float(VOLUME_STEPS);
+    uint volume_steps = ((march_end - fog_start) > 220.0 || pl_count > 0u) ? 12u : 8u;
+    float step_length = (march_end - fog_start) / float(volume_steps);
     // A moderate optical-depth target avoids turning long views into a solid veil.
     float base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
     // A missing/disabled celestial source can carry a zero vector. Avoid
@@ -891,7 +877,7 @@ float4 integrate_volumetric_fog(
     float3 local_radiance = float3(0.0, 0.0, 0.0);
 
     [loop]
-    for (uint step_index = 0u; step_index < VOLUME_STEPS; ++step_index) {
+    for (uint step_index = 0u; step_index < volume_steps; ++step_index) {
         // Per-segment deterministic offsets break up regular marching bands
         // without introducing temporal shimmer.
         float sample_jitter = ign(pixel, step_index * 13u);
@@ -935,10 +921,6 @@ float4 integrate_volumetric_fog(
         float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
-        // Remaining radiance is below 1.5%; avoid further BVH and shadow work.
-        if (transmittance < 0.015) {
-            break;
-        }
     }
     return float4(clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(2.4, 2.4, 2.4)), saturate(transmittance));
 }
