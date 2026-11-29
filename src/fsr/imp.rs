@@ -1186,10 +1186,21 @@ impl NativeCommandRing {
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[index];
         if slot.retired != 0 && self.fence.get_value() < slot.retired {
-            let _ = self
+            let wait_hr = self
                 .fence
                 .set_event_on_completion(self.fence_event, slot.retired);
+            if wait_hr < 0 {
+                return Err(format!(
+                    "{tag}: ID3D12Fence::SetEventOnCompletion failed (HRESULT 0x{wait_hr:08x})"
+                ));
+            }
             self.fence_event.wait(5_000);
+            if self.fence.get_value() < slot.retired {
+                return Err(format!(
+                    "{tag}: timed out waiting for D3D12 fence value {}",
+                    slot.retired
+                ));
+            }
         }
         slot.allocator.reset();
         let hr = slot

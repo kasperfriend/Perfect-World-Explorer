@@ -49,7 +49,6 @@ src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is bein
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:539 unreachable an SDK destroy call's status: the context is being torn down
 src/fsr/fg.rs:333 unreachable an SDK destroy call's status: the context is being torn down
-src/fsr/imp.rs:1179 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:416 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:477 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:567 unreachable an SDK marker call's status: a marker is not content
