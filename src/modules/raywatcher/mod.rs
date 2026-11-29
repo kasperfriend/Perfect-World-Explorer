@@ -1253,6 +1253,10 @@ mod tests {
         s.volumetric_fog_wind_speed = 2.3;
         s.volumetric_fog_weather = true;
         s.volumetric_fog_regions = false;
+        s.volumetric_fog_anisotropy = 0.64;
+        s.volumetric_fog_scattering_albedo = 0.71;
+        s.volumetric_fog_ambient_strength = 1.35;
+        s.volumetric_fog_multiple_scattering = 0.42;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
@@ -1283,6 +1287,10 @@ mod tests {
             "volumetric_fog_density" => Some("99".into()),
             "volumetric_fog_max_range" => Some("1".into()),
             "volumetric_fog_wind_speed" => Some("NaN".into()),
+            "volumetric_fog_anisotropy" => Some("99".into()),
+            "volumetric_fog_scattering_albedo" => Some("-1".into()),
+            "volumetric_fog_ambient_strength" => Some("NaN".into()),
+            "volumetric_fog_multiple_scattering" => Some("99".into()),
             _ => None,
         });
         let s = m.settings();
@@ -1296,6 +1304,10 @@ mod tests {
         assert_eq!(s.volumetric_fog_density, 3.0);
         assert_eq!(s.volumetric_fog_max_range, 80.0);
         assert_eq!(s.volumetric_fog_wind_speed, 1.0);
+        assert_eq!(s.volumetric_fog_anisotropy, 0.85);
+        assert_eq!(s.volumetric_fog_scattering_albedo, 0.05);
+        assert_eq!(s.volumetric_fog_ambient_strength, 0.72);
+        assert_eq!(s.volumetric_fog_multiple_scattering, 1.0);
     }
 
     #[test]
