@@ -866,6 +866,8 @@ mod imp {
         /// Dedicated two-frame, six-word-per-pixel volumetric fog accumulation.
         fog_history: [RawBuffer; 2],
         fog_history_enabled: bool,
+        /// Fog temporal state is independent of the ReSTIR reservoir validity.
+        fog_history_valid: bool,
         /// Camera-frustum froxel history, one float4 (source radiance + extinction) per cell.
         fog_froxels: [RawBuffer; 2],
         fog_froxel_enabled: bool,
@@ -1076,6 +1078,7 @@ mod imp {
                 restir_history_valid: false,
                 fog_history,
                 fog_history_enabled,
+                fog_history_valid: false,
                 fog_froxels,
                 fog_froxel_enabled,
                 fog_froxel_extent,
@@ -2379,6 +2382,7 @@ mod imp {
                 };
             }
             self.restir_history_valid = false;
+            self.fog_history_valid = false;
             self.write_target_descriptors();
             Ok(())
         }
@@ -2412,6 +2416,12 @@ mod imp {
                     0.0
                 };
                 dxr_params.fog_history_meta[0] = if self.fog_history_enabled { 1.0 } else { 0.0 };
+                dxr_params.fog_history_meta[2] =
+                    if self.fog_history_valid && params.fog_history_meta[2] > 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 dxr_params.fog_history_meta[3] = 0.0;
                 dxr_params.fog_froxel_meta = [
                     self.fog_froxel_extent.0 as f32,
@@ -2512,7 +2522,7 @@ mod imp {
                 // D3D12 default-heap buffers are not implicitly zeroed. Clear
                 // both parity records whenever temporal reprojection is invalid
                 // so the first valid frame cannot consume uninitialised metadata.
-                if dxr_params.frame[3] <= 0.5 {
+                if dxr_params.fog_history_meta[2] <= 0.5 {
                     let clear_values: [UINT; 4] = [0; 4];
                     for parity in 0..2 {
                         (*list).ClearUnorderedAccessViewUint(
@@ -2612,6 +2622,7 @@ mod imp {
                 self.ring.retire(slot_idx, &self.raw_queue, "DXR-Trace")?;
             }
             self.restir_history_valid = self.restir_reservoirs_enabled;
+            self.fog_history_valid = true;
 
             let copy_extent = wgpu::Extent3d {
                 width: w.min(self.targets.extent.0).min(dst_colour.width()),
