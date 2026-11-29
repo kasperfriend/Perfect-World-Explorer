@@ -1128,7 +1128,7 @@ mod imp {
             };
             let uav_range = d12::D3D12_DESCRIPTOR_RANGE {
                 RangeType: d12::D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 9,
+                NumDescriptors: 11,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -1854,6 +1854,33 @@ mod imp {
                         null_mut(),
                         &fog_uav,
                         self.cpu_handle(16 + parity as u32),
+                    );
+                }
+
+                // Slots 18..19: u9/u10 ping-ponged 3D froxel volumes.
+                let froxel_cells = if self.fog_froxel_enabled {
+                    self.fog_froxel_extent.0 as u64
+                        * self.fog_froxel_extent.1 as u64
+                        * self.fog_froxel_extent.2 as u64
+                } else {
+                    1
+                };
+                let mut froxel_uav: d12::D3D12_UNORDERED_ACCESS_VIEW_DESC = zeroed();
+                froxel_uav.Format = DXGI_FORMAT_UNKNOWN;
+                froxel_uav.ViewDimension = d12::D3D12_UAV_DIMENSION_BUFFER;
+                *froxel_uav.u.Buffer_mut() = d12::D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: froxel_cells as u32,
+                    StructureByteStride: 16,
+                    CounterOffsetInBytes: 0,
+                    Flags: d12::D3D12_BUFFER_UAV_FLAG_NONE,
+                };
+                for parity in 0..2 {
+                    (*dev).CreateUnorderedAccessView(
+                        self.fog_froxels[parity].resource,
+                        null_mut(),
+                        &froxel_uav,
+                        self.cpu_handle(18 + parity as u32),
                     );
                 }
             }
