@@ -3383,24 +3383,24 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz / n_len, n_len > 1e-4);
     let center_roughness = norm_raw.w;
     let is_water = center_roughness <= 0.12;
-    // Native water bypasses reflection rays, but still receives aerial
-    // scattering. Layered mode stores (scatter, transmittance); replace-raster
-    // mode stores the already-composited water colour.
+    // Native water bypasses reflection rays but still receives aerial
+    // scattering. Layered non-RR output stores (scatter, transmittance);
+    // DLSS RR/replace-raster output already contains the completed water colour.
     if (is_water && comp_params.z <= 0.5) {
         let native_water_rt = textureSampleLevel(src_rt, src_samp, i.uv, 0.0);
         if (comp_params.y > 0.5) {
-            let transmittance = clamp(native_water_rt.a, 0.0, 1.0);
-            if (transmittance >= 0.99999
-                && all(abs(native_water_rt.rgb) <= vec3<f32>(1e-6)))
-            {
-                return raster;
-            }
-            return vec4<f32>(
-                raster.rgb * transmittance + native_water_rt.rgb,
-                raster.a,
-            );
+            return native_water_rt;
         }
-        return native_water_rt;
+        let transmittance = clamp(native_water_rt.a, 0.0, 1.0);
+        if (transmittance >= 0.99999
+            && all(abs(native_water_rt.rgb) <= vec3<f32>(1e-6)))
+        {
+            return raster;
+        }
+        return vec4<f32>(
+            raster.rgb * transmittance + native_water_rt.rgb,
+            raster.a,
+        );
     }
     // In this mode the ray image is already composited. DLSS RR in layered mode
     // includes the raster base; explicit replace-raster mode does not.
