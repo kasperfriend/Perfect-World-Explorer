@@ -441,7 +441,34 @@ impl Raywatcher {
         }
         let _ = ui
             .checkbox(&mut settings.volumetric_fog, "Volumetric fog")
-            .on_hover_text("Ray-marches shadowed air scattering from the active sun or moon and nearby scene lights.");
+            .on_hover_text("Ray-marches a heterogeneous, shadowed medium lit by the active sun or moon and nearby scene lights.");
+        if settings.volumetric_fog {
+            egui::CollapsingHeader::new("Volumetric fog quality")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.checkbox(
+                        &mut settings.volumetric_fog_half_resolution,
+                        "Half-resolution fog",
+                    )
+                    .on_hover_text(
+                        "Uses the shared Raywatcher ray grid at half resolution or lower, then reconstructs with depth- and normal-aware filtering. Disable for full resolution; because the G-buffer is shared, this also increases the resolution of the other ray-traced effects.",
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut settings.volumetric_fog_density, 0.1..=3.0)
+                            .text("Density"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut settings.volumetric_fog_max_range, 80.0..=480.0)
+                            .text("Maximum camera range"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut settings.volumetric_fog_wind_speed, 0.0..=4.0)
+                            .text("Wind speed"),
+                    );
+                    ui.checkbox(&mut settings.volumetric_fog_weather, "Weather density influence");
+                    ui.checkbox(&mut settings.volumetric_fog_regions, "Regional density variation");
+                });
+        }
         if changed_effects {
             settings.effects = effects;
         }
@@ -689,6 +716,12 @@ impl Raywatcher {
             "volumetric_fog={}",
             u8::from(self.settings.volumetric_fog)
         );
+        let _ = writeln!(out, "volumetric_fog_half_resolution={}", u8::from(self.settings.volumetric_fog_half_resolution));
+        let _ = writeln!(out, "volumetric_fog_density={}", self.settings.volumetric_fog_density);
+        let _ = writeln!(out, "volumetric_fog_max_range={}", self.settings.volumetric_fog_max_range);
+        let _ = writeln!(out, "volumetric_fog_wind_speed={}", self.settings.volumetric_fog_wind_speed);
+        let _ = writeln!(out, "volumetric_fog_weather={}", u8::from(self.settings.volumetric_fog_weather));
+        let _ = writeln!(out, "volumetric_fog_regions={}", u8::from(self.settings.volumetric_fog_regions));
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),
@@ -787,6 +820,24 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_fog").and_then(parse_flag) {
             s.volumetric_fog = v;
         }
+        if let Some(v) = get("volumetric_fog_half_resolution").and_then(parse_flag) {
+            s.volumetric_fog_half_resolution = v;
+        }
+        if let Some(v) = get("volumetric_fog_density").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_density = v;
+        }
+        if let Some(v) = get("volumetric_fog_max_range").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_max_range = v;
+        }
+        if let Some(v) = get("volumetric_fog_wind_speed").and_then(|v| v.parse().ok()) {
+            s.volumetric_fog_wind_speed = v;
+        }
+        if let Some(v) = get("volumetric_fog_weather").and_then(parse_flag) {
+            s.volumetric_fog_weather = v;
+        }
+        if let Some(v) = get("volumetric_fog_regions").and_then(parse_flag) {
+            s.volumetric_fog_regions = v;
+        }
         if let Some(v) = get("camera_light_enabled").and_then(parse_flag) {
             s.camera_light_enabled = v;
         }
@@ -808,6 +859,13 @@ impl Raywatcher {
             || s.samples != self.settings.samples
             || s.replace_raster != self.settings.replace_raster
             || s.point_light_shadows != self.settings.point_light_shadows
+            || s.volumetric_fog != self.settings.volumetric_fog
+            || s.volumetric_fog_half_resolution != self.settings.volumetric_fog_half_resolution
+            || s.volumetric_fog_density != self.settings.volumetric_fog_density
+            || s.volumetric_fog_max_range != self.settings.volumetric_fog_max_range
+            || s.volumetric_fog_wind_speed != self.settings.volumetric_fog_wind_speed
+            || s.volumetric_fog_weather != self.settings.volumetric_fog_weather
+            || s.volumetric_fog_regions != self.settings.volumetric_fog_regions
             || s.debug_view != self.settings.debug_view;
         self.settings = s;
         if reset {
