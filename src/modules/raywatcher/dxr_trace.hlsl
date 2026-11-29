@@ -1125,7 +1125,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, 0.0, 0.0);
         }
-        out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        // Sky pixels bypass the surface-albedo composite. Keep scattering in
+        // the compositor's independent additive lane for layered raster sky.
+        out_reflection[id.xy] = float4(sky_volume, 1.0);
         out_normals[id.xy] = float4(0.0, 1.0, 0.0, 1.0);
         if (params.point_light_meta.z > 0.5) {
             out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.04);
@@ -1247,11 +1249,13 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
     uint debug_mode_early = uint(round(params.counts.w));
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        out_colour[id.xy] = float4(god_ray_scattering, 1.0);
+        float3 fog_rt_scattering = is_water ? god_ray_scattering : float3(0.0, 0.0, 0.0);
+        float3 fog_additive_scattering = is_water ? float3(0.0, 0.0, 0.0) : god_ray_scattering;
+        out_colour[id.xy] = float4(fog_rt_scattering, 1.0);
         if (params.point_light_meta.w > 0.5) {
             out_guide[id.xy] = float4(1.0, 1.0, dist, 1.0);
         }
-        out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        out_reflection[id.xy] = float4(fog_additive_scattering, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
             out_albedo[id.xy] = float4(raster_rgb, roughness);
@@ -2284,7 +2288,13 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_lf = 1.0;
     }
     if (bits_god_rays && debug_mode_early == 0u) {
-        out_rgb += god_ray_scattering;
+        if (!layered || is_water) {
+            out_rgb += god_ray_scattering;
+        } else {
+            // Keep atmospheric radiance independent of the land albedo recovery
+            // in COMPOSITE_SHADER; this texture is the additive light lane.
+            store_refl += god_ray_scattering;
+        }
     }
     out_colour[id.xy] = float4(out_rgb, out_lf);
     if (params.point_light_meta.w > 0.5) {
