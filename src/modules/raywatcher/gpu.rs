@@ -1086,16 +1086,18 @@ fn volumetric_god_rays(
     // A single forward Mie lobe confines scattering to views near the active
     // celestial source. There is no isotropic/broad haze contribution.
     let forward_alignment = max(dot(view_dir, light_dir), 0.0);
-    let source_facing = smoothstep(0.45, 0.82, forward_alignment);
-    // Pixels outside the narrow source-facing cone cannot receive visible shafts;
-    // skip the expensive per-step BVH visibility queries entirely.
+    let source_facing = smoothstep(0.28, 0.72, forward_alignment);
+    // Keep shafts concentrated around the active celestial source, but allow
+    // oblique views to receive enough forward scattering for visible beams.
     if (source_facing <= 0.001) {
         return vec3<f32>(0.0);
     }
-    let phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
+    let phase = volumetric_hg_phase(forward_alignment, 0.82) * 0.38 * source_facing;
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
     let light_basis = orthonormal_basis(light_dir);
-    let angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
+    // Slightly widen the effective source disc to make canopy/building
+    // penumbrae readable at world-viewer distances.
+    let angular_radius = tan(clamp(params.lens.z * 2.0, 0.008726646, 0.08726646));
 
     // Spend fewer samples on short rays and more on long shafts. A centre
     // visibility ray handles open space; four finite-disc taps are added only
@@ -1136,46 +1138,36 @@ fn volumetric_god_rays(
         let t = (f32(step_index) + 0.5) * step_length;
         let sample_pos = origin + view_dir * t;
         let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
-        let density = 0.0012 * height_density;
+        let density = 0.0024 * height_density;
         let optical_step = density * step_length;
-        // Fast path: in fully lit space a centre visibility ray is enough.
-        // Spend four additional rays only when blocked, estimating the soft
-        // penumbra from the finite angular size of the celestial source.
-        let centre_blocked = occluded(
-            sample_pos + light_dir * 0.18,
-            light_dir,
-            0.08,
-            min(params.lens.y, 2048.0),
-            seed ^ (step_index * 0xc2b2ae35u)
-        );
-        var visible_fraction = 1.0;
-        if (centre_blocked) {
-            visible_fraction = 0.0;
-            for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
-                // Naga requires constant indexing for this local array.
-                var light_sample_dir = disc_directions[0];
-                switch disc_index {
-                    case 0u: { light_sample_dir = disc_directions[0]; }
-                    case 1u: { light_sample_dir = disc_directions[1]; }
-                    case 2u: { light_sample_dir = disc_directions[2]; }
-                    default: { light_sample_dir = disc_directions[3]; }
-                }
-                let blocked = occluded(
-                    sample_pos + light_sample_dir * 0.18,
-                    light_sample_dir,
-                    0.08,
-                    min(params.lens.y, 2048.0),
-                    seed ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
-                );
-                visible_fraction += select(1.0, 0.0, blocked) * 0.25;
+        // Evaluate the full four-point celestial disc at every volume sample.
+        // This is important for shafts through leaf canopies: a clear centre
+        // ray must not hide partial blocking across the rest of the light disc.
+        var visible_fraction = 0.0;
+        for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
+            // Naga requires constant indexing for this local array.
+            var light_sample_dir = disc_directions[0];
+            switch disc_index {
+                case 0u: { light_sample_dir = disc_directions[0]; }
+                case 1u: { light_sample_dir = disc_directions[1]; }
+                case 2u: { light_sample_dir = disc_directions[2]; }
+                default: { light_sample_dir = disc_directions[3]; }
             }
+            let blocked = occluded(
+                sample_pos + light_sample_dir * 0.18,
+                light_sample_dir,
+                0.08,
+                min(params.lens.y, 2048.0),
+                seed ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
+            );
+            visible_fraction += select(1.0, 0.0, blocked) * 0.25;
         }
 
         let view_transmittance = exp(-optical_depth);
-        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 0.95 * moon_boost);
+        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 1.25 * moon_boost);
         optical_depth += optical_step * 0.58;
     }
-    return min(scattered, vec3<f32>(1.5));
+    return min(scattered, vec3<f32>(2.5));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -7356,21 +7348,20 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("params.sun_colour.xyz"));
         // Shafts use one narrow, forward-facing celestial phase function; there
         // is deliberately no broad atmospheric fill lobe.
-        assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
+        assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.82)"));
         assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
         assert!(RAY_SHADER.contains("select(12u, 20u, march_distance > 120.0)"));
         assert!(dxr.contains("march_distance > 120.0 ? 20u : 12u"));
         assert!(RAY_SHADER.contains("disc_index < 4u"));
         assert!(dxr.contains("disc_index < 4u"));
-        assert!(RAY_SHADER.contains("if (centre_blocked)"));
+        assert!(!RAY_SHADER.contains("if (centre_blocked)"));
         assert!(dxr.contains("if (centre_blocked)"));
-        assert!(RAY_SHADER.contains("visible_fraction = 1.0;"));
         assert!(dxr.contains("float visible_fraction = 1.0;"));
         assert!(RAY_SHADER.contains("visible_fraction"));
         assert!(dxr.contains("visible_fraction"));
         assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
         assert!(dxr.contains("float rotation = 0.78539816339;"));
-        assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(RAY_SHADER.contains("smoothstep(0.28, 0.72, forward_alignment)"));
         assert!(RAY_SHADER.contains("if (source_facing <= 0.001)"));
         assert!(RAY_SHADER.contains("let rotation_cos = cos(rotation);"));
         assert!(RAY_SHADER.contains("let rotation_sin = sin(rotation);"));
@@ -7380,7 +7371,10 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float rotation_cos = cos(rotation);"));
         assert!(dxr.contains("float rotation_sin = sin(rotation);"));
         assert!(dxr.contains("float3 disc_directions[4]"));
-        assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
+        assert!(RAY_SHADER.contains("let density = 0.0024 * height_density;"));
+        assert!(RAY_SHADER.contains("visible_fraction = 0.0;"));
+        assert!(RAY_SHADER.contains("visible_fraction * 1.25 * moon_boost"));
+        assert!(RAY_SHADER.contains("vec3<f32>(2.5)"));
         assert!(dxr.contains("float density = 0.0012 * height_density;"));
         assert!(!RAY_SHADER.contains("broad_phase"));
         assert!(!dxr.contains("broad_phase"));
