@@ -1866,6 +1866,10 @@ pub fn support_latency(
                 )
             } else if gpu.cpu_fallback {
                 Support::Disabled("Requires a real GPU (software adapter detected)".to_string())
+            } else if matches!(frame_generation, FrameGenMethod::Fsr | FrameGenMethod::Dlss) {
+                Support::Disabled(
+                    "XeLL's additional wait-based latency reduction must not be combined with FSR/DLSS frame-generation pacing; Intel's XeLL guide requires other wait-based limiters to be disabled".to_string(),
+                )
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
@@ -2805,6 +2809,18 @@ mod tests {
         let note = cross.note().unwrap();
         assert!(note.contains("non-Intel"));
         assert!(note.contains("XeSS Frame Generation"));
+        // FSR and DLSS FG already own their present pacing. Intel says not to
+        // stack another wait-based reducer on top of them.
+        for frame_generation in [FrameGenMethod::Fsr, FrameGenMethod::Dlss] {
+            let conflict = support_latency(
+                LatencyMode::Xell,
+                frame_generation,
+                &intel_arc_a770(),
+                &full_sdk(),
+            );
+            assert!(!conflict.is_available());
+            assert!(conflict.reason().unwrap().contains("wait-based"));
+        }
         // ... but with XeSS-FG selected it is available, through that context.
         assert!(support_latency(
             LatencyMode::Xell,
