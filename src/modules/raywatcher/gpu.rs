@@ -1055,10 +1055,10 @@ fn volumetric_view_ray(pixel: vec2<u32>) -> vec3<f32> {
     return normalize(far_p - near_p);
 }
 
-fn hg_phase(cos_theta: f32, anisotropy: f32) -> f32 {
+fn volumetric_hg_phase(cos_theta: f32, anisotropy: f32) -> f32 {
     let g = clamp(anisotropy, -0.95, 0.95);
     let denominator = max(1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0), 0.025);
-    return (1.0 - g * g) / pow(denominator, 1.5);
+    return (1.0 - g * g) / (12.5663706 * pow(denominator, 1.5));
 }
 
 // True World-Space Ray-Marched Volumetric God-Rays.
@@ -1083,9 +1083,9 @@ fn volumetric_god_rays(
         return vec3<f32>(0.0);
     }
 
-    let forward_phase = hg_phase(dot(view_dir, light_dir), 0.78);
-    let broad_phase = hg_phase(dot(view_dir, light_dir), 0.28);
-    let phase = forward_phase * 0.012 + broad_phase * 0.11;
+    let forward_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.78);
+    let broad_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.28);
+    let phase = forward_phase * 0.15 + broad_phase * 1.38;
     // The tracked moon is deliberately dimmer than the sun; a restrained
     // boost keeps its shafts readable without turning night into daylight.
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
