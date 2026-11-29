@@ -221,6 +221,9 @@ impl RayParams {
         if effects.twilight_sky {
             bits |= 4096;
         }
+        if effects.volumetric_god_rays {
+            bits |= 8192;
+        }
         bits
     }
 
@@ -1040,6 +1043,92 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, seed: u32
     return false;
 }
 
+
+fn volumetric_view_ray(pixel: vec2<u32>) -> vec3<f32> {
+    let extent = max(params.extents.xy, vec2<f32>(1.0));
+    let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / extent;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near_h = params.inv_vp * vec4<f32>(ndc, 1.0, 1.0);
+    let far_h = params.inv_vp * vec4<f32>(ndc, 0.5, 1.0);
+    let near_p = near_h.xyz / max(near_h.w, 1e-6);
+    let far_p = far_h.xyz / max(far_h.w, 1e-6);
+    return normalize(far_p - near_p);
+}
+
+fn hg_phase(cos_theta: f32, anisotropy: f32) -> f32 {
+    let g = clamp(anisotropy, -0.95, 0.95);
+    let denominator = max(1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0), 0.025);
+    return (1.0 - g * g) / pow(denominator, 1.5);
+}
+
+// True World-Space Ray-Marched Volumetric God-Rays.
+// Every march sample sends an opacity-aware visibility ray toward the active
+// celestial source. The same function is used for sun and moon frames; the
+// already-tracked source colour carries the correct warm/cool tint and energy.
+fn volumetric_god_rays(
+    origin: vec3<f32>,
+    view_dir: vec3<f32>,
+    requested_distance: f32,
+    pixel: vec2<u32>,
+    seed: u32,
+) -> vec3<f32> {
+    let light_dir = normalize(params.sun_dir.xyz);
+    let light_luma = luminance(params.sun_colour.xyz);
+    if (light_luma < 0.018 || light_dir.y < 0.015 || requested_distance < 2.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let march_distance = min(min(requested_distance, params.lens.y), 420.0);
+    if (march_distance < 2.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let forward_phase = hg_phase(dot(view_dir, light_dir), 0.78);
+    let broad_phase = hg_phase(dot(view_dir, light_dir), 0.28);
+    let phase = forward_phase * 0.012 + broad_phase * 0.11;
+    // The tracked moon is deliberately dimmer than the sun; a restrained
+    // boost keeps its shafts readable without turning night into daylight.
+    let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
+    let light_basis = orthonormal_basis(light_dir);
+    let angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
+    let step_length = march_distance / 10.0;
+    let base_jitter = ign(pixel, 0u);
+
+    var optical_depth = 0.0;
+    var scattered = vec3<f32>(0.0);
+    for (var step_index = 0u; step_index < 10u; step_index = step_index + 1u) {
+        let step_noise = ign(pixel + vec2<u32>(step_index * 13u + 5u, step_index * 7u + 11u), 0u);
+        let t = (f32(step_index) + 0.5 + (base_jitter - 0.5) * 0.34) * step_length;
+        let sample_pos = origin + view_dir * t;
+
+        // A gently stratified atmosphere: denser near the ground, with only
+        // low-amplitude world-space variation so the beams remain smooth.
+        let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
+        let wisps = 0.94 + 0.06 * sin(dot(sample_pos, vec3<f32>(0.013, 0.009, 0.011)));
+        let density = 0.00215 * height_density * wisps;
+        let optical_step = density * step_length;
+
+        let angle = f32(step_index) * 2.39996323 + step_noise * 6.2831853;
+        let disk_radius = angular_radius * sqrt(step_noise);
+        let light_sample_dir = normalize(
+            light_dir + light_basis * vec3<f32>(cos(angle) * disk_radius, sin(angle) * disk_radius, 0.0)
+        );
+        let blocked = occluded(
+            sample_pos + light_sample_dir * 0.18,
+            light_sample_dir,
+            0.08,
+            min(params.lens.y, 2048.0),
+            seed ^ ((step_index + 1u) * 0x9e3779b9u),
+        );
+        if (!blocked) {
+            let view_transmittance = exp(-optical_depth);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.28 * moon_boost);
+        }
+        optical_depth += optical_step * 0.58;
+    }
+    return min(scattered, vec3<f32>(1.5));
+}
+
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -1607,7 +1696,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let layered = params.effects.w > 0.5;
     if (dist <= 0.0) {
         let sky_rgb = textureLoad(src_gbuf_raster, ip, 0).rgb;
-        textureStore(out_colour, ip, vec4<f32>(select(sky_rgb, vec3<f32>(0.0), layered), 1.0));
+        let sky_effects = u32(round(params.effects.y));
+        let sky_debug = u32(round(params.counts.w));
+        var sky_volume = vec3<f32>(0.0);
+        if ((sky_effects & 8192u) != 0u && sky_debug == 0u) {
+            var sky_distance = 420.0;
+            if (params.fog.y > params.fog.x && params.fog.y > 0.0) {
+                sky_distance = clamp(params.fog.y, 160.0, 420.0);
+            }
+            sky_volume = volumetric_god_rays(
+                params.eye.xyz,
+                volumetric_view_ray(id.xy),
+                min(sky_distance, params.lens.y),
+                id.xy,
+                id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu,
+            );
+        }
+        textureStore(out_colour, ip, vec4<f32>(select(sky_rgb, vec3<f32>(0.0), layered) + sky_volume, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, 0.0, 0.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(0.0, 1.0, 0.0, 1.0));
@@ -1640,11 +1745,23 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let bits_contact_shadows = (effects & 256u) != 0u;
     let bits_moonlit_night = (effects & 512u) != 0u;
     let bits_weather = (effects & 2048u) != 0u;
+    let bits_god_rays = (effects & 8192u) != 0u;
+    let debug_mode_early = u32(round(params.counts.w));
+    var god_ray_scattering = vec3<f32>(0.0);
+    if (bits_god_rays && debug_mode_early == 0u) {
+        god_ray_scattering = volumetric_god_rays(
+            params.eye.xyz,
+            view_dir,
+            min(dist, 420.0),
+            id.xy,
+            id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ u32(params.frame.x),
+        );
+    }
     let trace_water_reflection = bits_reflections
         && u32(round(params.counts.w)) == 0u;
     // Keep native water only when RT reflections are disabled or a debug view owns the output.
     if (is_water && !trace_water_reflection) {
-        textureStore(out_colour, ip, vec4<f32>(select(raster_rgb, vec3<f32>(0.0), layered), 1.0));
+        textureStore(out_colour, ip, vec4<f32>(select(raster_rgb, vec3<f32>(0.0), layered) + god_ray_scattering, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
@@ -1671,9 +1788,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         fog_t = clamp((fog_view_z - fog_start) / (fog_end - fog_start), 0.0, 1.0);
     }
 
-    let debug_mode_early = u32(round(params.counts.w));
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        textureStore(out_colour, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_colour, ip, vec4<f32>(god_ray_scattering, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
@@ -2584,6 +2700,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (is_water && debug_mode_early == 0u) {
         out_rgb = vec3<f32>(0.0);
         out_lf = 1.0;
+    }
+    if (bits_god_rays && debug_mode_early == 0u) {
+        out_rgb += god_ray_scattering;
     }
     textureStore(out_colour, ip, vec4<f32>(out_rgb, out_lf));
     textureStore(out_guide, ip, vec4<f32>(avg_open, dist / params.lens.y, avg_shadow, roughness));
@@ -7136,10 +7255,16 @@ mod shader_optimization_regression_tests {
     }
 
     #[test]
-    fn sun_moon_volumetric_shafts_stay_disabled_while_celestial_sprites_render() {
+    fn sun_moon_volumetric_shafts_are_ray_traced_in_both_backends() {
         let dxr = include_str!("dxr_trace.hlsl");
-        assert!(!RAY_SHADER.contains("True World-Space Ray-Marched Volumetric God-Rays"));
-        assert!(!dxr.contains("True World-Space Ray-Marched Volumetric God-Rays"));
+        assert!(RAY_SHADER.contains("fn volumetric_god_rays("));
+        assert!(dxr.contains("float3 volumetric_god_rays("));
+        assert!(RAY_SHADER.contains("(effects & 8192u) != 0u"));
+        assert!(dxr.contains("(effects & 8192u) != 0u"));
+        assert!(RAY_SHADER.contains("let blocked = occluded("));
+        assert!(dxr.contains("bool blocked = occluded_fast("));
+        assert!(RAY_SHADER.contains("params.sun_colour.xyz"));
+        assert!(dxr.contains("params.sun_colour.xyz"));
         assert!(RAY_SHADER.contains("point_light_halos"));
         assert!(dxr.contains("point_light_halos"));
 
