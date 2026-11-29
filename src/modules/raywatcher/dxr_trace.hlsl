@@ -792,6 +792,7 @@ float3 volume_local_light(
     float shadow_selected_distance = 0.0;
     float3 shadow_selected_direction = float3(0.0, 1.0, 0.0);
     float3 shadow_selected_radiance = float3(0.0, 0.0, 0.0);
+    float shadow_selected_source_radius = 0.0;
     float3 all_radiance = float3(0.0, 0.0, 0.0);
 
     while (stack_len > 0u) {
@@ -808,25 +809,44 @@ float3 volume_local_light(
                 float4 light_pos_rad = params.point_lights_pos_rad[light_index];
                 float3 to_light = light_pos_rad.xyz - position;
                 float light_distance = length(to_light);
-                float falloff = point_light_falloff(light_distance, light_pos_rad.w);
                 float4 ci = params.point_lights_col_int[light_index];
-                float score = luma(ci.rgb) * ci.w * falloff;
-                if (falloff <= 0.0 || score <= 0.0) { continue; }
+                float4 axis_shape = params.point_lights_axis_shape[light_index];
+                float4 source = params.point_lights_source_data[light_index];
+                uint shape = (uint)round(axis_shape.w);
+                float effective_distance = max(light_distance - source.x * 0.35, 0.0);
+                float falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 float3 direction = to_light / max(light_distance, 1e-4);
-                float phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
-                float3 contribution = ci.rgb * (ci.w * falloff * phase * 0.18);
+                float shape_weight = 1.0;
+                if (shape == 1u) {
+                    float cone_cos = dot(normalize(axis_shape.xyz), -direction);
+                    shape_weight = smoothstep(source.z, max(source.y, source.z + 1e-3), cone_cos);
+                } else if (shape == 2u) {
+                    // One-sided area emitter; source radius later widens its penumbra.
+                    shape_weight = max(dot(normalize(axis_shape.xyz), -direction), 0.0);
+                }
+                float phase = hg_phase(
+                    dot(direction, ray_direction),
+                    clamp(params.fog_scattering.x, -0.2, 0.85)
+                ) * 12.5663706;
+                float3 contribution = ci.rgb * (ci.w * falloff * shape_weight * phase * 0.18);
+                float score = luma(ci.rgb) * ci.w * falloff * shape_weight;
+                if (falloff <= 0.0 || score <= 0.0) { continue; }
                 all_radiance += contribution;
 
-                // Weighted reservoir sampling: P(select this light) = score / total.
-                float updated_total = shadow_total_score + score;
-                if (ign(uint2(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
-                    shadow_selected_index = light_index;
-                    shadow_selected_score = score;
-                    shadow_selected_distance = light_distance;
-                    shadow_selected_direction = direction;
-                    shadow_selected_radiance = contribution;
+                // Emissive surfaces and particle sources illuminate fog without
+                // requiring a blocker ray. Only shadow-casting emitters enter the reservoir.
+                if (source.w > 0.5) {
+                    float updated_total = shadow_total_score + score;
+                    if (ign(uint2(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
+                        shadow_selected_index = light_index;
+                        shadow_selected_score = score;
+                        shadow_selected_distance = light_distance;
+                        shadow_selected_direction = direction;
+                        shadow_selected_radiance = contribution;
+                        shadow_selected_source_radius = source.x;
+                    }
+                    shadow_total_score = updated_total;
                 }
-                shadow_total_score = updated_total;
             }
         } else {
             stack[stack_len++] = (uint)node_max.w;
@@ -840,7 +860,11 @@ float3 volume_local_light(
         && shadow_selected_index != 0xffffffffu
         && shadow_selected_distance > 0.8)
     {
-        float penumbra = clamp(shadow_selected_distance * 0.0012, 0.006, 0.055);
+        float penumbra = clamp(
+            shadow_selected_distance * 0.0012
+                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0),
+            0.006,
+            0.12);
         float visibility = fog_soft_point_visibility(
             position,
             shadow_selected_direction,
