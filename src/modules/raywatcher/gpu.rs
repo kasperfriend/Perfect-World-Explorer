@@ -7504,8 +7504,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("volume_local_light("));
         assert!(RAY_SHADER.contains("second_index != 0xffffffffu"));
         assert!(dxr.contains("second_index != 0xffffffffu"));
-        assert!(RAY_SHADER.contains("radiance * min(1.0, 2.5 / max(peak, 1e-5))"));
-        assert!(dxr.contains("radiance * min(1.0, 2.5 / max(peak, 1e-5))"));
+        assert!(RAY_SHADER.contains("max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5))"));
+        assert!(dxr.contains("max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5))"));
         assert!(RAY_SHADER.contains("second_direction"));
         assert!(dxr.contains("second_direction"));
         assert!(RAY_SHADER.contains("params.celestial_radiance.xyz"));
@@ -7515,11 +7515,11 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("point_light_falloff("));
         assert!(dxr.contains("point_light_falloff("));
         assert!(RAY_SHADER.contains("step_index < volume_steps"));
-        assert!(dxr.contains("step_index < VOLUME_STEPS"));
+        assert!(dxr.contains("step_index < volume_steps"));
         assert!(RAY_SHADER.contains("celestial_dir_len2 > 1e-8"));
         assert!(dxr.contains("celestial_dir_len2 > 1e-8"));
-        assert!(RAY_SHADER.contains("if (transmittance < 0.015)"));
-        assert!(dxr.contains("if (transmittance < 0.015)"));
+        assert!(!RAY_SHADER.contains("transmittance < 0.015"));
+        assert!(!dxr.contains("transmittance < 0.015"));
         assert!(RAY_SHADER.contains("0.9 / reference_span"));
         assert!(dxr.contains("0.9 / reference_span"));
         assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
