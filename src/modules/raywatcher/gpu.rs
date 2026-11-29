@@ -1441,24 +1441,19 @@ fn volume_local_light(
         return vec3<f32>(0.0);
     }
 
-    // Accumulate every light intersecting this sample's BVH path. Only the
-    // two strongest contributors receive expensive visibility rays; weaker
-    // contributors remain unshadowed rather than disappearing entirely.
+    // Importance-sample one contributor from the complete local-light BVH.
+    // The selected contribution is divided by its selection probability, so
+    // every torch, portal and weaker local light receives shadow coverage over
+    // time without multiplying the per-step ray-query budget by light count.
     var stack: array<u32, 16>;
     var stack_len = 1u;
     stack[0] = 0u;
-    var best_index = 0xffffffffu;
-    var second_index = 0xffffffffu;
-    var best_score = 0.0;
-    var second_score = 0.0;
-    var best_falloff = 0.0;
-    var second_falloff = 0.0;
-    var best_distance = 0.0;
-    var second_distance = 0.0;
-    var best_direction = vec3<f32>(0.0, 1.0, 0.0);
-    var second_direction = vec3<f32>(0.0, 1.0, 0.0);
-    var best_radiance = vec3<f32>(0.0);
-    var second_radiance = vec3<f32>(0.0);
+    var shadow_total_score = 0.0;
+    var shadow_selected_index = 0xffffffffu;
+    var shadow_selected_score = 0.0;
+    var shadow_selected_distance = 0.0;
+    var shadow_selected_direction = vec3<f32>(0.0, 1.0, 0.0);
+    var shadow_selected_radiance = vec3<f32>(0.0);
     var all_radiance = vec3<f32>(0.0);
 
     loop {
@@ -1485,27 +1480,17 @@ fn volume_local_light(
                 let phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
                 let contribution = ci.xyz * (ci.w * falloff * phase * 0.18);
                 all_radiance = all_radiance + contribution;
-                if (score > best_score) {
-                    second_index = best_index;
-                    second_score = best_score;
-                    second_falloff = best_falloff;
-                    second_distance = best_distance;
-                    second_direction = best_direction;
-                    second_radiance = best_radiance;
-                    best_index = light_index;
-                    best_score = score;
-                    best_falloff = falloff;
-                    best_distance = light_distance;
-                    best_direction = direction;
-                    best_radiance = contribution;
-                } else if (score > second_score && light_index != best_index) {
-                    second_index = light_index;
-                    second_score = score;
-                    second_falloff = falloff;
-                    second_distance = light_distance;
-                    second_direction = direction;
-                    second_radiance = contribution;
+
+                // Weighted reservoir sampling: P(select this light) = score / total.
+                let updated_total = shadow_total_score + score;
+                if (ign(vec2<u32>(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
+                    shadow_selected_index = light_index;
+                    shadow_selected_score = score;
+                    shadow_selected_distance = light_distance;
+                    shadow_selected_direction = direction;
+                    shadow_selected_radiance = contribution;
                 }
+                shadow_total_score = updated_total;
             }
         } else {
             let left = node_index + 1u;
@@ -1518,27 +1503,23 @@ fn volume_local_light(
     }
 
     var radiance = all_radiance;
-    if (best_index != 0xffffffffu) {
-        var visibility = 1.0;
-        if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            let penumbra = clamp(best_distance * 0.0012, 0.006, 0.055);
-            visibility = fog_soft_point_visibility(
-                position, best_direction, best_distance,
-                seed ^ (best_index * 0x9e3779b9u), penumbra,
-            );
-        }
-        radiance = radiance - best_radiance * (1.0 - visibility);
-    }
-    if (second_index != 0xffffffffu) {
-        var visibility = 1.0;
-        if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            let penumbra = clamp(second_distance * 0.0012, 0.006, 0.055);
-            visibility = fog_soft_point_visibility(
-                position, second_direction, second_distance,
-                seed ^ (second_index * 0x9e3779b9u), penumbra,
-            );
-        }
-        radiance = radiance - second_radiance * (1.0 - visibility);
+    if (shadows_enabled
+        && params.point_light_meta.y > 0.5
+        && shadow_selected_index != 0xffffffffu
+        && shadow_selected_distance > 0.8)
+    {
+        let penumbra = clamp(shadow_selected_distance * 0.0012, 0.006, 0.055);
+        let visibility = fog_soft_point_visibility(
+            position,
+            shadow_selected_direction,
+            shadow_selected_distance,
+            seed ^ (shadow_selected_index * 0x9e3779b9u),
+            penumbra,
+        );
+        // Unbiased estimate of the sum after visibility, using one sampled light.
+        radiance = shadow_selected_radiance
+            * (shadow_total_score / max(shadow_selected_score, 1e-5))
+            * visibility;
     }
     let peak = max(radiance.x, max(radiance.y, radiance.z));
     return max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
