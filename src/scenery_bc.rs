@@ -334,6 +334,42 @@ pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, St
         total_bytes,
     })
 }
+/// Hash a large atlas tile after encoding its full mip chain in both BC formats.
+pub fn encoded_tile_hashes(rgba: &[u8], width: u32, height: u32) -> Result<([u8; 32], [u8; 32]), String> {
+    use sha2::{Digest, Sha256};
+    if width < 512 || height < 512 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return Err(format!("BC tile dimensions must be powers of two >= 512, got {width}x{height}"));
+    }
+    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).ok_or("BC tile byte length overflow")?;
+    if rgba.len() != expected { return Err(format!("BC tile has {} bytes, expected {expected}", rgba.len())); }
+    let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(8);
+    levels.push((width, height, rgba.to_vec()));
+    let (mut w, mut h) = (width as usize, height as usize);
+    for _ in 1..8 {
+        let (nw, nh) = (w / 2, h / 2);
+        let previous = &levels.last().expect("base mip exists").2;
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh { for x in 0..nw {
+            let a=(2*y*w+2*x)*4; let b=a+w*4; let dst=(y*nw+x)*4;
+            for c in 0..4 {
+                out[dst+c]=((previous[a+c] as u32+previous[a+4+c] as u32+previous[b+c] as u32+previous[b+4+c] as u32+2)>>2) as u8;
+            }
+        }}
+        levels.push((nw as u32, nh as u32, out)); w=nw; h=nh;
+    }
+    let encode_hash = |format: AtlasFormat| -> Result<[u8; 32], String> {
+        let mut hash=Sha256::new(); hash.update(b"PWE-encoded-atlas-tile-v1");
+        hash.update(width.to_le_bytes()); hash.update(height.to_le_bytes());
+        hash.update([match format { AtlasFormat::Bc1=>1, AtlasFormat::Bc3=>3 }]);
+        for (lw,lh,pixels) in &levels {
+            hash.update(lw.to_le_bytes()); hash.update(lh.to_le_bytes());
+            hash.update(encode_level(*lw,*lh,pixels,format)?);
+        }
+        Ok(hash.finalize().into())
+    };
+    Ok((encode_hash(AtlasFormat::Bc1)?,encode_hash(AtlasFormat::Bc3)?))
+}
+
 pub fn estimated_bytes(width: u32, height: u32, mip_count: u32, format: AtlasFormat) -> usize {
     (0..mip_count)
         .map(|level| {

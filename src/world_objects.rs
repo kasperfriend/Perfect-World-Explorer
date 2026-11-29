@@ -579,6 +579,10 @@ struct Builder {
     atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
+    encoded_tiles_bc1: HashMap<(usize,usize,[u8;32]),crate::texture_atlas::Slot>,
+    encoded_tiles_bc3: HashMap<(usize,usize,[u8;32]),crate::texture_atlas::Slot>,
+    deduplicated_tiles: usize,
+    deduplicated_tile_bytes: usize,
     packing: crate::texture_atlas::Atlas,
     used_height: usize,
     placements: Vec<PlacementRange>,
@@ -592,6 +596,10 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: None,
             slots: HashMap::new(),
+            encoded_tiles_bc1: HashMap::new(),
+            encoded_tiles_bc3: HashMap::new(),
+            deduplicated_tiles: 0,
+            deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
             used_height: 0,
             placements: Vec::new(),
@@ -604,12 +612,19 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: Some(source),
             slots: HashMap::new(),
+            encoded_tiles_bc1: HashMap::new(),
+            encoded_tiles_bc3: HashMap::new(),
+            deduplicated_tiles: 0,
+            deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
             used_height: height,
             placements: Vec::new(),
         }
     }
     fn page(self, processed: usize) -> Page {
+        if self.deduplicated_tiles>0 {
+            eprintln!("[MEM] scenery BC tiles deduplicated={} raw_atlas_bytes_saved={}",self.deduplicated_tiles,self.deduplicated_tile_bytes);
+        }
         Page {
             vertices: self.vertices,
             indices: self.indices,
@@ -662,46 +677,61 @@ fn atlas_mip_bytes(height: usize) -> usize {
 /// identical pixels share one slot, which measurably reduces slot count and
 /// page turns. When the page is full and already holds geometry, a fresh
 /// page replaces it in place and the finished page is returned for sending.
-fn allocate_slot(
-    page: &mut Builder,
-    key: TextureKey,
-    tex: &crate::objects::Texture,
-) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
-    if let Some(&s) = page.slots.get(&key) {
-        return Ok((s, None));
-    }
-    let mut slot = page.packing.allocate(tex.width, tex.height, 0, false);
-    let mut turned = None;
-    if slot.is_none() && !page.indices.is_empty() {
-        turned = Some(std::mem::replace(page, Builder::new()));
-        slot = page.packing.allocate(tex.width, tex.height, 0, false);
-    }
-    let s = slot.ok_or("scenery texture exceeds atlas capacity")?;
-    let required = (s.y + s.h) * SIDE * 4;
-    if page.atlas.len() < required {
-        page.atlas.resize(required, 0);
-    }
-    if tex.width == s.w && tex.height == s.h {
-        for py in 0..s.h {
-            let src = py * tex.width * 4;
-            let dst = ((s.y + py) * SIDE + s.x) * 4;
-            page.atlas[dst..dst + s.w * 4].copy_from_slice(&tex.rgba[src..src + s.w * 4]);
-        }
-    } else {
-        for py in 0..s.h {
-            let sy = (((2 * py + 1) * tex.height) / (2 * s.h)).min(tex.height - 1);
-            for px in 0..s.w {
-                let sx = (((2 * px + 1) * tex.width) / (2 * s.w)).min(tex.width - 1);
-                let src = (sy * tex.width + sx) * 4;
-                let dst = ((s.y + py) * SIDE + s.x + px) * 4;
-                page.atlas[dst..dst + 4].copy_from_slice(&tex.rgba[src..src + 4]);
+fn allocate_slot(page:&mut Builder,key:TextureKey,tex:&crate::objects::Texture)->Result<(crate::texture_atlas::Slot,Option<Builder>),String>{
+    if let Some(&slot)=page.slots.get(&key){return Ok((slot,None));}
+    // Below 512px a later mip's BC block could straddle the slot edge. Large
+    // tiles use an aligned grid so the whole compressed mip chain can be shared.
+    let hashes=if tex.width>=512&&tex.height>=512&&tex.width<=SIDE&&tex.height<=SIDE
+        &&tex.width.is_power_of_two()&&tex.height.is_power_of_two()
+        &&tex.rgba.len()==tex.width*tex.height*4 {
+        Some(crate::scenery_bc::encoded_tile_hashes(&tex.rgba,tex.width as u32,tex.height as u32)?)
+    } else {None};
+    if let Some((bc1,bc3))=hashes {
+        let k1=(tex.width,tex.height,bc1); let k3=(tex.width,tex.height,bc3);
+        if let (Some(&s1),Some(&s3))=(page.encoded_tiles_bc1.get(&k1),page.encoded_tiles_bc3.get(&k3)){
+            if s1.x==s3.x&&s1.y==s3.y&&s1.w==s3.w&&s1.h==s3.h {
+                page.slots.insert(key,s1); page.deduplicated_tiles+=1;
+                page.deduplicated_tile_bytes=page.deduplicated_tile_bytes.saturating_add(s1.w*s1.h*4);
+                return Ok((s1,None));
             }
         }
     }
-    page.used_height = page.used_height.max(s.y + s.h);
-    page.slots.insert(key, s);
-    Ok((s, turned))
+    let mut allocate=|target:&mut Builder|{
+        if hashes.is_some(){target.packing.allocate_aligned(tex.width,tex.height,0,false,512)
+            .or_else(||target.packing.allocate(tex.width,tex.height,0,false))}
+        else{target.packing.allocate(tex.width,tex.height,0,false)}
+    };
+    let mut slot=allocate(page); let mut turned=None;
+    if slot.is_none()&&!page.indices.is_empty(){
+        turned=Some(std::mem::replace(page,Builder::new())); slot=allocate(page);
+    }
+    let slot=slot.ok_or("scenery texture exceeds atlas capacity")?;
+    if let Some((bc1,bc3))=hashes {
+        if slot.x%512==0&&slot.y%512==0&&slot.w%512==0&&slot.h%512==0 {
+            page.encoded_tiles_bc1.insert((tex.width,tex.height,bc1),slot);
+            page.encoded_tiles_bc3.insert((tex.width,tex.height,bc3),slot);
+        }
+    }
+    let required=(slot.y+slot.h)*SIDE*4;
+    if page.atlas.len()<required{page.atlas.resize(required,0);}
+    if tex.width==slot.w&&tex.height==slot.h {
+        for py in 0..slot.h {
+            let src=py*tex.width*4;let dst=((slot.y+py)*SIDE+slot.x)*4;
+            page.atlas[dst..dst+slot.w*4].copy_from_slice(&tex.rgba[src..src+slot.w*4]);
+        }
+    } else {
+        for py in 0..slot.h {
+            let sy=(((2*py+1)*tex.height)/(2*slot.h)).min(tex.height-1);
+            for px in 0..slot.w {
+                let sx=(((2*px+1)*tex.width)/(2*slot.w)).min(tex.width-1);
+                let src=(sy*tex.width+sx)*4;let dst=((slot.y+py)*SIDE+slot.x+px)*4;
+                page.atlas[dst..dst+4].copy_from_slice(&tex.rgba[src..src+4]);
+            }
+        }
+    }
+    page.used_height=page.used_height.max(slot.y+slot.h);page.slots.insert(key,slot);Ok((slot,turned))
 }
+
 fn emit_page(
     tx: &SyncSender<Message>,
     cache: &mut Option<crate::world_page_cache::Writer>,
