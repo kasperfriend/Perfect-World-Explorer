@@ -198,7 +198,7 @@ fn build_point_light_bvh(
 impl RayParams {
     /// Effect bits, mirroring [`super::plan::Effects`]:
     /// 1 shadows, 2 lighting, 4 reflections, 8 AO, 16 GI, 8192 volumetric fog
-    pub fn effect_bits(effects: super::plan::Effects) -> u32 {
+    pub fn effect_bits(effects: super::plan::Effects, volumetric_fog: bool) -> u32 {
         let mut bits = 0;
         if effects.shadows {
             bits |= 1;
@@ -224,7 +224,7 @@ impl RayParams {
         if effects.twilight_sky {
             bits |= 4096;
         }
-        if effects.volumetric_fog {
+        if volumetric_fog {
             bits |= 8192;
         }
         bits
@@ -309,7 +309,7 @@ impl RayParams {
             ],
             effects: [
                 config.reflection_roughness_cutoff,
-                Self::effect_bits(plan.effects) as f32,
+                Self::effect_bits(plan.effects, plan.volumetric_fog) as f32,
                 config.bias,
                 if plan.replace_raster { 0. } else { 1. },
             ],
@@ -6871,10 +6871,9 @@ mod phase_r1_tests {
 
     #[test]
     fn volumetric_fog_uses_a_dedicated_effect_bit_and_moon_payload() {
-        let mut effects = super::super::plan::Effects::default();
-        assert_ne!(RayParams::effect_bits(effects) & 8192, 0);
-        effects.volumetric_fog = false;
-        assert_eq!(RayParams::effect_bits(effects) & 8192, 0);
+        let effects = super::super::plan::Effects::default();
+        assert_ne!(RayParams::effect_bits(effects, true) & 8192, 0);
+        assert_eq!(RayParams::effect_bits(effects, false) & 8192, 0);
 
         let lighting = super::super::frame::LightingRecord::derive(
             0.0,

@@ -279,8 +279,6 @@ pub struct Effects {
     pub moonlit_night: bool,
     /// Physical sunset/twilight sky & horizon scattering (Rayleigh/Mie) feeding RT reflections & GI.
     pub twilight_sky: bool,
-    /// Integrate shadowed aerial scattering along camera rays.
-    pub volumetric_fog: bool,
 }
 
 impl Default for Effects {
@@ -297,7 +295,6 @@ impl Default for Effects {
             contact_shadows: true,
             moonlit_night: true,
             twilight_sky: true,
-            volumetric_fog: true,
         }
     }
 }
@@ -314,7 +311,6 @@ impl Effects {
             self.contact_shadows,
             self.moonlit_night,
             self.twilight_sky,
-            self.volumetric_fog,
         ]
         .iter()
         .filter(|on| **on)
@@ -328,6 +324,8 @@ pub struct Settings {
     pub mode: RayTracingMode,
     pub reconstruction: RayReconstruction,
     pub effects: Effects,
+    /// Enable ray-marched, shadowed volumetric fog in the RT lighting pass.
+    pub volumetric_fog: bool,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
     pub bounces: u32,
@@ -402,6 +400,7 @@ impl Default for Settings {
             mode: RayTracingMode::Off,
             reconstruction: RayReconstruction::Off,
             effects: Effects::default(),
+            volumetric_fog: true,
             bounces: 2,
             samples: 1,
             denoise_iterations: 2,
@@ -459,7 +458,7 @@ impl Settings {
     /// when the renderer must draw the ray-traced world instead of the raster
     /// one.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && self.effects.count() > 0
+        self.mode.enabled() && (self.effects.count() > 0 || self.volumetric_fog)
     }
 }
 
@@ -487,6 +486,8 @@ pub struct Plan {
     pub bounces: u32,
     pub denoise_iterations: u32,
     pub effects: Effects,
+    /// Whether the Raywatcher volumetric medium is integrated this frame.
+    pub volumetric_fog: bool,
     /// The reconstruction provider this frame will actually try. When the
     /// provider's SDK is missing the plan already says `Off`, so the renderer
     /// and the UI cannot disagree about which one produced the pixels.
@@ -523,8 +524,8 @@ impl Plan {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
-            volumetric_fog: false,
         },
+        volumetric_fog: false,
         reconstruction: RayReconstruction::Off,
         grid: (0, 0),
         render: (0, 0),
@@ -579,6 +580,7 @@ impl Plan {
             bounces: settings.bounces,
             denoise_iterations: settings.denoise_iterations,
             effects: settings.effects,
+            volumetric_fog: settings.volumetric_fog,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
@@ -710,15 +712,15 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
-            volumetric_fog: false,
         };
+        s.volumetric_fog = false;
         assert!(!s.replaces_effects());
         assert_eq!(
             Plan::decide(&s, (1280, 720), false, |_| true),
             Plan::OFF,
             "no enabled effect must not disable the raster path"
         );
-        for enable in 0..6 {
+        for enable in 0..5 {
             let mut e = Effects {
                 shadows: false,
                 lighting: false,
@@ -728,15 +730,14 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
-                volumetric_fog: false,
-            };
+                };
             match enable {
                 0 => e.shadows = true,
                 1 => e.lighting = true,
                 2 => e.reflections = true,
                 3 => e.ambient_occlusion = true,
                 4 => e.global_illumination = true,
-                _ => e.volumetric_fog = true,
+                _ => e.global_illumination = true,
             }
             s.effects = e;
             assert!(s.replaces_effects(), "effect {enable} must replace");
@@ -744,6 +745,31 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn volumetric_fog_is_an_independent_raywatcher_effect() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects {
+            shadows: false,
+            lighting: false,
+            reflections: false,
+            ambient_occlusion: false,
+            global_illumination: false,
+            contact_shadows: false,
+            moonlit_night: false,
+            twilight_sky: false,
+        };
+        s.volumetric_fog = true;
+        assert!(s.replaces_effects());
+        let active = Plan::decide(&s, (1280, 720), false, |_| true);
+        assert!(active.trace);
+        assert!(active.volumetric_fog);
+
+        s.volumetric_fog = false;
+        assert!(!s.replaces_effects());
+        assert_eq!(Plan::decide(&s, (1280, 720), false, |_| true), Plan::OFF);
     }
 
     #[test]
