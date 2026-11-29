@@ -672,8 +672,14 @@ fn framegen_base_rate_warning(
         crate::FrameGenMethod::Xess if base_fps < 40.0 => {
             Some("XeSS-FG input is below Intel's 40 FPS minimum (60 FPS recommended)")
         }
-        crate::FrameGenMethod::Fsr if base_fps < 30.0 => {
-            Some("FSR-FG input is below 30 FPS; interpolation cannot restore a stable base cadence")
+        crate::FrameGenMethod::Xess if base_fps < 60.0 => {
+            Some("XeSS-FG input is below Intel's 60 FPS recommended target")
+        }
+        crate::FrameGenMethod::Fsr if base_fps < 30.0 => Some(
+            "FSR-FG input is below 30 FPS; AMD says sub-30 FPS should be absolutely avoided (60 FPS recommended)",
+        ),
+        crate::FrameGenMethod::Fsr if base_fps < 60.0 => {
+            Some("FSR-FG input is below AMD's 60 FPS recommended minimum")
         }
         crate::FrameGenMethod::Dlss if base_fps < 30.0 => Some(
             "DLSS-FG input is below 30 FPS; interpolation cannot restore a stable base cadence",
@@ -11770,6 +11776,40 @@ mod raywatcher_camera_cut_tests {
             1.0 / 60.0,
             240.0,
         ));
+    }
+}
+
+#[cfg(test)]
+mod framegen_base_rate_warning_tests {
+    use super::*;
+
+    #[test]
+    fn xess_warns_below_the_minimum_and_recommended_input_rates() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9)
+            .unwrap()
+            .contains("40 FPS minimum"));
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 59.9)
+            .unwrap()
+            .contains("60 FPS recommended"));
+        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 60.0), None);
+    }
+
+    #[test]
+    fn fsr_warns_below_the_recommended_60_fps_and_marks_sub_30_as_critical() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 59.9)
+            .unwrap()
+            .contains("60 FPS recommended"));
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 29.9)
+            .unwrap()
+            .contains("absolutely avoided"));
+        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 60.0), None);
+    }
+
+    #[test]
+    fn dlss_warning_is_independent_of_amd_and_intel_guidance() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 29.9).is_some());
+        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0), None);
+        assert_eq!(framegen_base_rate_warning(crate::FrameGenMethod::Off, 1.0), None);
     }
 }
 
