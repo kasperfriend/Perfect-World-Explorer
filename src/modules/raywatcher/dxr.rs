@@ -2300,6 +2300,7 @@ mod imp {
                 return Ok(());
             }
             let grid_changed = self.targets.extent != target;
+            let froxel_changed = self.targets.screen_extent != screen_target;
             self.ring.wait_idle();
             self.targets = DxrTargets::new(device, &self.raw_device, target, screen_target)?;
             if grid_changed {
@@ -2342,6 +2343,33 @@ mod imp {
                         RawBuffer::create(
                             self.raw_device.as_mut_ptr(),
                             fog_bytes,
+                            d12::D3D12_HEAP_TYPE_DEFAULT,
+                            d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?,
+                    ]
+                };
+            }
+            if froxel_changed {
+                self.fog_froxel_extent = fog_froxel_extent(screen_target);
+                let cells = u64::from(self.fog_froxel_extent.0)
+                    .saturating_mul(u64::from(self.fog_froxel_extent.1))
+                    .saturating_mul(u64::from(self.fog_froxel_extent.2));
+                let bytes = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
+                self.fog_froxel_enabled = bytes <= device.limits().max_buffer_size
+                    && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
+                    && cells <= u64::from(UINT::MAX);
+                let allocation = if self.fog_froxel_enabled { bytes.max(64) } else { 64 };
+                self.fog_froxels = unsafe {
+                    [
+                        RawBuffer::create(
+                            self.raw_device.as_mut_ptr(), allocation,
+                            d12::D3D12_HEAP_TYPE_DEFAULT,
+                            d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?,
+                        RawBuffer::create(
+                            self.raw_device.as_mut_ptr(), allocation,
                             d12::D3D12_HEAP_TYPE_DEFAULT,
                             d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                             d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
