@@ -331,19 +331,20 @@ generation; XeSS-FG owns its required XeLL context internally.
 |---|---|---|
 | VSync | **Works** — the default, and what every build before this setting did. The display paces presents (`PresentMode::Fifo`); no latency library is involved. | Always available. |
 
-| XeLL | **Implemented, runtime-unverified.** Intel Xe Low Latency (`libxell.dll`): `xellSleep` holds the CPU back until the GPU queue is nearly empty (render-queue reduction), and the simulation / render-submit / present markers are delivered every frame so the library can line the end of rendering up with the display's refresh while keeping the wait short. Present stays vsync'd with sync interval 1 — Intel requires exactly that while low-latency mode is on — so this lowers latency *relative to* VSync rather than replacing it. The viewer creates the context itself (`src/latency.rs`), waits for an idle device before `xellSetSleepMode` (SDK requirement), keeps the marker edges ordered, and drops the context when the setting stops asking for it. Any failure logs, shows the reason on the mark, and leaves the vsync'd present path untouched. | Vendored Intel XeSS SDK 3.0.2 (`libxell.dll`, included in `sdk/`) + Windows/DX12 + a real GPU. XeLL is **selectable on every vendor** — the library, `xellSleep` and the per-frame markers work on any GPU, and the note under the combo says so. **On a non-Intel GPU, though, Intel only turns that into actual latency reduction while XeSS Frame Generation is active**, so on NVIDIA/AMD expect the markers to run without a measurable gain unless Frame generation = XeSS Frame Generation (where the frame generator owns the context). |
+| XeLL | **Implemented, runtime-unverified.** Intel Xe Low Latency (`libxell.dll`): `xellSleep` holds the CPU back until the GPU queue is nearly empty (render-queue reduction), and the simulation / render-submit / present markers are delivered every frame so the library can line the end of rendering up with the display's refresh while keeping the wait short. Present stays vsync'd with sync interval 1 — Intel requires exactly that while low-latency mode is on — so this lowers latency *relative to* VSync rather than replacing it. The viewer creates the context itself (`src/latency.rs`), waits for an idle device before `xellSetSleepMode` (SDK requirement), keeps the marker edges ordered, and drops the context when the setting stops asking for it. Any failure logs, shows the reason on the mark, and leaves the vsync'd present path untouched. | Vendored Intel XeSS SDK 3.0.2 (`libxell.dll`, included in `sdk/`) + Windows/DX12 + a real GPU. Standalone XeLL is available only when Frame Generation is Off. Its SDK and marker calls can run on any vendor, but on non-Intel GPUs Intel only enables driver-side reduction while XeSS Frame Generation is active. XeSS-FG creates and owns its mandatory context internally. XeLL is disabled alongside FSR/DLSS Frame Generation: Intel's integration guidance requires other wait-based limiters and latency reducers to be disabled, and those presenters already own their pacing. |
 
 Ownership: XeSS Frame Generation needs a XeLL context of its own and refuses to
 initialise its proxy swapchain without one, so with `Frame generation = XeSS
 Frame Generation` the frame generator owns it and the viewer does not create a
 second context (`crate::latency_owner`). That combination shows
-`XeLL via XeSS FG (latency reduction)` on the mark. With any other frame
-generator — or none — the viewer's own session runs. The previous experimental
-"Reflex" CPU pacer is removed: it was not NVIDIA Reflex/Streamline, it guessed
-60 Hz, and it added a sleep after a VSync-paced present. That could make the CPU
-miss the next refresh and it double-waited when XeSS-FG already called
-`xellSleep`. Legacy `latency=reflex` settings now load as VSync. Intel's XeLL
-guide explicitly says not to combine it with another wait-based frame limiter.
+`XeLL via XeSS FG (latency reduction)` on the mark. With FSR/DLSS frame
+generation, standalone XeLL is disabled to avoid combining two independent
+wait-based pacing systems. With Frame Generation Off, the viewer's own session
+runs. The previous experimental "Reflex" CPU pacer is removed: it was not
+NVIDIA Reflex/Streamline, it guessed 60 Hz, and it added a sleep after a
+VSync-paced present. That could make the CPU miss the next refresh and it
+double-waited when XeSS-FG already called `xellSleep`. Legacy
+`latency=reflex` settings now load as VSync.
 
 ## On-screen mark
 
