@@ -725,6 +725,11 @@ impl FramePacingBudget {
         present_ms: f64,
         total_ms: f64,
     ) {
+        // The frame clock is also used for vendor temporal deltas, but all
+        // aggregation and sample-vector writes are diagnostic-only.
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
         let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
         let values = [
             if valid_interval { interval_ms } else { 0.0 },
