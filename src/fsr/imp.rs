@@ -1175,10 +1175,11 @@ impl NativeCommandRing {
     pub(crate) fn acquire(&mut self, tag: &str) -> Result<usize, String> {
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        let slot = &mut self.slots[index];
-        if slot.retired != 0 {
-            self.wait_for_fence(slot.retired, tag)?;
+        let retired = self.slots[index].retired;
+        if retired != 0 {
+            self.wait_for_fence(retired, tag)?;
         }
+        let slot = &mut self.slots[index];
         slot.allocator.reset();
         let hr = slot
             .list
