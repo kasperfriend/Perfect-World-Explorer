@@ -8192,8 +8192,14 @@ mod persistent_shader_cache_tests {
     fn volumetric_fog_accumulates_all_local_lights_with_bounded_shadow_rays() {
         assert!(RAY_SHADER.contains("all_radiance = all_radiance + contribution"));
         assert!(DXR_SHADER_SOURCE.contains("all_radiance += contribution"));
-        assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
-        assert!(DXR_SHADER_SOURCE.contains("radiance -= best_radiance * (1.0 - visibility)"));
+        assert!(RAY_SHADER.contains("shadow_total_score"));
+        assert!(DXR_SHADER_SOURCE.contains("shadow_total_score"));
+        assert!(RAY_SHADER.contains("shadow_selected_index"));
+        assert!(DXR_SHADER_SOURCE.contains("shadow_selected_index"));
+        assert!(RAY_SHADER.contains("radiance = shadow_selected_radiance"));
+        assert!(DXR_SHADER_SOURCE.contains("radiance = shadow_selected_radiance"));
+        assert!(RAY_SHADER.contains("updated_total"));
+        assert!(DXR_SHADER_SOURCE.contains("updated_total"));
         assert!(RAY_SHADER.contains("volume_steps = 8u;"));
         assert!(RAY_SHADER.contains("volume_steps = 16u;"));
         assert!(RAY_SHADER.contains("volume_steps = 24u;"));
