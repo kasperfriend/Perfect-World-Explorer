@@ -682,20 +682,28 @@ impl FrameGeneration {
                 // pair in flight without allowing a deeper CPU run-ahead queue.
                 let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
                 if latency_hr < 0 {
+                    // A waitable swapchain defaults to a one-frame latency.
+                    // FSR needs room for its real/generated pair, so never wait
+                    // on this object when raising the cap failed: doing so can
+                    // deadlock the present path on the very frame we are trying
+                    // to pace. Running without the app-side wait is the safe
+                    // fallback; FFX's own presenter continues to pace output.
                     super::diag(&format!(
-                        "[FSR FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); retaining DXGI default queue depth"
+                        "[FSR FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); disabling the app-side wait to avoid a one-frame queue deadlock"
                     ));
-                } else {
-                    super::diag("[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)");
-                }
-                let handle = (*swapchain2).GetFrameLatencyWaitableObject();
-                (*swapchain2).Release();
-                if handle.is_null() {
-                    super::diag("[FSR FG] proxy has no frame-latency waitable object; CPU queue limiting unavailable");
+                    (*swapchain2).Release();
                     None
                 } else {
-                    super::diag("[FSR FG] DXGI frame-latency waitable object active");
-                    Some(handle)
+                    super::diag("[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)");
+                    let handle = (*swapchain2).GetFrameLatencyWaitableObject();
+                    (*swapchain2).Release();
+                    if handle.is_null() {
+                        super::diag("[FSR FG] proxy has no frame-latency waitable object; CPU queue limiting unavailable");
+                        None
+                    } else {
+                        super::diag("[FSR FG] DXGI frame-latency waitable object active");
+                        Some(handle)
+                    }
                 }
             }
         };
