@@ -1660,7 +1660,9 @@ impl GpuPage {
                 mip2.clone(),
             ))
         } else {
-            Arc::new((SIDE, page.used_height, page.atlas.clone()))
+            // The RT cutout extractor still needs the authored atlas. Move it only
+            // after extraction instead of duplicating the full RGBA allocation.
+            Arc::new((SIDE, page.used_height, Vec::new()))
         };
         Self::geometry(device, page, normal, reflected, atlas_thumb, atlas_format, atlas_allocation)
     }
@@ -1716,7 +1718,7 @@ impl GpuPage {
 
     fn geometry(
         device: &wgpu::Device,
-        page: Page,
+        mut page: Page,
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
         atlas_thumb: AtlasThumb,
@@ -1745,6 +1747,14 @@ impl GpuPage {
             )
         };
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
+        if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
+            let saved = page.atlas.len();
+            atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
+            eprintln!(
+                "[MEM] thumb saved {:.1} MiB (moved fallback atlas after RT extraction)",
+                saved as f64 / (1024.0 * 1024.0)
+            );
+        }
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("whole-world object vertices"),
             contents: bytemuck::cast_slice(&page.vertices),
