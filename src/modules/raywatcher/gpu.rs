@@ -1431,15 +1431,20 @@ fn integrate_volumetric_fog(
         fog_end = params.fog.y;
         reference_span = max(fog_end - fog_start, 120.0);
     }
-    let march_end = min(max_distance, min(fog_end, 900.0));
+    // Integrate the complete authored fog interval. A hard-coded 900-unit cap
+    // made long-range fog disappear abruptly even when the game fog extended farther.
+    let march_end = min(max_distance, fog_end);
     if (march_end <= fog_start + 1.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    let step_length = (march_end - fog_start) / 8.0;
-    let base_density = clamp(1.8 / reference_span, 0.0008, 0.012);
-    // Stable between frames because this additive channel is composited separately.
-    let jitter = ign(pixel, 0u);
+    // Twelve stratified segments reduce visible banding without introducing
+    // frame-to-frame noise into this separately-composited radiance channel.
+    const VOLUME_STEPS: u32 = 12u;
+    let step_length = (march_end - fog_start) / f32(VOLUME_STEPS);
+    // Keep the integrated optical depth moderate: the previous 1.8 target
+    // over-darkened long views and made the medium read as a solid colour veil.
+    let base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
     let celestial_dir = normalize(params.celestial_dir.xyz);
     // Frame-stable seed: the in-scattered channel is separately composited,
     // so temporal hash changes would appear as shimmer instead of being denoised.
@@ -1449,8 +1454,11 @@ fn integrate_volumetric_fog(
     var directional_visibility = 1.0;
     var local_radiance = vec3<f32>(0.0);
 
-    for (var step_index = 0u; step_index < 8u; step_index = step_index + 1u) {
-        let centred_jitter = (jitter - 0.5) * 0.22;
+    for (var step_index = 0u; step_index < VOLUME_STEPS; step_index = step_index + 1u) {
+        // A different deterministic offset per segment breaks up regular
+        // marching bands while remaining stable across frames.
+        let sample_jitter = ign(pixel, step_index * 13u);
+        let centred_jitter = (sample_jitter - 0.5) * 0.72;
         let sample_distance = fog_start + (f32(step_index) + 0.5 + centred_jitter) * step_length;
         let sample_position = origin + ray_direction * sample_distance;
 
@@ -1481,7 +1489,7 @@ fn integrate_volumetric_fog(
         // A gentle ground-biased density profile lets low-lying mist collect
         // naturally while leaving high ridges and distant sky clearer.
         let altitude = max(sample_position.y - 10.0, 0.0);
-        let height_density = clamp(exp(-altitude * 0.0014), 0.42, 1.0);
+        let height_density = clamp(exp(-altitude * 0.0018), 0.22, 1.0);
         let sigma_t = base_density * height_density;
         let segment_transmittance = exp(-sigma_t * step_length);
         let segment_scattering = (1.0 - segment_transmittance) * 0.92;
@@ -1490,7 +1498,7 @@ fn integrate_volumetric_fog(
         let phase = hg_phase(dot(celestial_dir, ray_direction), 0.62) * 12.5663706;
         let celestial = params.celestial_radiance.xyz * (phase * 0.22 * directional_visibility);
         let ambient = params.ambient.xyz * 0.035
-            + srgb_to_linear(params.fog_colour.xyz) * 0.006;
+            + srgb_to_linear(params.fog_colour.xyz) * 0.025;
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
         in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
         transmittance = transmittance * segment_transmittance;
