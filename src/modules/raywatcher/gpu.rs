@@ -1714,7 +1714,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         textureStore(out_colour, ip, vec4<f32>(select(sky_rgb, vec3<f32>(0.0), layered) + sky_volume, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, 0.0, 0.0));
-        textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        // Sky pixels bypass the surface-albedo composite. Preserve scattering in
+        // the dedicated additive lane so the raster sky receives it in layered mode.
+        textureStore(out_reflection, ip, vec4<f32>(sky_volume, 1.0));
         textureStore(out_normals, ip, vec4<f32>(0.0, 1.0, 0.0, 1.0));
         textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.04));
         restir_clear(reservoir_index);
@@ -1789,9 +1791,13 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     if (fog_t >= 0.99 && layered && debug_mode_early == 0u) {
-        textureStore(out_colour, ip, vec4<f32>(god_ray_scattering, 1.0));
+        // Land composite multiplies its RT radiance by recovered albedo. Fogged
+        // scattering is independent radiance, so keep it in the additive lane.
+        let fog_rt_scattering = select(vec3<f32>(0.0), god_ray_scattering, is_water);
+        let fog_additive_scattering = select(god_ray_scattering, vec3<f32>(0.0), is_water);
+        textureStore(out_colour, ip, vec4<f32>(fog_rt_scattering, 1.0));
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
-        textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_reflection, ip, vec4<f32>(fog_additive_scattering, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
         textureStore(out_albedo, ip, vec4<f32>(raster_rgb, roughness));
         restir_clear(reservoir_index);
@@ -2702,7 +2708,14 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         out_lf = 1.0;
     }
     if (bits_god_rays && debug_mode_early == 0u) {
-        out_rgb += god_ray_scattering;
+        if (!layered || is_water) {
+            // Full-image/replaced and water paths consume RT colour additively.
+            out_rgb += god_ray_scattering;
+        } else {
+            // Layered land consumes src_reflection as its unmodulated additive
+            // lane; putting shafts in out_colour would multiply them by albedo.
+            store_refl += god_ray_scattering;
+        }
     }
     textureStore(out_colour, ip, vec4<f32>(out_rgb, out_lf));
     textureStore(out_guide, ip, vec4<f32>(avg_open, dist / params.lens.y, avg_shadow, roughness));
