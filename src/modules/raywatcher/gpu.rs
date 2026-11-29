@@ -1083,16 +1083,12 @@ fn volumetric_god_rays(
         return vec3<f32>(0.0);
     }
 
-    // A single forward Mie lobe confines scattering to views near the active
-    // celestial source. There is no isotropic/broad haze contribution.
-    let forward_alignment = max(dot(view_dir, light_dir), 0.0);
-    let source_facing = smoothstep(0.28, 0.72, forward_alignment);
-    // Keep shafts concentrated around the active celestial source, but allow
-    // oblique views to receive enough forward scattering for visible beams.
-    if (source_facing <= 0.001) {
-        return vec3<f32>(0.0);
-    }
-    let phase = volumetric_hg_phase(forward_alignment, 0.82) * 0.38 * source_facing;
+    // Illumination is world-space: a visible shaft must not disappear simply
+    // because the camera looks across the sun/moon direction. A broad,
+    // directional Mie lobe keeps shafts visible at side angles without adding
+    // a separate isotropic haze layer.
+    let scattering_cosine = clamp(dot(view_dir, light_dir), -1.0, 1.0);
+    let phase = volumetric_hg_phase(scattering_cosine, 0.35) * 1.8;
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
     let light_basis = orthonormal_basis(light_dir);
     // Slightly widen the effective source disc to make canopy/building
@@ -7347,8 +7343,12 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("params.sun_colour.xyz"));
         // Shafts use one narrow, forward-facing celestial phase function; there
         // is deliberately no broad atmospheric fill lobe.
-        assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.82)"));
-        assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.82)"));
+        assert!(RAY_SHADER.contains("volumetric_hg_phase(scattering_cosine, 0.35) * 1.8"));
+        assert!(dxr.contains("volumetric_hg_phase(scattering_cosine, 0.35) * 1.8"));
+        assert!(RAY_SHADER.contains("clamp(dot(view_dir, light_dir), -1.0, 1.0)"));
+        assert!(dxr.contains("clamp(dot(view_dir, light_dir), -1.0, 1.0)"));
+        assert!(!RAY_SHADER.contains("source_facing"));
+        assert!(!dxr.contains("source_facing"));
         assert!(RAY_SHADER.contains("select(12u, 20u, march_distance > 120.0)"));
         assert!(dxr.contains("march_distance > 120.0 ? 20u : 12u"));
         assert!(RAY_SHADER.contains("disc_index < 4u"));
@@ -7360,13 +7360,9 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("visible_fraction"));
         assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
         assert!(dxr.contains("float rotation = 0.78539816339;"));
-        assert!(RAY_SHADER.contains("smoothstep(0.28, 0.72, forward_alignment)"));
-        assert!(RAY_SHADER.contains("if (source_facing <= 0.001)"));
         assert!(RAY_SHADER.contains("let rotation_cos = cos(rotation);"));
         assert!(RAY_SHADER.contains("let rotation_sin = sin(rotation);"));
         assert!(RAY_SHADER.contains("let disc_directions = array<vec3<f32>, 4>("));
-        assert!(dxr.contains("smoothstep(0.28, 0.72, forward_alignment)"));
-        assert!(dxr.contains("if (source_facing <= 0.001)"));
         assert!(dxr.contains("float rotation_cos = cos(rotation);"));
         assert!(dxr.contains("float rotation_sin = sin(rotation);"));
         assert!(dxr.contains("float3 disc_directions[4]"));
