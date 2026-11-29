@@ -1105,6 +1105,8 @@ fn volumetric_god_rays(
     // A fixed rotated disc pattern is temporally stable and avoids per-pixel
     // random rotations that would show up as grain in the additive light lane.
     let rotation = 0.78539816339;
+    let rotation_cos = cos(rotation);
+    let rotation_sin = sin(rotation);
     let disc_offsets = array<vec2<f32>, 4>(
         vec2<f32>(0.65, 0.0),
         vec2<f32>(-0.65, 0.0),
@@ -1142,9 +1144,10 @@ fn volumetric_god_rays(
                     case 2u: { offset = disc_offsets[2]; }
                     default: { offset = disc_offsets[3]; }
                 }
-                let c = cos(rotation);
-                let s = sin(rotation);
-                let rotated = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+                let rotated = vec2<f32>(
+                    offset.x * rotation_cos - offset.y * rotation_sin,
+                    offset.x * rotation_sin + offset.y * rotation_cos
+                );
                 let light_sample_dir = normalize(light_dir + light_basis * vec3<f32>(rotated * angular_radius, 0.0));
                 let blocked = occluded(
                     sample_pos + light_sample_dir * 0.18,
@@ -7358,8 +7361,12 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float rotation = 0.78539816339;"));
         assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(RAY_SHADER.contains("if (source_facing <= 0.001)"));
+        assert!(RAY_SHADER.contains("let rotation_cos = cos(rotation);"));
+        assert!(RAY_SHADER.contains("let rotation_sin = sin(rotation);"));
         assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(dxr.contains("if (source_facing <= 0.001)"));
+        assert!(dxr.contains("float rotation_cos = cos(rotation);"));
+        assert!(dxr.contains("float rotation_sin = sin(rotation);"));
         assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
         assert!(dxr.contains("float density = 0.0012 * height_density;"));
         assert!(!RAY_SHADER.contains("broad_phase"));
