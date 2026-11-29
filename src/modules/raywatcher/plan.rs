@@ -1032,6 +1032,7 @@ mod tests {
     fn the_plan_carries_the_render_extent_the_upscaler_uses() {
         let mut s = settings();
         s.mode = RayTracingMode::Hardware;
+        s.volumetric_fog = false;
         // The caller passes the upscaler's *input* extent here; the plan echoes
         // it unchanged so the ray image is reconstructed by that upscaler.
         let plan = Plan::decide(&s, (1280, 720), true, |_| true);
