@@ -654,4 +654,59 @@ mod tests {
         );
         reader.invalidate();
     }
+
+    #[test]
+    fn cache_section_codec_round_trips_compressed_and_raw_fallback_frames() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pw-world-page-section-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sections.bin");
+
+        let compressible = vec![0x5au8; 128 * 1024];
+        let mut seed = 0x91e1_0da5u32;
+        let mut incompressible = vec![0u8; 128 * 1024];
+        for byte in &mut incompressible {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = (seed >> 24) as u8;
+        }
+
+        let mut writer = File::create(&path).unwrap();
+        let mut write_hash = Sha256::new();
+        write_compressed_section(&mut writer, &mut write_hash, &compressible).unwrap();
+        let raw_fallback_offset = writer.metadata().unwrap().len() as usize;
+        write_compressed_section(&mut writer, &mut write_hash, &incompressible).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+
+        let encoded = fs::read(&path).unwrap();
+        assert_eq!(encoded[0], 1, "compressible section should use Zstandard");
+        assert_eq!(
+            encoded[raw_fallback_offset], 0,
+            "incompressible section should retain original bytes"
+        );
+
+        let mut reader = File::open(&path).unwrap();
+        let mut read_hash = Sha256::new();
+        let decoded_compressed =
+            read_compressed_section(&mut reader, &mut read_hash, compressible.len()).unwrap();
+        let decoded_raw =
+            read_compressed_section(&mut reader, &mut read_hash, incompressible.len()).unwrap();
+        assert_eq!(decoded_compressed, compressible);
+        assert_eq!(decoded_raw, incompressible);
+        assert_eq!(
+            write_hash.finalize().as_slice(),
+            read_hash.finalize().as_slice(),
+            "section framing and stored bytes must remain covered by the record checksum"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

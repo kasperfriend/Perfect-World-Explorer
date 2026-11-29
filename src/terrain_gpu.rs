@@ -1341,6 +1341,14 @@ fn upload_masks(
     if survey.len() != masks_count {
         return Err("terrain mask survey count changed during traversal".into());
     }
+    // The WGSL byte-address calculation is u32; reject a corpus whose final
+    // byte could wrap even when each individual mask start still fits.
+    if total_bytes > u32::MAX as usize {
+        return Err("losslessly packed terrain masks exceed the shader's 32-bit byte address space".into());
+    }
+    if palettes.len() > u32::MAX as usize {
+        return Err("terrain mask palette exceeds the shader's 32-bit entry address space".into());
+    }
     let page_bytes = MASK_PAGE * MASK_PAGE;
     let empty = total_bytes == 0;
     let pages = if empty {
