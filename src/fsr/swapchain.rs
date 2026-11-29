@@ -128,7 +128,7 @@ fn candidates(
     preferred_buffer_count: u32,
 ) -> Vec<Candidate> {
     let preferred_buffer_count = preferred_buffer_count.clamp(2, 16);
-    let fallback_buffer_count = if preferred_buffer_count == 2 { 3 } else { 2 };
+    let fallback_buffer_count = if preferred_buffer_count == 2 { 3 } else if preferred_buffer_count > 3 { 3 } else { 2 };
     let base = base_desc(width, height, format, preferred_buffer_count);
     let preferred_label = format!(
         "{preferred_buffer_count} buffers, stretch, alpha unspecified, waitable"
@@ -162,20 +162,18 @@ fn candidates(
         desc,
     });
     let mut desc = base;
-    desc.BufferCount = fallback_buffer_count;
-    list.push(Candidate {
-        label: format!(
-            "{fallback_buffer_count} buffers, stretch, alpha unspecified, waitable compatibility fallback"
-        ),
-        desc,
-    });
-    let mut desc = base;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
         label: format!(
             "{preferred_buffer_count} buffers, stretch, alpha unspecified, allow tearing"
         ),
         desc,
+    });
+    list.push(Candidate {
+        label: format!(
+            "{fallback_buffer_count} buffers, stretch, alpha unspecified, waitable compatibility fallback"
+        ),
+        desc: base_desc(width, height, format, fallback_buffer_count),
     });
     list
 }
