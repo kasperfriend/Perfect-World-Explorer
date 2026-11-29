@@ -169,6 +169,14 @@ impl Raywatcher {
             || settings.samples != self.settings.samples
             || settings.replace_raster != self.settings.replace_raster
             || settings.point_light_shadows != self.settings.point_light_shadows
+            || settings.volumetric_fog != self.settings.volumetric_fog
+            || settings.volumetric_fog_half_resolution
+                != self.settings.volumetric_fog_half_resolution
+            || settings.volumetric_fog_density != self.settings.volumetric_fog_density
+            || settings.volumetric_fog_max_range != self.settings.volumetric_fog_max_range
+            || settings.volumetric_fog_wind_speed != self.settings.volumetric_fog_wind_speed
+            || settings.volumetric_fog_weather != self.settings.volumetric_fog_weather
+            || settings.volumetric_fog_regions != self.settings.volumetric_fog_regions
             || settings.debug_view != self.settings.debug_view
         {
             self.pending_reset = true;
