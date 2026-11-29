@@ -181,7 +181,7 @@ mod imp {
     use winapi::um::d3dcommon::ID3DBlob;
 
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
-    use crate::mem_stats::{Allocation, Category};
+    use crate::mem_stats::{dynamic_reallocated, Allocation, Category, DynamicBufferKind};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
         RayParams, RestirReservoir, COLOUR_FORMAT, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
@@ -2176,6 +2176,7 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < vbytes)
                 {
                     if let Some((_, old)) = self.dyn_verts[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Vertex);
                         retired_now.push(old);
                     }
                     // The character's vertex count is normally stable. Grow
@@ -2241,6 +2242,7 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < bsize)
                 {
                     if let Some((_, old)) = self.dyn_blas[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Blas);
                         retired_now.push(old);
                     }
                     // bsize is already aligned; avoid retaining unused growth slack.
@@ -2356,6 +2358,7 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < tsize)
                 {
                     if let Some((_, old)) = self.dyn_tlas[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Tlas);
                         retired_now.push(old);
                     }
                     // tsize is already aligned; avoid retaining unused growth slack.
