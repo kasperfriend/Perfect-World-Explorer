@@ -273,14 +273,23 @@ fn fogged(color: vec3<f32>, depth: f32) -> vec3<f32> {
 // is the same effective alpha the colour pass blends (0.52 for rain, 0.82 for
 // snow). The vector is the complete motion -- camera and fall together -- because
 // the depth-based pass cannot see a particle at all.
-@fragment fn cover(i: Out) -> @location(0) vec4<f32> {
+struct MotionCoverageOut {
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@fragment fn cover(i: Out) -> MotionCoverageOut {
     if abs(p.clip.y) > 0.5 && (i.world_y - p.clip.x) * p.clip.y < 0.0 { discard; }
     let tex = textureSample(images, smp, i.uv, i32(i.kind));
     if tex.a * select(0.52, 0.82, i.kind == 1u) < 0.5 { discard; }
     // A discontinuous camera frame publishes no vector: the depth is still owed
     // (the fragment keeps its depth write), but the vector would describe a view
     // the motion-vector pass has just been told to forget.
-    if p.timing.w > 0.5 { return vec4<f32>(0.0); }
+    if p.timing.w > 0.5 {
+        var result: MotionCoverageOut;
+        result.motion = vec2<f32>(0.0);
+        result.coverage = 0.0;
+        return result;
+    }
     // Object motion, in render pixels with y down: `current + mv = previous`.
     // Same convention the motion-vector pass writes, so the two are
     // interchangeable per pixel.
@@ -289,7 +298,10 @@ fn fogged(color: vec3<f32>, depth: f32) -> vec3<f32> {
     let cur = i.cur_clip.xy / cur_w;
     let prev = i.prev_clip.xy / prev_w;
     let mv = vec2<f32>(prev.x - cur.x, cur.y - prev.y) * 0.5 * p.timing.yz;
-    return vec4<f32>(mv, 1.0, 0.0);
+    var result: MotionCoverageOut;
+    result.motion = mv;
+    result.coverage = 1.0;
+    return result;
 }
 "#;
 
@@ -611,13 +623,10 @@ impl WeatherGpu {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: "cover",
-                targets: &[Some(wgpu::ColorTargetState {
-                    // The coverage pass renders into the object-motion attachment,
-                    // not into the scene: `rg` the vector, `a` the coverage flag.
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -677,6 +686,7 @@ impl WeatherGpu {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         render_size: (u32, u32),
         unjittered_vp: Mat4,
         matrix: Mat4,
@@ -786,14 +796,12 @@ impl WeatherGpu {
         // just blended, and writes each particle's own previous position.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world precipitation motion"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: object_mv,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment { view: object_mv, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment { view: object_coverage, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
@@ -836,7 +844,7 @@ mod tests {
         // The coverage pass is also the object-motion producer: `rg` the vector,
         // `a` the coverage flag the motion-vector pass tests.
         assert_eq!(
-            SHADER.matches("return vec4<f32>(mv, 1.0, 0.0);").count(),
+            SHADER.matches("result.coverage = 1.0;").count(),
             1,
             "coverage must publish the particle's own motion"
         );

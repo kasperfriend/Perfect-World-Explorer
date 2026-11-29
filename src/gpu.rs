@@ -2134,50 +2134,40 @@ struct Renderer {
     index_capacity: u64,
     count: u32,
     depth: crate::mem_stats::TrackedGpuTexture,
-    /// Object-motion attachment for the shared motion-vector pass: `rg` pixel
-    /// motion, `a` coverage, `b` spare, at render extent. Cleared every frame and
-    /// written only by the passes that know an object's own motion
-    /// (`weather_gpu`); see `src/fsr/mv.rs`. The view is cached because the six
-    /// consumer call sites need one per frame.
-    /// Kept alive for the view below; nothing reads the texture directly.
+    /// Signed pixel-space object motion, stored without a coverage channel.
     #[allow(dead_code)]
     object_mv: crate::mem_stats::TrackedGpuTexture,
     object_mv_view: wgpu::TextureView,
+    /// Independent binary ownership; R8Unorm is lossless for zero and one.
+    #[allow(dead_code)]
+    object_coverage: crate::mem_stats::TrackedGpuTexture,
+    object_coverage_view: wgpu::TextureView,
     center: (isize, isize),
 }
 
-/// The object-motion attachment: `Rgba16Float` at the render extent.
-///
-/// `xy` is a pixel-space motion vector (`current + mv = previous`), `z` a
-/// coverage flag. `Rgba16Float` rather than `Rg16Float` because the flag needs a
-/// channel of its own and zero is a legal vector — the consumer must be able to
-/// tell "no producer wrote this pixel" from "the producer says it did not move".
-fn object_mv_target(
-    device: &wgpu::Device,
-    w: u32,
-    h: u32,
-) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
-    let texture = crate::mem_stats::TrackedGpuTexture::estimated(
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("object motion vectors"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        }),
-        crate::mem_stats::Category::RenderTarget,
-    );
-    let view = texture.create_view(&Default::default());
-    (texture, view)
+/// RG16F stores signed pixel offsets; R8Unorm stores the independent binary mask.
+fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (
+    crate::mem_stats::TrackedGpuTexture, wgpu::TextureView,
+    crate::mem_stats::TrackedGpuTexture, wgpu::TextureView,
+) {
+    let size = wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 };
+    let make = |label: &'static str, format| {
+        crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label), size, mip_level_count: 1, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2, format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        )
+    };
+    let motion = make("object motion vectors (RG16F)", wgpu::TextureFormat::Rg16Float);
+    let coverage = make("object motion coverage (R8)", wgpu::TextureFormat::R8Unorm);
+    let motion_view = motion.create_view(&Default::default());
+    let coverage_view = coverage.create_view(&Default::default());
+    (motion, motion_view, coverage, coverage_view)
 }
 
 pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
@@ -2295,9 +2285,12 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = tracked_depth(&renderer.device, w, h);
-    let (object_mv, object_mv_view) = object_mv_target(&renderer.device, w, h);
+    let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+        object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
     renderer.object_mv_view = object_mv_view;
+    renderer.object_coverage = object_coverage;
+    renderer.object_coverage_view = object_coverage_view;
     // Sky keeps its dummy depth — sampling the real depth in the same
     // pass that writes it is a feedback hazard.
     renderer.water.resize(&renderer.device, w, h);
@@ -2763,7 +2756,8 @@ impl Renderer {
             Some(&terrain_gpu.grass_light_layout),
         );
         let d = depth_tex;
-        let (object_mv, object_mv_view) = object_mv_target(&device, w, h);
+        let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+            object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
         let local_pages = m
@@ -2932,6 +2926,8 @@ impl Renderer {
             depth: d,
             object_mv,
             object_mv_view,
+            object_coverage,
+            object_coverage_view,
             center: m.center,
             lod: m.lod,
             spans: m.spans,
@@ -3826,14 +3822,12 @@ impl Renderer {
             let size = self.object_mv.size();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world effect sheet motion"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment { view: &self.object_mv_view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment { view: &self.object_coverage_view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+                ],
                 // Tested, never written: a sheet behind a wall claims nothing.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -5810,14 +5804,12 @@ impl Renderer {
         {
             let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment { view: &self.object_mv_view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment { view: &self.object_coverage_view, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -5910,6 +5902,7 @@ impl Renderer {
             // upscalers read, and this pass also records each particle's own
             // motion in the object-motion attachment.
             &self.object_mv_view,
+            &self.object_coverage_view,
             (w, h),
             unjittered_vp,
             matrix,
@@ -6245,6 +6238,7 @@ impl Renderer {
                     &refraction,
                     &reflect_depth,
                     &self.object_mv_view,
+            &self.object_coverage_view,
                     (w, h),
                     unjittered_vp,
                     matrix,
@@ -6395,6 +6389,7 @@ impl Renderer {
                 &reflection,
                 &reflect_depth,
                 &self.object_mv_view,
+            &self.object_coverage_view,
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
@@ -9267,7 +9262,7 @@ pub fn run(
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
                             if let Some(fsr) = fsr_upscaler.as_mut() {
-                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
+                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
                                     Err(error) => {
                                         crate::fsr::diag(&format!("FSR failed, rendering at native resolution instead: {error}"));
@@ -9278,7 +9273,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(xess) = xess_upscaler.as_mut() {
-                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => xess.composite(&renderer.device, &renderer.queue, scene_view, settings.xess_sharpness),
                                     Err(error) => {
                                         crate::xess::diag(&format!("XeSS failed, rendering at native resolution instead: {error}"));
@@ -9289,7 +9284,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(dlss) = dlss_upscaler.as_mut() {
-                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => {
                                         // A frame that evaluated proves the feature
                                         // works, so the transient-failure budget is
@@ -9346,6 +9341,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     frame_time_ms,
                                     camera_jumped,
@@ -9377,6 +9373,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     camera_jumped,
                                     camera.lens(),
@@ -9407,6 +9404,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &view,
                                     &projection,
                                     &unjittered_vp,
