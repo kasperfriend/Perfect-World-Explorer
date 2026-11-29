@@ -1,7 +1,5 @@
 //! Render instanced grass and CPU-expanded reference through the same shader.
 #![allow(dead_code)]
-#[path = "../mem_stats.rs"]
-mod mem_stats;
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
 #[path = "../bmd.rs"]
@@ -14,6 +12,8 @@ mod environment;
 mod grass_instances;
 #[path = "../indirect_args.rs"]
 mod indirect_args;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../pck.rs"]
 mod pck;
 #[path = "../refraction_fog.rs"]

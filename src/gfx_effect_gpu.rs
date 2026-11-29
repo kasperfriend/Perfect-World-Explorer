@@ -321,23 +321,26 @@ impl Draw {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("GFX effect frame constants"),
-            contents: bytemuck::bytes_of(&Params {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                clip_plane: [0.; 4],
-                camera: [0.; 4],
-                light: [0.; 4],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                water_fog: [0.; 4],
-                eye: [0.; 4],
-                mv_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                prev_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                mv_size: [0.; 4],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GFX effect frame constants"),
+                contents: bytemuck::bytes_of(&Params {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    clip_plane: [0.; 4],
+                    camera: [0.; 4],
+                    light: [0.; 4],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    water_fog: [0.; 4],
+                    eye: [0.; 4],
+                    mv_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    prev_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    mv_size: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
+            crate::mem_stats::Category::Other,
+        );
         let binding_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GFX effect binding layout"),
             entries: &[
@@ -758,12 +761,15 @@ impl Draw {
             if !self.buckets.contains_key(key) {
                 let binding = self.binding_for(device, entry, key.tile);
                 let capacity = vertices.len().next_power_of_two();
-                let buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("GFX effect quad batch"),
-                    size: (capacity * std::mem::size_of::<Vertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }), crate::mem_stats::Category::Other);
+                let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GFX effect quad batch"),
+                        size: (capacity * std::mem::size_of::<Vertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
                 self.buckets.insert(
                     key.clone(),
                     Bucket {
@@ -792,12 +798,15 @@ impl Draw {
             };
             if vertices.len() > bucket.capacity {
                 bucket.capacity = vertices.len().next_power_of_two();
-                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("GFX effect quad batch"),
-                    size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }), crate::mem_stats::Category::Other);
+                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GFX effect quad batch"),
+                        size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
             }
             queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
             self.order.push((key.clone(), vertices.len() as u32));
@@ -1267,12 +1276,15 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let readback = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effect readback"),
-            size: 256 * 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }), crate::mem_stats::Category::Other);
+        let readback = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("effect readback"),
+                size: 256 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Some(Harness {
             device,
             queue,

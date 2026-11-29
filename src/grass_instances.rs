@@ -370,11 +370,14 @@ impl Gpu {
     ) {
         let data = Self::padded(data);
         let buffer = |label, contents: &[u8], usage| {
-            crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            }), crate::mem_stats::Category::Other)
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage,
+                }),
+                crate::mem_stats::Category::Other,
+            )
         };
         // `COPY_DST` from the start: `update` rewrites these buffers in place
         // whenever the field fits, which is what stops a block crossing from
@@ -414,11 +417,14 @@ impl Gpu {
     /// this is rebuilt with the rest of the grass buffers and never per frame.
     fn args_buffer(device: &wgpu::Device, batches: &[Batch]) -> crate::mem_stats::TrackedGpuBuffer {
         let args = Self::args_data(batches);
-        crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("grass draw args"),
-            contents: bytemuck::cast_slice(&args),
-            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other)
+        crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("grass draw args"),
+                contents: bytemuck::cast_slice(&args),
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        )
     }
     /// Replace the grass field with a rebuilt one.
     ///
@@ -481,12 +487,15 @@ impl Gpu {
     ) {
         let needed = (contents.len() as u64).next_power_of_two().max(4);
         if *capacity < needed {
-            *buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: needed,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }), crate::mem_stats::Category::Other);
+            *buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: needed,
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             *capacity = needed;
         }
         if !contents.is_empty() {

@@ -546,7 +546,9 @@ fn wgpu_image_bc_format(format: Format) -> wgpu::TextureFormat {
     match format {
         Format::Dxt1 => wgpu::TextureFormat::Bc1RgbaUnorm,
         Format::Dxt3 | Format::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
-        Format::Uncompressed(_) => unreachable!("ordinary image BC encoder only selects BC formats"),
+        Format::Uncompressed(_) => {
+            unreachable!("ordinary image BC encoder only selects BC formats")
+        }
     }
 }
 

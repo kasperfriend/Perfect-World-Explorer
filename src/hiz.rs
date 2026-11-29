@@ -375,11 +375,14 @@ impl Pyramid {
                 mode,
                 pad: 0,
             };
-            let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Hi-Z level parameters"),
-                contents: bytemuck::bytes_of(&data),
-                usage: wgpu::BufferUsages::UNIFORM,
-            }), crate::mem_stats::Category::Other);
+            let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Hi-Z level parameters"),
+                    contents: bytemuck::bytes_of(&data),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             params.push(uniform);
         }
         Ok(Self {
