@@ -8106,7 +8106,6 @@ pub fn run(
                     let frame_started = Instant::now();
                     let frame_interval_ms = frame_pacing.begin_frame(frame_started);
                     let pacing_wait_started = Instant::now();
-                    let pacing_wait_ms;
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
