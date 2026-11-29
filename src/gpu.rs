@@ -10745,6 +10745,7 @@ mod world_stream_tests {
                 .collect(),
             indices: (0..indices as u32).collect(),
             atlas: vec![0; crate::world_objects::SIDE * used_height * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height,
             mips: Vec::new(),
