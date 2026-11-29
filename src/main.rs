@@ -1877,6 +1877,8 @@ pub fn support_latency(
                     "Requires Intel Arc A-Series or later for XeLL latency reduction (detected: {})",
                     gpu.name
                 ))
+            } else if frame_generation == FrameGenMethod::Xess && !sdk.xess_frame_generation {
+                Support::Disabled(sdk_reason(sdk, "XeSS Frame Generation SDK (libxess_fg.dll)"))
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
@@ -2844,6 +2846,15 @@ mod tests {
             FrameGenMethod::Xess,
             &intel_arc_a770(),
             &full_sdk()
+        )
+        .is_available());
+        let mut missing_xess_fg = full_sdk();
+        missing_xess_fg.xess_frame_generation = false;
+        assert!(!support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &intel_arc_a770(),
+            &missing_xess_fg
         )
         .is_available());
     }
