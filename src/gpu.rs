@@ -627,6 +627,7 @@ struct FramePacingBudget {
     since: Option<Instant>,
     last_redraw: Option<Instant>,
     frames: u32,
+    valid_intervals: u32,
     /// Interval, pacing wait, whole-world uploads, scene, raywatcher,
     /// upscaler, FG prepare, surface acquire, present, and total redraw.
     totals_ms: [f64; 10],
@@ -645,6 +646,7 @@ impl Default for FramePacingBudget {
             since: None,
             last_redraw: None,
             frames: 0,
+            valid_intervals: 0,
             totals_ms: [0.0; 10],
             worst_total_ms: 0.0,
             max_interval_ms: 0.0,
@@ -720,8 +722,9 @@ impl FramePacingBudget {
         present_ms: f64,
         total_ms: f64,
     ) {
+        let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
         let values = [
-            interval_ms,
+            if valid_interval { interval_ms } else { 0.0 },
             wait_ms,
             world_upload_ms,
             scene_ms,
@@ -744,9 +747,12 @@ impl FramePacingBudget {
         }
         self.frames += 1;
         self.worst_total_ms = self.worst_total_ms.max(total_ms);
-        self.max_interval_ms = self.max_interval_ms.max(interval_ms);
+        if valid_interval {
+            self.valid_intervals += 1;
+            self.max_interval_ms = self.max_interval_ms.max(interval_ms);
+            self.interval_samples.push(interval_ms);
+        }
         self.max_wait_ms = self.max_wait_ms.max(wait_ms);
-        self.interval_samples.push(interval_ms);
         self.total_samples.push(total_ms);
     }
 
@@ -788,7 +794,7 @@ impl FramePacingBudget {
                 TimingFrame,
                 "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms avg / {:.2} max; scene CPU {:.2} ms avg / {:.2} max; raywatcher CPU {:.2} ms avg / {:.2} max; upscaler CPU {:.2} ms avg / {:.2} max; FG prepare CPU {:.2} ms avg / {:.2} max; surface acquire CPU {:.2} ms avg / {:.2} max; FG finish/present CPU {:.2} ms avg / {:.2} max; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
                 base_fps,
-                self.totals_ms[0] / n,
+                self.totals_ms[0] / self.valid_intervals.max(1) as f64,
                 interval_p95,
                 interval_p99,
                 self.max_interval_ms,
@@ -817,6 +823,7 @@ impl FramePacingBudget {
         }
         self.totals_ms = [0.0; 10];
         self.frames = 0;
+        self.valid_intervals = 0;
         self.worst_total_ms = 0.0;
         self.max_interval_ms = 0.0;
         self.max_wait_ms = 0.0;
@@ -12117,6 +12124,22 @@ mod framegen_base_rate_warning_tests {
 mod frame_pacing_budget_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn first_redraw_has_no_sampled_interval() {
+        let mut budget = FramePacingBudget::default();
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0);
+        assert_eq!(budget.frames, 1, "the first rendered frame still counts for FPS");
+        assert_eq!(budget.valid_intervals, 0);
+        assert!(budget.interval_samples.is_empty());
+        assert_eq!(budget.totals_ms[0], 0.0);
+
+        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0);
+        assert_eq!(budget.frames, 2);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.interval_samples, vec![16.0]);
+        assert_eq!(budget.totals_ms[0] / budget.valid_intervals as f64, 16.0);
+    }
 
     #[test]
     fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
