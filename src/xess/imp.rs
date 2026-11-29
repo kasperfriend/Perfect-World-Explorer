@@ -637,7 +637,11 @@ impl XessUpscaler {
         };
         let execute_ms = execute_started.elapsed().as_secs_f64() * 1000.0;
         if execute_ms >= 5.0 {
-            crate::diag!(TimingFrame, "[XeSS] upscale execute CPU {:.2} ms", execute_ms);
+            crate::diag!(
+                TimingFrame,
+                "[XeSS] upscale execute CPU {:.2} ms",
+                execute_ms
+            );
         }
 
         let restore = [
