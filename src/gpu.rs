@@ -8106,11 +8106,7 @@ pub fn run(
                     let frame_started = Instant::now();
                     let frame_interval_ms = frame_pacing.begin_frame(frame_started);
                     let pacing_wait_started = Instant::now();
-                    let mut pacing_wait_ms = 0.0;
-                    let mut scene_cpu_ms = 0.0;
-                    let mut upscale_post_cpu_ms = 0.0;
-                    let mut fg_prepare_cpu_ms = 0.0;
-                    let mut present_cpu_ms = 0.0;
+                    let pacing_wait_ms;
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -8128,7 +8124,7 @@ pub fn run(
                     if let Some(session) = latency.as_mut() {
                         session.begin_frame();
                     }
-                    pacing_wait_ms = pacing_wait_started.elapsed().as_secs_f64() * 1000.0;
+                    let pacing_wait_ms = pacing_wait_started.elapsed().as_secs_f64() * 1000.0;
                     // Graphics -> Latency also answers "who paces presents".
                     // Both strategies ask for Fifo (XeLL requires sync interval
                     // 1), but the swapchain is reconfigured when it changes so
@@ -9241,7 +9237,7 @@ pub fn run(
                                 world_extent.1,
                                 camera_jumped,
                             );
-                            scene_cpu_ms = scene_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let scene_cpu_ms = scene_cpu_started.elapsed().as_secs_f64() * 1000.0;
                             let upscale_post_started = Instant::now();
                             // Raywatcher: the plan was decided before the world
                             // pass (so the effects it replaces never drew), and
@@ -9312,7 +9308,7 @@ pub fn run(
                             } else {
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness);
                             }
-                            upscale_post_cpu_ms = upscale_post_started.elapsed().as_secs_f64() * 1000.0;
+                            let upscale_post_cpu_ms = upscale_post_started.elapsed().as_secs_f64() * 1000.0;
                             // When frame generation separates the UI from the scene,
                             // finish any gamma ramp / UNORM encode into `final_view`
                             // (`fg.compose_view()`) *before* `fg.prepare` copies it to
@@ -9432,7 +9428,7 @@ pub fn run(
                                     }
                                 }
                             }
-                            fg_prepare_cpu_ms = fg_prepare_started.elapsed().as_secs_f64() * 1000.0;
+                            let fg_prepare_cpu_ms = fg_prepare_started.elapsed().as_secs_f64() * 1000.0;
                             // Refresh the top-down view on every presented frame. The old
                             // 350ms timer capped minimap motion to fewer than 3 FPS.
                             // The realistic minimap is a live top-down render; the
@@ -10150,7 +10146,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
                             }
-                            present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
+                            let present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
                             frame_pacing.add(
                                 frame_interval_ms,
                                 pacing_wait_ms,
@@ -11584,5 +11580,39 @@ mod raywatcher_camera_cut_tests {
             1.0 / 60.0,
             240.0,
         ));
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn redraw_intervals_and_pipeline_phases_are_kept_separate() {
+        let mut budget = FramePacingBudget::default();
+        let start = Instant::now();
+        assert_eq!(budget.begin_frame(start), 0.0);
+        let interval = budget.begin_frame(start + Duration::from_millis(16));
+        assert!((interval - 16.0).abs() < 0.01);
+
+        budget.add(interval, 2.0, 4.0, 3.0, 1.0, 5.0, 15.0);
+        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.totals_ms, [16.0, 2.0, 4.0, 3.0, 1.0, 5.0, 15.0]);
+        assert_eq!(budget.worst_total_ms, 15.0);
+        assert_eq!(budget.max_interval_ms, 16.0);
+        assert_eq!(budget.max_wait_ms, 2.0);
+    }
+
+    #[test]
+    fn redraw_interval_is_not_confused_with_frame_execution_time() {
+        let mut budget = FramePacingBudget::default();
+        let start = Instant::now();
+        budget.begin_frame(start);
+        let interval = budget.begin_frame(start + Duration::from_millis(33));
+        budget.add(interval, 20.0, 8.0, 2.0, 1.0, 2.0, 33.0);
+        assert_eq!(budget.totals_ms[0], 33.0);
+        assert_eq!(budget.totals_ms[1], 20.0);
+        assert_eq!(budget.totals_ms[6], 33.0);
     }
 }
