@@ -1440,8 +1440,8 @@ fn integrate_volumetric_fog(
 
     // Twelve stratified segments reduce visible banding without introducing
     // frame-to-frame noise into this separately-composited radiance channel.
-    const VOLUME_STEPS: u32 = 12u;
-    let step_length = (march_end - fog_start) / f32(VOLUME_STEPS);
+    let volume_steps = 12u;
+    let step_length = (march_end - fog_start) / f32(volume_steps);
     // Keep the integrated optical depth moderate: the previous 1.8 target
     // over-darkened long views and made the medium read as a solid colour veil.
     let base_density = clamp(0.9 / reference_span, 0.00015, 0.008);
@@ -1454,7 +1454,7 @@ fn integrate_volumetric_fog(
     var directional_visibility = 1.0;
     var local_radiance = vec3<f32>(0.0);
 
-    for (var step_index = 0u; step_index < VOLUME_STEPS; step_index = step_index + 1u) {
+    for (var step_index = 0u; step_index < volume_steps; step_index = step_index + 1u) {
         // A different deterministic offset per segment breaks up regular
         // marching bands while remaining stable across frames.
         let sample_jitter = ign(pixel, step_index * 13u);
@@ -7468,10 +7468,18 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("occluded_opacity("));
         assert!(RAY_SHADER.contains("point_light_falloff("));
         assert!(dxr.contains("point_light_falloff("));
-        assert!(RAY_SHADER.contains("step_index < 8u"));
-        assert!(dxr.contains("step_index < 8u"));
-        assert!(RAY_SHADER.contains("1.8 / reference_span"));
-        assert!(dxr.contains("1.8 / reference_span"));
+        assert!(RAY_SHADER.contains("step_index < volume_steps"));
+        assert!(dxr.contains("step_index < VOLUME_STEPS"));
+        assert!(RAY_SHADER.contains("0.9 / reference_span"));
+        assert!(dxr.contains("0.9 / reference_span"));
+        assert!(RAY_SHADER.contains("ign(pixel, step_index * 13u)"));
+        assert!(dxr.contains("ign(pixel, step_index * 13u)"));
+        assert!(RAY_SHADER.contains("let march_end = min(max_distance, fog_end)"));
+        assert!(dxr.contains("float march_end = min(max_distance, fog_end)"));
+        assert!(RAY_SHADER.contains("exp(-altitude * 0.0018)"));
+        assert!(dxr.contains("exp(-altitude * 0.0018)"));
+        assert!(RAY_SHADER.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
+        assert!(dxr.contains("srgb_to_linear(params.fog_colour.xyz) * 0.025"));
         assert!(RAY_SHADER.contains("store_refl = store_refl + volume.rgb"));
         assert!(dxr.contains("store_refl += volume.rgb"));
         assert!(COMPOSITE_SHADER.contains("raster.rgb * clamp(sky_rt.a, 0.0, 1.0) + sky_rt.rgb"));
