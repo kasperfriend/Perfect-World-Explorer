@@ -8493,7 +8493,7 @@ mod shader_optimization_regression_tests {
     fn volumetric_fog_is_ray_marched_with_celestial_and_local_light_sources() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(RAY_SHADER.contains("fn integrate_volumetric_fog("));
-        assert!(dxr.contains("float4 integrate_volumetric_fog("));
+        assert!(dxr.contains("FogVolume integrate_volumetric_fog("));
         assert!(RAY_SHADER.contains("volume_local_light("));
         assert!(dxr.contains("volume_local_light("));
         assert!(RAY_SHADER.contains("shadow_total_score"));
