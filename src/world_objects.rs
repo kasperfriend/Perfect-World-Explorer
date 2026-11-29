@@ -1742,7 +1742,7 @@ impl GpuPage {
         mut page: Page,
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
-        atlas_thumb: AtlasThumb,
+        mut atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {

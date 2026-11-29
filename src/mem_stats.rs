@@ -49,20 +49,19 @@ pub struct DxgiMemoryMonitor {
 
 #[cfg(windows)]
 impl DxgiMemoryMonitor {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(adapter_luid: Option<(u32, i32)>) -> Self {
         use std::ptr::null_mut;
         use winapi::shared::dxgi::{
             CreateDXGIFactory1, DXGI_ADAPTER_DESC1, IDXGIAdapter1, IDXGIFactory1,
             IID_IDXGIFactory1,
         };
         use winapi::shared::dxgi1_4::{IDXGIAdapter3, IID_IDXGIAdapter3};
-        use winapi::shared::ntdef::LUID;
         use winapi::shared::winerror::DXGI_ERROR_NOT_FOUND;
 
-        let Ok((raw_device, _)) = crate::fsr::raw_dx12(device) else {
+        let Some((wanted_low, wanted_high)) = adapter_luid else {
+            eprintln!("[MEM] DXGI adapter LUID unavailable; process memory reporting remains active");
             return Self { adapter: null_mut(), last: None };
         };
-        let wanted: LUID = unsafe { (*raw_device.as_mut_ptr()).GetAdapterLuid() };
 
         unsafe {
             let mut factory: *mut IDXGIFactory1 = null_mut();
@@ -87,8 +86,8 @@ impl DxgiMemoryMonitor {
 
                 let mut desc: DXGI_ADAPTER_DESC1 = std::mem::zeroed();
                 let matches = (*adapter1).GetDesc1(&mut desc) >= 0
-                    && desc.AdapterLuid.LowPart == wanted.LowPart
-                    && desc.AdapterLuid.HighPart == wanted.HighPart;
+                    && desc.AdapterLuid.LowPart == wanted_low
+                    && desc.AdapterLuid.HighPart == wanted_high;
                 if matches {
                     let hr = (*adapter1).QueryInterface(
                         &IID_IDXGIAdapter3,
@@ -202,7 +201,7 @@ pub struct DxgiMemoryMonitor;
 
 #[cfg(not(windows))]
 impl DxgiMemoryMonitor {
-    pub fn new(_device: &wgpu::Device) -> Self { Self }
+    pub fn new(_adapter_luid: Option<(u32, i32)>) -> Self { Self }
     pub fn sample(&mut self) {}
     pub fn log(&self, _label: &str) {}
 }

@@ -7166,7 +7166,14 @@ pub fn run(
     }
     let (adapter, device, queue) = adapter_result?;
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-    let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(&device);
+    #[cfg(windows)]
+    let adapter_luid = crate::fsr::raw_dx12(&device).ok().map(|(raw_device, _)| unsafe {
+        let luid = (*raw_device.as_mut_ptr()).GetAdapterLuid();
+        (luid.LowPart, luid.HighPart)
+    });
+    #[cfg(not(windows))]
+    let adapter_luid = None;
+    let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(adapter_luid);
     window.set_title(&format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name

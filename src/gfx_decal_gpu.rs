@@ -53,7 +53,7 @@ pub struct Draw {
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     // Bind groups retain references to these resources internally.
-    _textures: HashMap<String, wgpu::Texture>,
+    _textures: HashMap<String, model_texture_gpu::TrackedTexture>,
     _sampler: wgpu::Sampler,
     indices: wgpu::Buffer,
 }

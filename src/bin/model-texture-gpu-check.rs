@@ -1,6 +1,8 @@
 //! Production authored-mip uploads: compare native BC (when available) and the
 //! decoded fallback across all levels, including 2x2/1x1 and BC1 transparency.
 #![allow(dead_code)]
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../model_dds.rs"]
 mod model_dds;
 #[path = "../model_texture_gpu.rs"]

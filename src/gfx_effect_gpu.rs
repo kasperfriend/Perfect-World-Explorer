@@ -149,7 +149,7 @@ struct BucketKey {
 struct TextureEntry {
     // The view keeps the texture alive for the bind groups that reference it.
     #[allow(dead_code)]
-    texture: wgpu::Texture,
+    texture: model_texture_gpu::TrackedTexture,
     view: wgpu::TextureView,
     /// Dominant linear emissive RGB extracted once at load time for RT effect lighting.
     emissive_color: [f32; 3],
