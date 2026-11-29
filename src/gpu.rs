@@ -652,6 +652,24 @@ fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
+fn framegen_base_rate_warning(
+    method: crate::FrameGenMethod,
+    base_fps: f64,
+) -> Option<&'static str> {
+    match method {
+        crate::FrameGenMethod::Xess if base_fps < 40.0 => {
+            Some("XeSS-FG input is below Intel's 40 FPS minimum (60 FPS recommended)")
+        }
+        crate::FrameGenMethod::Fsr if base_fps < 30.0 => {
+            Some("FSR-FG input is below 30 FPS; interpolation cannot restore a stable base cadence")
+        }
+        crate::FrameGenMethod::Dlss if base_fps < 30.0 => {
+            Some("DLSS-FG input is below 30 FPS; interpolation cannot restore a stable base cadence")
+        }
+        _ => None,
+    }
+}
+
 impl FramePacingBudget {
     fn begin_frame(&mut self, now: Instant) -> f64 {
         self.last_redraw
@@ -685,7 +703,7 @@ impl FramePacingBudget {
         self.total_samples.push(total_ms);
     }
 
-    fn report(&mut self) {
+    fn report(&mut self, frame_generation: crate::FrameGenMethod) {
         let since = *self.since.get_or_insert_with(Instant::now);
         let elapsed = since.elapsed().as_secs_f64();
         if elapsed < 1.0 {
@@ -693,6 +711,14 @@ impl FramePacingBudget {
         }
         if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             let n = self.frames as f64;
+            let base_fps = n / elapsed;
+            if let Some(warning) = framegen_base_rate_warning(frame_generation, base_fps) {
+                crate::diag!(
+                    TimingFrame,
+                    "Frame-generation input rate {:.1} FPS: {warning}",
+                    base_fps
+                );
+            }
             self.interval_samples.sort_by(f64::total_cmp);
             self.total_samples.sort_by(f64::total_cmp);
             let interval_p95 = frame_percentile(&self.interval_samples, 0.95);
@@ -713,7 +739,7 @@ impl FramePacingBudget {
             crate::diag!(
                 TimingFrame,
                 "End-to-end pacing: {:.1} redraws/s; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms; scene CPU {:.2} ms; raywatcher CPU {:.2} ms; upscaler CPU {:.2} ms; FG prepare CPU {:.2} ms; surface acquire CPU {:.2} ms; present CPU {:.2} ms; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
-                n / elapsed,
+                base_fps,
                 self.totals_ms[0] / n,
                 interval_p95,
                 interval_p99,
@@ -10251,7 +10277,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 present_cpu_ms,
                                 frame_started.elapsed().as_secs_f64() * 1000.0,
                             );
-                            frame_pacing.report();
+                            frame_pacing.report(settings.frame_generation);
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
                 }
@@ -11725,6 +11751,17 @@ mod frame_pacing_budget_tests {
 #[cfg(test)]
 mod frame_percentile_tests {
     use super::*;
+
+    #[test]
+    fn frame_generation_warns_below_vendor_input_rate_floors() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Off, 10.0).is_none());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9).is_some());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Xess, 40.0).is_none());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 29.9).is_some());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 30.0).is_none());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 29.9).is_some());
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0).is_none());
+    }
 
     #[test]
     fn frame_percentiles_use_nearest_rank_and_handle_empty_samples() {
