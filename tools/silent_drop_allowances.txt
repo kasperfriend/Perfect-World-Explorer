@@ -38,13 +38,13 @@ src/world_handoff.rs:236 unreachable child.wait after kill; the exit status of a
 src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
-src/world_objects.rs:705 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:735 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:714 unreachable mpsc error to the UI: a closed receiver means the window is gone
+src/world_objects.rs:753 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:744 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:771 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:781 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:787 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:1084 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:780 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:790 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:797 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1095 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
