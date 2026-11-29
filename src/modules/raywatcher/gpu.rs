@@ -7818,8 +7818,8 @@ mod persistent_shader_cache_tests {
         assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
         assert!(DXR_SHADER_SOURCE.contains("radiance -= best_radiance * (1.0 - visibility)"));
         assert!(RAY_SHADER.contains("select(8u, 12u"));
-        assert!(RAY_SHADER.contains("mix(previous_local_radiance, local_radiance, 0.75)"));
-        assert!(DXR_SHADER_SOURCE.contains("lerp(previous_local_radiance, local_radiance, 0.75)"));
+        assert!(RAY_SHADER.contains("mix(previous_local_radiance, sampled_local_radiance, 0.75)"));
+        assert!(DXR_SHADER_SOURCE.contains("lerp(previous_local_radiance, sampled_local_radiance, 0.75)"));
         assert!(DXR_SHADER_SOURCE.contains("? 12u : 8u"));
         assert!(!RAY_SHADER.contains("transmittance < 0.015"));
         assert!(!DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
