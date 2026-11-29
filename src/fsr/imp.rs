@@ -817,7 +817,7 @@ pub(crate) struct FsrComposite {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// `(strength, 1/width, 1/height, 0)`, written per draw.
-    sharpen: wgpu::Buffer,
+    sharpen: crate::mem_stats::TrackedGpuBuffer,
 }
 
 impl FsrComposite {
@@ -914,12 +914,15 @@ impl FsrComposite {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let sharpen = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fsr composite sharpen"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sharpen = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fsr composite sharpen"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             pipeline,
             pipeline_decode,
