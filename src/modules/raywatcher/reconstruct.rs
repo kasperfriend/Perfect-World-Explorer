@@ -1504,10 +1504,8 @@ mod ffi_tests {
 mod persistent_shader_cache_tests {
     #[test]
     fn dlss_ray_reconstruction_prep_uses_wgsl_when_spirv_round_trip_is_invalid() {
-        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(
-            super::PREP_SHADER,
-        )
-        .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
+        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER)
+            .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
 
         assert!(
             error.contains("InvalidAccess"),
