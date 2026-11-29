@@ -15,6 +15,8 @@
 //! Images are synthetic gradients, so this is state and shader coverage, not a
 //! claim about client screenshots or authored sky art.
 #![allow(dead_code)]
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
 #[path = "../pck.rs"]
