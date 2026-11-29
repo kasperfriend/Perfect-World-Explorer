@@ -10526,17 +10526,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 );
                                 }
                             }
-                            // Resolve the GPU scene/upscale timestamp before any
-                            // provider Present call can block on a display interval.
-                            // This measures the queue span through frame-generation
-                            // preparation, but deliberately excludes the presenter.
-                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
-                                profiler.finish_frame(
-                                    &renderer.device,
-                                    &renderer.queue,
-                                    gpu_timestamp_slot,
-                                );
-                            }
                             // XeLL: present phase opens immediately before the
                             // present and closes immediately after it.
                             let present_cpu_started = Instant::now();
@@ -10615,6 +10604,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             }
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
+                            }
+                            // The end marker follows the active present path, so
+                            // the GPU queue span also includes frame-generation
+                            // interpolation submissions. It may include idle time
+                            // while a sync-interval Present waits for a refresh.
+                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                profiler.finish_frame(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                );
                             }
                             let present_cpu_ms = present_cpu_started.elapsed().as_secs_f64() * 1000.0;
                             frame_pacing.add(
