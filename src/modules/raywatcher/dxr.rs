@@ -581,6 +581,7 @@ mod imp {
         gpu_va: u64,
         size: u64,
         mapped: *mut u8,
+        category: Category,
         _allocation: Allocation,
     }
 
@@ -658,6 +659,7 @@ mod imp {
                 gpu_va,
                 size,
                 mapped: null_mut(),
+                category,
                 _allocation: Allocation::new(category, size),
             })
         }
@@ -1031,7 +1033,7 @@ mod imp {
             let mut reusable_scratch: Option<(u64, RawBuffer)> = None;
             let mut reusable_instance_desc: Option<RawBuffer> = None;
             let scene_build_started = std::time::Instant::now();
-            let (dxr_scene, staging, build_fence) = Self::build_scene(
+            let (dxr_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 dev_ptr,
                 device5_guard.0,
                 &mut ring,
@@ -1041,6 +1043,10 @@ mod imp {
                 &mut reusable_instance_desc,
             )?;
             let scene_build_ms = scene_build_started.elapsed().as_millis();
+            let mut retired_buffers = vec![(build_fence, staging)];
+            if let Some((copy_fence, source)) = compacted_source {
+                retired_buffers.push((copy_fence, vec![source]));
+            }
             let resources_started = std::time::Instant::now();
             let radiance_cache = unsafe {
                 RawBuffer::create(
@@ -1084,7 +1090,7 @@ mod imp {
                 cbvs,
                 scene: dxr_scene,
                 retired_scenes: Vec::new(),
-                retired_buffers: vec![(build_fence, staging)],
+                retired_buffers,
                 radiance_cache,
                 restir_reservoirs,
                 restir_reservoirs_enabled,
@@ -1317,7 +1323,7 @@ mod imp {
             scene: &Arc<SceneGeometry>,
             reusable_scratch: &mut Option<(u64, RawBuffer)>,
             reusable_instance_desc: &mut Option<RawBuffer>,
-        ) -> Result<(DxrScene, Vec<RawBuffer>, u64), String> {
+        ) -> Result<(DxrScene, Vec<RawBuffer>, u64, Option<(u64, RawBuffer)>), String> {
             // Ensure at least 1 degenerate triangle so BLAS/TLAS build always
             // succeeds even on an empty scene.
             let dummy_tri = [RayTriangle {
@@ -1721,8 +1727,35 @@ mod imp {
                 );
                 instance_desc_ref.write_upload(inst_bytes)?;
 
-                // Second submit: compact the static BLAS if it has a smaller
-                // footprint, then build a TLAS that references the final BLAS.
+                // Submit the compact-copy separately so its source BLAS can be
+                // retired at the copy fence rather than waiting for the later TLAS fence.
+                let compact_copy_fence = if let Some(source) = compacted_from.as_ref() {
+                    let copy_slot = ring.acquire("DXR-BLAS-compact-copy")?;
+                    let copy_list_ptr = ring.slot_mut(copy_slot).list.as_mut_ptr();
+                    let copy_list4 = com_query_interface(
+                        copy_list_ptr as *mut c_void,
+                        &IID_ID3D12_GRAPHICS_COMMAND_LIST4,
+                    )
+                    .map_err(|hr| format!("DXR compact-copy command list QueryInterface failed (0x{hr:08x})"))?;
+                    cmdlist4_copy_as(copy_list4, blas_for_scene.gpu_va, source.gpu_va);
+                    let mut copy_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
+                    copy_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    copy_barrier.u.UAV_mut().pResource = null_mut();
+                    (*copy_list_ptr).ResourceBarrier(1, &copy_barrier);
+                    com_release(copy_list4);
+                    ring.retire(copy_slot, raw_queue, "DXR-BLAS-compact-copy")?;
+                    let fence = ring.current_fence();
+                    eprintln!(
+                        "[MEM] compacted_source_blas_retire_queued={:.1} MiB copy_fence={fence}",
+                        source.size as f64 / (1024.0 * 1024.0)
+                    );
+                    Some(fence)
+                } else {
+                    None
+                };
+
+                // The queue preserves submission order: TLAS construction starts
+                // only after the prior compact-copy list has been submitted.
                 let slot_idx = ring.acquire("DXR-AS")?;
                 let list_ptr = ring.slot_mut(slot_idx).list.as_mut_ptr();
                 let list4 = com_query_interface(
@@ -1734,16 +1767,8 @@ mod imp {
                 let mut uav_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
                 uav_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 uav_barrier.u.UAV_mut().pResource = null_mut();
-                if let Some(source) = compacted_from.as_ref() {
-                    cmdlist4_copy_as(list4, blas_for_scene.gpu_va, source.gpu_va);
-                    // The copy writes the compacted AS; make it visible before
-                    // the TLAS build consumes its address.
-                    (*list_ptr).ResourceBarrier(1, &uav_barrier);
-                } else {
-                    // The original BLAS was built in the preceding submission.
-                    // Keep the same explicit AS ordering before TLAS construction.
-                    (*list_ptr).ResourceBarrier(1, &uav_barrier);
-                }
+                // Also order an uncompacted BLAS built in the preceding submit.
+                (*list_ptr).ResourceBarrier(1, &uav_barrier);
 
                 let tlas_desc = BuildAsDesc {
                     dest_as_data: tlas.gpu_va,
@@ -1773,11 +1798,11 @@ mod imp {
                 com_release(list4);
                 ring.retire(slot_idx, raw_queue, "DXR-AS")?;
                 let build_fence = ring.current_fence();
-                if let Some(source) = compacted_from {
-                    // The source must stay alive until the compact copy has
-                    // finished; the retirement list uses the final TLAS fence.
-                    staging.push(source);
-                }
+                let compacted_source = match (compacted_from, compact_copy_fence) {
+                    (Some(source), Some(copy_fence)) => Some((copy_fence, source)),
+                    (None, None) => None,
+                    _ => unreachable!("compacted BLAS source and copy fence must agree"),
+                };
 
                 Ok((
                     DxrScene {
@@ -1791,6 +1816,7 @@ mod imp {
                     },
                     staging,
                     build_fence,
+                    compacted_source,
                 ))
             }
         }
@@ -2054,6 +2080,16 @@ mod imp {
                 return;
             }
             let done = self.ring.completed_fence();
+            let freed_compacted_blas = self.retired_buffers.iter()
+                .filter(|(fence, _)| *fence <= done)
+                .flat_map(|(_, buffers)| buffers.iter())
+                .filter(|buffer| buffer.category == Category::Blas)
+                .map(|buffer| buffer.size)
+                .sum::<u64>();
+            if freed_compacted_blas > 0 {
+                eprintln!("[MEM] compacted_source_blas_freed={:.1} MiB fence={done}",
+                    freed_compacted_blas as f64 / (1024.0 * 1024.0));
+            }
             self.retired_buffers.retain(|(f, _)| *f > done);
             self.retired_scenes.retain(|(f, _)| *f > done);
         }
@@ -2061,7 +2097,7 @@ mod imp {
         pub fn set_scene(&mut self, scene: &Arc<SceneGeometry>) -> Result<(), String> {
             self.gc_retired();
             let prev_fence = self.ring.current_fence();
-            let (new_scene, staging, build_fence) = Self::build_scene(
+            let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 self.raw_device.as_mut_ptr(),
                 self.device5,
                 &mut self.ring,
@@ -2073,6 +2109,9 @@ mod imp {
             let old_scene = std::mem::replace(&mut self.scene, new_scene);
             self.retired_scenes.push((prev_fence, old_scene));
             self.retired_buffers.push((build_fence, staging));
+            if let Some((copy_fence, source)) = compacted_source {
+                self.retired_buffers.push((copy_fence, vec![source]));
+            }
             self.has_dyn_instance = false;
             self.dyn_active_tlas_va = None;
             self.dyn_last_hash = 0;
