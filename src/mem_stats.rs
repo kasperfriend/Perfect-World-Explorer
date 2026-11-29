@@ -400,4 +400,20 @@ mod tests {
         }
         assert_eq!(COUNTERS[Category::Other as usize].load(Ordering::Relaxed), before);
     }
+
+    #[test]
+    fn texture_size_estimate_counts_mips_and_bc_blocks() {
+        assert_eq!(
+            texture_allocation_bytes(wgpu::TextureFormat::Rgba8Unorm, 4, 4, 1, 3, 1),
+            84
+        );
+        assert_eq!(
+            texture_allocation_bytes(wgpu::TextureFormat::Bc1RgbaUnorm, 4, 4, 1, 1, 1),
+            8
+        );
+        assert_eq!(
+            texture_allocation_bytes(wgpu::TextureFormat::Bc3RgbaUnorm, 4, 4, 1, 1, 1),
+            16
+        );
+    }
 }
