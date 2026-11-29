@@ -346,6 +346,29 @@ VSync-paced present. That could make the CPU miss the next refresh and it
 double-waited when XeSS-FG already called `xellSleep`. Legacy
 `latency=reflex` settings now load as VSync.
 
+## Frame pacing diagnostics
+
+Enable the `TimingFrame` channel in the Logging tab to get two complementary
+once-per-second reports:
+
+- `CPU frame` splits renderer command recording into visibility, opaque scene,
+  models, add-ons, clouds/weather/water, extra water views, post, minimap and
+  remaining renderer work. This is CPU time spent inside the world renderer.
+- `End-to-end pacing` spans the full redraw transaction: time between redraw
+  starts, vendor pacing waits (DXGI waitable object / XeLL sleep), world-render
+  CPU time, ray/upscaler CPU submission, frame-generation preparation, final
+  present call, and total redraw CPU time. The reported redraw rate is the
+  application-rendered rate; frame generation may display additional frames.
+
+These are CPU-side timings, not GPU execution timestamps. A long scene or
+upscaler stage can include driver/queue back-pressure, so it is not proof that
+the corresponding shader workload alone is slow. Compare the stage breakdown
+with GPU utilization and a presentation-time capture (FrameView / PresentMon)
+before attributing a bottleneck to GPU execution. For DLSS Frame Generation,
+measure displayed-frame cadence rather than relying only on the host's
+`Present()` call interval: the presentation system can delay or drop generated
+frames independently of the host submission cadence.
+
 ## On-screen mark
 
 While an upscaler, frame generation or XeLL is active, the viewer draws a small
