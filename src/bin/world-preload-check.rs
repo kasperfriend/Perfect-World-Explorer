@@ -15,9 +15,9 @@ mod objects;
 mod pck;
 #[path = "../scene.rs"]
 mod scene;
-#[path = "../scenery_visibility.rs"]
-mod scenery_visibility;
 #[path = "../scenery_bc.rs"]
+mod scenery_bc;
+#[path = "../scenery_visibility.rs"]
 mod scenery_bc;
 #[path = "../texture_atlas.rs"]
 mod texture_atlas;
@@ -88,7 +88,8 @@ fn main() {
                     stats.resolver.nrf_derived, stats.resolver.nrf_derived_present, stats.resolver.nrf_default_fallback,
                     stats.resolver.shader_registry_file_backed, stats.unresolved_rows, stats.pages
                 );
-                let compressed_total = stats.atlas_compressed_bytes
+                let compressed_total = stats
+                    .atlas_compressed_bytes
                     .saturating_add(stats.atlas_fallback_bytes);
                 let saved = stats.atlas_bytes.saturating_sub(compressed_total);
                 let saved_pct = if stats.atlas_bytes == 0 {
