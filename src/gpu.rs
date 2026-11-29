@@ -12346,7 +12346,9 @@ mod frame_pacing_budget_tests {
         assert!((interval - 32.0).abs() < 0.01);
 
         budget.add(second_frame, interval, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25);
-        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.frames, 2);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.interval_samples, vec![32.0]);
         assert_eq!(
             budget.totals_ms,
             [32.0, 4.0, 1.0, 8.0, 1.0, 6.0, 2.0, 0.5, 10.0, 48.5]
