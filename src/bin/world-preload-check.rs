@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 #[path = "../app_paths.rs"]
 mod app_paths;
-#[path = "../mem_stats.rs"]
-mod mem_stats;
 #[path = "../bmd.rs"]
 mod bmd;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 // The baked draw-state table is shared with the production scenery path.
 #[path = "../angelica_pck.rs"]
 #[allow(dead_code)]
