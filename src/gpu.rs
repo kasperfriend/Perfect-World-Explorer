@@ -816,6 +816,14 @@ impl FramePacingBudget {
     }
 }
 
+fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
+    let milliseconds = end.wrapping_sub(start) as f64 * period_ns / 1_000_000.0;
+    (milliseconds.is_finite() && milliseconds <= 10_000.0).then_some(milliseconds)
+}
+
 /// Optional GPU queue-span sampling. Timestamp queries are requested only
 /// when the adapter advertises them; the renderer never depends on this feature.
 /// Samples are asynchronous and deliberately sparse so readback does not
@@ -834,7 +842,8 @@ struct GpuFrameProfiler {
     timestamp_period_ns: f64,
     completed_rx: std::sync::mpsc::Receiver<(usize, bool)>,
     completed_tx: std::sync::mpsc::Sender<(usize, bool)>,
-    samples_ms: Vec<f64>,
+    queue_span_samples_ms: Vec<f64>,
+    scene_samples_ms: Vec<f64>,
     skipped_samples: u32,
     failed_samples: u32,
     since: Instant,
@@ -849,12 +858,16 @@ impl GpuFrameProfiler {
             return None;
         }
         let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        let timestamp_period_ns = f64::from(queue.get_timestamp_period());
+        if !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+            return None;
+        }
         let slots = (0..Self::SLOT_COUNT)
-            .map(|index| {
+            .map(|_| {
                 let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("frame pacing GPU timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 2,
+                    count: 4,
                 });
                 let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("frame pacing timestamp resolve"),
@@ -864,11 +877,10 @@ impl GpuFrameProfiler {
                 });
                 let readback = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("frame pacing timestamp readback"),
-                    size: 16,
+                    size: 32,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
-                let _ = index;
                 GpuFrameTimestampSlot {
                     queries,
                     resolve,
@@ -881,10 +893,11 @@ impl GpuFrameProfiler {
             slots,
             next_slot: 0,
             sample_counter: 0,
-            timestamp_period_ns: f64::from(queue.get_timestamp_period()),
+            timestamp_period_ns,
             completed_rx,
             completed_tx,
-            samples_ms: Vec::with_capacity(64),
+            queue_span_samples_ms: Vec::with_capacity(64),
+            scene_samples_ms: Vec::with_capacity(64),
             skipped_samples: 0,
             failed_samples: 0,
             since: Instant::now(),
@@ -900,16 +913,28 @@ impl GpuFrameProfiler {
             };
             if success {
                 let mapped = slot.readback.slice(..).get_mapped_range();
-                let start = u64::from_ne_bytes(mapped[0..8].try_into().unwrap());
-                let end = u64::from_ne_bytes(mapped[8..16].try_into().unwrap());
+                let queue_start = u64::from_ne_bytes(mapped[0..8].try_into().unwrap());
+                let scene_start = u64::from_ne_bytes(mapped[8..16].try_into().unwrap());
+                let scene_end = u64::from_ne_bytes(mapped[16..24].try_into().unwrap());
+                let queue_end = u64::from_ne_bytes(mapped[24..32].try_into().unwrap());
                 drop(mapped);
                 slot.readback.unmap();
-                let ticks = end.wrapping_sub(start);
-                let milliseconds = ticks as f64 * self.timestamp_period_ns / 1_000_000.0;
-                if milliseconds.is_finite() && milliseconds <= 10_000.0 {
-                    self.samples_ms.push(milliseconds);
-                } else {
-                    self.failed_samples = self.failed_samples.saturating_add(1);
+                let queue_span = gpu_timestamp_delta_ms(
+                    queue_start,
+                    queue_end,
+                    self.timestamp_period_ns,
+                );
+                let scene_span = gpu_timestamp_delta_ms(
+                    scene_start,
+                    scene_end,
+                    self.timestamp_period_ns,
+                );
+                match (queue_span, scene_span) {
+                    (Some(queue_ms), Some(scene_ms)) => {
+                        self.queue_span_samples_ms.push(queue_ms);
+                        self.scene_samples_ms.push(scene_ms);
+                    }
+                    _ => self.failed_samples = self.failed_samples.saturating_add(1),
                 }
             } else {
                 self.failed_samples = self.failed_samples.saturating_add(1);
@@ -946,7 +971,13 @@ impl GpuFrameProfiler {
         Some(index)
     }
 
-    /// Queue an end marker after all rendering, resolve both timestamps, and
+    /// Return this sample slot's query set so the renderer can bracket its
+    /// primary scene encoder between the queue-start and queue-end timestamps.
+    fn query_set(&self, slot_index: Option<usize>) -> Option<&wgpu::QuerySet> {
+        slot_index.and_then(|index| self.slots.get(index).map(|slot| &slot.queries))
+    }
+
+    /// Queue an end marker after all rendering, resolve all timestamps, and
     /// request an asynchronous readback. No wait is performed on the render
     /// thread; a busy ring slot simply causes a later sample to be skipped.
     fn finish_frame(
@@ -962,9 +993,9 @@ impl GpuFrameProfiler {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("frame pacing GPU timestamp resolve"),
         });
-        encoder.write_timestamp(&slot.queries, 1);
-        encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
-        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 16);
+        encoder.write_timestamp(&slot.queries, 3);
+        encoder.resolve_query_set(&slot.queries, 0..4, &slot.resolve, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 32);
         queue.submit(Some(encoder.finish()));
         let completed = self.completed_tx.clone();
         slot.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
@@ -977,27 +1008,38 @@ impl GpuFrameProfiler {
         if elapsed < 1.0 {
             return;
         }
-        if !self.samples_ms.is_empty()
+        if !self.queue_span_samples_ms.is_empty()
             && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
         {
-            self.samples_ms.sort_by(f64::total_cmp);
-            let average = self.samples_ms.iter().sum::<f64>() / self.samples_ms.len() as f64;
-            let p95 = frame_percentile(&self.samples_ms, 0.95);
-            let p99 = frame_percentile(&self.samples_ms, 0.99);
-            let worst = self.samples_ms.last().copied().unwrap_or_default();
+            self.queue_span_samples_ms.sort_by(f64::total_cmp);
+            self.scene_samples_ms.sort_by(f64::total_cmp);
+            let queue_avg = self.queue_span_samples_ms.iter().sum::<f64>()
+                / self.queue_span_samples_ms.len() as f64;
+            let queue_p95 = frame_percentile(&self.queue_span_samples_ms, 0.95);
+            let queue_p99 = frame_percentile(&self.queue_span_samples_ms, 0.99);
+            let queue_max = self.queue_span_samples_ms.last().copied().unwrap_or_default();
+            let scene_avg = self.scene_samples_ms.iter().sum::<f64>()
+                / self.scene_samples_ms.len().max(1) as f64;
+            let scene_p95 = frame_percentile(&self.scene_samples_ms, 0.95);
+            let scene_max = self.scene_samples_ms.last().copied().unwrap_or_default();
             crate::diag!(
                 TimingFrame,
-                "GPU queue span: {} samples, {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; skipped {}, failed {}",
-                self.samples_ms.len(),
-                average,
-                p95,
-                p99,
-                worst,
+                "GPU timestamps: queue span {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (includes queue idle gaps); main scene {} samples {:.2} ms avg / {:.2} p95 / {:.2} max; skipped {}, failed {}",
+                self.queue_span_samples_ms.len(),
+                queue_avg,
+                queue_p95,
+                queue_p99,
+                queue_max,
+                self.scene_samples_ms.len(),
+                scene_avg,
+                scene_p95,
+                scene_max,
                 self.skipped_samples,
                 self.failed_samples
             );
         }
-        self.samples_ms.clear();
+        self.queue_span_samples_ms.clear();
+        self.scene_samples_ms.clear();
         self.skipped_samples = 0;
         self.failed_samples = 0;
         self.since = Instant::now();
@@ -5965,6 +6007,7 @@ impl Renderer {
         // forget its history this frame, and the object-motion producers have to
         // obey the same cut or they hand the motion-vector pass a vector built
         // against a view that no longer exists.
+        gpu_timestamps: Option<&wgpu::QuerySet>,
         reset_history: bool,
     ) {
         // Where this frame's CPU time goes, stage by stage. One line a second on
@@ -6172,6 +6215,9 @@ impl Renderer {
         // with the ones the reprojection pass writes.
         let unjittered_vp = camera.matrix(w, h, camera.far);
         let mut e = self.device.create_command_encoder(&Default::default());
+        if let Some(queries) = gpu_timestamps {
+            e.write_timestamp(queries, 1);
+        }
         // Tree LOD is a compute pass whose indirect arguments are consumed by
         // the main scene draw below. Record it into this frame encoder rather
         // than submitting a separate command buffer before rendering.
@@ -6324,6 +6370,9 @@ impl Renderer {
             self.water.copy_depth(&mut e, &self.depth);
         }
         self.water.blit(&mut e, scene_target);
+        if let Some(queries) = gpu_timestamps {
+            e.write_timestamp(queries, 2);
+        }
         self.queue.submit(Some(e.finish()));
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
@@ -9606,6 +9655,9 @@ pub fn run(
                             renderer.raywatcher_overrides = ray_overrides;
                             let raywatcher_plan_cpu_ms =
                                 raywatcher_plan_started.elapsed().as_secs_f64() * 1000.0;
+                            let gpu_timestamp_queries = gpu_frame_profiler
+                                .as_ref()
+                                .and_then(|profiler| profiler.query_set(gpu_timestamp_slot));
                             let scene_cpu_started = Instant::now();
                             renderer.render(
                                 &world_view,
@@ -9614,6 +9666,7 @@ pub fn run(
                                 &camera,
                                 world_extent.0,
                                 world_extent.1,
+                                gpu_timestamp_queries,
                                 camera_jumped,
                             );
                             let scene_cpu_ms = scene_cpu_started.elapsed().as_secs_f64() * 1000.0;
@@ -11029,6 +11082,7 @@ pub fn preview(
         &cam,
         width,
         height,
+        None,
         false,
     );
     if std::env::var_os("PW_PREVIEW_MINIMAP").is_some() {
@@ -12132,5 +12186,19 @@ mod terrain_culling_schedule_tests {
             PARALLEL_TERRAIN_CULL_MIN_SPANS * 4,
             PARALLEL_TERRAIN_CULL_MIN_SPANS * 2
         ));
+    }
+}
+
+#[cfg(test)]
+mod gpu_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_delta_converts_ticks_and_handles_counter_wrap() {
+        assert_eq!(gpu_timestamp_delta_ms(1_000, 4_000, 1.0), Some(0.003));
+        assert_eq!(gpu_timestamp_delta_ms(u64::MAX - 1, 1, 1_000.0), Some(0.003));
+        assert_eq!(gpu_timestamp_delta_ms(1, 2, 0.0), None);
+        assert_eq!(gpu_timestamp_delta_ms(1, 2, f64::NAN), None);
+        assert_eq!(gpu_timestamp_delta_ms(0, 20_000_000_000, 1_000.0), None);
     }
 }
