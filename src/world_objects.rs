@@ -2830,6 +2830,41 @@ mod raywatcher_extract_tests {
         );
     }
 
+
+    #[test]
+    fn bc1_equivalent_but_bc3_distinct_tiles_do_not_alias() {
+        // Both alpha values remain opaque to BC1's punch-through mode, so its
+        // colour blocks match. BC3 preserves the fractional alpha and must differ.
+        let texture = |alpha: u8| crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: [80, 120, 180, alpha].repeat(512 * 512),
+        };
+        let opaque = texture(255);
+        let fractional = texture(200);
+        let (opaque_bc1, opaque_bc3) =
+            crate::scenery_bc::encoded_tile_hashes(&opaque.rgba, 512, 512).unwrap();
+        let (fractional_bc1, fractional_bc3) =
+            crate::scenery_bc::encoded_tile_hashes(&fractional.rgba, 512, 512).unwrap();
+        assert_eq!(opaque_bc1, fractional_bc1);
+        assert_ne!(opaque_bc3, fractional_bc3);
+
+        let mut builder = Builder::new();
+        let (opaque_slot, first_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(3), &opaque).unwrap();
+        assert!(first_turn.is_none());
+        let (fractional_slot, second_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(4), &fractional).unwrap();
+        assert!(second_turn.is_none());
+        assert_ne!(
+            (opaque_slot.x, opaque_slot.y, opaque_slot.w, opaque_slot.h),
+            (fractional_slot.x, fractional_slot.y, fractional_slot.w, fractional_slot.h),
+            "a matching BC1 hash alone must not merge tiles whose BC3 alpha differs"
+        );
+        assert_eq!(builder.deduplicated_tiles, 0);
+        assert_eq!(builder.deduplicated_tile_bytes, 0);
+    }
+
     #[test]
     fn bc_encoded_equivalent_tiles_reuse_one_atlas_slot() {
         let texture = |rgba: [u8; 4]| crate::objects::Texture {
