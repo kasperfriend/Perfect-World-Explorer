@@ -11,10 +11,10 @@
 //! draw such content rasterise it into `object_mv` (RG16F) and a separate
 //! `object_coverage` target (R8Unorm), a binary ownership flag. Those
 //! writes are authoritative: where the flag is set the pass takes the vector it
-//! was handed, otherwise it keeps the depth reprojection. Precipitation is the
-//! one producer today (`weather_gpu`), because its particles are analytic in the
-//! clock and therefore have an exact previous position; see `docs/blockers.md`
-//! B-25 for why model-attached sheets do not need a producer of their own.
+//! was handed, otherwise it keeps the depth reprojection. The producers are
+//! precipitation (`weather_gpu`) and blended GFX effect sheets
+//! (`gfx_effect_gpu`). Both publish their own unjittered motion; animated model
+//! attachments remain outside this surface-only path (see `docs/blockers.md` B-25).
 
 use glam::Mat4;
 

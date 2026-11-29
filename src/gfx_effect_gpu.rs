@@ -1426,6 +1426,9 @@ mod tests {
         // wrong way at twice the camera's speed.
         assert!(WGSL.matches("@fragment fn cover(").count() == 1);
         assert!(WGSL.matches("<0.5 {discard;}").count() == 1);
+        assert!(WGSL.contains("struct MotionCoverageOut"));
+        assert!(WGSL.contains("@location(0) motion:vec2<f32>"));
+        assert!(WGSL.contains("@location(1) coverage:f32"));
         let motion =
             "let motion=(prev.xy/prev.w-cur.xy/cur.w)*vec2<f32>(0.5*p.mv_size.x,-0.5*p.mv_size.y);";
         assert!(WGSL.matches(motion).count() == 1);

@@ -863,6 +863,9 @@ mod tests {
             1,
             "coverage must publish the particle's own motion"
         );
+        assert!(SHADER.contains("struct MotionCoverageOut"));
+        assert!(SHADER.contains("@location(0) motion: vec2<f32>"));
+        assert!(SHADER.contains("@location(1) coverage: f32"));
         let unjittered = "p.mv_matrix * vec4<f32>(world, 1.0)";
         assert_eq!(
             SHADER.matches(unjittered).count(),

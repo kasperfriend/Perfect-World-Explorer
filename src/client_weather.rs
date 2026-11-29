@@ -19,6 +19,17 @@ pub struct WeatherSelection {
     pub rain: bool,
     pub snow: bool,
 }
+
+/// Whether the shared object-motion attachments have at least one producer
+/// this frame. Precipitation disappears underwater, but GFX effect sheets are
+/// independent of the area's weather flags and still need their motion copied.
+pub fn object_motion_sources_present(
+    weather: WeatherSelection,
+    underwater: bool,
+    effect_quad_count: usize,
+) -> bool {
+    (!underwater && (weather.rain || weather.snow)) || effect_quad_count > 0
+}
 impl WeatherSelection {
     pub const RAIN_FLAG: u32 = 1 << 1;
     pub const SNOW_FLAG: u32 = 1 << 2;
@@ -186,6 +197,22 @@ mod tests {
                 snow: true
             }
         );
+    }
+
+    #[test]
+    fn object_motion_copy_tracks_weather_and_effect_sheets_independently() {
+        let clear = WeatherSelection::default();
+        let rain = WeatherSelection { rain: true, snow: false };
+        let snow = WeatherSelection { rain: false, snow: true };
+
+        assert!(!object_motion_sources_present(clear, false, 0));
+        assert!(object_motion_sources_present(rain, false, 0));
+        assert!(object_motion_sources_present(snow, false, 0));
+        assert!(!object_motion_sources_present(rain, true, 0));
+        assert!(!object_motion_sources_present(snow, true, 0));
+        assert!(object_motion_sources_present(clear, false, 1));
+        assert!(object_motion_sources_present(clear, true, 1));
+        assert!(object_motion_sources_present(rain, true, 2));
     }
 
     #[test]

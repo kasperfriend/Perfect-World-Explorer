@@ -5498,10 +5498,15 @@ impl Renderer {
                 |light| light.weather_selection(),
             ),
         );
-        let has_precipitation = camera.underwater_depth <= 0.0
-            && (ray_weather.rain || ray_weather.snow);
-        let has_object_motion = has_precipitation
-            || self.models.as_ref().is_some_and(|models| models.effect_quad_count() > 0);
+        let effect_quad_count = self
+            .models
+            .as_ref()
+            .map_or(0, |models| models.effect_quad_count());
+        let has_object_motion = crate::client_weather::object_motion_sources_present(
+            ray_weather,
+            camera.underwater_depth > 0.0,
+            effect_quad_count,
+        );
         gpu.record(
             &self.device,
             &self.queue,
