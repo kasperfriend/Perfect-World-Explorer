@@ -671,12 +671,11 @@ impl FrameGeneration {
                 ));
                 None
             } else {
-                // The shared FSR proxy descriptor has three buffers. DXGI's
-                // default maximum frame latency would therefore allow three
-                // app frames to queue. Keep one real/generated pair in flight:
-                // unlike the XeSS/DLSS proxies, FSR owns the swapchain's
-                // internal presenter and can consume both presents under a
-                // two-frame cap.
+                // The shared proxy now prefers two application-side buffers
+                // (AMD's guide says more do not help its internal triple-buffered
+                // real swapchain and only add latency). Waitable swapchains default
+                // to a one-frame cap, so raise it to two to keep one real/generated
+                // pair in flight without allowing a deeper CPU run-ahead queue.
                 let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
                 if latency_hr < 0 {
                     super::diag(&format!(
