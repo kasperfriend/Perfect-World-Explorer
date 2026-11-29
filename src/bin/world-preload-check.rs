@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../app_paths.rs"]
+mod app_paths;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
 #[path = "../bmd.rs"]

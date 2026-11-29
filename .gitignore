@@ -34,8 +34,10 @@ __pycache__/
 *.pyc
 google_drive/
 
-# Lossless runtime terrain backing store (rebuildable client data)
+# Portable runtime application data (settings, logs and rebuildable caches).
 /cache/
+/settings/
+/pwe-logs/
 
 # Vendored vendor runtimes: AMD FidelityFX SDK 2.4.0 DX12 (MIT-style), Intel
 # XeSS SDK 3.0.2 and NVIDIA DLSS/NGX (unmodified runtime DLLs from

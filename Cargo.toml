@@ -8,9 +8,10 @@ license = "GPL-2.0-or-later"
 flate2 = "1"
 png = "0.17"
 minifb = { version = "0.27", default-features = false, features = ["x11"] }
+naga = { version = "0.19.2", features = ["wgsl-in", "spv-out"] }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["dds", "bmp", "tga", "png", "jpeg"] }
-wgpu = "0.19"
+wgpu = { version = "0.19", features = ["spirv"] }
 winit = "0.29"
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
