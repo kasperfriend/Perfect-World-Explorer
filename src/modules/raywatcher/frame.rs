@@ -561,11 +561,10 @@ impl LightingRecord {
         let (direction, diffuse, ambient) = material_lighting(hour, daylight, region);
         // Keep surface/material lighting authored, but follow the visible
         // celestial disc for volumetric scattering and its shadow rays.
-        let authored = region.map(|light| light.toward_sun).unwrap_or([
-            direction.x,
-            direction.y,
-            direction.z,
-        ]);
+        let authored =
+            region
+                .map(|light| light.toward_sun)
+                .unwrap_or([direction.x, direction.y, direction.z]);
         let (celestial_direction, celestial_colour, celestial_intensity, celestial_is_moon) =
             tracked_celestial_light(hour, authored, region);
         Self {

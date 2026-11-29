@@ -684,7 +684,11 @@ impl Raywatcher {
         );
         let _ = writeln!(out, "debug_view={}", self.settings.debug_view.token());
         let effects = self.settings.effects;
-        let _ = writeln!(out, "volumetric_fog={}", u8::from(self.settings.volumetric_fog));
+        let _ = writeln!(
+            out,
+            "volumetric_fog={}",
+            u8::from(self.settings.volumetric_fog)
+        );
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),

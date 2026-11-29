@@ -730,7 +730,7 @@ mod tests {
                 contact_shadows: false,
                 moonlit_night: false,
                 twilight_sky: false,
-                };
+            };
             match enable {
                 0 => e.shadows = true,
                 1 => e.lighting = true,
