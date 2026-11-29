@@ -7734,13 +7734,13 @@ mod persistent_shader_cache_tests {
     #[test]
     fn volumetric_fog_accumulates_all_local_lights_with_bounded_shadow_rays() {
         assert!(RAY_SHADER.contains("all_radiance = all_radiance + contribution"));
-        assert!(DXR_TRACE_SHADER.contains("all_radiance += contribution"));
+        assert!(DXR_SHADER.contains("all_radiance += contribution"));
         assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
-        assert!(DXR_TRACE_SHADER.contains("radiance -= best_radiance * (1.0 - visibility)"));
+        assert!(DXR_SHADER.contains("radiance -= best_radiance * (1.0 - visibility)"));
         assert!(RAY_SHADER.contains("select(8u, 12u"));
-        assert!(DXR_TRACE_SHADER.contains("? 12u : 8u"));
+        assert!(DXR_SHADER.contains("? 12u : 8u"));
         assert!(!RAY_SHADER.contains("transmittance < 0.015"));
-        assert!(!DXR_TRACE_SHADER.contains("transmittance < 0.015"));
+        assert!(!DXR_SHADER.contains("transmittance < 0.015"));
     }
 
     #[test]
