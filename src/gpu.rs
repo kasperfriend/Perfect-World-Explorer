@@ -8173,11 +8173,9 @@ pub fn run(
     let mut latency_failed = false;
     let mut latency_fail_reason: Option<String> = None;
     let mut surface: Option<wgpu::Surface<'static>> = Some(surface);
-    // These are sampled after every simulation update, not every render.
-    // A cut is held pending until a valid frame can consume the history reset.
-    let mut last_simulation_camera_pos = camera.pos;
-    let mut last_simulation_camera_dir = camera.direction();
-    let mut camera_cut_pending = false;
+    // Sample camera motion on simulation updates, but consume a cut only
+    // after a valid render target has been acquired.
+    let mut camera_cut_tracker = CameraCutTracker::new(camera.pos, camera.direction());
     // Settings the sticky failure flags are keyed to (see below).
     let mut applied_upscaling = settings.upscaling;
     let mut applied_frame_gen = settings.frame_generation;
@@ -9243,19 +9241,10 @@ pub fn run(
                     if active_keys.contains(&KeyCode::ArrowDown) {
                         camera.pitch = (camera.pitch - dt).max(-1.5)
                     }
-                    // Compare after movement/input updates. Keep any detected cut
-                    // pending across failed surface acquisitions; otherwise the
-                    // next successful render would inherit stale temporal history.
-                    camera_cut_pending |= camera_cut_detected(
-                        last_simulation_camera_pos,
-                        camera.pos,
-                        last_simulation_camera_dir,
-                        camera.direction(),
-                        dt,
-                        movement_speed,
-                    );
-                    last_simulation_camera_pos = camera.pos;
-                    last_simulation_camera_dir = camera.direction();
+                    // Compare after movement/input updates. The tracker retains
+                    // a cut across failed surface acquisitions until a rendered
+                    // frame consumes the history reset.
+                    camera_cut_tracker.observe(camera.pos, camera.direction(), dt, movement_speed);
                     if streaming {
                         match result_rx.try_recv() {
                             Ok(Ok(mesh)) => {
@@ -9646,7 +9635,7 @@ pub fn run(
                             let frame_interval_ms = frame_pacing.begin_frame(rendered_frame_started);
                             let rendered_frame_elapsed_seconds =
                                 (frame_interval_ms / 1000.0) as f32;
-                            let camera_jumped = std::mem::take(&mut camera_cut_pending);
+                            let camera_jumped = camera_cut_tracker.take_pending();
                             if camera_jumped {
                                 if let Some(fsr) = fsr_upscaler.as_mut() {
                                     fsr.reset_history();
@@ -12370,6 +12359,77 @@ mod frame_pacing_budget_tests {
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[2], 3.0);
         assert_eq!(budget.totals_ms[9], 36.0);
+    }
+}
+
+/// Tracks camera discontinuities across simulation updates and rendered frames.
+/// Surface acquisition can fail after simulation has moved the camera; in that
+/// case a cut must remain pending until the next frame that can reset temporal
+/// upscaler and frame-generation history.
+#[derive(Clone, Copy, Debug)]
+struct CameraCutTracker {
+    previous_position: Vec3,
+    previous_direction: Vec3,
+    pending: bool,
+}
+
+impl CameraCutTracker {
+    fn new(position: Vec3, direction: Vec3) -> Self {
+        Self {
+            previous_position: position,
+            previous_direction: direction,
+            pending: false,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        position: Vec3,
+        direction: Vec3,
+        frame_dt: f32,
+        movement_speed: f32,
+    ) {
+        self.pending |= camera_cut_detected(
+            self.previous_position,
+            position,
+            self.previous_direction,
+            direction,
+            frame_dt,
+            movement_speed,
+        );
+        self.previous_position = position;
+        self.previous_direction = direction;
+    }
+
+    fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod camera_cut_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_survives_skipped_surface_acquisitions_until_a_render_consumes_it() {
+        let mut tracker = CameraCutTracker::new(Vec3::ZERO, Vec3::NEG_Z);
+
+        // A teleport is observed during simulation, but imagine the next
+        // surface acquisition failed: no call to take_pending() happens.
+        tracker.observe(Vec3::new(100.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(tracker.pending);
+
+        // Later simulation updates must not clear the reset request.
+        tracker.observe(Vec3::new(101.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(tracker.take_pending());
+        assert!(!tracker.take_pending());
+    }
+
+    #[test]
+    fn ordinary_motion_does_not_request_a_temporal_history_reset() {
+        let mut tracker = CameraCutTracker::new(Vec3::ZERO, Vec3::NEG_Z);
+        tracker.observe(Vec3::new(1.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(!tracker.take_pending());
     }
 }
 
