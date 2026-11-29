@@ -136,7 +136,7 @@ const P_MVEC_DILATED: &str = "DLSSG.MvecDilated";
 /// waitable object itself.
 struct FrameLatencyWaitable {
     handle: Option<HANDLE>,
-    wait_warning_reported: Cell<bool>,
+    wait_disabled: Cell<bool>,
 }
 
 impl FrameLatencyWaitable {
@@ -153,7 +153,7 @@ impl FrameLatencyWaitable {
                 ));
                 return Self {
                     handle: None,
-                    wait_warning_reported: Cell::new(false),
+                    wait_disabled: Cell::new(false),
                 };
             }
 
@@ -168,7 +168,7 @@ impl FrameLatencyWaitable {
                 (*swapchain2).Release();
                 return Self {
                     handle: None,
-                    wait_warning_reported: Cell::new(false),
+                    wait_disabled: Cell::new(false),
                 };
             }
             let handle = (*swapchain2).GetFrameLatencyWaitableObject();
@@ -179,7 +179,7 @@ impl FrameLatencyWaitable {
                 );
                 Self {
                     handle: None,
-                    wait_warning_reported: Cell::new(false),
+                    wait_disabled: Cell::new(false),
                 }
             } else {
                 crate::dlss::diag(
@@ -187,7 +187,7 @@ impl FrameLatencyWaitable {
                 );
                 Self {
                     handle: Some(handle),
-                    wait_warning_reported: Cell::new(false),
+                    wait_disabled: Cell::new(false),
                 }
             }
         }
@@ -197,14 +197,18 @@ impl FrameLatencyWaitable {
         let Some(handle) = self.handle else {
             return;
         };
-        // A lost/occluded swapchain must not hold the render/UI thread forever.
-        // A healthy DXGI latency event signals promptly; after a bounded escape
-        // keep the handle active and try again on the next redraw.
+        // A lost/occluded swapchain must not hold the render/UI thread forever
+        // or make every later frame pay another timeout. After one abnormal
+        // wait, disable only this CPU-side wait for the rest of the FG session;
+        // the DXGI queue cap and NGX presenter remain active.
+        if self.wait_disabled.get() {
+            return;
+        }
         const WAIT_TIMEOUT_MS: u32 = 250;
         let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
-        if result != WAIT_OBJECT_0 && !self.wait_warning_reported.replace(true) {
+        if result != WAIT_OBJECT_0 && !self.wait_disabled.replace(true) {
             crate::dlss::diag(&format!(
-                "[DLSS FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); continuing and retaining the DXGI queue cap"
+                "[DLSS FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); disabling the app-side wait for this session (DXGI queue cap retained)"
             ));
         }
     }
