@@ -11368,6 +11368,7 @@ mod raywatcher_fog_preservation_tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_god_rays: false,
         };
         let mut snapshot = FrameSnapshot::default();
         snapshot.overrides =
