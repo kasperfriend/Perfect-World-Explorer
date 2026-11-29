@@ -2393,6 +2393,9 @@ mod imp {
                 }
                 (*list).ResourceBarrier(pre_count as UINT, pre_barriers.as_ptr());
 
+                let mut heaps = [self.desc_heap];
+                (*list).SetDescriptorHeaps(1, heaps.as_mut_ptr());
+
                 // D3D12 default-heap buffers are not implicitly zeroed. Clear
                 // both parity records whenever temporal reprojection is invalid
                 // so the first valid frame cannot consume uninitialised metadata.
@@ -2409,9 +2412,6 @@ mod imp {
                         );
                     }
                 }
-
-                let mut heaps = [self.desc_heap];
-                (*list).SetDescriptorHeaps(1, heaps.as_mut_ptr());
                 (*list).SetComputeRootSignature(self.root_sig);
                 (*list).SetPipelineState(self.pso);
                 (*list).SetComputeRootConstantBufferView(0, self.cbvs[slot_idx].gpu_va);
