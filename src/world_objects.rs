@@ -37,6 +37,43 @@ fn page_vertex_limit() -> usize {
         .unwrap_or(DEFAULT_MAX_VERTICES)
 }
 
+/// Stable-enough, opt-in census signature for exact local mesh vertex/index
+/// payload reuse. This does not change rendering or merge geometry; it measures
+/// the byte-identical inputs an instance-buffer implementation could share.
+fn mesh_geometry_signature(mesh: &crate::bmd::Mesh) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(mesh.vertices.len() as u64);
+    hasher.write_u64(mesh.indices.len() as u64);
+    for vertex in &mesh.vertices {
+        for value in vertex
+            .position
+            .iter()
+            .chain(vertex.uv.iter())
+            .chain(vertex.normal.iter())
+        {
+            hasher.write_u32(value.to_bits());
+        }
+        hasher.write_u32(vertex.diffuse);
+        hasher.write_u32(vertex.day_diffuse);
+        hasher.write_u32(vertex.night_diffuse);
+    }
+    for &index in &mesh.indices {
+        hasher.write_u32(index);
+    }
+    hasher.finish()
+}
+
+fn model_geometry_signature(meshes: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(meshes.len() as u64);
+    for &mesh in meshes {
+        hasher.write_u64(mesh);
+    }
+    hasher.finish()
+}
+
 /// One ornament's index range inside a page. The two EC-BSD flags decide
 /// whether this range is submitted in reflection/refraction; the main and map
 /// passes always submit it. `start`/`end` are indices into `Page::indices`.
@@ -852,6 +889,11 @@ fn run(
     let mut drawn_placements = 0usize;
     let mut lossy_gbk_names = 0usize;
     let mut refused_mesh_messages: Vec<String> = Vec::new();
+    // Hashing full BMD vertex/index payloads is intentionally opt-in: enable
+    // PW_WORLD_GEOMETRY_SURVEY=1 for a one-run, data-backed instancing estimate.
+    let geometry_survey = std::env::var_os("PW_WORLD_GEOMETRY_SURVEY").is_some();
+    let mut mesh_reuse: HashMap<u64, (usize, usize, usize)> = HashMap::new();
+    let mut model_reuse: HashMap<u64, usize> = HashMap::new();
     let mut pages = 0usize;
     let mut atlas_pages = 0usize;
     let mut atlas_bytes = 0usize;
@@ -885,6 +927,7 @@ fn run(
             // Keep the flags with every index range so a hidden placement is
             // never submitted just because its page is resident.
             let visibility = Visibility::from_extra(objects.ornaments[id].extra);
+            let mut model_mesh_signatures = Vec::new();
             let z = basis(model.direction);
             let y = basis(model.up);
             let x = y.cross(z).normalize_or_zero();
@@ -917,6 +960,16 @@ fn run(
                     }
                 };
                 model_emitted_mesh = true;
+                if geometry_survey {
+                    let signature = mesh_geometry_signature(mesh);
+                    let entry = mesh_reuse.entry(signature).or_insert((
+                        0,
+                        mesh.vertices.len(),
+                        mesh.indices.len(),
+                    ));
+                    entry.0 += 1;
+                    model_mesh_signatures.push(signature);
+                }
                 if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
                     .is_some_and(|a| a.tc_scroll[1] < 0.0)
                 {
@@ -1042,6 +1095,11 @@ fn run(
             }
             if model_emitted_mesh {
                 drawn_placements += 1;
+                if geometry_survey {
+                    *model_reuse
+                        .entry(model_geometry_signature(&model_mesh_signatures))
+                        .or_insert(0) += 1;
+                }
             }
         }
         // A batch holds at most 32 placements' reused-atlas geometry; unlike
@@ -1084,6 +1142,35 @@ fn run(
         }
     }
     log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
+    if geometry_survey {
+        let mesh_uses: usize = mesh_reuse.values().map(|entry| entry.0).sum();
+        let repeated_meshes = mesh_reuse.values().filter(|entry| entry.0 > 1).count();
+        let mesh_reuses: usize = mesh_reuse.values().map(|entry| entry.0.saturating_sub(1)).sum();
+        let duplicate_vertex_bytes: usize = mesh_reuse
+            .values()
+            .map(|entry| {
+                entry
+                    .0
+                    .saturating_sub(1)
+                    .saturating_mul(entry.1)
+                    .saturating_mul(std::mem::size_of::<Vertex>())
+            })
+            .sum();
+        let duplicate_index_bytes: usize = mesh_reuse
+            .values()
+            .map(|entry| entry.0.saturating_sub(1).saturating_mul(entry.2).saturating_mul(4))
+            .sum();
+        let model_uses: usize = model_reuse.values().sum();
+        let repeated_models = model_reuse.values().filter(|&&count| count > 1).count();
+        let model_reuses: usize = model_reuse.values().map(|count| count.saturating_sub(1)).sum();
+        eprintln!(
+            "[MEM] whole-world geometry survey: meshes={mesh_uses}, unique mesh payloads={}, repeated payloads={repeated_meshes}, reusable mesh instances={mesh_reuses}, duplicate vertex bytes={:.2} MiB, duplicate index bytes={:.2} MiB; models={model_uses}, unique model signatures={}, repeated model signatures={repeated_models}, reusable model placements={model_reuses}",
+            mesh_reuse.len(),
+            duplicate_vertex_bytes as f64 / (1024.0 * 1024.0),
+            duplicate_index_bytes as f64 / (1024.0 * 1024.0),
+            model_reuse.len(),
+        );
+    }
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
     if pages > 0 {
         if let Some(writer) = cache.take() {
