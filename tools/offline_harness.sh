@@ -582,8 +582,11 @@ EOF
 
 deps() {
     gbk_table
-    if [ ! -d "$DEP/glam" ]; then
+    # A restored cache can contain an empty/truncated directory. Check
+    # the actual source file and discard incomplete checkouts before cloning.
+    if [ ! -f "$DEP/glam/src/lib.rs" ]; then
         mkdir -p "$DEP"
+        rm -rf "$DEP/glam"
         # glam's tags carry no `v` prefix.
         git clone -q --depth 1 --branch 0.27.0 https://github.com/bitshifter/glam-rs "$DEP/glam"
     fi
