@@ -4999,6 +4999,12 @@ impl RaywatcherGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let fog_pass_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raywatcher froxel injection params"),
+            size: std::mem::size_of::<RayParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let mk_denoise_buf = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -5114,11 +5120,26 @@ impl RaywatcherGpu {
             create_fog_history_buffers(device, grid_extent);
         let fog_history_bind_group =
             Self::fog_history_binding(device, &pipelines, &fog_history_buffers);
+        let (fog_froxel_buffers, fog_froxel_enabled, fog_froxel_grid) =
+            create_fog_froxel_buffers(device, (w, h));
+        let fog_froxel_bind_group =
+            Self::fog_froxel_binding(device, &pipelines, &fog_froxel_buffers);
 
         let trace_bind_group = Self::trace_bindings(
             device,
             &pipelines,
             &uniforms,
+            &scene_buffers,
+            &grid,
+            &sky_env_view,
+            &terrain_map_view,
+            &radiance_cache,
+            &restir_reservoirs,
+        );
+        let fog_pass_bind_group = Self::trace_bindings(
+            device,
+            &pipelines,
+            &fog_pass_uniforms,
             &scene_buffers,
             &grid,
             &sky_env_view,
@@ -5192,6 +5213,13 @@ impl RaywatcherGpu {
             grid_extent,
             render_extent: (w, h),
             trace_bind_group,
+            fog_pass_uniforms,
+            fog_pass_bind_group,
+            fog_froxel_buffers,
+            fog_froxel_enabled,
+            fog_froxel_grid,
+            fog_froxel_bind_group,
+            previous_eye: None,
             filter_colour,
             filter_moments,
             temporal_bind_group,
