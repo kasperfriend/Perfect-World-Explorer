@@ -1068,12 +1068,13 @@ mod imp {
                 64
             };
             let restir_reservoirs = unsafe {
-                RawBuffer::create(
+                RawBuffer::create_with_category(
                     dev_ptr,
                     restir_buffer_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    Category::RenderTarget,
                 )?
             };
 
@@ -2471,7 +2472,7 @@ mod imp {
                     .saturating_mul(size_of::<RestirReservoir>() as u64);
                 self.restir_reservoirs_enabled = reservoir_bytes <= device.limits().max_buffer_size;
                 self.restir_reservoirs = unsafe {
-                    RawBuffer::create(
+                    RawBuffer::create_with_category(
                         self.raw_device.as_mut_ptr(),
                         if self.restir_reservoirs_enabled {
                             reservoir_bytes.max(64)
@@ -2481,6 +2482,7 @@ mod imp {
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        Category::RenderTarget,
                     )?
                 };
             }
