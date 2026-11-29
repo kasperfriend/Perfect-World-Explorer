@@ -7658,9 +7658,9 @@ mod reflection_sampling_regression_tests {
         assert!(RAY_SHADER.contains("@group(1) @binding(0) var src_screen_raster"));
         assert!(RAY_SHADER.contains("textureLoad(src_screen_raster, screen_px, 0)"));
         assert!(!RAY_SHADER.contains("textureLoad(src_gbuf_raster, hp, 0).rgb"));
-        assert!(DXR_SHADER_SOURCE.contains("src_screen_raster : register(t8)"));
-        assert!(DXR_SHADER_SOURCE.contains("src_screen_raster.GetDimensions"));
-        assert!(DXR_SHADER_SOURCE.contains("src_screen_raster.Load(int3(screen_px, 0))"));
+        assert!(DXR_SHADER.contains("src_screen_raster : register(t8)"));
+        assert!(DXR_SHADER.contains("src_screen_raster.GetDimensions"));
+        assert!(DXR_SHADER.contains("src_screen_raster.Load(int3(screen_px, 0))"));
     }
 
     #[test]
@@ -7671,11 +7671,11 @@ mod reflection_sampling_regression_tests {
             RAY_SHADER.contains("bits_reflections && is_water && roughness <= params.effects.x")
         );
         assert!(
-            DXR_SHADER_SOURCE.contains("bits_reflections && is_water && roughness <= params.effects.x")
+            DXR_SHADER.contains("bits_reflections && is_water && roughness <= params.effects.x")
         );
-        assert!(!DXR_SHADER_SOURCE.contains("if (is_water && dist > 560.0)"));
+        assert!(!DXR_SHADER.contains("if (is_water && dist > 560.0)"));
         assert!(
-            DXR_SHADER_SOURCE.contains("Hit rhit = closest_hit(ray_origin, reflect_dir, bias, refl_max_t")
+            DXR_SHADER.contains("Hit rhit = closest_hit(ray_origin, reflect_dir, bias, refl_max_t")
         );
         // Both distant and near DXR shadow paths must preserve alpha-tested
         // foliage. A forced-opaque first-hit shortcut produces rectangular
@@ -7714,7 +7714,7 @@ mod reflection_sampling_regression_tests {
     #[test]
     fn sky_and_cloud_reflection_atlas_uses_four_times_the_previous_edge_resolution() {
         assert_eq!(SKY_ENV_FACE, 512);
-        assert!(DXR_SHADER_SOURCE.contains("SKY_ENV_FACE_F = 512.0"));
+        assert!(DXR_SHADER.contains("SKY_ENV_FACE_F = 512.0"));
     }
 
     #[test]
