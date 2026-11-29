@@ -6344,7 +6344,7 @@ impl Renderer {
         let unjittered_vp = camera.matrix(w, h, camera.far);
         let mut e = self.device.create_command_encoder(&Default::default());
         if let Some(queries) = gpu_timestamps {
-            e.write_timestamp(queries, 1);
+            e.write_timestamp(queries, GPU_QUERY_SCENE_START);
         }
         // Tree LOD is a compute pass whose indirect arguments are consumed by
         // the main scene draw below. Record it into this frame encoder rather
@@ -6499,7 +6499,7 @@ impl Renderer {
         }
         self.water.blit(&mut e, scene_target);
         if let Some(queries) = gpu_timestamps {
-            e.write_timestamp(queries, 2);
+            e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
         self.queue.submit(Some(e.finish()));
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
