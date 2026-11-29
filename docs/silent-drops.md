@@ -188,8 +188,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_page_cache.rs` | 53 | `ok-question` | **probe** | `let root = element.canonicalize().ok()?;` |
 | `src/world_page_cache.rs` | 62 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
-| `src/world_page_cache.rs` | 127 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/world_page_cache.rs` | 255 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
+| `src/world_page_cache.rs` | 147 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/world_page_cache.rs` | 275 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
 | `src/world_page_cache.rs` | 273 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
 | `src/world_page_cache.rs` | 281 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
 | `src/world_page_cache.rs` | 284 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
@@ -198,7 +198,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_page_cache.rs` | 291 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
 | `src/world_page_cache.rs` | 293 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
 | `src/world_page_cache.rs` | 297 | `ok-question` | **probe** | `let pages_file = File::open(dir.join("pages.bin")).ok()?;` |
-| `src/world_page_cache.rs` | 314 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
+| `src/world_page_cache.rs` | 334 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
 | `src/xess/fg.rs` | 416 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.destroy_context)(self.context) };` |
 | `src/xess/fg.rs` | 477 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.loader.destroy_context)(context) };` |
 | `src/xess/fg.rs` | 506 | `let-underscore` | **unreachable** | `let _ = queue;` |
