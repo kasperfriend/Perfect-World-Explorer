@@ -109,6 +109,17 @@ pub(crate) fn remove_dir_all_best_effort(path: &Path, operation: &str) {
     }
 }
 
+pub(crate) fn remove_file_best_effort(path: &Path, operation: &str) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            eprintln!(
+                "Could not remove {} while {operation}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 fn migrate_legacy_directory(source: &Path, destination: &Path) -> io::Result<bool> {
     if destination.exists() || !source.is_dir() {
         return Ok(false);
@@ -186,11 +197,11 @@ fn move_file_if_missing(source: &Path, destination: &Path) -> io::Result<bool> {
     fs::copy(source, &staging)?;
     match fs::rename(&staging, destination) {
         Ok(()) => {
-            let _ = fs::remove_file(source);
+            remove_file_best_effort(source, "finishing the legacy file migration");
             Ok(true)
         }
         Err(_error) if destination.exists() => {
-            let _ = fs::remove_file(&staging);
+            remove_file_best_effort(&staging, "discarding or abandoning staged file");
             Ok(false)
         }
         Err(error) => {
