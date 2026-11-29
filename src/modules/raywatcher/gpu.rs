@@ -1083,51 +1083,57 @@ fn volumetric_god_rays(
         return vec3<f32>(0.0);
     }
 
-    // A single forward-scattering Mie lobe keeps the effect tied to the
-    // active celestial disc. The previous broad secondary lobe illuminated
-    // almost the entire view and read as haze rather than distinct shafts.
-    let alignment = dot(view_dir, light_dir);
-    let forward_alignment = max(alignment, 0.0);
+    // A single forward Mie lobe confines scattering to views near the active
+    // celestial source. There is no isotropic/broad haze contribution.
+    let forward_alignment = max(dot(view_dir, light_dir), 0.0);
     let source_facing = smoothstep(0.45, 0.82, forward_alignment);
     let phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
-    // The tracked moon is deliberately dimmer than the sun; a restrained
-    // boost keeps its shafts readable without turning night into daylight.
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
     let light_basis = orthonormal_basis(light_dir);
     let angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
-    let step_length = march_distance / 10.0;
+
+    // Spend fewer samples on short rays and more on long shafts. Each volume
+    // sample tests four points across the finite celestial disc, preserving
+    // penumbrae instead of turning one visibility ray into a binary beam.
+    let step_count = select(12u, 20u, march_distance > 120.0);
+    let step_length = march_distance / f32(step_count);
+    let pixel_hash = fract(sin(dot(vec2<f32>(pixel), vec2<f32>(127.1, 311.7))) * 43758.5453);
+    let rotation = pixel_hash * 6.28318530718;
+    let disc_offsets = array<vec2<f32>, 4>(
+        vec2<f32>(0.35355339, 0.0),
+        vec2<f32>(-0.35355339, 0.0),
+        vec2<f32>(0.0, 0.35355339),
+        vec2<f32>(0.0, -0.35355339)
+    );
 
     var optical_depth = 0.0;
     var scattered = vec3<f32>(0.0);
-    for (var step_index = 0u; step_index < 10u; step_index = step_index + 1u) {
-        // Fixed stratification keeps the additive light lane smooth and stable
-        // instead of injecting per-pixel noise that this lane cannot denoise.
+    for (var step_index = 0u; step_index < step_count; step_index = step_index + 1u) {
         let t = (f32(step_index) + 0.5) * step_length;
         let sample_pos = origin + view_dir * t;
-
-        // A gently stratified atmosphere: denser near the ground, with only
-        // low-amplitude world-space variation so the beams remain smooth.
         let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         let density = 0.0012 * height_density;
         let optical_step = density * step_length;
+        var visible_fraction = 0.0;
 
-        let disk_u = (f32(step_index) + 0.5) / 10.0;
-        let angle = f32(step_index) * 2.39996323;
-        let disk_radius = angular_radius * sqrt(disk_u);
-        let light_sample_dir = normalize(
-            light_dir + light_basis * vec3<f32>(cos(angle) * disk_radius, sin(angle) * disk_radius, 0.0)
-        );
-        let blocked = occluded(
-            sample_pos + light_sample_dir * 0.18,
-            light_sample_dir,
-            0.08,
-            min(params.lens.y, 2048.0),
-            seed ^ ((step_index + 1u) * 0x9e3779b9u),
-        );
-        if (!blocked) {
-            let view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.95 * moon_boost);
+        for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
+            let offset = disc_offsets[disc_index];
+            let c = cos(rotation);
+            let s = sin(rotation);
+            let rotated = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+            let light_sample_dir = normalize(light_dir + light_basis * vec3<f32>(rotated * angular_radius, 0.0));
+            let blocked = occluded(
+                sample_pos + light_sample_dir * 0.18,
+                light_sample_dir,
+                0.08,
+                min(params.lens.y, 2048.0),
+                (pixel.x * 0x9e3779b9u) ^ (pixel.y * 0x85ebca6bu) ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
+            );
+            visible_fraction += select(1.0, 0.0, blocked) * 0.25;
         }
+
+        let view_transmittance = exp(-optical_depth);
+        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 0.95 * moon_boost);
         optical_depth += optical_step * 0.58;
     }
     return min(scattered, vec3<f32>(1.5));
@@ -1760,7 +1766,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             view_dir,
             min(dist, 420.0),
             id.xy,
-            id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ u32(params.frame.x),
+            id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu,
         );
     }
     let trace_water_reflection = bits_reflections
@@ -7313,6 +7319,14 @@ mod shader_optimization_regression_tests {
         // is deliberately no broad atmospheric fill lobe.
         assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
         assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
+        assert!(RAY_SHADER.contains("select(12u, 20u, march_distance > 120.0)"));
+        assert!(dxr.contains("march_distance > 120.0 ? 20u : 12u"));
+        assert!(RAY_SHADER.contains("disc_index < 4u"));
+        assert!(dxr.contains("disc_index < 4u"));
+        assert!(RAY_SHADER.contains("visible_fraction"));
+        assert!(dxr.contains("visible_fraction"));
+        assert!(!RAY_SHADER.contains("u32(params.frame.x),"));
+        assert!(!dxr.contains("^ uint(params.frame.x);"));
         assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
         assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
