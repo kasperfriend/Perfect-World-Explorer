@@ -1129,7 +1129,7 @@ void fog_froxel_inject(uint3 id) {
         sun_visibility = fog_soft_sun_visibility(
             position, celestial_dir, params.lens.y,
             id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ id.z * 0xc2b2ae35u,
-            aperture, opaque_offset_from_params(), (uint)params.counts.x);
+            aperture, (uint)round(params.fog.w), (uint)params.counts.x);
     }
     uint pl_count = min((uint)round(params.point_light_meta.x), 128u);
     float3 local = volume_local_light(
