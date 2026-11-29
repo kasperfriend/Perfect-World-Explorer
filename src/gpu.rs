@@ -7894,6 +7894,13 @@ pub fn run(
         &mut t,
         vegetation_authored_mips,
     )?;
+    let mut gpu_frame_profiler = GpuFrameProfiler::new(&renderer.device, &renderer.queue);
+    if gpu_frame_profiler.is_none() {
+        crate::diag!(
+            TimingFrame,
+            "GPU timestamp queries unavailable on this adapter; CPU frame timings remain active"
+        );
+    }
     // Resolution scaling: the world renders into an offscreen target at a
     // scaled extent and is bilinearly blitted to the full-size composition
     // view each frame. `applied_extent` is tracked so a window resize or a
@@ -9460,6 +9467,9 @@ pub fn run(
                     let surface_acquire_cpu_ms =
                         surface_acquire_started.elapsed().as_secs_f64() * 1000.0;
                     if framegen.is_some() || xess_framegen.is_some() || dlss_framegen.is_some() || frame.is_some() {
+                            let gpu_timestamp_slot = gpu_frame_profiler
+                                .as_mut()
+                                .and_then(|profiler| profiler.begin_frame(&renderer.device, &renderer.queue));
                             let surface_view = frame
                                 .as_ref()
                                 .map(|frame| frame.texture.create_view(&Default::default()));
@@ -10440,6 +10450,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 );
                                 }
                             }
+                            // Resolve the GPU scene/upscale timestamp before any
+                            // provider Present call can block on a display interval.
+                            // This measures the queue span through frame-generation
+                            // preparation, but deliberately excludes the presenter.
+                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                profiler.finish_frame(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                );
+                            }
                             // XeLL: present phase opens immediately before the
                             // present and closes immediately after it.
                             let present_cpu_started = Instant::now();
@@ -10542,6 +10563,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 crate::FrameGenMethod::Off
                             };
                             frame_pacing.report(active_frame_generation);
+                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                profiler.report();
+                            }
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
                 }
