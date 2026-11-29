@@ -1101,10 +1101,10 @@ fn volumetric_god_rays(
     // random rotations that would show up as grain in the additive light lane.
     let rotation = 0.78539816339;
     let disc_offsets = array<vec2<f32>, 4>(
-        vec2<f32>(0.35355339, 0.0),
-        vec2<f32>(-0.35355339, 0.0),
-        vec2<f32>(0.0, 0.35355339),
-        vec2<f32>(0.0, -0.35355339)
+        vec2<f32>(0.65, 0.0),
+        vec2<f32>(-0.65, 0.0),
+        vec2<f32>(0.0, 0.65),
+        vec2<f32>(0.0, -0.65)
     );
 
     var optical_depth = 0.0;
@@ -1115,30 +1115,41 @@ fn volumetric_god_rays(
         let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         let density = 0.0012 * height_density;
         let optical_step = density * step_length;
-        var visible_fraction = 0.0;
-
-        for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
-            // Naga's WGSL validator requires constant indexing for this
-            // function-local array, so select the four fixed taps explicitly.
-            var offset = vec2<f32>(0.0);
-            switch disc_index {
-                case 0u: { offset = disc_offsets[0]; }
-                case 1u: { offset = disc_offsets[1]; }
-                case 2u: { offset = disc_offsets[2]; }
-                default: { offset = disc_offsets[3]; }
+        // Fast path: in fully lit space a centre visibility ray is enough.
+        // Only spend four additional rays near/inside an occluder, where the
+        // finite source samples estimate the soft penumbra.
+        let centre_blocked = occluded(
+            sample_pos + light_dir * 0.18,
+            light_dir,
+            0.08,
+            min(params.lens.y, 2048.0),
+            seed ^ (step_index * 0xc2b2ae35u)
+        );
+        var visible_fraction = 1.0;
+        if (centre_blocked) {
+            visible_fraction = 0.0;
+            for (var disc_index = 0u; disc_index < 4u; disc_index = disc_index + 1u) {
+                // Naga requires constant indexing for this local array.
+                var offset = vec2<f32>(0.0);
+                switch disc_index {
+                    case 0u: { offset = disc_offsets[0]; }
+                    case 1u: { offset = disc_offsets[1]; }
+                    case 2u: { offset = disc_offsets[2]; }
+                    default: { offset = disc_offsets[3]; }
+                }
+                let c = cos(rotation);
+                let s = sin(rotation);
+                let rotated = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+                let light_sample_dir = normalize(light_dir + light_basis * vec3<f32>(rotated * angular_radius, 0.0));
+                let blocked = occluded(
+                    sample_pos + light_sample_dir * 0.18,
+                    light_sample_dir,
+                    0.08,
+                    min(params.lens.y, 2048.0),
+                    seed ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
+                );
+                visible_fraction += select(1.0, 0.0, blocked) * 0.25;
             }
-            let c = cos(rotation);
-            let s = sin(rotation);
-            let rotated = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
-            let light_sample_dir = normalize(light_dir + light_basis * vec3<f32>(rotated * angular_radius, 0.0));
-            let blocked = occluded(
-                sample_pos + light_sample_dir * 0.18,
-                light_sample_dir,
-                0.08,
-                min(params.lens.y, 2048.0),
-                seed ^ (step_index * 0xc2b2ae35u) ^ (disc_index * 0x27d4eb2fu)
-            );
-            visible_fraction += select(1.0, 0.0, blocked) * 0.25;
         }
 
         let view_transmittance = exp(-optical_depth);
@@ -7332,6 +7343,10 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("march_distance > 120.0 ? 20u : 12u"));
         assert!(RAY_SHADER.contains("disc_index < 4u"));
         assert!(dxr.contains("disc_index < 4u"));
+        assert!(RAY_SHADER.contains("if (centre_blocked)"));
+        assert!(dxr.contains("if (centre_blocked)"));
+        assert!(RAY_SHADER.contains("visible_fraction = 1.0;"));
+        assert!(dxr.contains("float visible_fraction = 1.0;"));
         assert!(RAY_SHADER.contains("visible_fraction"));
         assert!(dxr.contains("visible_fraction"));
         assert!(RAY_SHADER.contains("let rotation = 0.78539816339;"));
