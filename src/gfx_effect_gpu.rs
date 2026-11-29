@@ -158,7 +158,7 @@ struct TextureEntry {
 struct Bucket {
     pipeline: PipelineKey,
     binding: wgpu::BindGroup,
-    buffer: wgpu::Buffer,
+    buffer: crate::mem_stats::TrackedGpuBuffer,
     /// Vertices the buffer holds; the CPU side is refilled every frame.
     capacity: usize,
     /// Whether `binding` points at the placeholder rather than the real
@@ -180,7 +180,7 @@ pub struct Draw {
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     textures: HashMap<String, TextureEntry>,
     buckets: HashMap<BucketKey, Bucket>,
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
     /// Stand-in used when an element's texture will not load.
@@ -321,7 +321,7 @@ impl Draw {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GFX effect frame constants"),
             contents: bytemuck::bytes_of(&Params {
                 matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -337,7 +337,7 @@ impl Draw {
                 mv_size: [0.; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        }), crate::mem_stats::Category::Other);
         let binding_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GFX effect binding layout"),
             entries: &[
@@ -758,12 +758,12 @@ impl Draw {
             if !self.buckets.contains_key(key) {
                 let binding = self.binding_for(device, entry, key.tile);
                 let capacity = vertices.len().next_power_of_two();
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                let buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("GFX effect quad batch"),
                     size: (capacity * std::mem::size_of::<Vertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }), crate::mem_stats::Category::Other);
                 self.buckets.insert(
                     key.clone(),
                     Bucket {
@@ -792,12 +792,12 @@ impl Draw {
             };
             if vertices.len() > bucket.capacity {
                 bucket.capacity = vertices.len().next_power_of_two();
-                bucket.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("GFX effect quad batch"),
                     size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                });
+                }), crate::mem_stats::Category::Other);
             }
             queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
             self.order.push((key.clone(), vertices.len() as u32));
@@ -1267,12 +1267,12 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        let readback = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect readback"),
             size: 256 * 4,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        }), crate::mem_stats::Category::Other);
         Some(Harness {
             device,
             queue,
@@ -1472,18 +1472,18 @@ mod tests {
         let motion_view = motion.create_view(&Default::default());
         let depth_view = depth.create_view(&Default::default());
         let colour = harness.target.create_view(&Default::default());
-        let pixels = harness.device.create_buffer(&wgpu::BufferDescriptor {
+        let pixels = harness.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion readback"),
             size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
-        let depths = harness.device.create_buffer(&wgpu::BufferDescriptor {
+        }), crate::mem_stats::Category::Other);
+        let depths = harness.crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion depth readback"),
             size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        }), crate::mem_stats::Category::Other);
         let mut encoder = harness.device.create_command_encoder(&Default::default());
         // The colour pass first, as in the renderer: its own pass, its own
         // attachments, and it leaves depth untouched because a quad slot has no
