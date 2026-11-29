@@ -357,8 +357,11 @@ once-per-second reports:
 - `End-to-end pacing` spans the full redraw transaction: time between redraw
   starts, vendor pacing waits (DXGI waitable object / XeLL sleep), world-render
   CPU time, ray/upscaler CPU submission, frame-generation preparation, final
-  present call, and total redraw CPU time. The reported redraw rate is the
-  application-rendered rate; frame generation may display additional frames.
+  present call, unclassified CPU work (surface acquisition, UI, uploads and
+  setup), and total redraw CPU time. Interval and total-redraw samples include
+  p95/p99/max so occasional hitches remain visible when averages look healthy.
+  The reported redraw rate is the application-rendered rate; frame generation
+  may display additional frames.
 
 These are CPU-side timings, not GPU execution timestamps. A long scene or
 upscaler stage can include driver/queue back-pressure, so it is not proof that
