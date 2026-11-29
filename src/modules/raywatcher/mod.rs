@@ -1099,6 +1099,7 @@ mod tests {
             contact_shadows: false,
             moonlit_night: false,
             twilight_sky: false,
+            volumetric_god_rays: false,
         };
         m.set_settings(s);
         let none = m.status((640, 360), false);
@@ -1120,6 +1121,7 @@ mod tests {
         s.effects.reflections = false;
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
+        s.effects.volumetric_god_rays = false;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
