@@ -304,7 +304,17 @@ impl DlssFrameGeneration {
                 crate::dlss::result_name(result)
             ));
         }
-        let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");
+        if let Err(retire_error) = ring.retire(slot_index, &raw_queue, "DLSS FG") {
+            let release_result = unsafe { (api.release_feature)(handle) };
+            if !crate::dlss::succeeded(release_result) {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] cleanup after command-ring retire failure also failed ({})",
+                    crate::dlss::result_name(release_result)
+                ));
+            }
+            unsafe { (*swapchain).Release() };
+            return Err(retire_error);
+        }
 
         let compose = unsafe {
             NativeTexture2D::create(
