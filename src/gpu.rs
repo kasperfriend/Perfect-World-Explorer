@@ -8917,47 +8917,15 @@ pub fn run(
                         latency_failed = false;
                         latency_fail_reason = None;
                     }
-                    // A persisted multiplier this GPU cannot serve (for
-                    // example x6 on a 60 Hz DLSS setup or cross-vendor XeSS MFG)
-                    // degrades to the highest supported preset instead of
-                    // failing the frame generator.
-                    let effective_multiplier_support = crate::multiplier_support_for_refresh(
+                    // Preserve valid requests and otherwise use the highest
+                    // preset this GPU/provider/refresh combination can serve.
+                    let effective_multiplier = crate::effective_frame_multiplier(
                         settings.frame_generation,
                         settings.frame_multiplier,
                         &gpu_facts,
                         &sdk_report,
                         monitor_refresh_millihertz,
                     );
-                    // A persisted x6 request must not bypass the monitor-aware
-                    // limit. Fall back to x4 when the GPU supports it, otherwise
-                    // to x2; the UI uses the same gate and explains the limit.
-                    let effective_multiplier = if effective_multiplier_support.is_available() {
-                        settings.frame_multiplier
-                    } else if matches!(
-                        settings.frame_generation,
-                        crate::FrameGenMethod::Dlss | crate::FrameGenMethod::Xess
-                    ) && crate::multiplier_support(
-                        settings.frame_generation,
-                        crate::FrameMultiplier::X4,
-                        &gpu_facts,
-                        &sdk_report,
-                    )
-                    .is_available()
-                        && crate::multiplier_support_for_refresh(
-                            settings.frame_generation,
-                            crate::FrameMultiplier::X4,
-                            &gpu_facts,
-                            &sdk_report,
-                            monitor_refresh_millihertz,
-                        )
-                        .is_available()
-                    {
-                        // Clamp an unsupported persisted x6 to x4 where the
-                        // selected provider/device actually supports x4.
-                        crate::FrameMultiplier::X4
-                    } else {
-                        crate::FrameMultiplier::X2
-                    };
                     let effective_multiplier_changed =
                         effective_multiplier != applied_effective_multiplier;
                     if effective_multiplier_changed {
