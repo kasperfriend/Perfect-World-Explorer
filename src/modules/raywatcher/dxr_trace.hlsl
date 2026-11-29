@@ -466,19 +466,21 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     }
 
     float forward_alignment = max(dot(view_dir, light_dir), 0.0);
-    float source_facing = smoothstep(0.45, 0.82, forward_alignment);
-    // Outside the narrow source-facing cone no shafts are visible, so avoid
-    // issuing the expensive per-step DXR visibility queries for these pixels.
+    float source_facing = smoothstep(0.28, 0.72, forward_alignment);
+    // Keep shafts concentrated around the active celestial source, but allow
+    // oblique views to receive enough forward scattering for visible beams.
     if (source_facing <= 0.001) {
         return float3(0.0, 0.0, 0.0);
     }
-    float phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
+    float phase = volumetric_hg_phase(forward_alignment, 0.82) * 0.38 * source_facing;
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
     float3 basis_up = (abs(light_dir.y) < 0.999) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 light_tangent = normalize(cross(basis_up, light_dir));
     float3 light_bitangent = cross(light_dir, light_tangent);
-    float angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
+    // Slightly widen the effective source disc to make canopy/building
+    // penumbrae readable at world-viewer distances.
+    float angular_radius = tan(clamp(params.lens.z * 2.0, 0.008726646, 0.08726646));
     uint step_count = march_distance > 120.0 ? 20u : 12u;
     float step_length = march_distance / float(step_count);
     // Match the deterministic WGSL pattern; no per-pixel random shimmer.
@@ -512,41 +514,31 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         float t = (float(step_index) + 0.5) * step_length;
         float3 sample_pos = origin + view_dir * t;
         float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
-        float density = 0.0012 * height_density;
+        float density = 0.0024 * height_density;
         float optical_step = density * step_length;
-        // Most samples are fully lit: use one centre ray there and only
-        // evaluate the finite source taps when the centre ray is occluded.
-        bool centre_blocked = occluded_fast(
-            sample_pos + light_dir * 0.18,
-            light_dir,
-            0.08,
-            min(params.lens.y, 2048.0),
-            opaque_offset,
-            tri_count
-        );
-        float visible_fraction = 1.0;
-        if (centre_blocked) {
-            visible_fraction = 0.0;
-            [unroll]
-            for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
-                float3 light_sample_dir = disc_directions[disc_index];
-                bool blocked = occluded_fast(
-                    sample_pos + light_sample_dir * 0.18,
-                    light_sample_dir,
-                    0.08,
-                    min(params.lens.y, 2048.0),
-                    opaque_offset,
-                    tri_count
-                );
-                visible_fraction += blocked ? 0.0 : 0.25;
-            }
+        // Evaluate the full four-point celestial disc at every volume sample.
+        // A clear centre ray must not hide partial blocking across the rest of
+        // the disc, especially around leaf canopies and building silhouettes.
+        float visible_fraction = 0.0;
+        [unroll]
+        for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+            float3 light_sample_dir = disc_directions[disc_index];
+            bool blocked = occluded_fast(
+                sample_pos + light_sample_dir * 0.18,
+                light_sample_dir,
+                0.08,
+                min(params.lens.y, 2048.0),
+                opaque_offset,
+                tri_count
+            );
+            visible_fraction += blocked ? 0.0 : 0.25;
         }
 
         float view_transmittance = exp(-optical_depth);
-        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 0.95 * moon_boost);
+        scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * visible_fraction * 1.25 * moon_boost);
         optical_depth += optical_step * 0.58;
     }
-    return min(scattered, float3(1.5, 1.5, 1.5));
+    return min(scattered, float3(2.5, 2.5, 2.5));
 }
 
 bool occluded_point_light(float3 origin, float3 dir, float t_min, float t_max, float terrain_skip, float dyn_skip, uint opaque_offset, uint tri_count) {
