@@ -15,7 +15,7 @@ src/gfx_light.rs:366 unreachable the version gate was removed deliberately; `ver
 src/direct_storage.rs:195 unreachable the non-DirectStorage build's stub; there is no result to lose when the feature is compiled out
 src/latency.rs:309 unreachable an end-of-frame latency marker's return code is a driver status, not content; no loader category owns it
 src/objects.rs:273 unreachable OnceLock::set: a second logger would be a programming error, and the first is the one used
-src/gfx_file.rs:1395 unreachable `accurate_aabb` is intentionally unread: the flag describes a bound this build derives instead
+src/gfx_file.rs unreachable `accurate_aabb` is intentionally unread: the flag describes a bound this build derives instead code: let _ = accurate_aabb;
 src/gfx_player.rs:1748 unreachable `root_path` is intentionally unread at this call site; the path is carried by the element
 src/gfx_player.rs:3349 unreachable let-else on a control that is not a Fractal: this loop asks for the Fractal, so another kind is not a loss
 src/xess/imp.rs:323 unreachable `queue` is kept alive past the call; no result
@@ -56,16 +56,14 @@ src/xess/fg.rs:834 unreachable an SDK destroy call's status: the context is bein
 src/xess/imp.rs:186 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/xell.rs:197 unreachable an SDK latency-marker call's status: a marker is not content
 src/xess/xell.rs:204 unreachable an SDK destroy call's status: the context is being torn down
-src/gfx_file.rs:1564 unreachable an absent ShaderFile is the documented default for a pixel shader, not a lost value
-src/gfx_file.rs:1565 unreachable an absent ShaderTex is the documented default for a pixel shader, not a lost value
-src/gfx_file.rs:1615 unreachable an absent Name is the documented default; the element is still built and drawn
-src/gfx_file.rs:1620 unreachable an absent TexFile is the documented default; the caller names the fallback texture
-src/gfx_file.rs:1621 unreachable an absent BindEle is the documented default, i.e. unbound
-src/gfx_file.rs:1634 unreachable an absent DummyEle is the documented default, i.e. no dummy element
-src/gfx_file.rs:1871 unreachable an absent ModelPath is the documented default for a model element
-src/gfx_file.rs:1872 unreachable an absent ModelActName is the documented default, i.e. no action
-src/gfx_file.rs:1883 unreachable an absent Path is the documented default for a wave element
-src/gfx_file.rs:1476 unreachable peek past end of a token stream is end-of-input, not a lost value
+src/gfx_file.rs unreachable an absent Name is the documented default; the element is still built and drawn code: name: lookup.one("Name").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent TexFile is the documented default; the caller names the fallback texture code: texture: lookup.one("TexFile").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent BindEle is the documented default, i.e. unbound code: bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent DummyEle is the documented default, i.e. no dummy element code: dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent ModelPath is the documented default for a model element code: path: lookup.one("ModelPath").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent ModelActName is the documented default, i.e. no action code: action: lookup.one("ModelActName").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent Path is the documented default for a wave element code: path: lookup.one("Path").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable peek past end of a token stream is end-of-input, not a lost value code: reader.peek().unwrap_or_default()
 src/weather_gpu.rs:68 unreachable an absent size_variation is the documented default of a uniform effect
 src/weather_gpu.rs:70 unreachable an absent size_variation is the documented default of a uniform effect
 src/weather_gpu.rs:74 unreachable an absent count is the documented default of a uniform effect

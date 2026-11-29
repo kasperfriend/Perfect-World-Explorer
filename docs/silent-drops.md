@@ -67,15 +67,13 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` |
 | `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` |
 | `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` |
-| `src/gfx_file.rs` | 1564 | `unwrap_or_default` | **unreachable** | `let path = lookup.one("ShaderFile").unwrap_or_default();` |
-| `src/gfx_file.rs` | 1565 | `unwrap_or_default` | **unreachable** | `let texture = lookup.one("ShaderTex").unwrap_or_default();` |
-| `src/gfx_file.rs` | 1615 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1620 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1621 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1634 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1871 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1872 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1883 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1624 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1629 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1630 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1643 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1880 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1881 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1892 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` |
 | `src/gfx_light.rs` | 366 | `let-underscore` | **unreachable** | `let _ = version;` |
 | `src/gfx_player.rs` | 1748 | `let-underscore` | **unreachable** | `let _ = root_path;` |
 | `src/gfx_player.rs` | 3349 | `else-continue` | **unreachable** | `else {` |
