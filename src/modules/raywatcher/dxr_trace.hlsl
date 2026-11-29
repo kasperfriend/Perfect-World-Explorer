@@ -1057,6 +1057,216 @@ float4 fog_temporal_accumulate(
     return result;
 }
 
+
+uint fog_froxel_cell_index(uint x, uint y, uint z) {
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    return (z * fh + y) * fw + x;
+}
+
+float4 fog_froxel_read(uint index, bool previous) {
+    uint base = index * 2u;
+    uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
+    if (previous) return parity == 0u ? fog_froxels_b[base] : fog_froxels_a[base];
+    return parity == 0u ? fog_froxels_a[base] : fog_froxels_b[base];
+}
+
+float4 fog_froxel_read_moments(uint index, bool previous) {
+    uint base = index * 2u + 1u;
+    uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
+    if (previous) return parity == 0u ? fog_froxels_b[base] : fog_froxels_a[base];
+    return parity == 0u ? fog_froxels_a[base] : fog_froxels_b[base];
+}
+
+void fog_froxel_write(uint index, float4 value, float4 moments) {
+    uint base = index * 2u;
+    uint parity = ((uint)round(params.fog_history_meta.y)) & 1u;
+    if (parity == 0u) {
+        fog_froxels_a[base] = value;
+        fog_froxels_a[base + 1u] = moments;
+    } else {
+        fog_froxels_b[base] = value;
+        fog_froxels_b[base + 1u] = moments;
+    }
+}
+
+void fog_froxel_inject(uint3 id) {
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    uint slices = max((uint)params.fog_froxel_meta.z, 1u);
+    if (id.x >= fw || id.y >= fh || id.z >= slices) return;
+
+    float fog_start = max(params.fog.x * 0.18, 10.0);
+    float fog_end = 500.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) fog_end = params.fog.y;
+    float volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
+    float far_log = max(volume_end, fog_start + 1.0);
+    float log_ratio = log(far_log / fog_start);
+    float sample_fraction = (float(id.z) + 0.5) / float(slices);
+    float sample_distance = fog_start * exp(log_ratio * sample_fraction);
+    float3 ray_direction = ray_direction_for_pixel(id.xy, uint2(fw, fh));
+    float3 position = params.eye.xyz + ray_direction * sample_distance;
+    float range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
+    float range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
+    float reference_span = max(volume_end - fog_start, 120.0);
+    float base_density = clamp(0.9 / reference_span, 0.00015, 0.008)
+        * clamp(params.fog_controls.x, 0.1, 3.0);
+    float sigma_t = base_density * fog_density(position) * range_fade;
+
+    float3 raw_celestial = params.celestial_dir.xyz;
+    float celestial_len2 = dot(raw_celestial, raw_celestial);
+    float3 celestial_dir = celestial_len2 > 1e-8
+        ? raw_celestial * rsqrt(max(celestial_len2, 1e-8))
+        : float3(0.0, 1.0, 0.0);
+    float g = clamp(params.fog_scattering.x, -0.2, 0.85);
+    float phase = hg_phase(dot(celestial_dir, ray_direction), g) * 12.5663706;
+    float daylight = saturate(params.celestial_radiance.w);
+    float celestial_strength = lerp(0.22, 0.065, daylight);
+    float sun_visibility = 1.0;
+    if (params.point_light_meta.y > 0.5
+        && dot(params.celestial_radiance.xyz, params.celestial_radiance.xyz) > 1e-7) {
+        float aperture = clamp(params.lens.z * 0.0174533 * 0.75 + sample_distance * 0.00003, 0.002, 0.045);
+        sun_visibility = fog_soft_sun_visibility(
+            position, celestial_dir, params.lens.y,
+            id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu ^ id.z * 0xc2b2ae35u,
+            aperture, opaque_offset_from_params(), (uint)params.counts.x);
+    }
+    uint pl_count = min((uint)round(params.point_light_meta.x), 128u);
+    float3 local = volume_local_light(
+        position,
+        ray_direction,
+        pl_count,
+        id.x * 0x165667b1u ^ id.y * 0x27d4eb2du ^ id.z * (uint)round(params.frame.x),
+        params.point_light_meta.y > 0.5,
+        (uint)round(params.fog.w),
+        (uint)params.counts.x);
+    float3 sky = sample_sky_env(celestial_dir);
+    float3 ambient = (params.ambient.xyz * 0.035
+        + srgb_to_linear(params.fog_colour.xyz) * 0.025
+        + sky * 0.075) * clamp(params.fog_scattering.z, 0.0, 2.0);
+    float3 direct = params.celestial_radiance.xyz * (phase * celestial_strength * sun_visibility);
+    float albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
+    float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0) * albedo * 0.25;
+    float4 current = float4(max(ambient + direct + local + multiple, 0.0) * albedo, max(sigma_t, 0.0));
+
+    // Wind advects the noise in field coordinates; transform the cell by one
+    // frame of velocity before projecting it into the previous camera frustum.
+    bool history_valid = false;
+    float4 previous_value = 0.0;
+    float4 previous_moments = 0.0;
+    if (params.frame.w > 0.5 && params.fog_history_meta.x > 0.5) {
+        float3 wind_step = float3(
+            params.fog_controls.y * 0.012,
+            0.0,
+            params.fog_controls.y * 0.00756);
+        float3 previous_position = position + wind_step;
+        float4 clip = mul(params.prev_vp, float4(previous_position, 1.0));
+        if (clip.w > 1e-4) {
+            float2 ndc = clip.xy / clip.w;
+            float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            float previous_distance = length(previous_position - params.prev_eye.xyz);
+            float slice_f = log(max(previous_distance, fog_start) / fog_start)
+                / max(log_ratio, 1e-5) * float(slices);
+            if (all(uv >= float2(0.0, 0.0)) && all(uv < float2(1.0, 1.0))
+                && slice_f >= 0.0 && slice_f < float(slices)) {
+                uint2 old_xy = min(uint2(uv * float2(fw, fh)), uint2(fw - 1u, fh - 1u));
+                uint old_z = min((uint)floor(slice_f), slices - 1u);
+                uint old_index = fog_froxel_cell_index(old_xy.x, old_xy.y, old_z);
+                previous_value = fog_froxel_read(old_index, true);
+                previous_moments = fog_froxel_read_moments(old_index, true);
+                float extinction_delta = abs(previous_value.w - current.w);
+                float extinction_limit = max(0.00008, current.w * 0.55);
+                float light_delta = length(previous_value.rgb - current.rgb);
+                float light_limit = max(0.035, length(current.rgb) * 0.65);
+                history_valid = previous_moments.x > 0.0
+                    && extinction_delta <= extinction_limit
+                    && light_delta <= light_limit;
+            }
+        }
+    }
+
+    float current_luma = luma(current.rgb);
+    float4 result = current;
+    float4 moments = float4(1.0, current_luma, current_luma * current_luma, 1.0);
+    if (history_valid) {
+        float previous_count = min(previous_moments.x, 63.0);
+        float previous_mean = previous_moments.y;
+        float previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
+        float change = abs(current_luma - previous_mean) / max(previous_mean, 0.04);
+        float variance_response = sqrt(previous_variance) / max(previous_mean, 0.04);
+        float history_weight = clamp(
+            previous_count / (previous_count + 1.0)
+                * (1.0 - smoothstep(0.10, 0.65, change))
+                * (1.0 - 0.35 * smoothstep(0.20, 0.85, variance_response)),
+            0.0,
+            0.92);
+        float3 clamped_history = clamp(
+            previous_value.rgb,
+            current.rgb - max(abs(current.rgb) * 0.75, 0.025),
+            current.rgb + max(abs(current.rgb) * 0.75, 0.025));
+        result = float4(
+            lerp(current.rgb, clamped_history, history_weight),
+            lerp(current.w, previous_value.w, history_weight * 0.5));
+        float new_mean = lerp(current_luma, previous_mean, history_weight);
+        float new_second = lerp(current_luma * current_luma, previous_moments.z, history_weight);
+        moments = float4(min(previous_count + 1.0, 64.0), new_mean, new_second, 1.0);
+    }
+    fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, moments);
+}
+
+float4 fog_froxel_bilinear(float2 xy, uint z) {
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    float2 p = clamp(xy, float2(0.0, 0.0), float2(float(fw - 1u), float(fh - 1u)));
+    uint2 p0 = (uint2)floor(p);
+    uint2 p1 = min(p0 + 1u, uint2(fw - 1u, fh - 1u));
+    float2 f = frac(p);
+    float4 a = lerp(
+        fog_froxel_read(fog_froxel_cell_index(p0.x, p0.y, z), false),
+        fog_froxel_read(fog_froxel_cell_index(p1.x, p0.y, z), false), f.x);
+    float4 b = lerp(
+        fog_froxel_read(fog_froxel_cell_index(p0.x, p1.y, z), false),
+        fog_froxel_read(fog_froxel_cell_index(p1.x, p1.y, z), false), f.x);
+    return lerp(a, b, f.y);
+}
+
+float4 fog_froxel_integrate(float3 origin, float3 ray_direction, float max_distance, uint2 pixel) {
+    if (max_distance <= 10.0) return float4(0.0, 0.0, 0.0, 1.0);
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    uint slices = max((uint)params.fog_froxel_meta.z, 1u);
+    float2 grid = max(params.extents.xy, float2(1.0, 1.0));
+    float2 uv = (float2(pixel) + 0.5) / grid;
+    float2 froxel_xy = uv * float2(fw, fh) - 0.5;
+    float fog_start = max(params.fog.x * 0.18, 10.0);
+    float fog_end = 500.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) fog_end = params.fog.y;
+    float volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
+    float integration_end = min(max_distance, volume_end);
+    if (integration_end <= fog_start) return float4(0.0, 0.0, 0.0, 1.0);
+    float log_ratio = max(log(volume_end / fog_start), 1e-5);
+    float transmittance = 1.0;
+    float3 in_scatter = float3(0.0, 0.0, 0.0);
+    [loop]
+    for (uint z = 0u; z < slices; ++z) {
+        float slice_near = fog_start * exp(log_ratio * (float(z) / float(slices)));
+        float slice_far = fog_start * exp(log_ratio * (float(z + 1u) / float(slices)));
+        float segment_start = max(slice_near, fog_start);
+        float segment_end = min(slice_far, integration_end);
+        if (segment_end > segment_start) {
+            float4 medium = fog_froxel_bilinear(froxel_xy, z);
+            float segment_transmittance = exp(-max(medium.w, 0.0) * (segment_end - segment_start));
+            in_scatter += medium.rgb * (transmittance * (1.0 - segment_transmittance));
+            transmittance *= segment_transmittance;
+            if (transmittance < 0.015) break;
+        }
+    }
+    float4 raw = float4(clamp(in_scatter, 0.0, 1.8), saturate(transmittance));
+    float3 representative_position = origin + ray_direction * ((fog_start + integration_end) * 0.5);
+    float lighting_fingerprint = luma(in_scatter) / max(1.0 - transmittance, 0.025);
+    return fog_temporal_accumulate(raw, representative_position, max_distance, lighting_fingerprint, pixel);
+}
+
 float4 integrate_volumetric_fog(
     float3 origin,
     float3 ray_direction,
@@ -1066,6 +1276,9 @@ float4 integrate_volumetric_fog(
     bool shadows_enabled,
     uint opaque_offset,
     uint tri_count) {
+    if (params.fog_froxel_meta.w > 0.5) {
+        return fog_froxel_integrate(origin, ray_direction, max_distance, pixel);
+    }
     // Return in-scattered radiance and view transmittance.
     if (max_distance <= 10.0) {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -1167,16 +1380,24 @@ float4 integrate_volumetric_fog(
         float range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
         float sigma_t = base_density * fog_density(sample_position) * range_fade;
         float segment_transmittance = exp(-sigma_t * step_length);
-        float segment_scattering = (1.0 - segment_transmittance) * 0.92;
+        float segment_scattering = (1.0 - segment_transmittance)
+            * clamp(params.fog_scattering.y, 0.05, 1.0);
 
         // A broader Mie lobe reduces the artificial halo around the sun/moon.
         // Daylight is restrained while moonlight retains more weight at night.
-        float phase = hg_phase(dot(celestial_dir, ray_direction), 0.35) * 12.5663706;
+        float phase = hg_phase(
+            dot(celestial_dir, ray_direction),
+            clamp(params.fog_scattering.x, -0.2, 0.85)) * 12.5663706;
         float daylight = saturate(params.celestial_radiance.w);
         float celestial_strength = lerp(0.22, 0.065, daylight);
         float3 celestial = params.celestial_radiance.xyz * (phase * celestial_strength * directional_visibility);
-        float3 ambient = params.ambient.xyz * 0.035 + srgb_to_linear(params.fog_colour.xyz) * 0.025;
-        float3 source_radiance = max(ambient + celestial + local_radiance, float3(0.0, 0.0, 0.0));
+        float3 ambient = (params.ambient.xyz * 0.035
+            + srgb_to_linear(params.fog_colour.xyz) * 0.025
+            + sample_sky_env(celestial_dir) * 0.075)
+            * clamp(params.fog_scattering.z, 0.0, 2.0);
+        float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0)
+            * clamp(params.fog_scattering.y, 0.05, 1.0) * 0.25;
+        float3 source_radiance = max(ambient + celestial + local_radiance + multiple, float3(0.0, 0.0, 0.0));
         in_scatter += source_radiance * (transmittance * segment_scattering);
         transmittance *= segment_transmittance;
         if (transmittance < 0.015) break;
@@ -1498,6 +1719,10 @@ void restir_reuse_history(
 
 [numthreads(8, 8, 1)] // Opt #13: square 8x8 tile for L1/wave64 coherence
 void trace_pass(uint3 id : SV_DispatchThreadID) {
+    if (params.fog_history_meta.w > 0.5) {
+        fog_froxel_inject(id);
+        return;
+    }
     uint2 extent = uint2(uint(params.extents.x), uint(params.extents.y));
     if (id.x >= extent.x || id.y >= extent.y) {
         return;
