@@ -1321,9 +1321,9 @@ fn volume_local_light(
         return vec3<f32>(0.0);
     }
 
-    // Accumulate the two strongest relevant emitters. This lets overlapping
-    // torches/fires/portals illuminate the same fog sample without tracing
-    // visibility rays for every light in the BVH.
+    // Accumulate every light intersecting this sample's BVH path. Only the
+    // two strongest contributors receive expensive visibility rays; weaker
+    // contributors remain unshadowed rather than disappearing entirely.
     var stack: array<u32, 16>;
     var stack_len = 1u;
     stack[0] = 0u;
@@ -1337,49 +1337,54 @@ fn volume_local_light(
     var second_distance = 0.0;
     var best_direction = vec3<f32>(0.0, 1.0, 0.0);
     var second_direction = vec3<f32>(0.0, 1.0, 0.0);
+    var best_radiance = vec3<f32>(0.0);
+    var second_radiance = vec3<f32>(0.0);
+    var all_radiance = vec3<f32>(0.0);
 
     loop {
-        if (stack_len == 0u) {
-            break;
-        }
+        if (stack_len == 0u) { break; }
         stack_len = stack_len - 1u;
         let node_index = stack[stack_len];
         let node_min = params.point_light_bvh_min[node_index];
         let node_max = params.point_light_bvh_max[node_index];
-        if (!all(position >= node_min.xyz) || !all(position <= node_max.xyz)) {
-            continue;
-        }
+        if (!all(position >= node_min.xyz) || !all(position <= node_max.xyz)) { continue; }
         if (node_min.w >= 0.0) {
             let leaf_count = u32(node_min.w);
             let leaf_first = u32(node_max.w);
             for (var offset = 0u; offset < leaf_count; offset = offset + 1u) {
                 let light_index = point_light_order_at(leaf_first + offset);
-                if (light_index >= pl_count) {
-                    continue;
-                }
+                if (light_index >= pl_count) { continue; }
                 let light_pos_rad = params.point_lights_pos_rad[light_index];
                 let to_light = light_pos_rad.xyz - position;
                 let light_distance = length(to_light);
                 let falloff = point_light_falloff(light_distance, light_pos_rad.w);
-                let colour_intensity = params.point_lights_col_int[light_index];
-                let score = luminance(colour_intensity.xyz) * colour_intensity.w * falloff;
-                if (falloff > 0.0 && score > best_score) {
+                let ci = params.point_lights_col_int[light_index];
+                let score = luminance(ci.xyz) * ci.w * falloff;
+                if (falloff <= 0.0 || score <= 0.0) { continue; }
+                let direction = to_light / max(light_distance, 1e-4);
+                let phase = hg_phase(dot(direction, ray_direction), 0.28) * 12.5663706;
+                let contribution = ci.xyz * (ci.w * falloff * phase * 0.18);
+                all_radiance = all_radiance + contribution;
+                if (score > best_score) {
                     second_index = best_index;
                     second_score = best_score;
                     second_falloff = best_falloff;
                     second_distance = best_distance;
                     second_direction = best_direction;
+                    second_radiance = best_radiance;
                     best_index = light_index;
                     best_score = score;
                     best_falloff = falloff;
                     best_distance = light_distance;
-                    best_direction = to_light / max(light_distance, 1e-4);
-                } else if (falloff > 0.0 && score > second_score && light_index != best_index) {
+                    best_direction = direction;
+                    best_radiance = contribution;
+                } else if (score > second_score && light_index != best_index) {
                     second_index = light_index;
                     second_score = score;
                     second_falloff = falloff;
                     second_distance = light_distance;
-                    second_direction = to_light / max(light_distance, 1e-4);
+                    second_direction = direction;
+                    second_radiance = contribution;
                 }
             }
         } else {
@@ -1392,44 +1397,27 @@ fn volume_local_light(
         }
     }
 
-    var radiance = vec3<f32>(0.0);
+    var radiance = all_radiance;
     if (best_index != 0xffffffffu) {
         var visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && best_distance > 0.8) {
-            let blocked = occluded_point_light(
-                position + best_direction * 0.35,
-                best_direction,
-                0.1,
-                max(best_distance - 0.55, 0.1),
-                0.0,
-                seed ^ (best_index * 0x9e3779b9u),
-            );
-            if (blocked) { visibility = 0.0; }
+            if (occluded_point_light(position + best_direction * 0.35, best_direction, 0.1,
+                max(best_distance - 0.55, 0.1), 0.0,
+                seed ^ (best_index * 0x9e3779b9u))) { visibility = 0.0; }
         }
-        let ci = params.point_lights_col_int[best_index];
-        let phase = hg_phase(dot(best_direction, ray_direction), 0.28) * 12.5663706;
-        radiance = radiance + ci.xyz * (ci.w * best_falloff * phase * 0.18 * visibility);
+        radiance = radiance - best_radiance * (1.0 - visibility);
     }
     if (second_index != 0xffffffffu) {
         var visibility = 1.0;
         if (shadows_enabled && params.point_light_meta.y > 0.5 && second_distance > 0.8) {
-            let blocked = occluded_point_light(
-                position + second_direction * 0.35,
-                second_direction,
-                0.1,
-                max(second_distance - 0.55, 0.1),
-                0.0,
-                seed ^ (second_index * 0x9e3779b9u),
-            );
-            if (blocked) { visibility = 0.0; }
+            if (occluded_point_light(position + second_direction * 0.35, second_direction, 0.1,
+                max(second_distance - 0.55, 0.1), 0.0,
+                seed ^ (second_index * 0x9e3779b9u))) { visibility = 0.0; }
         }
-        let ci = params.point_lights_col_int[second_index];
-        let phase = hg_phase(dot(second_direction, ray_direction), 0.28) * 12.5663706;
-        radiance = radiance + ci.xyz * (ci.w * second_falloff * phase * 0.18 * visibility);
+        radiance = radiance - second_radiance * (1.0 - visibility);
     }
-    // Bound additive fog lighting so dense clusters cannot wash out the medium.
     let peak = max(radiance.x, max(radiance.y, radiance.z));
-    return radiance * min(1.0, 2.5 / max(peak, 1e-5));
+    return max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5));
 }
 
 fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
@@ -1475,7 +1463,7 @@ fn integrate_volumetric_fog(
 
     // Twelve stratified segments reduce visible banding without introducing
     // frame-to-frame noise into this separately-composited radiance channel.
-    let volume_steps = 12u;
+    let volume_steps = select(8u, 12u, (march_end - fog_start) > 220.0 || pl_count > 0u);
     let step_length = (march_end - fog_start) / f32(volume_steps);
     // Keep the integrated optical depth moderate: the previous 1.8 target
     // over-darkened long views and made the medium read as a solid colour veil.
@@ -1545,10 +1533,6 @@ fn integrate_volumetric_fog(
         let source_radiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
         in_scatter = in_scatter + source_radiance * (transmittance * segment_scattering);
         transmittance = transmittance * segment_transmittance;
-        // Remaining radiance is below 1.5%; avoid further BVH and shadow work.
-        if (transmittance < 0.015) {
-            break;
-        }
     }
     return vec4<f32>(
         clamp(in_scatter, vec3<f32>(0.0), vec3<f32>(2.4)),
@@ -7746,6 +7730,18 @@ mod reflection_sampling_regression_tests {
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     use super::*;
+
+    #[test]
+    fn volumetric_fog_accumulates_all_local_lights_with_bounded_shadow_rays() {
+        assert!(RAY_SHADER.contains("all_radiance = all_radiance + contribution"));
+        assert!(DXR_TRACE_SHADER.contains("all_radiance += contribution"));
+        assert!(RAY_SHADER.contains("radiance = radiance - best_radiance * (1.0 - visibility)"));
+        assert!(DXR_TRACE_SHADER.contains("radiance -= best_radiance * (1.0 - visibility)"));
+        assert!(RAY_SHADER.contains("select(8u, 12u"));
+        assert!(DXR_TRACE_SHADER.contains("? 12u : 8u"));
+        assert!(!RAY_SHADER.contains("transmittance < 0.015"));
+        assert!(!DXR_TRACE_SHADER.contains("transmittance < 0.015"));
+    }
 
     #[test]
     fn all_raywatcher_compute_and_fullscreen_shaders_emit_spirv() {
