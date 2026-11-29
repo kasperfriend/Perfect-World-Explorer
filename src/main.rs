@@ -2816,10 +2816,7 @@ mod tests {
             &intel_uhd,
             &full_sdk(),
         );
-        assert!(unsupported_intel
-            .reason()
-            .unwrap()
-            .contains("Intel Arc"));
+        assert!(unsupported_intel.reason().unwrap().contains("Intel Arc"));
 
         let unsupported_pair = support_framegen(
             FrameGenMethod::Xess,
@@ -2853,11 +2850,23 @@ mod tests {
 
     #[test]
     fn xell_hardware_is_available_cross_vendor_only_through_xess_fg() {
-        assert!(xell_hardware_supported(&intel_arc_a770(), FrameGenMethod::Off));
-        assert!(xell_hardware_supported(&intel_arc_a770(), FrameGenMethod::Xess));
-        assert!(!xell_hardware_supported(&nvidia_rtx4070(), FrameGenMethod::Off));
+        assert!(xell_hardware_supported(
+            &intel_arc_a770(),
+            FrameGenMethod::Off
+        ));
+        assert!(xell_hardware_supported(
+            &intel_arc_a770(),
+            FrameGenMethod::Xess
+        ));
+        assert!(!xell_hardware_supported(
+            &nvidia_rtx4070(),
+            FrameGenMethod::Off
+        ));
         assert!(!xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Off));
-        assert!(xell_hardware_supported(&nvidia_rtx4070(), FrameGenMethod::Xess));
+        assert!(xell_hardware_supported(
+            &nvidia_rtx4070(),
+            FrameGenMethod::Xess
+        ));
         assert!(xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Xess));
         assert!(!xell_hardware_supported(&software(), FrameGenMethod::Xess));
     }
@@ -3497,21 +3506,19 @@ mod tests {
             &sdk
         )
         .is_available());
-        for multiplier in [FrameMultiplier::X3, FrameMultiplier::X4, FrameMultiplier::X6] {
-            assert!(!multiplier_support(
-                FrameGenMethod::Xess,
-                multiplier,
-                &nvidia_rtx4070(),
-                &sdk
-            )
-            .is_available());
-            assert!(!multiplier_support(
-                FrameGenMethod::Xess,
-                multiplier,
-                &amd_rx9070(),
-                &sdk
-            )
-            .is_available());
+        for multiplier in [
+            FrameMultiplier::X3,
+            FrameMultiplier::X4,
+            FrameMultiplier::X6,
+        ] {
+            assert!(
+                !multiplier_support(FrameGenMethod::Xess, multiplier, &nvidia_rtx4070(), &sdk)
+                    .is_available()
+            );
+            assert!(
+                !multiplier_support(FrameGenMethod::Xess, multiplier, &amd_rx9070(), &sdk)
+                    .is_available()
+            );
         }
         // Without the SDK the underlying generator is unavailable, and that
         // reason wins over the multiplier-specific one.
