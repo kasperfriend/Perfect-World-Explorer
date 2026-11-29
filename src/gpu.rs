@@ -1972,6 +1972,15 @@ struct Renderer {
     /// for a traced frame and dropped when it stops asking. `None` on any frame
     /// the module is off, so a disabled module owns no GPU memory at all.
     raywatcher_gpu: Option<crate::modules::raywatcher::gpu::RaywatcherGpu>,
+    /// Device pipelines are compiled in the background during ordinary viewer
+    /// startup and retained independently of scene/target resources. Toggling
+    /// Raywatcher therefore reuses the same native pipeline objects.
+    raywatcher_pipelines: Option<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>>,
+    raywatcher_pipelines_init: Option<std::sync::mpsc::Receiver<Result<
+        std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>,
+        String,
+    >>>,
+    raywatcher_pipelines_init_failed: bool,
     /// First-use GPU state is created on a worker; raster remains visible until ready.
     raywatcher_gpu_init: Option<
         std::sync::mpsc::Receiver<Result<crate::modules::raywatcher::gpu::RaywatcherGpu, String>>,
@@ -2796,6 +2805,9 @@ impl Renderer {
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
+            raywatcher_pipelines: None,
+            raywatcher_pipelines_init: None,
+            raywatcher_pipelines_init_failed: false,
             raywatcher_gpu_init: None,
             raywatcher_gpu_init_scene: None,
             raywatcher_gpu_init_failed: false,
@@ -4053,6 +4065,87 @@ impl Renderer {
             Some(&self.reflected_far_runs),
         );
     }
+    /// Compile Raywatcher's device-specific pipelines off the render thread as
+    /// soon as the viewer starts rendering, not when the user first enables the
+    /// module. The shader SPIR-V cache removes front-end compilation; retaining
+    /// this bundle also removes lazy native pipeline creation from the enable path.
+    fn prewarm_raywatcher_pipelines(&mut self) {
+        if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
+            return;
+        }
+        if self.raywatcher_pipelines_init.is_none() {
+            let worker_device = std::sync::Arc::clone(&self.device);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawn = std::thread::Builder::new()
+                .name("pwe-raywatcher-pipeline-prewarm".to_string())
+                .spawn(move || {
+                    let started = std::time::Instant::now();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        std::sync::Arc::new(
+                            crate::modules::raywatcher::gpu::Pipelines::new(&worker_device),
+                        )
+                    }))
+                    .map_err(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        format!("Raywatcher pipeline prewarm panicked: {detail}")
+                    });
+                    eprintln!(
+                        "[Raywatcher] background pipeline prewarm took {:.2}s (success={})",
+                        started.elapsed().as_secs_f32(),
+                        result.is_ok()
+                    );
+                    let _ = tx.send(result);
+                });
+            match spawn {
+                Ok(_) => self.raywatcher_pipelines_init = Some(rx),
+                Err(error) => {
+                    self.raywatcher_pipelines_init_failed = true;
+                    self.modules.raywatcher_mut().set_gpu_init_error(Some(format!(
+                        "Could not start Raywatcher pipeline prewarm: {error}"
+                    )));
+                    eprintln!("[Raywatcher] could not start pipeline prewarm ({error})");
+                }
+            }
+        }
+        match self
+            .raywatcher_pipelines_init
+            .as_ref()
+            .map(|rx| rx.try_recv())
+        {
+            Some(Ok(Ok(pipelines))) => {
+                self.raywatcher_pipelines = Some(pipelines);
+                self.raywatcher_pipelines_init = None;
+                eprintln!("[Raywatcher] background pipeline bundle is ready for instant reuse");
+            }
+            Some(Ok(Err(error))) => {
+                self.raywatcher_pipelines_init = None;
+                self.raywatcher_pipelines_init_failed = true;
+                self.modules
+                    .raywatcher_mut()
+                    .set_gpu_init_error(Some(error.clone()));
+                self.modules
+                    .raywatcher_mut()
+                    .set_hardware_initializing(false);
+                eprintln!("[Raywatcher] {error}");
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.raywatcher_pipelines_init = None;
+                self.raywatcher_pipelines_init_failed = true;
+                self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                    "Raywatcher pipeline prewarm worker disconnected without a result".into(),
+                ));
+                self.modules
+                    .raywatcher_mut()
+                    .set_hardware_initializing(false);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
+    }
+
     /// Decide this frame's ray traces and tell the raster pass which original
     /// effects to leave off.
     ///
@@ -4066,6 +4159,7 @@ impl Renderer {
         reset_history: bool,
     ) -> crate::modules::raywatcher::frame::RasterOverrides {
         use crate::modules::raywatcher::frame::RasterOverrides;
+        self.prewarm_raywatcher_pipelines();
         let (availability, sdk_probe_pending) = {
             // The providers are probed from the DLLs that are present, not by
             // creating a context: a context is created on the first traced
@@ -4195,8 +4289,11 @@ impl Renderer {
         // initialization and missing software BVHs keep the raster path on.
         let hardware_mode = self.modules.raywatcher().effective_mode()
             == crate::modules::raywatcher::plan::RayTracingMode::Hardware;
-        let rt_output_ready = !reset_history
-            && self.raywatcher_gpu.as_ref().is_some_and(|gpu| {
+        // Temporal-history invalidation is independent from pipeline/output
+        // readiness. The renderer records a fresh RT frame with history_valid=0;
+        // briefly restoring native raster here caused the visible RT on/off blink
+        // whenever a fast but legitimate camera movement crossed the cut threshold.
+        let rt_output_ready = self.raywatcher_gpu.as_ref().is_some_and(|gpu| {
                 gpu.render_extent() == render_extent
                     && gpu.can_replace_raster_effects()
                     && gpu.can_trace_this_frame(hardware_mode)
@@ -4552,6 +4649,15 @@ impl Renderer {
                     .raywatcher_mut()
                     .set_hardware_initializing(hardware_mode);
             } else {
+                // The shared pipeline bundle is built asynchronously while the
+                // viewer is loading. Leave native raster untouched until that
+                // one-time prewarm completes, then build only scene/target state.
+                let Some(worker_pipelines) = self.raywatcher_pipelines.clone() else {
+                    self.modules
+                        .raywatcher_mut()
+                        .set_hardware_initializing(!self.raywatcher_pipelines_init_failed);
+                    return;
+                };
                 let worker_device = std::sync::Arc::clone(&self.device);
                 let worker_scene = scene.clone();
                 let worker_extent = depth_extent;
@@ -4580,6 +4686,7 @@ impl Renderer {
                                 worker_extent,
                                 worker_grid,
                                 worker_output_format,
+                                std::sync::Arc::clone(&worker_pipelines),
                             );
                             worker_device.poll(wgpu::Maintain::Wait);
                             if let Some(error) =
@@ -4590,12 +4697,19 @@ impl Renderer {
                                 );
                                 drop(gpu);
                                 worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
-                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_wgsl(
+                                let fallback_pipelines = std::sync::Arc::new(
+                                    crate::modules::raywatcher::gpu::Pipelines::build(
+                                        &worker_device,
+                                        false,
+                                    ),
+                                );
+                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                     std::sync::Arc::clone(&worker_device),
-                                    worker_scene,
+                                    worker_scene.clone(),
                                     worker_extent,
                                     worker_grid,
                                     worker_output_format,
+                                    fallback_pipelines,
                                 );
                                 worker_device.poll(wgpu::Maintain::Wait);
                                 if let Some(fallback_error) =
