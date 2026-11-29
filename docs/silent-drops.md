@@ -77,8 +77,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_light.rs` | 366 | `let-underscore` | **unreachable** | `let _ = version;` |
 | `src/gfx_player.rs` | 1748 | `let-underscore` | **unreachable** | `let _ = root_path;` |
 | `src/gfx_player.rs` | 3349 | `else-continue` | **unreachable** | `else {` |
-| `src/gpu.rs` | 1013 | `let-underscore` | **unreachable** | `let _ = completed.send((index, result.is_ok()));` |
-| `src/gpu.rs` | 1031 | `unwrap_or_default` | **named** | `let queue_max = self.queue_span_samples_ms.last().copied().unwrap_or_default();` |
+| `src/gpu.rs` | 1009 | `let-underscore` | **unreachable** | `let _ = completed.send((index, result.is_ok()));` |
+| `src/gpu.rs` | 1031 | `unwrap_or_default` | **named** | `.unwrap_or_default();` |
 | `src/gpu.rs` | 1035 | `unwrap_or_default` | **named** | `let scene_max = self.scene_samples_ms.last().copied().unwrap_or_default();` |
 | `src/gpu.rs` | 1099 | `let-underscore` | **unreachable** | `let _ = write!(` |
 | `src/gpu.rs` | 3265 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
