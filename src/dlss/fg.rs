@@ -151,7 +151,10 @@ impl FrameLatencyWaitable {
                 crate::dlss::diag(&format!(
                     "[DLSS FG] IDXGISwapChain2 query failed (HRESULT 0x{query_hr:08x}); DXGI queue wait unavailable"
                 ));
-                return Self { handle: None, wait_warning_reported: Cell::new(false) };
+                return Self {
+                    handle: None,
+                    wait_warning_reported: Cell::new(false),
+                };
             }
 
             // Two presents can be queued at once: enough for a real/generated
@@ -174,12 +177,18 @@ impl FrameLatencyWaitable {
                 crate::dlss::diag(
                     "[DLSS FG] DXGI returned no frame-latency waitable object; queue wait unavailable",
                 );
-                Self { handle: None, wait_warning_reported: Cell::new(false) }
+                Self {
+                    handle: None,
+                    wait_warning_reported: Cell::new(false),
+                }
             } else {
                 crate::dlss::diag(
                     "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
                 );
-                Self { handle: Some(handle), wait_warning_reported: Cell::new(false) }
+                Self {
+                    handle: Some(handle),
+                    wait_warning_reported: Cell::new(false),
+                }
             }
         }
     }
