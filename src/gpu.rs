@@ -4680,7 +4680,7 @@ impl Renderer {
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
                             worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
-                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new(
+                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                 std::sync::Arc::clone(&worker_device),
                                 worker_scene.clone(),
                                 worker_extent,
@@ -6814,10 +6814,13 @@ fn camera_cut_detected(
 ) -> bool {
     let max_continuous_step = movement_speed.max(0.0) * frame_dt.clamp(0.0, 0.1) * 3.0f32.sqrt();
     let position_cut_threshold = 64.0f32.max(max_continuous_step * 1.5 + 8.0);
+    // A look direction may legitimately cross 90 degrees in one fast mouse
+    // update. Treat only an almost complete reversal as a cut; large but
+    // continuous turns are handled by bounded per-pixel history reprojection.
     let turned_around = previous_direction
         .normalize_or_zero()
         .dot(current_direction.normalize_or_zero())
-        < 0.0;
+        < -0.9;
     current_position.distance_squared(previous_position)
         > position_cut_threshold * position_cut_threshold
         || turned_around
@@ -11422,6 +11425,26 @@ mod raywatcher_camera_cut_tests {
             1.0 / 60.0,
             240.0,
         ));
+    }
+
+    #[test]
+    fn a_fast_120_degree_look_turn_does_not_reset_temporal_history() {
+        let turned_120_degrees = Vec3::new(3.0_f32.sqrt() * 0.5, 0.0, 0.5);
+        assert!(!camera_cut_detected(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            turned_120_degrees,
+            1.0 / 60.0,
+            240.0,
+        ));
+    }
+
+    #[test]
+    fn temporal_history_reset_does_not_toggle_raster_replacement() {
+        let source = include_str!("gpu.rs");
+        assert!(source.contains("let rt_output_ready = self.raywatcher_gpu.as_ref()"));
+        assert!(!source.contains("let rt_output_ready = !reset_history"));
     }
 
     #[test]
