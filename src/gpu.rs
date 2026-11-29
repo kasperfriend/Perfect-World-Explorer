@@ -8585,6 +8585,11 @@ pub fn run(
                                     break;
                                 }
                                 renderer.world_draw_cmds = world_draw_cmds;
+                                let index_bytes_saved = renderer.world_pages.iter()
+                                    .map(crate::world_objects::GpuPage::index_bytes_saved)
+                                    .sum::<u64>();
+                                eprintln!("[MEM] world_index_bytes_saved={:.1} MiB",
+                                    index_bytes_saved as f64 / (1024.0 * 1024.0));
                                 for page in &mut renderer.world_pages {
                                     page.release_cpu_ranges();
                                 }

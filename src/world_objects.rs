@@ -1462,9 +1462,19 @@ fn extract_rt_triangles(
 /// scenery still extracts true textured RGB albedo and alpha cutouts for RT.
 type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 
+fn page_index_format(vertex_count: usize) -> wgpu::IndexFormat {
+    if vertex_count <= u16::MAX as usize + 1 {
+        wgpu::IndexFormat::Uint16
+    } else {
+        wgpu::IndexFormat::Uint32
+    }
+}
+
 pub struct GpuPage {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
+    index_format: wgpu::IndexFormat,
+    index_bytes_saved: u64,
     count: u32,
     normal: Arc<wgpu::BindGroup>,
     reflected: Arc<wgpu::BindGroup>,
@@ -1760,16 +1770,45 @@ impl GpuPage {
             contents: bytemuck::cast_slice(&page.vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world object indices"),
-            contents: bytemuck::cast_slice(&page.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let index_format = page_index_format(page.vertices.len());
+        let (index, index_bytes_saved) = match index_format {
+            wgpu::IndexFormat::Uint16 => {
+                // The page vertex count proves every source index fits u16.
+                // Keep CPU indices u32 for RT extraction and world metadata.
+                let narrow: Vec<u16> = page.indices.iter().map(|&index| index as u16).collect();
+                (
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("whole-world object indices (u16)"),
+                        contents: bytemuck::cast_slice(&narrow),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                    (narrow.len() * std::mem::size_of::<u16>()) as u64,
+                )
+            }
+            wgpu::IndexFormat::Uint32 => (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("whole-world object indices (u32)"),
+                    contents: bytemuck::cast_slice(&page.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+                0,
+            ),
+        };
+        if index_bytes_saved > 0 {
+            eprintln!(
+                "[MEM] scenery page indices u16 saved={:.2} MiB vertices={} indices={}",
+                index_bytes_saved as f64 / (1024.0 * 1024.0),
+                page.vertices.len(),
+                page.indices.len()
+            );
+        }
         let vertex_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation = crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
         Self {
             vertex,
             index,
+            index_format,
+            index_bytes_saved,
             count: page.indices.len() as u32,
             normal,
             reflected,
@@ -1787,6 +1826,10 @@ impl GpuPage {
             rt_diag,
         }
     }
+    pub fn index_bytes_saved(&self) -> u64 {
+        self.index_bytes_saved
+    }
+
     /// Submits only the placements the recovered EC-BSD flags admit in this
     /// view. A page built without per-placement ranges is a diagnostic page:
     /// draw it in full, but say so instead of silently dropping it.
@@ -1806,7 +1849,7 @@ impl GpuPage {
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
-        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(self.index.slice(..), self.index_format);
         if self.placements.is_empty() {
             eprintln!("scenery page has no placement visibility ranges; drawing all indices");
             pass.draw_indexed(0..self.count, 0, 0..1);
@@ -1878,7 +1921,7 @@ impl GpuPage {
             if bound != Some(cmd.page) {
                 pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);
             }
             pass.draw_indexed(cmd.start..cmd.end, 0, 0..1);
@@ -1933,7 +1976,7 @@ impl GpuPage {
                             &[],
                         );
                         pass.set_vertex_buffer(0, p.vertex.slice(..));
-                        pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(p.index.slice(..), p.index_format);
                         bound = Some(cur_page);
                     }
                     pass.draw_indexed(cur_start..cur_end, 0, 0..1);
@@ -1946,7 +1989,7 @@ impl GpuPage {
                 let p = &pages[cur_page];
                 pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(p.index.slice(..), p.index_format);
             }
             pass.draw_indexed(cur_start..cur_end, 0, 0..1);
         }
@@ -1979,7 +2022,7 @@ impl GpuPage {
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
-        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(self.index.slice(..), self.index_format);
         if self.placements.is_empty() {
             pass.draw_indexed(0..self.count, 0, 0..1);
             return;
@@ -2153,6 +2196,15 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn index_format_is_selected_per_page_vertex_count() {
+        assert_eq!(page_index_format(0), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_535), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_536), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_537), wgpu::IndexFormat::Uint32);
+        assert_eq!(page_index_format(MAX_PAGE_VERTICES), wgpu::IndexFormat::Uint32);
+    }
     fn solid(fill: u8, side: usize) -> crate::objects::Texture {
         crate::objects::Texture {
             width: side,
