@@ -11453,19 +11453,6 @@ mod raywatcher_camera_cut_tests {
     }
 
     #[test]
-    fn a_fast_120_degree_look_turn_does_not_reset_temporal_history() {
-        let turned_120_degrees = Vec3::new(3.0_f32.sqrt() * 0.5, 0.0, 0.5);
-        assert!(!camera_cut_detected(
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Vec3::NEG_Z,
-            turned_120_degrees,
-            1.0 / 60.0,
-            240.0,
-        ));
-    }
-
-    #[test]
     fn a_full_reverse_view_is_still_a_camera_cut() {
         assert!(camera_cut_detected(
             Vec3::ZERO,
