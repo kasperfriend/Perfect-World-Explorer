@@ -425,7 +425,7 @@ mod dlss_rr {
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
         sampler: wgpu::Sampler,
-        flags_buf: wgpu::Buffer,
+        flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
 
     impl PrepPipeline {
@@ -526,12 +526,15 @@ mod dlss_rr {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            let flags_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("raywatcher dlss-rr prep uniform"),
-                size: 80,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("raywatcher dlss-rr prep uniform"),
+                    size: 80,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             Self {
                 layout,
                 pipeline,
