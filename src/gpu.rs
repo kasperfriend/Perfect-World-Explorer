@@ -11754,6 +11754,7 @@ mod frame_pacing_budget_tests {
         assert_eq!(budget.worst_total_ms, 16.25);
         assert_eq!(budget.max_interval_ms, 16.0);
         assert_eq!(budget.max_wait_ms, 2.0);
+        assert_eq!(budget.phase_max_ms, [2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]);
     }
 
     #[test]
