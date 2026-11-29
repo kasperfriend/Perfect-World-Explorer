@@ -806,7 +806,7 @@ impl DlssFrameGeneration {
             }
         }
         let evaluate_ms = evaluate_started.elapsed().as_secs_f64() * 1000.0;
-        if evaluate_ms >= 1.0 {
+        if evaluate_ms >= 2.0 {
             crate::diag!(
                 TimingFrame,
                 "[DLSS FG] {} NGX EvaluateFeature calls CPU {:.2} ms",
