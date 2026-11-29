@@ -7497,6 +7497,12 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float4 integrate_volumetric_fog("));
         assert!(RAY_SHADER.contains("volume_local_light("));
         assert!(dxr.contains("volume_local_light("));
+        assert!(RAY_SHADER.contains("second_index != 0xffffffffu"));
+        assert!(dxr.contains("second_index != 0xffffffffu"));
+        assert!(RAY_SHADER.contains("radiance * min(1.0, 2.5 / max(peak, 1e-5))"));
+        assert!(dxr.contains("radiance * min(1.0, 2.5 / max(peak, 1e-5))"));
+        assert!(RAY_SHADER.contains("second_direction"));
+        assert!(dxr.contains("second_direction"));
         assert!(RAY_SHADER.contains("params.celestial_radiance.xyz"));
         assert!(dxr.contains("params.celestial_radiance.xyz"));
         assert!(RAY_SHADER.contains("occluded("));
