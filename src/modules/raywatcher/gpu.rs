@@ -7895,16 +7895,22 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float4 integrate_volumetric_fog("));
         assert!(RAY_SHADER.contains("volume_local_light("));
         assert!(dxr.contains("volume_local_light("));
-        assert!(RAY_SHADER.contains("second_index != 0xffffffffu"));
-        assert!(dxr.contains("second_index != 0xffffffffu"));
+        assert!(RAY_SHADER.contains("shadow_total_score"));
+        assert!(dxr.contains("shadow_total_score"));
+        assert!(RAY_SHADER.contains("shadow_selected_index"));
+        assert!(dxr.contains("shadow_selected_index"));
+        assert!(RAY_SHADER.contains("shadow_selected_radiance"));
+        assert!(dxr.contains("shadow_selected_radiance"));
         assert!(
             RAY_SHADER.contains("max(radiance, vec3<f32>(0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
         );
         assert!(
             dxr.contains("max(radiance, float3(0.0, 0.0, 0.0)) * min(1.0, 2.5 / max(peak, 1e-5))")
         );
-        assert!(RAY_SHADER.contains("second_direction"));
-        assert!(dxr.contains("second_direction"));
+        assert!(RAY_SHADER.contains("shadow_selected_direction"));
+        assert!(dxr.contains("shadow_selected_direction"));
+        assert!(RAY_SHADER.contains("updated_total"));
+        assert!(dxr.contains("updated_total"));
         assert!(RAY_SHADER.contains("params.celestial_radiance.xyz"));
         assert!(dxr.contains("params.celestial_radiance.xyz"));
         assert!(RAY_SHADER.contains("occluded("));
