@@ -1878,7 +1878,10 @@ pub fn support_latency(
                     gpu.name
                 ))
             } else if frame_generation == FrameGenMethod::Xess && !sdk.xess_frame_generation {
-                Support::Disabled(sdk_reason(sdk, "XeSS Frame Generation SDK (libxess_fg.dll)"))
+                Support::Disabled(sdk_reason(
+                    sdk,
+                    "XeSS Frame Generation SDK (libxess_fg.dll)",
+                ))
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
@@ -2229,7 +2232,9 @@ pub fn support_framegen(
         }
         FrameGenMethod::Xess => {
             if gpu.cpu_fallback {
-                Support::Disabled("Requires an Intel Arc GPU with XMX (software adapter detected)".into())
+                Support::Disabled(
+                    "Requires an Intel Arc GPU with XMX (software adapter detected)".into(),
+                )
             } else if !gpu.is_intel_arc() {
                 Support::Disabled(format!(
                     "Requires Intel Arc GPU with XMX for XeSS Frame Generation (detected: {})",
@@ -2753,7 +2758,10 @@ mod tests {
         // Old settings files used the experimental "reflex" token. It was not
         // NVIDIA Reflex and included an unsafe extra sleep, so migrate it.
         assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Vsync));
-        assert_eq!(LatencyMode::parse("reflex (decoupled)"), Some(LatencyMode::Vsync));
+        assert_eq!(
+            LatencyMode::parse("reflex (decoupled)"),
+            Some(LatencyMode::Vsync)
+        );
         assert_eq!(LatencyMode::ALL, [LatencyMode::Vsync, LatencyMode::Xell]);
         // VSync never involves XeLL, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
@@ -3352,20 +3360,45 @@ mod tests {
         let sdk = full_sdk();
         let gpu = nvidia_rtx5090();
         assert!(multiplier_support_for_refresh(
-            FrameGenMethod::Dlss, FrameMultiplier::X4, &gpu, &sdk, Some(60_000)
-        ).is_available());
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X4,
+            &gpu,
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
         assert!(!multiplier_support_for_refresh(
-            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(60_000)
-        ).is_available());
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
         assert!(!multiplier_support_for_refresh(
-            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(75_000)
-        ).is_available());
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(75_000)
+        )
+        .is_available());
         assert!(multiplier_support_for_refresh(
-            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, Some(76_000)
-        ).is_available());
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(76_000)
+        )
+        .is_available());
         assert!(!multiplier_support_for_refresh(
-            FrameGenMethod::Dlss, FrameMultiplier::X6, &gpu, &sdk, None
-        ).is_available());
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            None
+        )
+        .is_available());
         // XeSS has its own Intel Arc hardware gate and SDK multiplier model;
         // NVIDIA's DLSS-G/VSync refresh cap must not be used as its test fixture.
         assert!(multiplier_support_for_refresh(
