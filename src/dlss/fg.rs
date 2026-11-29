@@ -53,6 +53,7 @@ use crate::fsr::{
     D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
 };
 use glam::Mat4;
+use std::cell::Cell;
 use std::ffi::c_void;
 use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::IDXGISwapChain1;
@@ -62,7 +63,7 @@ use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT
 use winapi::um::d3d12 as d3d12_ty;
 use winapi::um::handleapi::CloseHandle;
 use winapi::um::synchapi::WaitForSingleObject;
-use winapi::um::winbase::{INFINITE, WAIT_FAILED};
+use winapi::um::winbase::{WAIT_FAILED, WAIT_TIMEOUT};
 use winapi::um::winnt::HANDLE;
 // Provides `uuidof()` on the COM interfaces.
 use winapi::Interface;
@@ -133,7 +134,10 @@ const P_MVEC_DILATED: &str = "DLSSG.MvecDilated";
 /// RAII wrapper for the DXGI frame-latency event. DLSS-G is a direct NGX
 /// integration (not Streamline), so this application owns and consumes the
 /// waitable object itself.
-struct FrameLatencyWaitable(Option<HANDLE>);
+struct FrameLatencyWaitable {
+    handle: Option<HANDLE>,
+    wait_warning_reported: Cell<bool>,
+}
 
 impl FrameLatencyWaitable {
     fn new(swapchain: *mut IDXGISwapChain1) -> Self {
@@ -147,7 +151,7 @@ impl FrameLatencyWaitable {
                 crate::dlss::diag(&format!(
                     "[DLSS FG] IDXGISwapChain2 query failed (HRESULT 0x{query_hr:08x}); DXGI queue wait unavailable"
                 ));
-                return Self(None);
+                return Self { handle: None, wait_warning_reported: Cell::new(false) };
             }
 
             // Two presents can be queued at once: enough for a real/generated
@@ -167,32 +171,38 @@ impl FrameLatencyWaitable {
                 crate::dlss::diag(
                     "[DLSS FG] DXGI returned no frame-latency waitable object; queue wait unavailable",
                 );
-                Self(None)
+                Self { handle: None, wait_warning_reported: Cell::new(false) }
             } else {
                 crate::dlss::diag(
                     "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
                 );
-                Self(Some(handle))
+                Self { handle: Some(handle), wait_warning_reported: Cell::new(false) }
             }
         }
     }
 
     fn wait(&self) {
-        let Some(handle) = self.0 else {
+        let Some(handle) = self.handle else {
             return;
         };
-        let result = unsafe { WaitForSingleObject(handle, INFINITE) };
-        if result == WAIT_FAILED {
-            crate::dlss::diag(
-                "[DLSS FG] WaitForSingleObject(frame-latency waitable) failed; continuing without CPU queue wait",
-            );
+        // A lost/occluded swapchain must not hold the render/UI thread forever.
+        // A healthy DXGI latency event signals promptly; after a bounded escape
+        // keep the handle active and try again on the next redraw.
+        const WAIT_TIMEOUT_MS: u32 = 250;
+        let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
+        if (result == WAIT_FAILED || result == WAIT_TIMEOUT)
+            && !self.wait_warning_reported.replace(true)
+        {
+            crate::dlss::diag(&format!(
+                "[DLSS FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); continuing and retaining the DXGI queue cap"
+            ));
         }
     }
 }
 
 impl Drop for FrameLatencyWaitable {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
             unsafe {
                 CloseHandle(handle);
             }
