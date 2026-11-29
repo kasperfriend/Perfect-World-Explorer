@@ -542,6 +542,14 @@ fn image_bc_format(rgba: &[u8]) -> Format {
     }
 }
 
+fn wgpu_image_bc_format(format: Format) -> wgpu::TextureFormat {
+    match format {
+        Format::Dxt1 => wgpu::TextureFormat::Bc1RgbaUnorm,
+        Format::Dxt3 | Format::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
+        Format::Uncompressed(_) => unreachable!("ordinary image BC encoder only selects BC formats"),
+    }
+}
+
 fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -570,13 +578,9 @@ fn upload_image(
     } else {
         None
     };
-    let texture_format = match bc_format {
-        Some(Format::Dxt1) => wgpu::TextureFormat::Bc1RgbaUnorm,
-        Some(Format::Dxt5) => wgpu::TextureFormat::Bc3RgbaUnorm,
-        Some(Format::Dxt3) => wgpu::TextureFormat::Bc3RgbaUnorm,
-        Some(Format::Uncompressed(_)) => unreachable!("image encoder only selects BC formats"),
-        None => wgpu::TextureFormat::Rgba8Unorm,
-    };
+    let texture_format = bc_format
+        .map(wgpu_image_bc_format)
+        .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(match bc_format {
             Some(Format::Dxt1) => "model image BC1 mip chain",
@@ -938,6 +942,18 @@ mod tests {
         assert_eq!(image_bc_format(&opaque), Format::Dxt1);
         assert_eq!(image_bc_format(&binary_alpha), Format::Dxt1);
         assert_eq!(image_bc_format(&partial_alpha), Format::Dxt5);
+        assert_eq!(
+            wgpu_image_bc_format(image_bc_format(&opaque)),
+            wgpu::TextureFormat::Bc1RgbaUnorm
+        );
+        assert_eq!(
+            wgpu_image_bc_format(image_bc_format(&binary_alpha)),
+            wgpu::TextureFormat::Bc1RgbaUnorm
+        );
+        assert_eq!(
+            wgpu_image_bc_format(image_bc_format(&partial_alpha)),
+            wgpu::TextureFormat::Bc3RgbaUnorm
+        );
     }
 
     #[test]
