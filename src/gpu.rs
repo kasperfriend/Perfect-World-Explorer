@@ -1210,9 +1210,6 @@ impl FrameBudget {
 
     /// Fold in a stage measured outside `render` (the minimap's own pass).
     fn note(&mut self, stage: usize, started: Instant) {
-        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
-            return;
-        }
         self.stage_ms[stage] += started.elapsed().as_secs_f64() * 1000.;
     }
 
@@ -4580,8 +4577,10 @@ impl Renderer {
         if !full_world {
             self.queue_main_runs();
         }
-        self.frame_budget.note(STAGE_MINIMAP, started);
-        self.frame_budget.passes += 1;
+        if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            self.frame_budget.note(STAGE_MINIMAP, started);
+            self.frame_budget.passes += 1;
+        }
     }
     /// Re-queues the main view's indirect terrain records for the next submit.
     /// Every pass drawn through the main matrix (`Main`, `Fog` and both
