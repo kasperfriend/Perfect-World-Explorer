@@ -90,7 +90,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gpu.rs` | 6392 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
 | `src/gpu.rs` | 8560 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
 | `src/gpu.rs` | 8653 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 9528 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
+| `src/gpu.rs` | 9498 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
 | `src/gpu.rs` | 10522 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
 | `src/gpu.rs` | 10677 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
 | `src/gpu.rs` | 11011 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
