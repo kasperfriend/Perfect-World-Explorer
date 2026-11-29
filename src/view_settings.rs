@@ -1458,8 +1458,14 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         }
         // The retired experimental `reflex` token migrates to VSync. Near-miss
         // values remain invalid and also fall back safely to VSync.
-        assert_eq!(ViewSettings::decode("latency=reflex\n").latency, LatencyMode::Vsync);
-        assert_eq!(ViewSettings::decode("latency=reflex (decoupled)\n").latency, LatencyMode::Vsync);
+        assert_eq!(
+            ViewSettings::decode("latency=reflex\n").latency,
+            LatencyMode::Vsync
+        );
+        assert_eq!(
+            ViewSettings::decode("latency=reflex (decoupled)\n").latency,
+            LatencyMode::Vsync
+        );
         for junk in [
             "latency=\n",
             "latency=reflexx\n",
