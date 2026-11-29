@@ -479,8 +479,8 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
     // Match the deterministic WGSL pattern; no per-pixel random shimmer.
     float rotation = 0.78539816339;
     float2 disc_offsets[4] = {
-        float2(0.35355339, 0.0), float2(-0.35355339, 0.0),
-        float2(0.0, 0.35355339), float2(0.0, -0.35355339)
+        float2(0.65, 0.0), float2(-0.65, 0.0),
+        float2(0.0, 0.65), float2(0.0, -0.65)
     };
 
     uint opaque_offset = uint(round(params.fog.w));
@@ -493,24 +493,36 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         float height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         float density = 0.0012 * height_density;
         float optical_step = density * step_length;
-        float visible_fraction = 0.0;
-
-        [unroll]
-        for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
-            float2 offset = disc_offsets[disc_index];
-            float c = cos(rotation);
-            float s = sin(rotation);
-            float2 rotated = float2(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
-            float3 light_sample_dir = normalize(light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius);
-            bool blocked = occluded_fast(
-                sample_pos + light_sample_dir * 0.18,
-                light_sample_dir,
-                0.08,
-                min(params.lens.y, 2048.0),
-                opaque_offset,
-                tri_count
-            );
-            visible_fraction += blocked ? 0.0 : 0.25;
+        // Most samples are fully lit: use one centre ray there and only
+        // evaluate the finite source taps when the centre ray is occluded.
+        bool centre_blocked = occluded_fast(
+            sample_pos + light_dir * 0.18,
+            light_dir,
+            0.08,
+            min(params.lens.y, 2048.0),
+            opaque_offset,
+            tri_count
+        );
+        float visible_fraction = 1.0;
+        if (centre_blocked) {
+            visible_fraction = 0.0;
+            [unroll]
+            for (uint disc_index = 0u; disc_index < 4u; ++disc_index) {
+                float2 offset = disc_offsets[disc_index];
+                float c = cos(rotation);
+                float s = sin(rotation);
+                float2 rotated = float2(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+                float3 light_sample_dir = normalize(light_dir + (light_tangent * rotated.x + light_bitangent * rotated.y) * angular_radius);
+                bool blocked = occluded_fast(
+                    sample_pos + light_sample_dir * 0.18,
+                    light_sample_dir,
+                    0.08,
+                    min(params.lens.y, 2048.0),
+                    opaque_offset,
+                    tri_count
+                );
+                visible_fraction += blocked ? 0.0 : 0.25;
+            }
         }
 
         float view_transmittance = exp(-optical_depth);
