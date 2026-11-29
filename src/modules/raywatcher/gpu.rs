@@ -1092,24 +1092,25 @@ fn volumetric_god_rays(
     let light_basis = orthonormal_basis(light_dir);
     let angular_radius = tan(clamp(params.lens.z, 0.004363323, 0.05235988));
     let step_length = march_distance / 10.0;
-    let base_jitter = ign(pixel, 0u);
 
     var optical_depth = 0.0;
     var scattered = vec3<f32>(0.0);
     for (var step_index = 0u; step_index < 10u; step_index = step_index + 1u) {
-        let step_noise = ign(pixel + vec2<u32>(step_index * 13u + 5u, step_index * 7u + 11u), 0u);
-        let t = (f32(step_index) + 0.5 + (base_jitter - 0.5) * 0.34) * step_length;
+        // Fixed stratification keeps the additive light lane smooth and stable
+        // instead of injecting per-pixel noise that this lane cannot denoise.
+        let t = (f32(step_index) + 0.5) * step_length;
         let sample_pos = origin + view_dir * t;
 
         // A gently stratified atmosphere: denser near the ground, with only
         // low-amplitude world-space variation so the beams remain smooth.
         let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
         let wisps = 0.94 + 0.06 * sin(dot(sample_pos, vec3<f32>(0.013, 0.009, 0.011)));
-        let density = 0.00215 * height_density * wisps;
+        let density = 0.0032 * height_density * wisps;
         let optical_step = density * step_length;
 
-        let angle = f32(step_index) * 2.39996323 + step_noise * 6.2831853;
-        let disk_radius = angular_radius * sqrt(step_noise);
+        let disk_u = (f32(step_index) + 0.5) / 10.0;
+        let angle = f32(step_index) * 2.39996323;
+        let disk_radius = angular_radius * sqrt(disk_u);
         let light_sample_dir = normalize(
             light_dir + light_basis * vec3<f32>(cos(angle) * disk_radius, sin(angle) * disk_radius, 0.0)
         );
@@ -1122,7 +1123,7 @@ fn volumetric_god_rays(
         );
         if (!blocked) {
             let view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.28 * moon_boost);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.75 * moon_boost);
         }
         optical_depth += optical_step * 0.58;
     }
@@ -3235,7 +3236,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Sky is already passed through by the reconstruction prep stage. Keep
     // that exact result when this compositor is only restoring native water.
     if (z_center <= 0.0) {
-        return select(raster, textureLoad(src_rt, px, 0), comp_params.y > 0.5);
+        // RT replacement/RR already includes the sky result. In the ordinary
+        // layered path, combine the independently scattered volume with the
+        // untouched raster sky rather than discarding the RT sky contribution.
+        if (comp_params.y > 0.5) {
+            return textureLoad(src_rt, px, 0);
+        }
+        let sky_volume = textureSampleLevel(src_reflection, src_samp, i.uv, 0.0).rgb;
+        return vec4<f32>(max(raster.rgb + sky_volume, vec3<f32>(0.0)), raster.a);
     }
 
     let n_center_coord = clamp(
