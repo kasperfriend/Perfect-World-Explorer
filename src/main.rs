@@ -1594,11 +1594,11 @@ impl FrameGenMethod {
 ///   while low-latency mode is on — so this is a latency improvement *relative
 ///   to VSync*, not a replacement for it.
 ///
-/// XeLL is not tied to XeSS: it works with any upscaler, with frame generation
-/// and with Upscaling Off. The one hard constraint is that XeSS Frame
-/// Generation needs its own XeLL context, and Intel's cross-vendor rule is that
-/// a non-Intel GPU only gets XeLL latency reduction while XeSS-FG is running;
-/// [`support_latency`] and [`latency_owner`] encode both rules.
+/// XeLL is supported only on Intel Arc A-Series or later. With Frame
+/// Generation Off the viewer owns its context; XeSS-FG owns the mandatory
+/// context internally. FSR/DLSS frame generation are not combined with a
+/// separate XeLL wait. [`support_latency`] and [`latency_owner`] encode these
+/// ownership and hardware rules.
 ///
 /// The former experimental "Reflex" option was removed: it was a fixed-rate
 /// CPU sleep layered on top of VSync, not NVIDIA Reflex/Streamline. Its guessed
@@ -1848,13 +1848,10 @@ pub fn multiplier_support_for_refresh(
 
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
 ///
-/// XeLL's SDK can load on every vendor, but the driver-side latency
-/// reduction on non-Intel GPUs is only enabled while XeSS Frame Generation is
-/// active. Intel also requires other wait-based frame limiters to be disabled.
-/// Accordingly standalone XeLL is available only with Frame Generation Off;
-/// XeLL is supported on Intel Arc A-Series or later only. XeSS-FG owns its
-/// mandatory context, while FSR/DLSS-FG are not combined with an independent
-/// XeLL session.
+/// Intel's XeLL guide limits supported hardware to Intel Arc A-Series or
+/// later and requires other wait-based frame limiters to be disabled. XeSS-FG
+/// owns its mandatory context, while FSR/DLSS-FG are not combined with an
+/// independent XeLL session.
 pub fn support_latency(
     mode: LatencyMode,
     frame_generation: FrameGenMethod,
@@ -2027,8 +2024,7 @@ impl Support {
     }
 
     /// The explanation for this option whether it is available or not: a
-    /// disabled reason, or the caveat that comes with an available option
-    /// (XeLL on a non-Intel GPU, for instance).
+    /// disabled reason, or the caveat that comes with an available option.
     pub fn note(&self) -> Option<&str> {
         match self {
             Self::Available(note) if !note.is_empty() => Some(note),
