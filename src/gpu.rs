@@ -636,8 +636,8 @@ fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let index = (((sorted.len() - 1) as f64) * percentile.clamp(0.0, 1.0)).ceil() as usize;
-    sorted[index.min(sorted.len() - 1)]
+    let rank = ((sorted.len() as f64) * percentile.clamp(0.0, 1.0)).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
 impl FramePacingBudget {
@@ -11679,7 +11679,7 @@ mod frame_percentile_tests {
     fn frame_percentiles_use_nearest_rank_and_handle_empty_samples() {
         assert_eq!(frame_percentile(&[], 0.95), 0.0);
         let samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        assert_eq!(frame_percentile(&samples, 0.50), 6.0);
+        assert_eq!(frame_percentile(&samples, 0.50), 5.0);
         assert_eq!(frame_percentile(&samples, 0.95), 10.0);
         assert_eq!(frame_percentile(&samples, 0.99), 10.0);
     }
