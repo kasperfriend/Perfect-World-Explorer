@@ -363,6 +363,10 @@ once-per-second reports:
   The reported redraw rate is the application-rendered rate; frame generation
   may display additional frames.
 
+D3D12 native command-ring fence waits above 0.25 ms are also logged with
+their subsystem tag, so a slow upscaler/FG stage can be tied to an actual
+allocator-reuse stall rather than guessed from its aggregate time.
+
 These are CPU-side timings, not GPU execution timestamps. A long scene or
 upscaler stage can include driver/queue back-pressure, so it is not proof that
 the corresponding shader workload alone is slow. Compare the stage breakdown
