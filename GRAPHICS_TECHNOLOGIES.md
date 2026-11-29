@@ -361,7 +361,7 @@ once-per-second reports:
   starts, vendor pacing waits (DXGI waitable object / XeLL sleep), whole-world
   page-upload CPU time, world-render CPU time, Raywatcher planning/tracing,
   temporal upscaler CPU submission, frame-generation preparation, swapchain
-  surface acquisition, final present call, unclassified CPU work (UI and setup),
+  surface acquisition, frame-generation finish/present call, unclassified CPU work (UI and setup),
   and total redraw CPU time. Interval and total-redraw samples include p95/p99/max
   so occasional hitches remain visible even when averages look healthy. The
   reported redraw rate is the application-rendered rate; frame generation may
