@@ -1142,20 +1142,23 @@ impl FarTrees {
         if instances.is_empty() {
             instances.push(Instance::zeroed())
         }
-        let image = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("far tree textures"),
-            size: wgpu::Extent3d {
-                width: side as u32,
-                height: side as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 8,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        }), crate::mem_stats::Category::Other);
+        let image = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("far tree textures"),
+                        size: wgpu::Extent3d {
+                            width: side as u32,
+                            height: side as u32,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 8,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &image,
@@ -1264,19 +1267,25 @@ impl FarTrees {
         if rocking_samples.is_empty() {
             rocking_samples.resize(64, [0.; 4]);
         }
-        let rocking_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("client sampled SpeedTree leaf rocking"),
-            contents: bytemuck::cast_slice(&rocking_samples),
-            usage: wgpu::BufferUsages::STORAGE,
-        }), crate::mem_stats::Category::Other);
+        let rocking_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("client sampled SpeedTree leaf rocking"),
+                        contents: bytemuck::cast_slice(&rocking_samples),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         if leaf_normals.is_empty() {
             leaf_normals.push([0.; 4]);
         }
-        let leaf_normal_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("SpeedTree leaf normals"),
-            contents: bytemuck::cast_slice(&leaf_normals),
-            usage: wgpu::BufferUsages::STORAGE,
-        }), crate::mem_stats::Category::Other);
+        let leaf_normal_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("SpeedTree leaf normals"),
+                        contents: bytemuck::cast_slice(&leaf_normals),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("far trees"),
             entries: &[
@@ -1424,16 +1433,22 @@ impl FarTrees {
             multisample: Default::default(),
             multiview: None,
         });
-        let vertices = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("far tree vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        }), crate::mem_stats::Category::Other);
-        let indices = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("far tree indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        }), crate::mem_stats::Category::Other);
+        let vertices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("far tree vertices"),
+                        contents: bytemuck::cast_slice(&vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
+        let indices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("far tree indices"),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         let instance_count = instances.len() / 3;
         // The loaded records seed the buffer and are then released: production
         // never rebuilds them on the CPU again (the compute pass owns the
@@ -1443,14 +1458,17 @@ impl FarTrees {
         let capacity = seed.len();
         // The instance buffer is the LOD compute pass's output as well as the
         // vertex input, so it keeps every (group, level) slice allocated once.
-        let instances = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree instances (LOD compute target)"),
-            contents: bytemuck::cast_slice(&seed),
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        }), crate::mem_stats::Category::Other);
+        let instances = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("tree instances (LOD compute target)"),
+                        contents: bytemuck::cast_slice(&seed),
+                        usage: wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         // Placement table, per-group constants and the indirect args are built
         // once here. Nothing per-frame is uploaded any more: a camera move only
         // dispatches `LOD_COMPUTE` over the placement table.
@@ -1482,22 +1500,31 @@ impl FarTrees {
             });
         }
         let placement_count = placement_data.len() as u32;
-        let placement_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree placements"),
-            contents: bytemuck::cast_slice(&placement_data),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
-        let lod_group_buffer = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree lod groups"),
-            contents: bytemuck::cast_slice(&group_data),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        }), crate::mem_stats::Category::Other);
-        let lod_params = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tree lod params"),
-            size: std::mem::size_of::<LodParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }), crate::mem_stats::Category::Other);
+        let placement_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("tree placements"),
+                        contents: bytemuck::cast_slice(&placement_data),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_group_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("tree lod groups"),
+                        contents: bytemuck::cast_slice(&group_data),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("tree lod params"),
+                        size: std::mem::size_of::<LodParams>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         // One indirect call for the whole batch list needs `multi_draw`, and
         // pointing each record at its own slice of the instance buffer needs
         // `first_instance` inside an indirect call. Both are optional features;
@@ -1521,14 +1548,17 @@ impl FarTrees {
             args.push(record(0..0, 0..0));
         }
         let lod_args_reset = bytemuck::cast_slice::<DrawIndexedArgs, u8>(&args).to_vec();
-        let lod_args = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree lod indirect args"),
-            contents: &lod_args_reset,
-            usage: wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        }), crate::mem_stats::Category::Other);
+        let lod_args = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("tree lod indirect args"),
+                        contents: &lod_args_reset,
+                        usage: wgpu::BufferUsages::INDIRECT
+                            | wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         let lod_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tree lod compute"),
             source: wgpu::ShaderSource::Wgsl(LOD_COMPUTE.into()),
@@ -2014,12 +2044,15 @@ impl FarTrees {
         offset: u64,
         size: u64,
     ) -> Vec<u8> {
-        let read = crate::mem_stats::TrackedGpuBuffer::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tree lod readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }), crate::mem_stats::Category::Other);
+        let read = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("tree lod readback"),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+            crate::mem_stats::Category::Other,
+        );
         let mut e = device.create_command_encoder(&Default::default());
         e.copy_buffer_to_buffer(buffer, offset, &read, 0, size);
         queue.submit(Some(e.finish()));
