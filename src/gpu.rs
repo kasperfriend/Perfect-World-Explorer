@@ -616,9 +616,8 @@ struct FramePacingBudget {
     since: Option<Instant>,
     last_redraw: Option<Instant>,
     frames: u32,
-    /// Interval, pacing wait, world recording, upscaler/post, FG prepare,
-    /// whole-world uploads, scene recording, upscaler/post, FG prepare,
-    /// present, and complete redraw duration.
+    /// Interval, pacing wait, whole-world uploads, scene recording,
+    /// upscaler/post, FG prepare, present, and complete redraw duration.
     totals_ms: [f64; 8],
     worst_total_ms: f64,
     max_interval_ms: f64,
