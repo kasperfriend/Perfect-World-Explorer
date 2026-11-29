@@ -42,6 +42,7 @@ use super::imp::{
 };
 use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
+use std::cell::Cell;
 use std::ffi::c_void;
 use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
@@ -56,7 +57,7 @@ use winapi::shared::dxgiformat::{
 use winapi::um::d3d12 as d3d12_ty;
 use winapi::um::handleapi::CloseHandle;
 use winapi::um::synchapi::WaitForSingleObject;
-use winapi::um::winbase::{INFINITE, WAIT_FAILED};
+use winapi::um::winbase::{WAIT_FAILED, WAIT_TIMEOUT};
 use winapi::um::winnt::HANDLE;
 use winapi::Interface;
 
@@ -254,6 +255,7 @@ pub struct FrameGeneration {
     /// AMD recommends waiting on it before starting each frame so the CPU
     /// cannot build an unbounded queue behind the frame-generation presenter.
     frame_latency_waitable: Option<HANDLE>,
+    frame_latency_wait_warning_reported: Cell<bool>,
     /// `true` while the proxy is valid.
     proxy_alive: bool,
     size: (u32, u32),
@@ -707,6 +709,7 @@ impl FrameGeneration {
             swapchain_context,
             proxy,
             frame_latency_waitable,
+            frame_latency_wait_warning_reported: Cell::new(false),
             proxy_alive: true,
             size: display_extent,
             render_extent,
@@ -734,9 +737,18 @@ impl FrameGeneration {
         let Some(handle) = self.frame_latency_waitable else {
             return;
         };
-        let result = unsafe { WaitForSingleObject(handle, INFINITE) };
-        if result == WAIT_FAILED {
-            super::diag("[FSR FG] WaitForSingleObject(frame-latency waitable) failed; continuing without the CPU queue wait");
+        // A driver/device-loss or occlusion edge must not leave the UI thread
+        // blocked forever. A normal frame-latency event signals far sooner;
+        // after this bounded escape we keep the waitable active and try again
+        // on the next redraw, preserving DXGI's maximum-queue cap.
+        const WAIT_TIMEOUT_MS: u32 = 250;
+        let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
+        if (result == WAIT_FAILED || result == WAIT_TIMEOUT {
+            && !self.frame_latency_wait_warning_reported.replace(true)
+        }) {
+            super::diag(&format!(
+                "[FSR FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); continuing and retaining the DXGI queue cap"
+            ));
         }
     }
 
