@@ -664,6 +664,17 @@ fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
+/// Preserve the actual elapsed time for temporal vendor inputs. Camera
+/// motion intentionally uses a shorter capped delta after a hitch so a window
+/// drag or debugger pause cannot teleport the viewer, but temporal upscalers
+/// and frame generators need to know the real interval between rendered frames.
+fn vendor_frame_time_delta_ms(elapsed_seconds: f32) -> f32 {
+    if !elapsed_seconds.is_finite() {
+        return 0.1;
+    }
+    (elapsed_seconds.max(0.0) * 1000.0).clamp(0.1, 1000.0)
+}
+
 fn framegen_base_rate_warning(
     method: crate::FrameGenMethod,
     base_fps: f64,
@@ -9046,12 +9057,13 @@ pub fn run(
                             }
                         }
                     }
-                    // Use the same clamped frame time as camera movement. A fixed
-                    // 64-unit cutoff falsely classified high-speed/boosted movement
-                    // as a teleport, clearing every temporal RT/upscaler history
-                    // while the camera was still moving normally.
-                    let dt = last.elapsed().as_secs_f32().min(0.1);
+                    // Camera movement and simulation intentionally cap large
+                    // deltas so window drags/debugger pauses cannot teleport the
+                    // viewer. Keep the raw interval separately for vendor temporal
+                    // inputs later in the frame.
+                    let frame_elapsed_seconds = last.elapsed().as_secs_f32();
                     last = Instant::now();
+                    let dt = frame_elapsed_seconds.clamp(0.0, 0.1);
                     let movement_speed = settings.camera_speed
                         * if keys.contains(&KeyCode::ShiftLeft) { settings.boost } else { 1.0 };
                     let camera_jumped = camera_cut_detected(
@@ -9628,7 +9640,8 @@ pub fn run(
                             // how far content moves per frame
                             // (`NVSDK_NGX_Parameter_FrameTimeDeltaInMsec`), and FFX
                             // frame generation takes the same value.
-                            let frame_time_ms = (dt * 1000.0).clamp(0.1, 1000.0);
+                            let frame_time_ms =
+                                vendor_frame_time_delta_ms(frame_elapsed_seconds);
                             // The offset the world was actually rendered with this
                             // frame, from whichever upscaler is active. Every
                             // frame-generation prepare has to see this exact value:
@@ -12201,5 +12214,26 @@ mod gpu_timestamp_tests {
         assert_eq!(gpu_timestamp_delta_ms(1, 2, 0.0), None);
         assert_eq!(gpu_timestamp_delta_ms(1, 2, f64::NAN), None);
         assert_eq!(gpu_timestamp_delta_ms(0, 20_000_000_000, 1_000.0), None);
+    }
+}
+
+#[cfg(test)]
+mod vendor_frame_time_delta_tests {
+    use super::*;
+
+    #[test]
+    fn vendor_delta_preserves_real_elapsed_time_beyond_simulation_cap() {
+        assert!((vendor_frame_time_delta_ms(1.0 / 60.0) - 1000.0 / 60.0).abs() < 0.001);
+        assert_eq!(vendor_frame_time_delta_ms(0.1), 100.0);
+        assert_eq!(vendor_frame_time_delta_ms(0.25), 250.0);
+        assert_eq!(vendor_frame_time_delta_ms(2.0), 1000.0);
+    }
+
+    #[test]
+    fn vendor_delta_is_bounded_and_handles_invalid_values() {
+        assert_eq!(vendor_frame_time_delta_ms(0.0), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(-1.0), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(f32::NAN), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(f32::INFINITY), 0.1);
     }
 }
