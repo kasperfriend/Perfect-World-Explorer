@@ -2153,7 +2153,7 @@ struct Renderer {
 /// channel of its own and zero is a legal vector — the consumer must be able to
 /// tell "no producer wrote this pixel" from "the producer says it did not move".
 fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
-    crate::mem_stats::TrackedGpuTexture::new(let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("object motion vectors"),
         size: wgpu::Extent3d {
             width: w.max(1),
@@ -2168,10 +2168,11 @@ fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (crate::mem_stats:
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
-    }), crate::mem_stats::Category::RenderTarget, crate::mem_stats::texture_allocation_bytes(wgpu::TextureFormat::Rgba16Float, w, h, 1, 1, 1));
+    }), crate::mem_stats::Category::RenderTarget);
     let view = texture.create_view(&Default::default());
     (texture, view)
 }
+
 pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),

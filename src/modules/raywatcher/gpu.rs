@@ -3849,7 +3849,7 @@ fn plane(
     (texture, view)
 }
 
-fn depth_plane(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+fn depth_plane(device: &wgpu::Device, w: u32, h: u32) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
     let texture = crate::mem_stats::TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
         label: Some("raywatcher depth"),
         size: wgpu::Extent3d {
@@ -3973,7 +3973,7 @@ pub struct RaywatcherGpu {
         wgpu::TextureFormat,
         crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
         wgpu::BindGroup,
     )>,
@@ -3991,7 +3991,7 @@ pub struct RaywatcherGpu {
         wgpu::BindGroup,
     )>,
     /// Interpolated result, at the render extent, for the upscaler to consume.
-    pub output: wgpu::Texture,
+    pub output: crate::mem_stats::TrackedGpuTexture,
     pub output_view: wgpu::TextureView,
     /// Previous frame's view-projection matrix for static camera reprojection.
     prev_view_projection: Option<glam::Mat4>,
@@ -5445,7 +5445,7 @@ impl RaywatcherGpu {
                 queue.submit(Some(pending.finish()));
                 // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
                 let dst_guide: Option<&wgpu::Texture> = None;
-                let dst_albedo = skip_inhouse.then_some(&self.grid.albedo);
+                let dst_albedo: Option<&wgpu::Texture> = skip_inhouse.then_some(&*self.grid.albedo);
                 packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
                 packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
                 match dxr.trace(

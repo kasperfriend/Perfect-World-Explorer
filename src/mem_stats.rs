@@ -179,7 +179,7 @@ pub fn texture_allocation_bytes(
                 | wgpu::TextureFormat::Bgra8Unorm
                 | wgpu::TextureFormat::Bgra8UnormSrgb
                 | wgpu::TextureFormat::Rgb10a2Unorm
-                | wgpu::TextureFormat::Rg11b10Ufloat => 4,
+                | wgpu::TextureFormat::Rg11b10Float => 4,
                 wgpu::TextureFormat::Rg32Uint
                 | wgpu::TextureFormat::Rg32Sint
                 | wgpu::TextureFormat::Rg32Float
