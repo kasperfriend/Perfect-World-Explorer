@@ -351,7 +351,7 @@ double-waited when XeSS-FG already called `xellSleep`. Legacy
 Enable the `TimingFrame` channel in the Logging tab to get two complementary
 once-per-second reports:
 
-- `CPU frame` splits renderer command recording into visibility, opaque scene,
+- `CPU frame` splits renderer command recording into visibility, frame setup, opaque scene,
   models, add-ons, clouds/weather/water, extra water views, post, minimap and
   remaining renderer work. This is CPU time spent inside the world renderer.
 - `End-to-end pacing` spans the full redraw transaction: time between redraw
