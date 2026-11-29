@@ -1737,27 +1737,17 @@ fn fog_temporal_accumulate(
             );
             let old_index = u32(old_pixel.y) * extent.x + u32(old_pixel.x);
             let old_base = old_index * FOG_HISTORY_WORDS_PER_PIXEL;
-            if (parity == 0u) {
-                previous = vec4<f32>(
-                    bitcast<f32>(fog_history_b[old_base]),
-                    bitcast<f32>(fog_history_b[old_base + 1u]),
-                    bitcast<f32>(fog_history_b[old_base + 2u]),
-                    bitcast<f32>(fog_history_b[old_base + 3u]),
-                );
-                previous_depth = fog_unpack_depth(fog_history_b[old_base + 4u]);
-                previous_lighting = fog_unpack_lighting(fog_history_b[old_base + 4u]);
-                previous_meta = fog_history_b[old_base + 5u];
-            } else {
-                previous = vec4<f32>(
-                    bitcast<f32>(fog_history_a[old_base]),
-                    bitcast<f32>(fog_history_a[old_base + 1u]),
-                    bitcast<f32>(fog_history_a[old_base + 2u]),
-                    bitcast<f32>(fog_history_a[old_base + 3u]),
-                );
-                previous_depth = fog_unpack_depth(fog_history_a[old_base + 4u]);
-                previous_lighting = fog_unpack_lighting(fog_history_a[old_base + 4u]);
-                previous_meta = fog_history_a[old_base + 5u];
-            }
+            let parity_words = extent.x * extent.y * FOG_HISTORY_WORDS_PER_PIXEL;
+            let previous_base = old_base + select(0u, parity_words, parity == 0u);
+            previous = vec4<f32>(
+                bitcast<f32>(fog_history[previous_base]),
+                bitcast<f32>(fog_history[previous_base + 1u]),
+                bitcast<f32>(fog_history[previous_base + 2u]),
+                bitcast<f32>(fog_history[previous_base + 3u]),
+            );
+            previous_depth = fog_unpack_depth(fog_history[previous_base + 4u]);
+            previous_lighting = fog_unpack_lighting(fog_history[previous_base + 4u]);
+            previous_meta = fog_history[previous_base + 5u];
             old_count = previous_meta & 0x3fu;
             let valid_meta = previous_meta == (0x80000000u | old_count);
             let depth_error = abs(previous_depth - receiver_depth);
@@ -1783,24 +1773,16 @@ fn fog_temporal_accumulate(
         result = mix(current, clamped_history, history_weight);
         new_count = min(old_count + 1u, MAX_FOG_HISTORY_SAMPLES);
     }
-    let current_base = current_index * FOG_HISTORY_WORDS_PER_PIXEL;
+    let parity_words = extent.x * extent.y * FOG_HISTORY_WORDS_PER_PIXEL;
+    let current_base = parity * parity_words + current_index * FOG_HISTORY_WORDS_PER_PIXEL;
     let packed_depth_lighting = fog_pack_depth_lighting(receiver_depth, lighting_fingerprint);
     let packed_meta = 0x80000000u | new_count;
-    if (parity == 0u) {
-        fog_history_a[current_base] = bitcast<u32>(result.r);
-        fog_history_a[current_base + 1u] = bitcast<u32>(result.g);
-        fog_history_a[current_base + 2u] = bitcast<u32>(result.b);
-        fog_history_a[current_base + 3u] = bitcast<u32>(result.a);
-        fog_history_a[current_base + 4u] = packed_depth_lighting;
-        fog_history_a[current_base + 5u] = packed_meta;
-    } else {
-        fog_history_b[current_base] = bitcast<u32>(result.r);
-        fog_history_b[current_base + 1u] = bitcast<u32>(result.g);
-        fog_history_b[current_base + 2u] = bitcast<u32>(result.b);
-        fog_history_b[current_base + 3u] = bitcast<u32>(result.a);
-        fog_history_b[current_base + 4u] = packed_depth_lighting;
-        fog_history_b[current_base + 5u] = packed_meta;
-    }
+    fog_history[current_base] = bitcast<u32>(result.r);
+    fog_history[current_base + 1u] = bitcast<u32>(result.g);
+    fog_history[current_base + 2u] = bitcast<u32>(result.b);
+    fog_history[current_base + 3u] = bitcast<u32>(result.a);
+    fog_history[current_base + 4u] = packed_depth_lighting;
+    fog_history[current_base + 5u] = packed_meta;
     return result;
 }
 
@@ -1812,37 +1794,34 @@ fn fog_froxel_cell_index(x: u32, y: u32, z: u32) -> u32 {
 }
 
 fn fog_froxel_read(index: u32, previous: bool) -> vec4<f32> {
-    let base = index * 2u;
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let slices = max(u32(params.fog_froxel_meta.z), 1u);
+    let parity_stride = fw * fh * slices * 2u;
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
-    if (previous) {
-        if (parity == 0u) { return fog_froxels_b[base]; }
-        return fog_froxels_a[base];
-    }
-    if (parity == 0u) { return fog_froxels_a[base]; }
-    return fog_froxels_b[base];
+    let selected_parity = select(parity, 1u - parity, previous);
+    return fog_froxels[selected_parity * parity_stride + index * 2u];
 }
 
 fn fog_froxel_read_moments(index: u32, previous: bool) -> vec4<f32> {
-    let base = index * 2u + 1u;
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let slices = max(u32(params.fog_froxel_meta.z), 1u);
+    let parity_stride = fw * fh * slices * 2u;
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
-    if (previous) {
-        if (parity == 0u) { return fog_froxels_b[base]; }
-        return fog_froxels_a[base];
-    }
-    if (parity == 0u) { return fog_froxels_a[base]; }
-    return fog_froxels_b[base];
+    let selected_parity = select(parity, 1u - parity, previous);
+    return fog_froxels[selected_parity * parity_stride + index * 2u + 1u];
 }
 
 fn fog_froxel_write(index: u32, value: vec4<f32>, moments: vec4<f32>) {
-    let base = index * 2u;
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let slices = max(u32(params.fog_froxel_meta.z), 1u);
+    let parity_stride = fw * fh * slices * 2u;
     let parity = u32(round(params.fog_history_meta.y)) & 1u;
-    if (parity == 0u) {
-        fog_froxels_a[base] = value;
-        fog_froxels_a[base + 1u] = moments;
-    } else {
-        fog_froxels_b[base] = value;
-        fog_froxels_b[base + 1u] = moments;
-    }
+    let base = parity * parity_stride + index * 2u;
+    fog_froxels[base] = value;
+    fog_froxels[base + 1u] = moments;
 }
 
 fn fog_froxel_inject(id: vec3<u32>) {
