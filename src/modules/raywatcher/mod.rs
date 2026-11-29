@@ -170,6 +170,7 @@ impl Raywatcher {
             || settings.replace_raster != self.settings.replace_raster
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
+            || settings.effects != self.settings.effects
         {
             self.pending_reset = true;
         }
@@ -439,6 +440,12 @@ impl Raywatcher {
         ] {
             changed_effects |= ui.checkbox(slot, label).changed();
         }
+        changed_effects |= ui
+            .checkbox(&mut effects.volumetric_god_rays, "Volumetric god rays")
+            .on_hover_text(
+                "Ray-marches the world-space atmosphere and traces visibility toward the active sun or moon. Adds soft, light-coloured shafts over the RT lighting.",
+            )
+            .changed();
         if changed_effects {
             settings.effects = effects;
         }
@@ -690,6 +697,7 @@ impl Raywatcher {
             ("contact_shadows", effects.contact_shadows),
             ("moonlit_night", effects.moonlit_night),
             ("twilight_sky", effects.twilight_sky),
+            ("volumetric_god_rays", effects.volumetric_god_rays),
         ] {
             let _ = writeln!(out, "{name}={}", u8::from(on));
         }
@@ -770,6 +778,7 @@ impl Raywatcher {
             ("contact_shadows", &mut effects.contact_shadows),
             ("moonlit_night", &mut effects.moonlit_night),
             ("twilight_sky", &mut effects.twilight_sky),
+            ("volumetric_god_rays", &mut effects.volumetric_god_rays),
         ] {
             if let Some(v) = get(name).and_then(parse_flag) {
                 *slot = v;
@@ -797,7 +806,8 @@ impl Raywatcher {
             || s.samples != self.settings.samples
             || s.replace_raster != self.settings.replace_raster
             || s.point_light_shadows != self.settings.point_light_shadows
-            || s.debug_view != self.settings.debug_view;
+            || s.debug_view != self.settings.debug_view
+            || s.effects != self.settings.effects;
         self.settings = s;
         if reset {
             self.pending_reset = true;
