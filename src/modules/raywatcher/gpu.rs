@@ -99,6 +99,18 @@ pub struct RayParams {
 pub const FOG_HISTORY_WORDS_PER_PIXEL: u64 = 6;
 pub const FOG_HISTORY_BYTES_PER_PIXEL: u64 = FOG_HISTORY_WORDS_PER_PIXEL * 4;
 pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
+/// 3D camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
+pub const FOG_FROXEL_DIVISOR: u32 = 16;
+pub const FOG_FROXEL_SLICES: u32 = 16;
+pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 16;
+
+pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
+    (
+        render_extent.0.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
+        render_extent.1.max(1).div_ceil(FOG_FROXEL_DIVISOR).max(1),
+        FOG_FROXEL_SLICES,
+    )
+}
 /// Camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
 pub const FOG_FROXEL_DIVISOR: u32 = 16;
 pub const FOG_FROXEL_SLICES: u32 = 16;
@@ -565,6 +577,37 @@ fn create_fog_history_buffers(
             make("raywatcher volumetric fog history B"),
         ],
         enabled,
+    )
+}
+
+/// Allocate a camera-frustum-aligned 3D medium. The coarser XY grid and
+/// logarithmic depth slices bound memory while preserving near-camera detail.
+fn create_fog_froxel_buffers(
+    device: &wgpu::Device,
+    render_extent: (u32, u32),
+) -> ([wgpu::Buffer; 2], bool, (u32, u32, u32)) {
+    let extent = fog_froxel_extent(render_extent);
+    let cells = u64::from(extent.0)
+        .saturating_mul(u64::from(extent.1))
+        .saturating_mul(u64::from(extent.2));
+    let required = cells.saturating_mul(FOG_FROXEL_BYTES_PER_CELL);
+    let limits = device.limits();
+    let enabled = required <= u64::from(limits.max_storage_buffer_binding_size)
+        && required <= limits.max_buffer_size;
+    let size = if enabled { required.max(16) } else { 16 };
+    let make = |label| device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (
+        [
+            make("raywatcher froxel medium history A"),
+            make("raywatcher froxel medium history B"),
+        ],
+        enabled,
+        extent,
     )
 }
 
@@ -3962,6 +4005,7 @@ pub(crate) struct Pipelines {
     trace_layout: wgpu::BindGroupLayout,
     screen_raster_layout: wgpu::BindGroupLayout,
     fog_history_layout: wgpu::BindGroupLayout,
+    fog_froxel_layout: wgpu::BindGroupLayout,
     screen_raster_copy_layout: wgpu::BindGroupLayout,
     screen_raster_copy: wgpu::ComputePipeline,
     denoise_layout: wgpu::BindGroupLayout,
