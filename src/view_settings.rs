@@ -899,7 +899,7 @@ mod tests {
         s.dlss_sharpness = 0.7;
         s.xess_sharpness = 0.6;
         s.upscale_sdk_dir = "C:/sdk".into();
-        s.latency = LatencyMode::Reflex;
+        s.latency = LatencyMode::Xell;
         s.world_map_style = MapStyle::Original;
         s.minimap_style = MapStyle::Realistic;
         s.minimap_shape = MinimapShape::Circular;
@@ -1456,7 +1456,10 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             );
             assert_eq!(ViewSettings::decode(&encoded).latency, mode);
         }
-        // `reflex` is a real mode now, so only near-misses stay junk.
+        // The retired experimental `reflex` token migrates to VSync. Near-miss
+        // values remain invalid and also fall back safely to VSync.
+        assert_eq!(ViewSettings::decode("latency=reflex\n").latency, LatencyMode::Vsync);
+        assert_eq!(ViewSettings::decode("latency=reflex (decoupled)\n").latency, LatencyMode::Vsync);
         for junk in [
             "latency=\n",
             "latency=reflexx\n",
