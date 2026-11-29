@@ -786,6 +786,7 @@ impl DlssFrameGeneration {
             &self.prev_clip_to_clip as *const _ as *mut c_void,
         );
 
+        let evaluate_started = std::time::Instant::now();
         let mut failure = 0;
         for (step, target) in generated.iter_mut().enumerate() {
             self.params.set_u32(P_MULTI_FRAME_INDEX, step as u32 + 1);
@@ -803,6 +804,15 @@ impl DlssFrameGeneration {
                 failure = result;
                 break;
             }
+        }
+        let evaluate_ms = evaluate_started.elapsed().as_secs_f64() * 1000.0;
+        if evaluate_ms >= 1.0 {
+            crate::diag!(
+                TimingFrame,
+                "[DLSS FG] {} NGX EvaluateFeature calls CPU {:.2} ms",
+                generated.len(),
+                evaluate_ms
+            );
         }
 
         let mut restore = Vec::with_capacity(5 + generated.len());
