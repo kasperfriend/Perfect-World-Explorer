@@ -223,16 +223,23 @@ impl DlssFrameGeneration {
             backbuffer_format,
             generated_frames + 2,
         )?;
+        if prepared.desc.BufferCount < generated_frames + 2 {
+            unsafe { (*prepared.factory).Release() };
+            return Err(format!(
+                "DXGI only accepted a {}-buffer probe, but DLSS Frame Generation needs at least {} buffers for {} generated frame(s)",
+                prepared.desc.BufferCount,
+                generated_frames + 2,
+                generated_frames
+            ));
+        }
         let factory = prepared.factory;
         let mut desc = prepared.desc;
         let handover = prepared.report;
         // Two presents per app frame: no waitable object, see the module docs.
         desc.Flags &= !DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        // One backbuffer for the real frame and one per generated frame, plus
-        // DXGI's spare: a presented group cannot come out of fewer buffers.
-        // This has to be decided before the swapchain is created — the buffer
-        // count is an immutable property of it.
-        desc.BufferCount = desc.BufferCount.max(generated_frames + 2);
+        // `prepare` already probed this exact buffer count. Do not silently
+        // increase it after the probe: the SDK must receive a description that
+        // DXGI actually accepted.
         let mut fullscreen = prepared.fullscreen;
         crate::dlss::diag(&format!(
             "[DLSS FG] window hand-over: {handover}; proxy swapchain {}x{}, {} buffers, format 0x{:08x}, flags 0x{:x}",
