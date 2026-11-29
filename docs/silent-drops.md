@@ -133,7 +133,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/weather_gpu.rs` | 74 | `unwrap_or_default` | **unreachable** | `rain.speed_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 76 | `unwrap_or_default` | **unreachable** | `snow.speed_variation.unwrap_or_default(),` |
 | `src/windows_setup.rs` | 123 | `ok-question` | **probe** | `.ok()?` |
-| `src/windows_setup.rs` | 123 | `ok-question` | **probe** | `.ok()?` |
 | `src/windows_setup.rs` | 454 | `let-underscore` | **unreachable** | `let _ = tx.send(message);` |
 | `src/windows_setup.rs` | 1303 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
 | `src/windows_setup.rs` | 1334 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
