@@ -1270,9 +1270,7 @@ impl NativeCommandRing {
     fn wait_for_fence(&self, target: u64, tag: &str) -> Result<(), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while self.fence.get_value() < target {
-            let hr = self
-                .fence
-                .set_event_on_completion(self.fence_event, target);
+            let hr = self.fence.set_event_on_completion(self.fence_event, target);
             if hr < 0 {
                 return Err(format!(
                     "{tag}: registering D3D12 fence wait for value {target} failed (HRESULT 0x{hr:08x})"
@@ -1874,7 +1872,11 @@ impl FsrUpscaler {
         let rc = unsafe { (self.loader.dispatch)(&mut self.context, &dispatch.header) };
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
         if dispatch_ms >= 5.0 {
-            crate::diag!(TimingFrame, "[FSR] upscale SDK dispatch CPU {:.2} ms", dispatch_ms);
+            crate::diag!(
+                TimingFrame,
+                "[FSR] upscale SDK dispatch CPU {:.2} ms",
+                dispatch_ms
+            );
         }
         let restore = [
             barrier(
