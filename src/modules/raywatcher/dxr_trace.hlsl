@@ -24,17 +24,22 @@ struct Params {
     float4 point_light_meta;            // x: active light count (<= 128), y: pl_shadows, z: write_albedo, w: write_guide
     float4 point_lights_pos_rad[128];   // xyz: world pos, w: radius
     float4 point_lights_col_int[128];   // rgb: colour, w: intensity
+    float4 point_lights_axis_shape[128]; // xyz: axis, w: volumetric shape discriminant
+    float4 point_lights_source_data[128]; // x: source radius, y/z: spot cone cosines, w: casts shadow
     float4 point_light_bvh_meta;        // x: active node count
     float4 point_light_bvh_min[63];
     float4 point_light_bvh_max[63];
     uint4 point_light_order[32];        // four original light indices per vector
     float4 terrain_map_bounds;          // x: min_x, y: max_z, z: inv_diameter, w: valid (>0.5)
     column_major float4x4 prev_vp;
+    float4 prev_eye;
     float4 restir; // x=reservoir buffer enabled, y=max adaptive samples, z=spatial reuse count, w=history parity
     float4 celestial_dir;
     float4 celestial_radiance;
     float4 fog_controls;      // x=density, y=wind, z=weather, w=regional variation
-    float4 fog_history_meta;  // x=allocation valid, y=ping-pong parity, z=max history samples
+    float4 fog_history_meta;  // x=allocation valid, y=ping-pong parity, z=max history samples, w=froxel inject pass
+    float4 fog_scattering;    // x=HG anisotropy, y=scattering albedo, z=ambient/sky, w=multiple scattering
+    float4 fog_froxel_meta;   // x=width, y=height, z=log-depth slices, w=allocation valid
 };
 
 struct Tri {
@@ -88,6 +93,8 @@ RWStructuredBuffer<uint4> radiance_cache : register(u5);
 RWStructuredBuffer<RestirReservoir> restir_reservoirs : register(u6);
 RWStructuredBuffer<uint> fog_history_a : register(u7);
 RWStructuredBuffer<uint> fog_history_b : register(u8);
+RWStructuredBuffer<float4> fog_froxels_a : register(u9);
+RWStructuredBuffer<float4> fog_froxels_b : register(u10);
 
 static const float PI = 3.14159265;
 static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
