@@ -2411,6 +2411,16 @@ mod imp {
                     0.0
                 };
                 dxr_params.fog_history_meta[0] = if self.fog_history_enabled { 1.0 } else { 0.0 };
+                dxr_params.fog_history_meta[3] = 0.0;
+                dxr_params.fog_froxel_meta = [
+                    self.fog_froxel_extent.0 as f32,
+                    self.fog_froxel_extent.1 as f32,
+                    self.fog_froxel_extent.2 as f32,
+                    if self.fog_froxel_enabled { 1.0 } else { 0.0 },
+                ];
+                let mut injection_params = dxr_params;
+                injection_params.fog_history_meta[3] = 1.0;
+                self.fog_pass_cbvs[slot_idx].write_upload(bytemuck::bytes_of(&injection_params))?;
                 self.cbvs[slot_idx].write_upload(bytemuck::bytes_of(&dxr_params))?;
                 let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
 
@@ -2437,7 +2447,7 @@ mod imp {
                 // Boost #10: Only transition output UAV planes that will actually be copied
                 // back to wgpu; unused planes stay in COMMON/UAV without barrier flushes.
                 let out_used = [true, dst_guide.is_some(), true, true, dst_albedo.is_some()];
-                let mut pre_barriers: [d12::D3D12_RESOURCE_BARRIER; 14] = zeroed();
+                let mut pre_barriers: [d12::D3D12_RESOURCE_BARRIER; 16] = zeroed();
                 let mut pre_count = 0usize;
                 for res in in_resources {
                     let b = &mut pre_barriers[pre_count];
@@ -2485,6 +2495,14 @@ mod imp {
                     };
                     pre_count += 1;
                 }
+                for froxel_buffer in &self.fog_froxels {
+                    let barrier = &mut pre_barriers[pre_count];
+                    barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    *barrier.u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: froxel_buffer.resource,
+                    };
+                    pre_count += 1;
+                }
                 (*list).ResourceBarrier(pre_count as UINT, pre_barriers.as_ptr());
 
                 let mut heaps = [self.desc_heap];
@@ -2504,22 +2522,52 @@ mod imp {
                             0,
                             null_mut(),
                         );
+                        (*list).ClearUnorderedAccessViewUint(
+                            self.gpu_handle(18 + parity as u32),
+                            self.cpu_handle(18 + parity as u32),
+                            self.fog_froxels[parity].resource,
+                            &clear_values as *const [UINT; 4],
+                            0,
+                            null_mut(),
+                        );
                     }
-                    let mut clear_barriers: [d12::D3D12_RESOURCE_BARRIER; 2] = zeroed();
+                    let mut clear_barriers: [d12::D3D12_RESOURCE_BARRIER; 4] = zeroed();
                     for (index, fog_buffer) in self.fog_history.iter().enumerate() {
                         clear_barriers[index].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
                         *clear_barriers[index].u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
                             pResource: fog_buffer.resource,
                         };
                     }
-                    (*list).ResourceBarrier(2, clear_barriers.as_ptr());
+                    for (index, froxel_buffer) in self.fog_froxels.iter().enumerate() {
+                        clear_barriers[2 + index].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        *clear_barriers[2 + index].u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: froxel_buffer.resource,
+                        };
+                    }
+                    (*list).ResourceBarrier(4, clear_barriers.as_ptr());
                 }
                 (*list).SetComputeRootSignature(self.root_sig);
                 (*list).SetPipelineState(self.pso);
-                (*list).SetComputeRootConstantBufferView(0, self.cbvs[slot_idx].gpu_va);
                 (*list).SetComputeRootDescriptorTable(1, self.gpu_handle(0));
                 (*list).SetComputeRootDescriptorTable(2, self.gpu_handle(9));
-                (*list).Dispatch(w.div_ceil(8), h.div_ceil(8), 1); // Opt #13: 8x8 threadgroup
+                if self.fog_froxel_enabled {
+                    (*list).SetComputeRootConstantBufferView(0, self.fog_pass_cbvs[slot_idx].gpu_va);
+                    (*list).Dispatch(
+                        self.fog_froxel_extent.0.div_ceil(8),
+                        self.fog_froxel_extent.1.div_ceil(8),
+                        self.fog_froxel_extent.2,
+                    );
+                    let mut volume_barriers: [d12::D3D12_RESOURCE_BARRIER; 2] = zeroed();
+                    for (index, buffer) in self.fog_froxels.iter().enumerate() {
+                        volume_barriers[index].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        *volume_barriers[index].u.UAV_mut() = d12::D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: buffer.resource,
+                        };
+                    }
+                    (*list).ResourceBarrier(2, volume_barriers.as_ptr());
+                }
+                (*list).SetComputeRootConstantBufferView(0, self.cbvs[slot_idx].gpu_va);
+                (*list).Dispatch(w.div_ceil(8), h.div_ceil(8), 1); // Main 8x8 lighting integration
 
                 let mut post_barriers: [d12::D3D12_RESOURCE_BARRIER; 11] = zeroed();
                 let mut post_count = 0usize;
