@@ -11693,11 +11693,11 @@ mod frame_pacing_budget_tests {
         let start = Instant::now();
         budget.begin_frame(start);
         let interval = budget.begin_frame(start + Duration::from_millis(33));
-        budget.add(interval, 20.0, 3.0, 8.0, 2.0, 1.0, 2.0, 33.0);
+        budget.add(interval, 20.0, 3.0, 8.0, 2.0, 1.0, 2.0, 36.0);
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[2], 3.0);
-        assert_eq!(budget.totals_ms[7], 33.0);
+        assert_eq!(budget.totals_ms[7], 36.0);
     }
 }
 
