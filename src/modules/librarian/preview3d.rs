@@ -953,20 +953,24 @@ mod tests {
         );
         let (asset, poses) = crate::model_draw_fixture::fixture();
         let sampler = device.create_sampler(&Default::default());
-        let texture = std::sync::Arc::new(device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
+        let texture = std::sync::Arc::new(crate::model_texture_gpu::TrackedTexture::track(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+            4,
+            "Librarian preview test texture",
+        ));
         let draw = Draw::with_textures(
             &device,
             &queue,
