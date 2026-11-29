@@ -444,10 +444,10 @@ float3 volumetric_view_ray(uint2 pixel) {
     return normalize(far_p - near_p);
 }
 
-float hg_phase(float cos_theta, float anisotropy) {
+float volumetric_hg_phase(float cos_theta, float anisotropy) {
     float g = clamp(anisotropy, -0.95, 0.95);
     float denominator = max(1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0), 0.025);
-    return (1.0 - g * g) / pow(denominator, 1.5);
+    return (1.0 - g * g) / (12.5663706 * pow(denominator, 1.5));
 }
 
 // True World-Space Ray-Marched Volumetric God-Rays.
@@ -465,9 +465,9 @@ float3 volumetric_god_rays(float3 origin, float3 view_dir, float requested_dista
         return float3(0.0, 0.0, 0.0);
     }
 
-    float forward_phase = hg_phase(dot(view_dir, light_dir), 0.78);
-    float broad_phase = hg_phase(dot(view_dir, light_dir), 0.28);
-    float phase = forward_phase * 0.012 + broad_phase * 0.11;
+    float forward_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.78);
+    float broad_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.28);
+    float phase = forward_phase * 0.15 + broad_phase * 1.38;
     // Moonlight uses the same traced path but remains cool and restrained.
     float moon_boost = 1.0 + saturate((params.sun_colour.b - params.sun_colour.r) / 0.16) * 1.8;
 
