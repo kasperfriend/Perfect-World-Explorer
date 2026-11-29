@@ -7297,6 +7297,14 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("bool blocked = occluded_fast("));
         assert!(RAY_SHADER.contains("params.sun_colour.xyz"));
         assert!(dxr.contains("params.sun_colour.xyz"));
+        // Layered land multiplies rt.rgb by albedo, so atmospheric radiance
+        // must be placed into the compositor's independent additive lane.
+        assert!(RAY_SHADER.contains("store_refl += god_ray_scattering;"));
+        assert!(dxr.contains("store_refl += god_ray_scattering;"));
+        assert!(COMPOSITE_SHADER.contains("textureSampleLevel(src_reflection, src_samp, i.uv, 0.0)"));
+        assert!(COMPOSITE_SHADER.contains("raster.rgb + sky_volume"));
+        assert!(RAY_SHADER.contains("let fog_additive_scattering"));
+        assert!(dxr.contains("fog_additive_scattering"));
         assert!(RAY_SHADER.contains("point_light_halos"));
         assert!(dxr.contains("point_light_halos"));
 
