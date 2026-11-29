@@ -1298,7 +1298,8 @@ pub struct SdkReport {
     /// `libxess.dll` — XeSS Super Resolution (SM 6.4; Intel Arc or DP4a
     /// fallback on other vendors).
     pub xess: bool,
-    /// `libxess_fg.dll` — XeSS 2 Frame Generation.
+    /// `libxess_fg.dll` — XeSS 3 Frame Generation (Intel Arc or compatible
+    /// non-Intel Direct3D 12 GPUs with Shader Model 6.4).
     pub xess_frame_generation: bool,
     /// `libxell.dll` — Intel Xe Low Latency. Mandatory for XeSS Frame
     /// Generation: the proxy swapchain refuses to initialize without it.
@@ -1596,11 +1597,10 @@ impl FrameGenMethod {
 ///   while low-latency mode is on — so this is a latency improvement *relative
 ///   to VSync*, not a replacement for it.
 ///
-/// XeLL is supported only on Intel Arc A-Series or later. With Frame
-/// Generation Off the viewer owns its context; XeSS-FG owns the mandatory
-/// context internally. FSR/DLSS frame generation are not combined with a
-/// separate XeLL wait. [`support_latency`] and [`latency_owner`] encode these
-/// ownership and hardware rules.
+/// Standalone XeLL is Intel Arc-only when Frame Generation is Off. XeSS-FG
+/// owns its required XeLL context on Intel and supported non-Intel SM 6.4
+/// devices. FSR/DLSS frame generation are not combined with a separate XeLL
+/// wait. [`support_latency`] and [`latency_owner`] encode these rules.
 ///
 /// The former experimental "Reflex" option was removed: it was a fixed-rate
 /// CPU sleep layered on top of VSync, not NVIDIA Reflex/Streamline. Its guessed
@@ -1693,9 +1693,10 @@ pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> Lat
 ///
 /// * DLSS Frame Generation reports `DLSSG.MultiFrameCountMax` from the GPU
 ///   architecture — 1 (2x only) on Ada, up to 5 (6x) on Blackwell.
-/// * XeSS Frame Generation has `xefgSwapChainSetNumInterpolatedFrames` and
-///   reports its own maximum through `xefgSwapChainD3D12GetProperties`; the
-///   viewer asks for the setting and the runtime clamps to what it supports.
+/// * XeSS 3 supports single-frame x2 generation on compatible Intel and
+///   non-Intel GPUs. Multi Frame Generation adds up to three generated
+///   frames (x4) on Intel hardware only; the runtime reports the device maximum
+///   through `xefgSwapChainD3D12GetProperties`.
 /// * FSR Frame Generation interpolates exactly one frame per present
 ///   (`ffxDispatchDescFrameGeneration`), so it is 2x only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2298,9 +2299,10 @@ impl PairingVerdict {
 }
 
 /// The pairing table. DLSS Frame Generation (Streamline `sl.dlss_g`) and FSR 3
-/// Frame Generation are both documented by their vendors as usable with other
-/// temporal upscalers; XeSS Frame Generation is only documented for use with
-/// XeSS itself. Cross-vendor XeSS pairings are therefore rejected.
+/// Frame Generation are documented for use with other temporal upscalers.
+//// XeSS Frame Generation is documented with XeSS upscaling or native input;
+/// its GPU eligibility is cross-vendor for supported Shader Model 6.4 DX12
+/// devices.
 pub fn pairing(upscale: UpscaleMethod, frame_generation: FrameGenMethod) -> PairingVerdict {
     match frame_generation {
         FrameGenMethod::Off => PairingVerdict::Supported,
@@ -2794,7 +2796,7 @@ mod tests {
         assert!(!xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Off));
         assert!(xell_hardware_supported(&nvidia_rtx4070(), FrameGenMethod::Xess));
         assert!(xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Xess));
-        assert!(!xell_hardware_supported(&llvmpipe(), FrameGenMethod::Xess));
+        assert!(!xell_hardware_supported(&software(), FrameGenMethod::Xess));
     }
 
     /// The Latency setting: token round-trip, and the owner rule that decides
@@ -3942,7 +3944,7 @@ fn diagnose_framegen(args: &[String]) -> i32 {
     let sdk = probe_sdk(&parsed.sdk_dir);
     println!("SDK probe: {}", sdk.summary());
     println!(
-        "  DLSS FG: {}   FSR FG: {} (loader: {})   XeSS 2 FG: {}   XeLL: {}",
+        "  DLSS FG: {}   FSR FG: {} (loader: {})   XeSS 3 FG: {}   XeLL: {}",
         yes_no(sdk.dlss_frame_generation),
         yes_no(sdk.fsr_frame_generation),
         yes_no(sdk.fsr_loader),
