@@ -5618,6 +5618,17 @@ impl RaywatcherGpu {
                 &self.radiance_cache,
                 &self.restir_reservoirs,
             );
+            self.fog_pass_bind_group = Self::trace_bindings(
+                device,
+                pipelines,
+                &self.fog_pass_uniforms,
+                &self.scene,
+                &self.grid,
+                &self.sky_env_view,
+                &self.terrain_map_view,
+                &self.radiance_cache,
+                &self.restir_reservoirs,
+            );
             self.temporal_bind_group = Self::temporal_binding(
                 device,
                 pipelines,
@@ -5649,11 +5660,20 @@ impl RaywatcherGpu {
             self.raster_copy = None;
             self.screen_raster_copy_bind_group = None;
             self.prev_view_projection = None;
+            self.previous_eye = None;
             self.frames = 0;
             return true;
         }
         let pipelines = &self.pipelines;
         self.render_extent = (w, h);
+        let (fog_froxel_buffers, fog_froxel_enabled, fog_froxel_grid) =
+            create_fog_froxel_buffers(device, (w, h));
+        self.fog_froxel_buffers = fog_froxel_buffers;
+        self.fog_froxel_enabled = fog_froxel_enabled;
+        self.fog_froxel_grid = fog_froxel_grid;
+        self.fog_froxel_bind_group =
+            Self::fog_froxel_binding(device, &self.pipelines, &self.fog_froxel_buffers);
+        self.previous_eye = None;
         let (filter_colour_tex, filter_colour) = {
             let (a, av) = plane(device, "raywatcher filter colour a", w, h, COLOUR_FORMAT);
             let (b, bv) = plane(device, "raywatcher filter colour b", w, h, COLOUR_FORMAT);
@@ -5704,6 +5724,17 @@ impl RaywatcherGpu {
             device,
             pipelines,
             &self.uniforms,
+            &self.scene,
+            &self.grid,
+            &self.sky_env_view,
+            &self.terrain_map_view,
+            &self.radiance_cache,
+            &self.restir_reservoirs,
+        );
+        self.fog_pass_bind_group = Self::trace_bindings(
+            device,
+            pipelines,
+            &self.fog_pass_uniforms,
             &self.scene,
             &self.grid,
             &self.sky_env_view,
@@ -6033,6 +6064,17 @@ impl RaywatcherGpu {
             device,
             &self.pipelines,
             &self.uniforms,
+            &self.scene,
+            &self.grid,
+            &self.sky_env_view,
+            &self.terrain_map_view,
+            &self.radiance_cache,
+            &self.restir_reservoirs,
+        );
+        self.fog_pass_bind_group = Self::trace_bindings(
+            device,
+            &self.pipelines,
+            &self.fog_pass_uniforms,
             &self.scene,
             &self.grid,
             &self.sky_env_view,
