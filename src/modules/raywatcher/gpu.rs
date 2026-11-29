@@ -1083,9 +1083,13 @@ fn volumetric_god_rays(
         return vec3<f32>(0.0);
     }
 
-    let forward_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.78);
-    let broad_phase = volumetric_hg_phase(dot(view_dir, light_dir), 0.28);
-    let phase = forward_phase * 0.15 + broad_phase * 1.38;
+    // A single forward-scattering Mie lobe keeps the effect tied to the
+    // active celestial disc. The previous broad secondary lobe illuminated
+    // almost the entire view and read as haze rather than distinct shafts.
+    let alignment = dot(view_dir, light_dir);
+    let forward_alignment = max(alignment, 0.0);
+    let source_facing = smoothstep(0.45, 0.82, forward_alignment);
+    let phase = volumetric_hg_phase(forward_alignment, 0.86) * 0.20 * source_facing;
     // The tracked moon is deliberately dimmer than the sun; a restrained
     // boost keeps its shafts readable without turning night into daylight.
     let moon_boost = 1.0 + clamp((params.sun_colour.b - params.sun_colour.r) / 0.16, 0.0, 1.0) * 1.8;
@@ -1104,8 +1108,7 @@ fn volumetric_god_rays(
         // A gently stratified atmosphere: denser near the ground, with only
         // low-amplitude world-space variation so the beams remain smooth.
         let height_density = exp(-max(sample_pos.y, 0.0) * 0.00105);
-        let wisps = 0.94 + 0.06 * sin(dot(sample_pos, vec3<f32>(0.013, 0.009, 0.011)));
-        let density = 0.0032 * height_density * wisps;
+        let density = 0.0012 * height_density;
         let optical_step = density * step_length;
 
         let disk_u = (f32(step_index) + 0.5) / 10.0;
@@ -1123,7 +1126,7 @@ fn volumetric_god_rays(
         );
         if (!blocked) {
             let view_transmittance = exp(-optical_depth);
-            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.75 * moon_boost);
+            scattered += params.sun_colour.xyz * (phase * optical_step * view_transmittance * 0.95 * moon_boost);
         }
         optical_depth += optical_step * 0.58;
     }
@@ -7306,6 +7309,16 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("bool blocked = occluded_fast("));
         assert!(RAY_SHADER.contains("params.sun_colour.xyz"));
         assert!(dxr.contains("params.sun_colour.xyz"));
+        // Shafts use one narrow, forward-facing celestial phase function; there
+        // is deliberately no broad atmospheric fill lobe.
+        assert!(RAY_SHADER.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
+        assert!(dxr.contains("volumetric_hg_phase(forward_alignment, 0.86)"));
+        assert!(RAY_SHADER.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(dxr.contains("smoothstep(0.45, 0.82, forward_alignment)"));
+        assert!(RAY_SHADER.contains("let density = 0.0012 * height_density;"));
+        assert!(dxr.contains("float density = 0.0012 * height_density;"));
+        assert!(!RAY_SHADER.contains("broad_phase"));
+        assert!(!dxr.contains("broad_phase"));
         // Layered land multiplies rt.rgb by albedo, so atmospheric radiance
         // must be placed into the compositor's independent additive lane.
         assert!(RAY_SHADER.contains("store_refl += god_ray_scattering;"));
