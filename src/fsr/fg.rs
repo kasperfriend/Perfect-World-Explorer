@@ -55,7 +55,8 @@ use winapi::shared::dxgiformat::{
 };
 use winapi::um::d3d12 as d3d12_ty;
 use winapi::um::handleapi::CloseHandle;
-use winapi::um::winbase::{WaitForSingleObject, INFINITE, WAIT_FAILED};
+use winapi::um::synchapi::WaitForSingleObject;
+use winapi::um::winbase::{INFINITE, WAIT_FAILED};
 use winapi::um::winnt::HANDLE;
 use winapi::Interface;
 
