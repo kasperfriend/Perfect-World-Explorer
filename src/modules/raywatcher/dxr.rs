@@ -974,7 +974,11 @@ mod imp {
             )?;
             let scene_build_elapsed = scene_build_started.elapsed();
             let scene_build_ms = scene_build_elapsed.as_secs_f64() * 1000.0;
-            crate::modules::raywatcher::harvest::record_dxr_timings(scene_build_elapsed.as_secs_f64() * 1000.0, 0.0, 0.0);
+            crate::modules::raywatcher::harvest::record_dxr_timings(
+                scene_build_elapsed.as_secs_f64() * 1000.0,
+                0.0,
+                0.0,
+            );
             let resources_started = std::time::Instant::now();
             let radiance_cache = unsafe {
                 RawBuffer::create(

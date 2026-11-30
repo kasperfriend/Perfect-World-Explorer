@@ -398,11 +398,7 @@ pub(super) fn record_gpu_upload_ms(ms: f64) {
 
 /// Called by the DXR worker after the initial acceleration structures and PSO
 /// are ready. Software mode leaves these phases at zero.
-pub(super) fn record_dxr_timings(
-    blas_tlas_ms: f64,
-    pso_compile_ms: f64,
-    resources_ms: f64,
-) {
+pub(super) fn record_dxr_timings(blas_tlas_ms: f64, pso_compile_ms: f64, resources_ms: f64) {
     update_latest_build_timings(|t| {
         if blas_tlas_ms > 0.0 {
             t.dxr_blas_tlas_ms = blas_tlas_ms;
@@ -430,12 +426,32 @@ fn record_background_build_timings(
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     let previous = *timings;
     let same_build = previous.build_id == build_id;
-    let gpu_upload_ms = if same_build { previous.gpu_upload_ms } else { 0.0 };
+    let gpu_upload_ms = if same_build {
+        previous.gpu_upload_ms
+    } else {
+        0.0
+    };
     let shader_compile_ms = shader_compile_ms
-        + if same_build { previous.shader_compile_ms } else { 0.0 };
-    let dxr_blas_tlas_ms = if same_build { previous.dxr_blas_tlas_ms } else { 0.0 };
-    let dxr_pso_compile_ms = if same_build { previous.dxr_pso_compile_ms } else { 0.0 };
-    let dxr_resources_ms = if same_build { previous.dxr_resources_ms } else { 0.0 };
+        + if same_build {
+            previous.shader_compile_ms
+        } else {
+            0.0
+        };
+    let dxr_blas_tlas_ms = if same_build {
+        previous.dxr_blas_tlas_ms
+    } else {
+        0.0
+    };
+    let dxr_pso_compile_ms = if same_build {
+        previous.dxr_pso_compile_ms
+    } else {
+        0.0
+    };
+    let dxr_resources_ms = if same_build {
+        previous.dxr_resources_ms
+    } else {
+        0.0
+    };
     *timings = BuildTimings {
         build_id,
         near_pass_ms,
@@ -448,8 +464,12 @@ fn record_background_build_timings(
         dxr_blas_tlas_ms,
         dxr_pso_compile_ms,
         dxr_resources_ms,
-        total_ms: near_pass_ms + cpu_total_ms + gpu_upload_ms
-            + shader_compile_ms + dxr_blas_tlas_ms + dxr_pso_compile_ms
+        total_ms: near_pass_ms
+            + cpu_total_ms
+            + gpu_upload_ms
+            + shader_compile_ms
+            + dxr_blas_tlas_ms
+            + dxr_pso_compile_ms
             + dxr_resources_ms,
         cache_hit,
     };
@@ -546,7 +566,9 @@ fn scene_cache_key(
     }
     hash.update((real_meshes.len() as u64).to_le_bytes());
     for triangle in real_meshes {
-        for value in triangle.a.to_array()
+        for value in triangle
+            .a
+            .to_array()
             .into_iter()
             .chain(triangle.b.to_array())
             .chain(triangle.c.to_array())
@@ -560,7 +582,9 @@ fn scene_cache_key(
     }
     hash.update((instances.len() as u64).to_le_bytes());
     for instance in instances {
-        for value in instance.centre.to_array()
+        for value in instance
+            .centre
+            .to_array()
             .into_iter()
             .chain(instance.half.to_array())
             .chain(instance.albedo)
@@ -744,7 +768,10 @@ impl Harvester {
         if self.last_build_config != Some(config) {
             self.content_dirty_key = None;
             self.content_dirty_since = None;
-            if self.pending_bg_config.is_some_and(|pending_config| pending_config != config) {
+            if self
+                .pending_bg_config
+                .is_some_and(|pending_config| pending_config != config)
+            {
                 self.cancel_pending_background_build();
             }
             return true;
@@ -769,9 +796,7 @@ impl Harvester {
             if self.pending_bg.is_some() {
                 // A worker already building this exact snapshot should finish;
                 // a stale worker is cancelled only after the new snapshot settles.
-                if self.pending_bg_key == Some(dirty_key)
-                    && self.pending_bg_config == Some(config)
-                {
+                if self.pending_bg_key == Some(dirty_key) && self.pending_bg_config == Some(config) {
                     return false;
                 }
                 self.cancel_pending_background_build();
@@ -790,9 +815,11 @@ impl Harvester {
             Some(last) => (eye.x - last.x).hypot(eye.z - last.z) >= threshold,
             None => true,
         };
-        if moved && self.pending_bg_eye.is_some_and(|pending_eye| {
-            (eye.x - pending_eye.x).hypot(eye.z - pending_eye.z) >= threshold
-        }) {
+        if moved
+            && self.pending_bg_eye.is_some_and(|pending_eye| {
+                (eye.x - pending_eye.x).hypot(eye.z - pending_eye.z) >= threshold
+            })
+        {
             self.cancel_pending_background_build();
         }
         moved
@@ -810,7 +837,13 @@ impl Harvester {
         content_hash: u64,
     ) -> Option<std::sync::Arc<SceneGeometry>> {
         if !self.cached_final
-            || self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
+            || self.needs_frustum_rebuild(
+                config,
+                eye,
+                view_distance,
+                terrain_generation,
+                content_hash,
+            )
         {
             None
         } else {
@@ -847,7 +880,11 @@ impl Harvester {
                     self.last_build_config = Some(result.config);
                     self.last_build_finished = Some(std::time::Instant::now());
                     if self.content_dirty_key
-                        == Some((result.terrain_generation, result.content_hash, result.far_bucket))
+                        == Some((
+                            result.terrain_generation,
+                            result.content_hash,
+                            result.far_bucket,
+                        ))
                     {
                         self.content_dirty_key = None;
                         self.content_dirty_since = None;
@@ -2351,7 +2388,9 @@ fn push_terrain_frustum_cancellable(
         // centre/edge fan). Step down LOD until the whole chunk fits; if
         // even the coarsest chunk cannot fit, all later chunks are farther.
         while divs > 4
-            && (divs as usize).saturating_mul(divs as usize).saturating_mul(8)
+            && (divs as usize)
+                .saturating_mul(divs as usize)
+                .saturating_mul(8)
                 > remaining_budget
         {
             divs = (divs / 2).max(4);
@@ -3206,8 +3245,18 @@ mod tests {
         let ground = |_x: f32, _z: f32| 0.0;
         let config = HarvestConfig::default();
         let _ = harvester.scene_frustum(
-            config, eye, forward, vp, 1200.0, 2.0, 1, 42,
-            Some(&ground), &[], &[], &[],
+            config,
+            eye,
+            forward,
+            vp,
+            1200.0,
+            2.0,
+            1,
+            42,
+            Some(&ground),
+            &[],
+            &[],
+            &[],
         );
         // The original build just finished. Multiple streamed-generation and
         // content-hash bumps during loading share one 1.5 s quiet window.

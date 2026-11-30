@@ -1353,7 +1353,8 @@ fn fingerprint_rt_page(
     }
     hash.update((triangles.len() as u64).to_le_bytes());
     for triangle in triangles {
-        for value in triangle.a
+        for value in triangle
+            .a
             .into_iter()
             .chain(triangle.b)
             .chain(triangle.c)
