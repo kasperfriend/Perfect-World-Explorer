@@ -119,7 +119,9 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    compile_portable_gdeflate_decoder(&manifest_dir);
+    if !target.starts_with("wasm32") {
+        compile_portable_gdeflate_decoder(&manifest_dir);
+    }
     if !target.contains("windows-msvc") || !cfg!(target_os = "windows") {
         return;
     }
