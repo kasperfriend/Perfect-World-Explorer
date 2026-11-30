@@ -68,19 +68,19 @@ src/weather_gpu.rs:70 unreachable an absent size_variation is the documented def
 src/weather_gpu.rs:74 unreachable an absent count is the documented default of a uniform effect
 src/weather_gpu.rs:76 unreachable an absent count is the documented default of a uniform effect
 src/weather_gpu.rs:313 unreachable an absent field is the documented default of a uniform
-src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
-src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
+src/terrain_store.rs:437 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
+src/terrain_store.rs:666 unreachable a counter default for a fresh store; nothing is read
 src/dlss/imp.rs:912 unreachable an absent SDK frame-generation option is the documented default value
 src/fsr/fg.rs:568 unreachable an absent SDK option is the documented default value
 src/fsr/fg.rs:578 unreachable an absent SDK option is the documented default value
 src/model_asset.rs:362 unreachable an absent optional field is the documented default of the record
 src/world_audio.rs:108 unreachable an absent optional field is the documented default of the setting
 src/load_status.rs:160 unreachable `reasons` returns Vec; unfit lock gives no reasons, which is the honest empty answer
-src/terrain_store.rs:483 unreachable a directory removal whose failure the next create reports
-src/terrain_store.rs:676 unreachable a cleanup unlink of a temp file
-src/terrain_store.rs:689 unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O
-src/terrain_store.rs:859 unreachable a cleanup unlink of a temp file
-src/terrain_store.rs:861 unreachable a cleanup unlink of a temp file
+src/terrain_store.rs:508 unreachable a directory removal whose failure the next create reports
+src/terrain_store.rs:712 unreachable a cleanup unlink of a temp file
+src/terrain_store.rs:725 unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O
+src/terrain_store.rs:895 unreachable a cleanup unlink of a temp file
+src/terrain_store.rs:897 unreachable a cleanup unlink of a temp file
 src/world_catalog.rs:90 unreachable an absent record set is the documented default: this instance simply has no list entry
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
 # `continuation_path` returns None when there is no such continuation, and that

@@ -51,11 +51,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
 | `src/effect_preview.rs` | 749 | `let-underscore` | **named** | `let _ = sender.send(result);` |
-| `src/far_trees_gpu.rs` | 1730 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1770 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1779 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
-| `src/far_trees_gpu.rs` | 1802 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1819 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1778 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1818 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1827 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
+| `src/far_trees_gpu.rs` | 1850 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1867 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
@@ -119,17 +119,17 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/sky_gpu.rs` | 1594 | `ok-question` | **probe** | `let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;` |
 | `src/speedtree_version.rs` | 56 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 61 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
-| `src/terrain_store.rs` | 412 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/terrain_store.rs` | 483 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&self.path);` |
-| `src/terrain_store.rs` | 631 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
-| `src/terrain_store.rs` | 676 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&self.path);` |
-| `src/terrain_store.rs` | 689 | `let-underscore` | **unreachable** | `let _ = write!(out, "{byte:02x}");` |
-| `src/terrain_store.rs` | 733 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 740 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 775 | `ok-question` | **probe** | `.ok()?` |
-| `src/terrain_store.rs` | 859 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&target);` |
-| `src/terrain_store.rs` | 861 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&temp);` |
-| `src/terrain_store.rs` | 895 | `else-continue` | **named** | `else {` |
+| `src/terrain_store.rs` | 437 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/terrain_store.rs` | 508 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&self.path);` |
+| `src/terrain_store.rs` | 666 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
+| `src/terrain_store.rs` | 712 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&self.path);` |
+| `src/terrain_store.rs` | 725 | `let-underscore` | **unreachable** | `let _ = write!(out, "{byte:02x}");` |
+| `src/terrain_store.rs` | 769 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 776 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 811 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 895 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&target);` |
+| `src/terrain_store.rs` | 897 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&temp);` |
+| `src/terrain_store.rs` | 931 | `else-continue` | **named** | `else {` |
 | `src/terrain_upload.rs` | 24 | `ok-question` | **probe** | `let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
