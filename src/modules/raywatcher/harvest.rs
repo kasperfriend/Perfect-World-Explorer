@@ -1112,19 +1112,26 @@ impl Harvester {
                     record_background_build_timings(
                         build_id, 0.0, 0.0, 0.0, 0.0, 0.0, elapsed_ms, true,
                     );
-                    let _ = tx.send(BgBuildResult {
-                        sig,
-                        eye,
-                        far_bucket,
-                        terrain_generation,
-                        content_hash,
-                        config,
-                        scene: std::sync::Arc::new(cached_scene),
-                        triangles: triangle_count,
-                        final_pass: true,
-                        instances: proxy_triangles / 12,
-                        note,
-                    });
+                    if tx
+                        .send(BgBuildResult {
+                            sig,
+                            eye,
+                            far_bucket,
+                            terrain_generation,
+                            content_hash,
+                            config,
+                            scene: std::sync::Arc::new(cached_scene),
+                            triangles: triangle_count,
+                            final_pass: true,
+                            instances: proxy_triangles / 12,
+                            note,
+                        })
+                        .is_err()
+                    {
+                        eprintln!(
+                            "[Raywatcher] cached scene receiver disconnected before publication"
+                        );
+                    }
                     return;
                 }
                 // Publish a compact near-camera scene before the full far pass.
@@ -2400,7 +2407,7 @@ fn push_terrain_frustum_cancellable(
     triangles: &mut Vec<RayTriangle>,
     materials: &mut Vec<RayMaterial>,
     eye: Vec3,
-    frustum: &Frustum,
+    _frustum: &Frustum,
     far: f32,
     base_cell: f32,
     config: HarvestConfig,
@@ -2420,7 +2427,6 @@ fn push_terrain_frustum_cancellable(
     let near_r = config.radius.max(64.0);
     let mid_r = near_r * 3.0;
     let far_r = near_r * 6.0;
-    let fine_step = (base_cell * config.stride.max(1) as f32).max(2.0);
 
     let material = materials.len() as u32;
     materials.push(RayMaterial {
@@ -2477,14 +2483,12 @@ fn push_terrain_frustum_cancellable(
         }
         let z0 = cz as f32 * chunk_size;
         let x0 = cx as f32 * chunk_size;
-        let _ = frustum;
         // Phase 2: Use power-of-two subdivisions aligned to the raster
         // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
         // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
         // and `MapSpace::ground`). Cells immediately around the camera use
         // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
         // within 0.1 world units on slopes and paths (no sharp wedges).
-        let _ = fine_step;
         let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
         let (lod_band, mut divs) = if dist <= 160.0 {
             (0usize, cells_per_chunk.min(128))

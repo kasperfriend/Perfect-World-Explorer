@@ -465,9 +465,10 @@ impl Raywatcher {
         ] {
             changed_effects |= ui.checkbox(slot, label).changed();
         }
-        let _ = ui
+        changed_effects |= ui
             .checkbox(&mut settings.volumetric_fog, "Volumetric fog")
-            .on_hover_text("Ray-marches a heterogeneous, shadowed medium lit by the active sun or moon and nearby scene lights.");
+            .on_hover_text("Ray-marches a heterogeneous, shadowed medium lit by the active sun or moon and nearby scene lights.")
+            .changed();
         if settings.volumetric_fog {
             egui::CollapsingHeader::new("Volumetric fog quality")
                 .default_open(false)
