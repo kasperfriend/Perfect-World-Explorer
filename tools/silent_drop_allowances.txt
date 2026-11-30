@@ -34,13 +34,13 @@ src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver m
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
 src/world_objects.rs probe a command list too large for the u32 indirect record count returns None and retains CPU culling; code: let count = u32::try_from(list.cmds.len()).ok()?;
-src/world_objects.rs:669 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:697 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:707 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:723 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:734 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:740 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:988 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:705 unreachable mpsc error to the UI: a closed receiver means the window is gone
+src/world_objects.rs:733 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:743 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:759 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:770 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:776 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1024 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
