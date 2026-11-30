@@ -822,23 +822,49 @@ pub struct LocalFogVolume {
 
 impl Default for LocalFogVolume {
     fn default() -> Self {
-        Self { center: Vec3::ZERO, radius: 0.0, density: 0.0, edge_softness: 0.25 }
+        Self {
+            center: Vec3::ZERO,
+            radius: 0.0,
+            density: 0.0,
+            edge_softness: 0.25,
+        }
     }
 }
 
 impl LocalFogVolume {
     pub fn new(center: Vec3, radius: f32, density: f32, edge_softness: f32) -> Self {
-        let mut volume = Self { center, radius, density, edge_softness };
+        let mut volume = Self {
+            center,
+            radius,
+            density,
+            edge_softness,
+        };
         volume.sanitise();
         volume
     }
 
     pub fn sanitise(&mut self) {
-        if !self.center.is_finite() { self.center = Vec3::ZERO; }
-        self.radius = if self.radius.is_finite() { self.radius.clamp(0.0, 4096.0) } else { 0.0 };
-        self.density = if self.density.is_finite() { self.density.clamp(0.0, 4.0) } else { 0.0 };
-        self.edge_softness = if self.edge_softness.is_finite() { self.edge_softness.clamp(0.02, 1.0) } else { 0.25 };
-        if self.radius <= 0.0 { self.density = 0.0; }
+        if !self.center.is_finite() {
+            self.center = Vec3::ZERO;
+        }
+        self.radius = if self.radius.is_finite() {
+            self.radius.clamp(0.0, 4096.0)
+        } else {
+            0.0
+        };
+        self.density = if self.density.is_finite() {
+            self.density.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        self.edge_softness = if self.edge_softness.is_finite() {
+            self.edge_softness.clamp(0.02, 1.0)
+        } else {
+            0.25
+        };
+        if self.radius <= 0.0 {
+            self.density = 0.0;
+        }
     }
 }
 
