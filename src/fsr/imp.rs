@@ -1232,12 +1232,10 @@ impl NativeCommandRing {
             }
         }
         let slot = &mut self.slots[index];
-        let allocator_hr = slot.allocator.reset();
-        if allocator_hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12CommandAllocator::Reset failed (HRESULT 0x{allocator_hr:08x})"
-            ));
-        }
+        // The d3d12 crate exposes ID3D12CommandAllocator::Reset as a
+        // unit-returning wrapper (unlike GraphicsCommandList::Reset, whose
+        // HRESULT is exposed below), so there is no status to discard here.
+        slot.allocator.reset();
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
@@ -1261,12 +1259,10 @@ impl NativeCommandRing {
         if slot.retired != 0 && self.fence.get_value() < slot.retired {
             return Ok(None);
         }
-        let allocator_hr = slot.allocator.reset();
-        if allocator_hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12CommandAllocator::Reset failed (HRESULT 0x{allocator_hr:08x})"
-            ));
-        }
+        // The d3d12 crate exposes ID3D12CommandAllocator::Reset as a
+        // unit-returning wrapper (unlike GraphicsCommandList::Reset, whose
+        // HRESULT is exposed below), so there is no status to discard here.
+        slot.allocator.reset();
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());

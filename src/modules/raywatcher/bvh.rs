@@ -392,9 +392,11 @@ impl SceneGeometry {
     /// fast enough to rerun when the resident set changes without a hitch.
     pub fn build(triangles: Vec<RayTriangle>, materials: Vec<RayMaterial>) -> Self {
         match Self::build_internal(triangles, materials, None) {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                eprintln!("[Raywatcher] BVH build failed; using empty geometry: {error}");
+            Some(geometry) => geometry,
+            None => {
+                // No cancellation token is supplied to this synchronous build;
+                // None indicates the builder could not produce a geometry value.
+                eprintln!("[Raywatcher] BVH build returned no geometry; using empty geometry");
                 Self::default()
             }
         }

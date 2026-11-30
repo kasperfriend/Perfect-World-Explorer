@@ -352,7 +352,14 @@ impl Reader {
     }
     pub(crate) fn invalidate(&mut self) {
         self.pages_file = None;
-        let _ = fs::remove_dir_all(&self.dir);
+        match fs::remove_dir_all(&self.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[WorldPageCache] removing invalid cache directory {} failed: {error}",
+                self.dir.display()
+            ),
+        }
     }
     pub(crate) fn complete(&mut self) -> Result<(), String> {
         if self.next_page != self.pages {
