@@ -2005,8 +2005,8 @@ struct Renderer {
     raywatcher_worst_frame_ms: f64,
     /// Last timestamp `raywatcher-diag.log` was written (reset when checkbox is turned off).
     raywatcher_diag_last_write: Option<std::time::Instant>,
-    /// Temporally smoothed world-effect point lights keyed by 8u world cells to stop particle flicker.
-    raywatcher_eff_light_cache: std::collections::HashMap<(i32, i32, i32), CachedEffectLight>,
+    /// Temporally smoothed effect lights keyed by per-emitter identity; nearby sources stay separate.
+    raywatcher_eff_light_cache: std::collections::HashMap<u64, CachedEffectLight>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
@@ -5187,32 +5187,25 @@ impl Renderer {
                 let eff_slots = 128usize.saturating_sub(point_lights.len());
                 if eff_slots > 0 {
                     if let Some(models) = &self.models {
-                        // Cluster value: position/bounds/weighted colour/radius/luminance, then mesh and particle counts.
-                        let mut grid: std::collections::HashMap<
-                            (i32, i32, i32),
-                            (
-                                glam::Vec3,
-                                glam::Vec3,
-                                glam::Vec3,
-                                glam::Vec3,
-                                f32,
-                                f32,
-                                f32,
-                                u32,
-                                u32,
-                                u32,
-                            ),
-                        > = std::collections::HashMap::with_capacity(64);
+                        // Keep every effect quad/model as an independent emitter. Spatial
+                        // clustering averaged away colour, source shape, and the identity of
+                        // individual fires/portals, so a mixed cell could become one giant light.
+                        use std::hash::{Hash, Hasher};
                         let max_eff_d = params.far + 64.0;
                         let max_eff_d_sq = max_eff_d * max_eff_d;
+                        let mut seen_sources = std::collections::HashSet::with_capacity(
+                            models.effect_quads().len().min(512),
+                        );
+                        let night_boost =
+                            if crate::environment::night_factor(camera.time_of_day) > 0.4 {
+                                1.30
+                            } else {
+                                1.0
+                            };
                         for q in models.effect_quads() {
-                            // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
-                            // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
                             let is_additive = q.destination_blend == 2
                                 || q.source_blend == 2
                                 || q.destination_blend == 4;
-                            let is_alpha_emissive = !is_additive;
-
                             let (center, extent, vert_rgba, tex_name, mat_emissive) =
                                 if let Some(ref mesh) = q.mesh {
                                     if mesh.vertices.is_empty() {
@@ -5220,28 +5213,24 @@ impl Renderer {
                                     }
                                     let mut vmin = glam::Vec3::splat(f32::INFINITY);
                                     let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                                    // Stride large meshes so centroid/bounds stay O(1).
                                     let step = (mesh.vertices.len() / 24).max(1);
                                     let mut idx = 0usize;
                                     while idx < mesh.vertices.len() {
-                                        let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                        vmin = vmin.min(p);
-                                        vmax = vmax.max(p);
+                                        let point = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                        vmin = vmin.min(point);
+                                        vmax = vmax.max(point);
                                         idx += step;
                                     }
-                                    let c = (vmin + vmax) * 0.5;
-                                    let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                                    let em = mesh
-                                        .material
-                                        .map(|m| {
-                                            glam::Vec3::new(
-                                                m.emissive[0].max(0.0),
-                                                m.emissive[1].max(0.0),
-                                                m.emissive[2].max(0.0),
-                                            )
-                                        })
-                                        .unwrap_or(glam::Vec3::ZERO);
-                                    (c, ext, q.color, mesh.texture.as_str(), em)
+                                    let center = (vmin + vmax) * 0.5;
+                                    let extent = (vmax - vmin).length().clamp(1.0, 28.0);
+                                    let emissive = mesh.material.map(|material| {
+                                        glam::Vec3::new(
+                                            material.emissive[0].max(0.0),
+                                            material.emissive[1].max(0.0),
+                                            material.emissive[2].max(0.0),
+                                        )
+                                    }).unwrap_or(glam::Vec3::ZERO);
+                                    (center, extent, q.color, mesh.texture.as_str(), emissive)
                                 } else {
                                     let p0 = glam::Vec3::from_array(q.positions[0]);
                                     if (p0.x - camera.pos.x).abs() > max_eff_d
@@ -5252,157 +5241,96 @@ impl Renderer {
                                     let p1 = glam::Vec3::from_array(q.positions[1]);
                                     let p2 = glam::Vec3::from_array(q.positions[2]);
                                     let p3 = glam::Vec3::from_array(q.positions[3]);
-                                    let c = (p0 + p1 + p2 + p3) * 0.25;
-                                    let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                    // Read per-corner vertex_colors when present (A3DGridDecalEx
-                                    // beams, rings, curtains, dungeon entry circles).
-                                    let rgba = if let Some(vc) = q.vertex_colors {
+                                    let center = (p0 + p1 + p2 + p3) * 0.25;
+                                    let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                    let rgba = if let Some(colors) = q.vertex_colors {
                                         [
-                                            (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                            (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                            (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                            (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                            (colors[0][0] + colors[1][0] + colors[2][0] + colors[3][0]) * 0.25,
+                                            (colors[0][1] + colors[1][1] + colors[2][1] + colors[3][1]) * 0.25,
+                                            (colors[0][2] + colors[1][2] + colors[2][2] + colors[3][2]) * 0.25,
+                                            (colors[0][3] + colors[1][3] + colors[2][3] + colors[3][3]) * 0.25,
                                         ]
                                     } else {
                                         q.color
                                     };
-                                    (c, ext, rgba, q.texture.as_str(), glam::Vec3::ZERO)
+                                    (center, extent, rgba, q.texture.as_str(), glam::Vec3::ZERO)
                                 };
-
-                            if !center.is_finite() {
-                                continue;
-                            }
-                            if center.distance_squared(camera.pos) > max_eff_d_sq {
+                            if !center.is_finite() || center.distance_squared(camera.pos) > max_eff_d_sq {
                                 continue;
                             }
                             let is_mesh = q.mesh.is_some();
-                            let a = if is_mesh {
+                            let alpha = if is_mesh {
                                 vert_rgba[3].clamp(0.45, 1.0)
                             } else {
                                 vert_rgba[3].clamp(0.0, 1.0)
                             };
-                            if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
+                            if !is_mesh && alpha < (if is_additive { 0.02 } else { 0.03 }) {
                                 continue;
                             }
-                            let raw_tex =
-                                glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
-                            let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                            let raw_texture = glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
+                            let texture_rgb = if raw_texture.x.max(raw_texture.y).max(raw_texture.z) < 0.05 {
                                 glam::Vec3::ONE
                             } else {
-                                raw_tex
+                                raw_texture
                             };
-                            let v_rgb = glam::Vec3::new(
+                            let vertex_rgb = glam::Vec3::new(
                                 vert_rgba[0].max(0.0),
                                 vert_rgba[1].max(0.0),
                                 vert_rgba[2].max(0.0),
                             );
-                            let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
-                            if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
-                                col += tex_rgb * 0.55;
+                            let mut colour = vertex_rgb * texture_rgb * alpha.max(0.35)
+                                + mat_emissive * texture_rgb;
+                            if is_mesh && colour.x.max(colour.y).max(colour.z) < 0.05 {
+                                colour += texture_rgb * 0.55;
                             }
-                            // Use peak chromatic channel (not Rec.709 luma) so vivid blue/cyan/violet/red
-                            // lamps and 3D effect models are never filtered out.
-                            let peak = col.x.max(col.y).max(col.z);
+                            let peak = colour.x.max(colour.y).max(colour.z);
                             let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
                             if peak < min_peak {
                                 continue;
                             }
-                            if is_alpha_emissive {
-                                col *= 0.85;
+                            if !is_additive {
+                                colour *= 0.85;
                             }
-                            let lum = peak;
                             let radius = (extent * 4.2).clamp(18.0, 60.0);
-                            let cell = (
-                                (center.x / 8.0).floor() as i32,
-                                (center.y / 8.0).floor() as i32,
-                                (center.z / 8.0).floor() as i32,
-                            );
-                            let entry = grid.entry(cell).or_insert((
-                                glam::Vec3::ZERO,
-                                glam::Vec3::splat(f32::INFINITY),
-                                glam::Vec3::splat(f32::NEG_INFINITY),
-                                glam::Vec3::ZERO,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0,
-                                0,
-                                0,
-                            ));
-                            let w_col = lum * extent.sqrt();
-                            entry.0 += center;
-                            entry.1 = entry.1.min(center);
-                            entry.2 = entry.2.max(center);
-                            entry.3 += col * w_col;
-                            entry.4 += w_col;
-                            entry.5 = entry.5.max(radius);
-                            entry.6 = entry.6.max(lum);
-                            entry.7 += 1;
-                            if is_mesh {
-                                entry.8 += 1;
-                            } else {
-                                entry.9 += 1;
+
+                            // Geometry-derived identity is stable across frames but
+                            // differentiates nearby emitters sharing one texture.
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            q.texture.hash(&mut hasher);
+                            q.layer.hash(&mut hasher);
+                            q.source_blend.hash(&mut hasher);
+                            q.destination_blend.hash(&mut hasher);
+                            q.depth_test.hash(&mut hasher);
+                            is_mesh.hash(&mut hasher);
+                            for coordinate in center.to_array() {
+                                ((coordinate * 4.0).round() as i32).hash(&mut hasher);
                             }
-                        }
-                        // Temporally smooth & holdover effect lights so particle spawn/despawn
-                        // gaps and animated flame pulses never cause strobing or flickering.
-                        let mut seen_cells = std::collections::HashSet::with_capacity(grid.len());
-                        let night_boost =
-                            if crate::environment::night_factor(camera.time_of_day) > 0.4 {
-                                1.30
-                            } else {
-                                1.0
-                            };
-                        for (
-                            cell,
-                            (
-                                pos_sum,
-                                bmin,
-                                bmax,
-                                col_sum,
-                                col_w,
-                                max_rad,
-                                max_lum,
-                                cnt,
-                                mesh_count,
-                                particle_count,
-                            ),
-                        ) in grid
-                        {
-                            if cnt == 0 || col_w <= 1e-5 {
-                                continue;
+                            ((extent * 4.0).round() as i32).hash(&mut hasher);
+                            for uv in q.uv.iter().flatten() {
+                                ((uv * 64.0).round() as i32).hash(&mut hasher);
                             }
-                            let pos = pos_sum / cnt as f32;
-                            let span = (bmax - bmin).length();
-                            let radius = (max_rad + span * 0.85).clamp(18.0, 68.0);
-                            let mut colour = col_sum / col_w;
-                            let peak = colour.x.max(colour.y).max(colour.z).max(1e-4);
-                            if peak > 1.0 {
-                                colour /= peak;
-                            } else if peak < 0.75 {
-                                colour *= (0.75 / peak).min(2.2);
-                            }
-                            let size_boost = (1.0 + span * 0.03).min(1.45);
-                            let intensity = ((1.60 + max_lum * 2.00) * size_boost * night_boost)
+                            let source_key = hasher.finish();
+                            let size_boost = (1.0 + extent * 0.03).min(1.45);
+                            let intensity = ((1.60 + peak * 2.00) * size_boost * night_boost)
                                 .clamp(1.60, 5.0);
-                            let shape = if mesh_count >= particle_count {
+                            let shape = if is_mesh {
                                 crate::modules::raywatcher::frame::VolumetricLightShape::Emissive
                             } else {
                                 crate::modules::raywatcher::frame::VolumetricLightShape::Particle
                             };
-                            seen_cells.insert(cell);
+                            seen_sources.insert(source_key);
                             self.raywatcher_eff_light_cache
-                                .entry(cell)
-                                .and_modify(|c| {
-                                    c.pos = c.pos.lerp(pos, 0.18);
-                                    c.colour = c.colour.lerp(colour, 0.18);
-                                    c.radius = c.radius + (radius - c.radius) * 0.18;
-                                    c.intensity = c.intensity + (intensity - c.intensity) * 0.18;
-                                    c.shape = shape;
-                                    c.miss_frames = 0;
+                                .entry(source_key)
+                                .and_modify(|cached| {
+                                    cached.pos = cached.pos.lerp(center, 0.18);
+                                    cached.colour = cached.colour.lerp(colour, 0.18);
+                                    cached.radius += (radius - cached.radius) * 0.18;
+                                    cached.intensity += (intensity - cached.intensity) * 0.18;
+                                    cached.shape = shape;
+                                    cached.miss_frames = 0;
                                 })
                                 .or_insert(CachedEffectLight {
-                                    pos,
+                                    pos: center,
                                     colour,
                                     radius,
                                     intensity: intensity * 0.40,
@@ -5410,16 +5338,16 @@ impl Renderer {
                                     miss_frames: 0,
                                 });
                         }
-                        let prune_d = params.far + 128.0;
-                        let prune_d_sq = prune_d * prune_d;
-                        self.raywatcher_eff_light_cache.retain(|cell, c| {
-                            if !seen_cells.contains(cell) {
-                                c.miss_frames += 1;
-                                c.intensity *= 0.86;
+                        let prune_distance = params.far + 128.0;
+                        let prune_distance_sq = prune_distance * prune_distance;
+                        self.raywatcher_eff_light_cache.retain(|key, cached| {
+                            if !seen_sources.contains(key) {
+                                cached.miss_frames += 1;
+                                cached.intensity *= 0.86;
                             }
-                            c.miss_frames < 10
-                                && c.intensity >= 0.08
-                                && c.pos.distance_squared(camera.pos) <= prune_d_sq
+                            cached.miss_frames < 10
+                                && cached.intensity >= 0.08
+                                && cached.pos.distance_squared(camera.pos) <= prune_distance_sq
                         });
                         let mut eff_lights: Vec<(
                             f32,
@@ -5427,41 +5355,32 @@ impl Renderer {
                         )> = self
                             .raywatcher_eff_light_cache
                             .values()
-                            .filter_map(|c| {
-                                let dist_sq = c.pos.distance_squared(camera.pos);
-                                let max_d = params.far + c.radius;
-                                if dist_sq > max_d * max_d {
+                            .filter_map(|cached| {
+                                let distance_sq = cached.pos.distance_squared(camera.pos);
+                                let max_distance = params.far + cached.radius;
+                                if distance_sq > max_distance * max_distance {
                                     return None;
                                 }
-                                Some((dist_sq, {
+                                Some((distance_sq, {
                                     use crate::modules::raywatcher::frame::{
                                         PointLight, VolumetricLightShape,
                                     };
-                                    let source_radius = (c.radius * 0.12).clamp(0.5, 6.0);
-                                    match c.shape {
+                                    let source_radius = (cached.radius * 0.12).clamp(0.5, 6.0);
+                                    match cached.shape {
                                         VolumetricLightShape::Emissive => {
                                             let mut light = PointLight::emissive(
-                                                c.pos,
-                                                c.radius,
-                                                source_radius,
-                                                c.colour,
-                                                c.intensity,
+                                                cached.pos, cached.radius, source_radius,
+                                                cached.colour, cached.intensity,
                                             );
                                             light.casts_shadow = true;
                                             light
                                         }
                                         VolumetricLightShape::Particle => PointLight::particle(
-                                            c.pos,
-                                            c.radius,
-                                            source_radius,
-                                            c.colour,
-                                            c.intensity,
+                                            cached.pos, cached.radius, source_radius,
+                                            cached.colour, cached.intensity,
                                         ),
                                         _ => PointLight::point(
-                                            c.pos,
-                                            c.radius,
-                                            c.colour,
-                                            c.intensity,
+                                            cached.pos, cached.radius, cached.colour, cached.intensity,
                                         ),
                                     }
                                 }))
