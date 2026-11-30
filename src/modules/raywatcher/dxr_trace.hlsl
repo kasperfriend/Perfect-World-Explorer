@@ -809,6 +809,12 @@ float3 volume_local_light(
     float3 shadow_selected_direction = float3(0.0, 1.0, 0.0);
     float3 shadow_selected_radiance = float3(0.0, 0.0, 0.0);
     float shadow_selected_source_radius = 0.0;
+    uint shadow_selected_index_2 = 0xffffffffu;
+    float shadow_selected_score_2 = 0.0;
+    float shadow_selected_distance_2 = 0.0;
+    float3 shadow_selected_direction_2 = float3(0.0, 1.0, 0.0);
+    float3 shadow_selected_radiance_2 = float3(0.0, 0.0, 0.0);
+    float shadow_selected_source_radius_2 = 0.0;
     float3 all_radiance = float3(0.0, 0.0, 0.0);
 
     while (stack_len > 0u) {
@@ -887,6 +893,14 @@ float3 volume_local_light(
                         shadow_selected_radiance = contribution;
                         shadow_selected_source_radius = source_radius;
                     }
+                    if (ign(uint2(seed ^ 0xa511e9b3u, light_index), seed ^ 0x63d83595u) * updated_total < score) {
+                        shadow_selected_index_2 = light_index;
+                        shadow_selected_score_2 = score;
+                        shadow_selected_distance_2 = light_distance;
+                        shadow_selected_direction_2 = direction;
+                        shadow_selected_radiance_2 = contribution;
+                        shadow_selected_source_radius_2 = source_radius;
+                    }
                     shadow_total_score = updated_total;
                 }
             }
@@ -897,28 +911,31 @@ float3 volume_local_light(
     }
 
     float3 radiance = all_radiance;
-    if (shadows_enabled
-        && params.point_light_meta.y > 0.5
-        && shadow_selected_index != 0xffffffffu
-        && shadow_selected_distance > 0.8)
-    {
-        float penumbra = clamp(
-            shadow_selected_distance * 0.0012
-                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0),
-            0.006,
-            0.12);
-        float visibility = fog_soft_point_visibility(
-            position,
-            shadow_selected_direction,
-            shadow_selected_distance,
-            seed ^ (shadow_selected_index * 0x9e3779b9u),
-            penumbra,
-            opaque_offset,
-            tri_count);
-        // Unbiased estimate of the sum after visibility, using one sampled light.
-        radiance = shadow_selected_radiance
-            * (shadow_total_score / max(shadow_selected_score, 1e-5))
-            * visibility;
+    if (shadows_enabled && params.point_light_meta.y > 0.5 && shadow_total_score > 0.0) {
+        float3 shadow_estimate = 0.0;
+        float shadow_samples = 0.0;
+        if (shadow_selected_index != 0xffffffffu && shadow_selected_distance > 0.8) {
+            float penumbra = clamp(shadow_selected_distance * 0.0012
+                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0), 0.006, 0.12);
+            float visibility = fog_soft_point_visibility(position, shadow_selected_direction,
+                shadow_selected_distance, seed ^ (shadow_selected_index * 0x9e3779b9u),
+                penumbra, opaque_offset, tri_count);
+            shadow_estimate += shadow_selected_radiance
+                * (shadow_total_score / max(shadow_selected_score, 1e-5)) * visibility;
+            shadow_samples += 1.0;
+        }
+        if (shadow_selected_index_2 != 0xffffffffu && shadow_selected_distance_2 > 0.8) {
+            float penumbra = clamp(shadow_selected_distance_2 * 0.0012
+                + shadow_selected_source_radius_2 / max(shadow_selected_distance_2, 1.0), 0.006, 0.12);
+            float visibility = fog_soft_point_visibility(position, shadow_selected_direction_2,
+                shadow_selected_distance_2,
+                seed ^ (shadow_selected_index_2 * 0x85ebca6bu) ^ 0xc2b2ae35u,
+                penumbra, opaque_offset, tri_count);
+            shadow_estimate += shadow_selected_radiance_2
+                * (shadow_total_score / max(shadow_selected_score_2, 1e-5)) * visibility;
+            shadow_samples += 1.0;
+        }
+        if (shadow_samples > 0.0) { radiance = shadow_estimate / shadow_samples; }
     }
     float peak = max(radiance.x, max(radiance.y, radiance.z));
     return max(radiance, float3(0.0, 0.0, 0.0))
