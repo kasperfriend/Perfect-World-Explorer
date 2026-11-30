@@ -1378,20 +1378,46 @@ fn scan_data_files(element: &Path) -> Vec<DataFileInfo> {
     // existence of that directory as proof that the root contains no data.
     let mut paths_by_name = std::collections::BTreeMap::<String, PathBuf>::new();
     for dir in [element.join("data"), element.to_path_buf()] {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[ClientDetect] enumerating {} failed: {error}", dir.display());
+                continue;
+            }
         };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("[ClientDetect] reading an entry in {} failed: {error}", dir.display());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let is_data_file = match entry.file_type() {
+                Ok(file_type) => file_type.is_file()
                     && path
                         .extension()
                         .and_then(OsStr::to_str)
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("data"))
-            })
-            .collect();
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("data")),
+                Err(error) => {
+                    eprintln!("[ClientDetect] checking {} failed: {error}", path.display());
+                    false
+                }
+            };
+            if is_data_file {
+                paths.push(path);
+            }
+        }
         paths.sort();
         for path in paths {
             let name = path
