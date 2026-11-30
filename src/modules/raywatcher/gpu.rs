@@ -1594,6 +1594,25 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+// Normalised geometric-return approximation for second and higher scattering
+// orders. Local optical depth controls the probability of another interaction;
+// albedo controls how much of that interaction returns energy to the field.
+fn fog_multiple_scattering_gain(sigma_t: f32, albedo: f32, strength: f32) -> f32 {
+    let optical_depth = max(sigma_t, 0.0) * 96.0;
+    let interaction_probability = 1.0 - exp(-optical_depth);
+    let loop_gain = clamp(clamp(albedo, 0.0, 1.0) * interaction_probability, 0.0, 0.85);
+    return clamp(
+        clamp(strength, 0.0, 1.0) * loop_gain * loop_gain / max(1.0 - loop_gain, 0.15),
+        0.0,
+        0.85,
+    );
+}
+
+fn fog_normalised_absorption_tint(tint: vec3<f32>) -> vec3<f32> {
+    let safe = max(tint, vec3<f32>(1e-4));
+    return safe / max(luminance(safe), 1e-4);
+}
+
 fn volume_local_light(
     position: vec3<f32>,
     ray_direction: vec3<f32>,
@@ -2058,7 +2077,7 @@ fn fog_froxel_inject(id: vec3<u32>) {
         );
     }
     let pl_count = min(u32(round(params.point_light_meta.x)), 128u);
-    let local = volume_local_light(
+    let local_light = volume_local_light(
         position,
         ray_direction,
         pl_count,
@@ -2070,13 +2089,10 @@ fn fog_froxel_inject(id: vec3<u32>) {
         + srgb_to_linear(params.fog_colour.xyz) * 0.025
         + sky * 0.075) * clamp(params.fog_scattering.z, 0.0, 2.0);
     let direct = params.celestial_radiance.xyz * (phase * celestial_strength * sun_visibility);
-    let multi = ambient * clamp(params.fog_scattering.w, 0.0, 1.0)
-        * clamp(params.fog_scattering.y, 0.05, 1.0) * 0.25;
-    let albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
-    let absorption_tint = clamp(params.fog_absorption_tint.xyz, vec3<f32>(0.05), vec3<f32>(4.0));
+    let albedo = clamp(params.fog_scattering.y, 0.0, 1.0);
+    let absorption_tint = fog_normalised_absorption_tint(params.fog_absorption_tint.xyz);
     let sigma_s = max(sigma_t, 0.0) * albedo;
     let sigma_a = max(sigma_t, 0.0) * (1.0 - albedo) * absorption_tint;
-    let current = vec4<f32>(max(ambient + direct + local + multi, vec3<f32>(0.0)), sigma_s);
     let current_extinction = vec4<f32>(max(vec3<f32>(sigma_s) + sigma_a, vec3<f32>(0.0)), 1.0);
 
     // Reproject the wind-advected medium into the previous camera frustum. Density
@@ -2107,13 +2123,36 @@ fn fog_froxel_inject(id: vec3<u32>) {
             }
         }
     }
+    // Shadow visibility has its own reactive temporal signal in moments.w.
+    // High-energy lights use the larger sample budget in the current frame;
+    // stable visibility then converges separately from density and radiance.
+    let shadow_delta = abs(local_light.visibility - previous_moments.w);
+    let shadow_history_valid = history_projected && previous_moments.x > 0.0
+        && previous_moments.w >= 0.0 && previous_moments.w <= 1.0 && shadow_delta < 0.9;
+    let shadow_count = min(previous_moments.x, 63.0);
+    let shadow_weight = select(
+        0.0,
+        clamp(shadow_count / (shadow_count + 1.0)
+            * (1.0 - smoothstep(0.06, 0.35, shadow_delta)), 0.0, 0.78),
+        shadow_history_valid,
+    );
+    let filtered_shadow_visibility = clamp(
+        mix(local_light.visibility, previous_moments.w, shadow_weight), 0.0, 1.0,
+    );
+    let local = local_light.unshadowed_radiance
+        + local_light.shadowable_radiance * filtered_shadow_visibility;
+    let first_order_irradiance = max(ambient + direct + local, vec3<f32>(0.0));
+    let multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
+    let multiple_scattering = first_order_irradiance * multiple_gain;
+    let current = vec4<f32>(first_order_irradiance + multiple_scattering, sigma_s);
+    let current_luma = luminance(current.xyz * current.w);
+
     let density_delta = max(max(abs(previous_extinction.x - current_extinction.x), abs(previous_extinction.y - current_extinction.y)), abs(previous_extinction.z - current_extinction.z))
         / max(max(current_extinction.x, max(current_extinction.y, current_extinction.z)), 0.00015);
     let density_history_valid = history_projected && previous_extinction.w > 0.0 && density_delta < 0.65;
     let density_count = min(previous_extinction.w, 63.0);
     let density_weight = select(0.0, clamp(density_count / (density_count + 1.0) * (1.0 - smoothstep(0.08, 0.45, density_delta)), 0.0, 0.94), density_history_valid);
 
-    let current_luma = luminance(current.xyz * current.w);
     let previous_mean = previous_moments.y;
     let previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
     let light_change = abs(current_luma - previous_mean) / max(previous_mean, 0.025);
@@ -2130,7 +2169,7 @@ fn fog_froxel_inject(id: vec3<u32>) {
     let clamped_history = clamp(previous_value.xyz, current.xyz - max(abs(current.xyz) * 0.65, vec3<f32>(0.025)), current.xyz + max(abs(current.xyz) * 0.65, vec3<f32>(0.025)));
     let result = vec4<f32>(mix(current.xyz, clamped_history, lighting_weight), mix(current.w, previous_value.w, density_weight));
     let result_extinction = vec4<f32>(mix(current_extinction.xyz, previous_extinction.xyz, density_weight), select(1.0, min(density_count + 1.0, 64.0), density_history_valid));
-    let moments = vec4<f32>(select(1.0, min(lighting_count + 1.0, 64.0), lighting_history_valid), mix(current_luma, previous_mean, lighting_weight), mix(current_luma * current_luma, previous_moments.z, lighting_weight), 1.0);
+    let moments = vec4<f32>(select(1.0, min(lighting_count + 1.0, 64.0), lighting_history_valid), mix(current_luma, previous_mean, lighting_weight), mix(current_luma * current_luma, previous_moments.z, lighting_weight), filtered_shadow_visibility);
     fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, result_extinction, moments);
 }
 
@@ -2210,7 +2249,7 @@ fn fog_froxel_integrate(
             // medium.w is sigma_s, so divide the source by sigma_t to obtain
             // the analytic homogeneous-segment solution. Emission is tied to
             // medium density, not albedo, and remains independently controllable.
-            let emission_coefficient = emission_colour * (emission_strength * medium.w / albedo);
+            let emission_coefficient = emission_colour * (emission_strength * luminance(extinction));
             let source = (medium.xyz * medium.w + emission_coefficient) / sigma_t;
             in_scatter = in_scatter + transmittance * source * (vec3<f32>(1.0) - segment_transmittance);
             transmittance = transmittance * segment_transmittance;
