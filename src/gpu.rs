@@ -7534,6 +7534,7 @@ pub fn run(
         (initial_projection_extent.width.max(1), initial_projection_extent.height.max(1));
     let mut last_projection_far = camera.far;
     let mut last_projection_scale = settings.resolution_scale;
+    let mut last_projection_upscaling = settings.upscaling;
     // Settings the sticky failure flags are keyed to (see below).
     let mut applied_upscaling = settings.upscaling;
     let mut applied_frame_gen = settings.frame_generation;
@@ -8514,14 +8515,15 @@ pub fn run(
                     let projection_extent = window.inner_size();
                     let projection_extent =
                         (projection_extent.width.max(1), projection_extent.height.max(1));
-                    let projection_changed = camera_projection_changed(
-                        last_projection_extent,
-                        projection_extent,
-                        last_projection_far,
-                        camera.far,
-                        last_projection_scale,
-                        settings.resolution_scale,
-                    );
+                    let projection_changed = last_projection_upscaling != settings.upscaling
+                        || camera_projection_changed(
+                            last_projection_extent,
+                            projection_extent,
+                            last_projection_far,
+                            camera.far,
+                            last_projection_scale,
+                            settings.resolution_scale,
+                        );
                     let camera_jumped = projection_changed || camera_cut_detected(
                         last_fsr_camera_pos,
                         camera.pos,
@@ -8546,6 +8548,7 @@ pub fn run(
                     last_projection_extent = projection_extent;
                     last_projection_far = camera.far;
                     last_projection_scale = settings.resolution_scale;
+                    last_projection_upscaling = settings.upscaling;
                     if settings != saved_settings && last_settings_save.elapsed().as_secs_f32() >= 1. {
                         if let Err(e)=settings.save(){eprintln!("Settings save: {e}");} else {saved_settings=settings.clone();}
                         last_settings_save=Instant::now();
