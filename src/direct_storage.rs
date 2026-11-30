@@ -237,7 +237,6 @@ pub(crate) fn gdeflate_compress(input: &[u8]) -> Option<Vec<u8>> {
     let capacity = unsafe { pwe_dstorage_gdeflate_bound(input.len()) };
     if capacity == 0 {
         eprintln!("[DirectStorage] GDeflate codec unavailable; retaining uncompressed cache block");
-        crate::diagnostics::session("[DirectStorage] GDeflate codec unavailable; retaining uncompressed world-page blocks");
         return None;
     }
     let mut output = vec![0u8; capacity];
@@ -253,7 +252,6 @@ pub(crate) fn gdeflate_compress(input: &[u8]) -> Option<Vec<u8>> {
     };
     if ok == 0 || written == 0 || written > output.len() {
         eprintln!("[DirectStorage] GDeflate CPU compression failed; retaining uncompressed cache block");
-        crate::diagnostics::session("[DirectStorage] GDeflate CPU compression failed; retaining uncompressed world-page block");
         return None;
     }
     output.truncate(written);
@@ -289,7 +287,6 @@ pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<
     };
     if ok == 0 || written != expected_size {
         eprintln!("[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size");
-        crate::diagnostics::session("[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size");
         return None;
     }
     Some(output)
