@@ -5588,65 +5588,66 @@ impl RaywatcherGpu {
                     dynamic_update_error = Some(error);
                 }
                 if dynamic_update_error.is_none() {
-                // Copy the freshly built G-buffer planes into the shared DX12
-                // inputs and submit the wgpu encoder so the world pass +
-                // G-buffer prep complete on the GPU before DXR dispatches.
-                dxr.copy_gbuf_inputs(
-                    encoder,
-                    &self.grid.gbuf_pos,
-                    &self.grid.gbuf_norm,
-                    &self.grid.gbuf_raster,
-                    &self.output,
-                    plan.effects.reflections || plan.effects.global_illumination,
-                    &self.sky_env_tex,
-                    self.sky_env_dirty,
-                    &self.terrain_map_tex,
-                    self.terrain_map_dirty,
-                );
-                self.sky_env_dirty = false;
-                self.terrain_map_dirty = false;
-                let pending = std::mem::replace(
-                    encoder,
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("raywatcher post-dxr"),
-                    }),
-                );
-                queue.submit(Some(pending.finish()));
-                // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
-                let dst_guide: Option<&wgpu::Texture> = None;
-                let dst_albedo: Option<&wgpu::Texture> = skip_inhouse.then_some(&*self.grid.albedo);
-                packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
-                packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
-                match dxr.trace(
-                    encoder,
-                    &packed,
-                    plan.grid,
-                    &self.grid.colour,
-                    dst_guide,
-                    &self.grid.reflection,
-                    &self.grid.normals,
-                    dst_albedo,
-                ) {
-                    Ok(()) => traced_hw = true,
-                    Err(err) => {
-                        eprintln!(
+                    // Copy the freshly built G-buffer planes into the shared DX12
+                    // inputs and submit the wgpu encoder so the world pass +
+                    // G-buffer prep complete on the GPU before DXR dispatches.
+                    dxr.copy_gbuf_inputs(
+                        encoder,
+                        &self.grid.gbuf_pos,
+                        &self.grid.gbuf_norm,
+                        &self.grid.gbuf_raster,
+                        &self.output,
+                        plan.effects.reflections || plan.effects.global_illumination,
+                        &self.sky_env_tex,
+                        self.sky_env_dirty,
+                        &self.terrain_map_tex,
+                        self.terrain_map_dirty,
+                    );
+                    self.sky_env_dirty = false;
+                    self.terrain_map_dirty = false;
+                    let pending = std::mem::replace(
+                        encoder,
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("raywatcher post-dxr"),
+                        }),
+                    );
+                    queue.submit(Some(pending.finish()));
+                    // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
+                    let dst_guide: Option<&wgpu::Texture> = None;
+                    let dst_albedo: Option<&wgpu::Texture> =
+                        skip_inhouse.then_some(&*self.grid.albedo);
+                    packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
+                    packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
+                    match dxr.trace(
+                        encoder,
+                        &packed,
+                        plan.grid,
+                        &self.grid.colour,
+                        dst_guide,
+                        &self.grid.reflection,
+                        &self.grid.normals,
+                        dst_albedo,
+                    ) {
+                        Ok(()) => traced_hw = true,
+                        Err(err) => {
+                            eprintln!(
                             "[Raywatcher] DXR 1.1 trace failed ({err}); falling back to Software"
                         );
-                        if let Some(old) = self.dxr.take() {
-                            retire_dxr_async(old);
-                        }
-                        self.dxr_failed = true;
-                        if !software_fallback_ready(
-                            self.scene.counts.triangles,
-                            self.scene.counts.nodes,
-                        ) {
-                            // Do not produce one invalid, unshadowed frame from
-                            // the triangles-only hardware snapshot.
-                            self.last_traced_hardware = None;
-                            return;
+                            if let Some(old) = self.dxr.take() {
+                                retire_dxr_async(old);
+                            }
+                            self.dxr_failed = true;
+                            if !software_fallback_ready(
+                                self.scene.counts.triangles,
+                                self.scene.counts.nodes,
+                            ) {
+                                // Do not produce one invalid, unshadowed frame from
+                                // the triangles-only hardware snapshot.
+                                self.last_traced_hardware = None;
+                                return;
+                            }
                         }
                     }
-                }
                 }
             }
         }
@@ -5658,10 +5659,7 @@ impl RaywatcherGpu {
                 retire_dxr_async(old);
             }
             self.dxr_failed = true;
-            if !software_fallback_ready(
-                self.scene.counts.triangles,
-                self.scene.counts.nodes,
-            ) {
+            if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
                 self.last_traced_hardware = None;
                 return;
             }
