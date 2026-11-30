@@ -49,6 +49,31 @@ toggle therefore remains a safe no-op with the existing denoiser retained.
 The pinned release is the target for the remaining implementation; it is not
 claimed as integrated or runtime-verified.
 
+## GDeflate CPU reference decoder
+
+The portable world-page cache reader vendors the CPU GDeflate decompressor
+from Microsoft's DirectStorage repository at commit
+`9352da00f98764ac9f2768e424dacc2cac7cd66d` (files under
+`GDeflate/GDeflate/`). The reference decoder source is licensed under
+Apache-2.0; its upstream license text is preserved as
+`vendor/gdeflate/LICENSE`.
+
+The decoder uses the GDeflate decompression implementation from NVIDIA's
+libdeflate fork at commit
+`8ba9502fb30d2bf728592d121f0d402e40c8cb05`. The upstream libdeflate
+copyright and dual MIT/Apache-2.0 license notice is preserved verbatim in
+`vendor/gdeflate/libdeflate-COPYING`. The vendored subset is limited to
+decompression, common helpers and CPU feature detection; it does not include
+the compressor. DirectStorage's CPU codec remains the preferred Windows
+decoder when available, while this bundled decoder provides the portable
+fallback when DirectStorage is absent or its codec rejects a block.
+
+The wrapper in `vendor/gdeflate/GDeflateCpuFallback.cpp` is project code.
+It validates tile counts, offsets, payload bounds and the expected output
+length before calling the reference decoder. It allocates a padded final
+tile because the upstream decoder writes complete 64 KiB tiles. The source
+is compiled for native targets; WebAssembly builds omit the native decoder.
+
 ## How to supply the SDKs
 
 1. Obtain the SDK from the vendor (links below) and accept its license.
