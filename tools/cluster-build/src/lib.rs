@@ -32,16 +32,16 @@ impl PageInput {
     pub fn validate(&self) -> Result<(), String> {
         let stride = self.vertex_stride as usize;
         let offset = self.position_offset as usize;
-        if stride < 12 || offset.checked_add(12).map_or(true, |end| end > stride) {
+        if stride < 12 || offset.checked_add(12).is_none_or(|end| end > stride) {
             return Err("vertex stride/position offset cannot contain float3 position".into());
         }
-        if self.vertices.is_empty() || self.vertices.len() % stride != 0 {
+        if self.vertices.is_empty() || !self.vertices.len().is_multiple_of(stride) {
             return Err("vertex data is empty or not divisible by the vertex stride".into());
         }
         if self.vertex_count() > MAX_VERTICES {
             return Err("page exceeds the vertex allocation limit".into());
         }
-        if self.indices.is_empty() || self.indices.len() % 3 != 0 {
+        if self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
             return Err("page indices must contain complete triangles".into());
         }
         if self.indices.len() > MAX_INDICES {
@@ -61,9 +61,9 @@ impl PageInput {
         let offset = self.position_offset as usize;
         self.vertices.chunks_exact(stride).map(|v| {
             let mut p = [0.0; 3];
-            for axis in 0..3 {
+            for (axis, value) in p.iter_mut().enumerate() {
                 let start = offset + axis * 4;
-                p[axis] = f32::from_le_bytes(v[start..start + 4].try_into().unwrap());
+                *value = f32::from_le_bytes(v[start..start + 4].try_into().unwrap());
             }
             p
         }).collect()
@@ -308,12 +308,12 @@ fn sphere(positions: &[[f32; 3]], indices: &[u32]) -> Result<([f32; 3], f32), St
 fn validate(p: &ClusterPage) -> Result<(), String> {
     let stride = p.vertex_stride as usize;
     let offset = p.position_offset as usize;
-    if stride < 12 || offset.checked_add(12).map_or(true, |v| v > stride)
+    if stride < 12 || offset.checked_add(12).is_none_or(|v| v > stride)
         || p.vertices.len() != p.vertex_count as usize * stride {
         return Err("invalid cluster vertex layout".into());
     }
     if p.nodes.is_empty() || p.nodes.len() > MAX_NODES || p.indices.is_empty()
-        || p.indices.len() % 3 != 0 || p.indices.len() > MAX_INDICES {
+        || !p.indices.len().is_multiple_of(3) || p.indices.len() > MAX_INDICES {
         return Err("invalid cluster node/index count".into());
     }
     if p.indices.iter().any(|&i| i >= p.vertex_count) {
