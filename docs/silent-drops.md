@@ -28,20 +28,20 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1536 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/client_detect.rs` | 1685 | `ok-question` | **probe** | `let declared = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as u64;` |
 | `src/client_detect.rs` | 1826 | `ok-question` | **probe** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
-| `src/dlss/loader.rs` | 1096 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
-| `src/dlss/loader.rs` | 1101 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1100 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 1801 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 1847 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 5915 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 6887 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 1804 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 1850 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 5920 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 6892 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
-| `src/modules/librarian/icons.rs` | 79 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
-| `src/modules/librarian/icons.rs` | 80 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
-| `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
+| `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
+| `src/modules/librarian/icons.rs` | 82 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
+| `src/modules/librarian/icons.rs` | 83 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
