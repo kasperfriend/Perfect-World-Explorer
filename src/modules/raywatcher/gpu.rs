@@ -4954,7 +4954,13 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
-        let (motion_tex, motion) = copy_texture_plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_tex, motion) = copy_texture_plane(
+            device,
+            "raywatcher motion vectors",
+            w,
+            h,
+            wgpu::TextureFormat::Rg16Float,
+        );
         let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
             device,
             "raywatcher motion coverage",
@@ -7470,7 +7476,7 @@ mod reflection_sampling_regression_tests {
             .unwrap_or(GPU_SOURCE);
         assert_eq!(
             production_source
-                .matches("plane(device, \"raywatcher output / full-resolution raster\"")
+                .matches("\"raywatcher output / full-resolution raster\"")
                 .count(),
             2,
             "constructor and resize must each allocate only the shared surface"
