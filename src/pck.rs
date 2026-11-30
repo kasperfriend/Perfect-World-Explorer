@@ -1050,7 +1050,7 @@ impl Package {
         if n == 0 || n > self.continuations.len() {
             return None;
         }
-        let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
+        let mut name = self.path.file_stem()?.to_os_string();
         name.push(".pkx");
         if n > 1 {
             name.push((n - 1).to_string());
