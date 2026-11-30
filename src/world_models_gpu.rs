@@ -2226,7 +2226,7 @@ mod tests {
         assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], u32::MAX), glam::Vec3::new(0.2, 0.4, 0.6));
         // ARGB alpha scales the emissive alpha channel independently; it must
         // not be incorrectly folded into the RGB radiance channels.
-        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], 0x800000ff), glam::Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], 0x800000ff), glam::Vec3::new(0.0, 0.0, 0.6));
     }
 
     #[test]
