@@ -902,8 +902,8 @@ fn run(
                             eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
                             reader.invalidate();
                             if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                    return Ok(());
-                }
+                                return Ok(());
+                            }
                             valid = false;
                             break;
                         }
@@ -931,8 +931,8 @@ fn run(
                         eprintln!("Whole-world cache rejected at page {index}: {error}");
                         reader.invalidate();
                         if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                    return Ok(());
-                }
+                            return Ok(());
+                        }
                         valid = false;
                         break;
                     }
@@ -943,8 +943,8 @@ fn run(
                     eprintln!("Whole-world cache rejected after last page: {error}");
                     reader.invalidate();
                     if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                    return Ok(());
-                }
+                        return Ok(());
+                    }
                     valid = false;
                 }
             }
@@ -954,32 +954,36 @@ fn run(
                 log_atlas_tile_dedup(&AtlasTileDedupStats::default(), true);
                 log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
                 let world_draw_cmds = world_culled_commands_from_meta(&metadata);
-                if !send_message(tx, Message::Done {
-                    processed: reader.processed,
-                    skipped: reader.skipped,
-                    stats: DoneStats {
-                        residency: Default::default(),
-                        resolver: Default::default(),
-                        unresolved_rows: 0,
-                        unavailable_models: Vec::new(),
-                        unavailable_examples: Vec::new(),
-                        pages: reader.page_count(),
-                        atlas_pages: reader.atlas_pages,
-                        atlas_bytes: reader.atlas_bytes,
-                        atlas_compressed_bytes,
-                        atlas_fallback_bytes,
-                        atlas_bc1_pages,
-                        atlas_bc3_pages,
-                        cache_hit: true,
-                        counters: PlacementCounters {
-                            placements_in_map: ornaments.len(),
-                            selected: reader.processed,
-                            drawn: reader.processed,
-                            ..Default::default()
+                if !send_message(
+                    tx,
+                    Message::Done {
+                        processed: reader.processed,
+                        skipped: reader.skipped,
+                        stats: DoneStats {
+                            residency: Default::default(),
+                            resolver: Default::default(),
+                            unresolved_rows: 0,
+                            unavailable_models: Vec::new(),
+                            unavailable_examples: Vec::new(),
+                            pages: reader.page_count(),
+                            atlas_pages: reader.atlas_pages,
+                            atlas_bytes: reader.atlas_bytes,
+                            atlas_compressed_bytes,
+                            atlas_fallback_bytes,
+                            atlas_bc1_pages,
+                            atlas_bc3_pages,
+                            cache_hit: true,
+                            counters: PlacementCounters {
+                                placements_in_map: ornaments.len(),
+                                selected: reader.processed,
+                                drawn: reader.processed,
+                                ..Default::default()
+                            },
                         },
+                        world_draw_cmds,
                     },
-                    world_draw_cmds,
-                }, "completion") {
+                    "completion",
+                ) {
                     return Ok(());
                 }
                 return Ok(());
@@ -1325,40 +1329,44 @@ fn run(
             }
         }
     }
-    if !send_message(tx, Message::Done {
-        processed: limit,
-        skipped,
-        stats: DoneStats {
-            residency: objects.residency(),
-            resolver: objects.resolver_stats(),
-            unresolved_rows: objects.unresolved().len(),
-            unavailable_models: objects.unavailable_models(),
-            unavailable_examples: objects.unavailable_examples().to_vec(),
-            pages,
-            atlas_pages,
-            atlas_bytes,
-            atlas_compressed_bytes,
-            atlas_fallback_bytes,
-            atlas_bc1_pages,
-            atlas_bc3_pages,
-            cache_hit: false,
-            counters: PlacementCounters {
-                placements_in_map: objects.ornaments.len(),
-                selected: limit.saturating_sub(first),
-                drawn: drawn_placements,
-                names_not_resolved,
-                versions_refused: {
-                    let mut all_msgs = objects.unavailable_examples().to_vec();
-                    all_msgs.extend(refused_mesh_messages);
-                    extract_refused_versions(&all_msgs)
+    if !send_message(
+        tx,
+        Message::Done {
+            processed: limit,
+            skipped,
+            stats: DoneStats {
+                residency: objects.residency(),
+                resolver: objects.resolver_stats(),
+                unresolved_rows: objects.unresolved().len(),
+                unavailable_models: objects.unavailable_models(),
+                unavailable_examples: objects.unavailable_examples().to_vec(),
+                pages,
+                atlas_pages,
+                atlas_bytes,
+                atlas_compressed_bytes,
+                atlas_fallback_bytes,
+                atlas_bc1_pages,
+                atlas_bc3_pages,
+                cache_hit: false,
+                counters: PlacementCounters {
+                    placements_in_map: objects.ornaments.len(),
+                    selected: limit.saturating_sub(first),
+                    drawn: drawn_placements,
+                    names_not_resolved,
+                    versions_refused: {
+                        let mut all_msgs = objects.unavailable_examples().to_vec();
+                        all_msgs.extend(refused_mesh_messages);
+                        extract_refused_versions(&all_msgs)
+                    },
+                    archives_not_indexed: objects.unindexed_archives(),
+                    lossy_gbk_names,
+                    ..Default::default()
                 },
-                archives_not_indexed: objects.unindexed_archives(),
-                lossy_gbk_names,
-                ..Default::default()
             },
+            world_draw_cmds,
         },
-        world_draw_cmds,
-    }, "completion") {
+        "completion",
+    ) {
         return Ok(());
     }
     Ok(())
