@@ -309,10 +309,22 @@ pub fn latest_build_timings() -> BuildTimings {
     *LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn shader_time_carried_into_new_build(previous: &BuildTimings) -> f64 {
+    // Pipelines are prewarmed before the first scene build. Preserve that
+    // duration once; later builds reuse the same device pipeline bundle.
+    if previous.build_id == 0 {
+        previous.shader_compile_ms
+    } else {
+        0.0
+    }
+}
+
 fn begin_background_build_timings(build_id: u64) {
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let prewarmed_shader_ms = shader_time_carried_into_new_build(&timings);
     *timings = BuildTimings {
         build_id,
+        shader_compile_ms: prewarmed_shader_ms,
         ..BuildTimings::default()
     };
     write_build_timing_line(*timings);
@@ -418,7 +430,12 @@ fn add_shader_compile_ms(timings: &mut BuildTimings, ms: f64) {
 }
 
 pub(super) fn record_shader_compile_ms(ms: f64) {
-    update_latest_build_timings(|timings| add_shader_compile_ms(timings, ms));
+    let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    add_shader_compile_ms(&mut timings, ms);
+    if timings.build_id != 0 {
+        timings.total_ms = aggregate_build_work_ms(&timings);
+        write_build_timing_line(*timings);
+    }
 }
 
 /// Called after the immutable scene buffers have been uploaded to wgpu.
@@ -3831,6 +3848,22 @@ mod tests {
             harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
         }
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn shader_prewarm_time_is_carried_into_only_the_first_scene_build() {
+        let prewarmed = BuildTimings {
+            shader_compile_ms: 6.25,
+            ..BuildTimings::default()
+        };
+        assert_eq!(shader_time_carried_into_new_build(&prewarmed), 6.25);
+
+        let later = BuildTimings {
+            build_id: 2,
+            shader_compile_ms: 6.25,
+            ..BuildTimings::default()
+        };
+        assert_eq!(shader_time_carried_into_new_build(&later), 0.0);
     }
 
     #[test]
