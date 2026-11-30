@@ -392,7 +392,7 @@ frustum culler for large lists (64+ commands). Per-view bounds and index
 records persist on the GPU until the world-list generation changes. It writes indexed-indirect instance counts while preserving
 the frozen native submission order, using multi-draw indirect only when the
 adapter supports it and individual indirect records otherwise. Adapter storage/workgroup limits or pipeline/buffer creation failures leave
-the existing CPU culling path in place. This path is implemented but runtime-unverified; Hi-Z occlusion,
+the existing CPU culling path in place. This path is implemented but runtime-unverified; post-submit device-loss/runtime GPU failure recovery is not implemented. Hi-Z occlusion,
 two-phase visibility, meshlet clusters and BMD LOD chains are not included.
 
 The viewer continues to show the
