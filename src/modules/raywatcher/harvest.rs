@@ -731,6 +731,12 @@ impl Harvester {
             }
             return true;
         }
+        if !self.cached_final && self.pending_bg.is_none() {
+            // A near-only scene is not complete. If its worker failed or was
+            // cancelled, schedule a replacement rather than treating it as
+            // an unchanged scene cache hit.
+            return true;
+        }
         // A deliberate harvest-config change is user-controlled and may take
         // effect immediately. Streamed terrain/pages and far-bucket changes,
         // however, are noisy while the world is still loading: coalesce them
@@ -3243,6 +3249,28 @@ mod tests {
             harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 5, 43),
             "an intentional config change remains immediate"
         );
+    }
+
+    #[test]
+    fn abandoned_near_scene_is_not_treated_as_a_complete_cache() {
+        let mut harvester = Harvester::new();
+        let config = HarvestConfig::default();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let far_bucket = (1200.0_f32 / 128.0).round() as u32;
+        let sig = frustum_signature(config, eye, Vec3::Z, 1200.0, 1, 1);
+        harvester.cached = Some((
+            sig,
+            std::sync::Arc::new(SceneGeometry::build_triangles_only(Vec::new(), Vec::new())),
+        ));
+        harvester.cached_final = false;
+        harvester.last_build_eye = Some(eye);
+        harvester.last_build_far_bucket = far_bucket;
+        harvester.last_build_terrain_gen = 1;
+        harvester.last_build_content_hash = 1;
+        harvester.last_build_config = Some(config);
+        harvester.last_build_finished =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 1));
     }
 
     #[test]
