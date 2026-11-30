@@ -2146,24 +2146,42 @@ struct Renderer {
 }
 
 /// RG16F stores signed pixel offsets; R8Unorm stores the independent binary mask.
-fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (
-    crate::mem_stats::TrackedGpuTexture, wgpu::TextureView,
-    crate::mem_stats::TrackedGpuTexture, wgpu::TextureView,
+fn object_mv_target(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> (
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
 ) {
-    let size = wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 };
+    let size = wgpu::Extent3d {
+        width: w.max(1),
+        height: h.max(1),
+        depth_or_array_layers: 1,
+    };
     let make = |label: &'static str, format| {
         crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label), size, mip_level_count: 1, sample_count: 1,
-                dimension: wgpu::TextureDimension::D2, format,
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             }),
             crate::mem_stats::Category::RenderTarget,
         )
     };
-    let motion = make("object motion vectors (RG16F)", wgpu::TextureFormat::Rg16Float);
+    let motion = make(
+        "object motion vectors (RG16F)",
+        wgpu::TextureFormat::Rg16Float,
+    );
     let coverage = make("object motion coverage (R8)", wgpu::TextureFormat::R8Unorm);
     let motion_view = motion.create_view(&Default::default());
     let coverage_view = coverage.create_view(&Default::default());
@@ -3823,10 +3841,22 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world effect sheet motion"),
                 color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment { view: &self.object_mv_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
-                    Some(wgpu::RenderPassColorAttachment { view: &self.object_coverage_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
                 ],
                 // Tested, never written: a sheet behind a wall claims nothing.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5492,12 +5522,10 @@ impl Renderer {
         // Raywatcher consumes the same shared object-motion surfaces as the
         // upscalers. Both precipitation and blended GFX sheets write them; do
         // not skip the copy just because the weather override is clear.
-        let ray_weather = camera.weather_override.apply(
-            camera.regional_light.map_or(
-                crate::client_weather::WeatherSelection::default(),
-                |light| light.weather_selection(),
-            ),
-        );
+        let ray_weather = camera.weather_override.apply(camera.regional_light.map_or(
+            crate::client_weather::WeatherSelection::default(),
+            |light| light.weather_selection(),
+        ));
         let effect_quad_count = self
             .models
             .as_ref()
@@ -5826,10 +5854,22 @@ impl Renderer {
             let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
                 color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment { view: &self.object_mv_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                    Some(wgpu::RenderPassColorAttachment { view: &self.object_coverage_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -6259,7 +6299,7 @@ impl Renderer {
                     &refraction,
                     &reflect_depth,
                     &self.object_mv_view,
-            &self.object_coverage_view,
+                    &self.object_coverage_view,
                     (w, h),
                     unjittered_vp,
                     matrix,
@@ -6410,7 +6450,7 @@ impl Renderer {
                 &reflection,
                 &reflect_depth,
                 &self.object_mv_view,
-            &self.object_coverage_view,
+                &self.object_coverage_view,
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
