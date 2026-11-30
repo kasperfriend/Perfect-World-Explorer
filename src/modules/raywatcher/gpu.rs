@@ -2108,9 +2108,9 @@ fn fog_froxel_depth_aware(xy: vec2<f32>, z: u32, pixel: vec2<u32>, read_extincti
                 if(delta<=max(8.0,center_depth*0.12)){depth_weight=exp(-delta/max(2.0,center_depth*0.035));}
             }
             let index=fog_froxel_cell_index(tap.x,tap.y,z);
-            let sample=select(fog_froxel_read(index,false),fog_froxel_read_extinction(index,false),read_extinction);
+            let sample_value=select(fog_froxel_read(index,false),fog_froxel_read_extinction(index,false),read_extinction);
             let weight=base_weight*depth_weight;
-            sum=sum+sample*weight;
+            sum=sum+sample_value*weight;
             total_weight=total_weight+weight;
         }
     }
