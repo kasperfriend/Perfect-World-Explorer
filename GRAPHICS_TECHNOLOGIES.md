@@ -16,12 +16,17 @@ payload; otherwise they are stored uncompressed. Blocks are checksummed and
 stream-decoded with a bounded working set. This is CPU compression/decompression
 only: no device-backed DirectStorage GPU destination queue or GPU decompression
 path is connected. The current wgpu 0.19 public interop used by the
-Raywatcher exposes cloned DX12 device/queue handles, but does not expose the
-underlying DX12 resource from `wgpu::Buffer` (the HAL buffer's resource field
-is private, and `Buffer` has no `as_hal` accessor). Consequently the existing
-world-page buffers cannot yet be supplied as DirectStorage destinations or
-copied through a raw native path without adding a supported resource-import/
-export layer; a device/queue-only shim would not complete this requirement.
+A device-backed native bridge and a same-device D3D12 buffer import helper
+now exist in `src/directstorage_shim.cpp` and `src/direct_storage.rs`. The
+shim creates a DirectStorage queue against the destination buffer's D3D12
+device, checks the runtime's GDeflate GPU support flags, submits a file-to-buffer
+request, and reports the request HRESULT. The Rust helper creates a COMMON-state
+D3D12 buffer and imports it through wgpu 0.19's `Device::create_buffer_from_hal`.
+However, the cache reader still uses its CPU block stream and never invokes
+these helpers. There is no page-record GPU staging/copy path, no atlas texture
+copy, and no GPU-path runtime fallback integration yet. Treat the native bridge
+as preparatory code, not an active GPU decompression path; GPU decompression
+remains **not implemented**.
 The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
