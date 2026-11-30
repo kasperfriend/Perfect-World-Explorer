@@ -1167,6 +1167,10 @@ mod tests {
             lighting: lighting(),
             bounces: 1,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [LocalFogVolume::default(); MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         // The helper itself: the top-left NDC corner is up and to the reversed-X
         // left of the axis (positive `dir.x`).
@@ -1217,6 +1221,10 @@ mod tests {
             lighting: lighting(),
             bounces: 0,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [LocalFogVolume::default(); MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         let single = params.sample_offset(0);
         assert_eq!(single, (0.1, -0.1), "one sample sits on the frame jitter");
