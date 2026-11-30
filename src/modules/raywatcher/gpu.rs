@@ -9329,3 +9329,37 @@ mod persistent_shader_cache_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod raywatcher_froxel_optimization_tests {
+    use super::*;
+
+    #[test]
+    fn asynchronous_froxel_updates_keep_parity_stable_on_skipped_frames() {
+        assert_eq!(fog_froxel_update_state(0), (0, true));
+        assert_eq!(fog_froxel_update_state(1), (0, false));
+        assert_eq!(fog_froxel_update_state(2), (1, true));
+        assert_eq!(fog_froxel_update_state(3), (1, false));
+        assert_eq!(fog_froxel_update_state(4), (0, true));
+    }
+
+    #[test]
+    fn both_shader_backends_build_and_consume_clustered_froxel_light_lists() {
+        assert!(RAY_SHADER.contains("var<workgroup> fog_cluster_leaf_nodes"));
+        assert!(RAY_SHADER.contains("fn fog_build_cluster_light_list"));
+        assert!(RAY_SHADER.contains("workgroupBarrier()"));
+        assert!(RAY_SHADER.contains("stack[i] = fog_cluster_leaf_nodes[i]"));
+        assert!(DXR_SHADER_SOURCE.contains("groupshared uint fog_cluster_leaf_nodes"));
+        assert!(DXR_SHADER_SOURCE.contains("void fog_build_cluster_light_list"));
+        assert!(DXR_SHADER_SOURCE.contains("GroupMemoryBarrierWithGroupSync()"));
+        assert!(DXR_SHADER_SOURCE.contains("stack[i] = fog_cluster_leaf_nodes[i]"));
+    }
+
+    #[test]
+    fn both_shader_backends_skip_nearly_empty_froxels_before_light_queries() {
+        for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
+            assert!(source.contains("base_density * 0.015"));
+            assert!(source.contains("fog_froxel_write"));
+        }
+    }
+}
