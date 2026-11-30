@@ -2024,6 +2024,7 @@ struct Renderer {
     models: Option<crate::world_models_gpu::World>,
     model_lights: std::sync::Arc<crate::scene_lights::SceneLights>,
     model_scene: std::sync::Arc<crate::scene::Scene>,
+    world_culler: Option<crate::world_objects::GpuCuller>,
     device: std::sync::Arc<wgpu::Device>,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
@@ -2840,6 +2841,15 @@ impl Renderer {
             world_width: t.width,
             world_height: t.height,
             world_spacing: t.grid_spacing,
+            world_culler: match crate::world_objects::GpuCuller::new(&device) {
+                Ok(culler) => Some(culler),
+                Err(error) => {
+                    crate::latency::diag(&format!(
+                        "[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"
+                    ));
+                    None
+                }
+            },
             device: std::sync::Arc::new(device),
             queue,
             pipeline,
@@ -3525,6 +3535,22 @@ impl Renderer {
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
     ) {
+        // Encode per-command frustum culling before opening the raster pass.
+        // Every water view owns a separate list and dispatch, so each pass
+        // receives counts for its own camera matrix.
+        let world_cull = if self.world_done {
+            let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
+            self.world_culler.as_ref().and_then(|culler| {
+                culler.prepare(
+                    &self.device,
+                    e,
+                    &self.world_draw_cmds[slot],
+                    frustum,
+                )
+            })
+        } else {
+            None
+        };
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3643,14 +3669,25 @@ impl Renderer {
             // loading: its placements are frozen, so nothing here is per-frame
             // work beyond the page binds and the draws themselves.
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-            crate::world_objects::GpuPage::draw_world_culled(
-                &self.world_pages,
-                &self.world_draw_cmds[slot],
-                &mut p,
-                reflected,
-                frustum,
-                false,
-            );
+            if let Some(prepared) = world_cull.as_ref() {
+                crate::world_objects::GpuPage::draw_world_gpu_culled(
+                    &self.world_pages,
+                    &self.world_draw_cmds[slot],
+                    prepared,
+                    &mut p,
+                    reflected,
+                    false,
+                );
+            } else {
+                crate::world_objects::GpuPage::draw_world_culled(
+                    &self.world_pages,
+                    &self.world_draw_cmds[slot],
+                    &mut p,
+                    reflected,
+                    frustum,
+                    false,
+                );
+            }
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
         // the finished scene: `fs_sdr` keeps only kind 2.02/2.12 and drops
@@ -3671,14 +3708,25 @@ impl Renderer {
         }
         if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-            crate::world_objects::GpuPage::draw_world_culled(
-                &self.world_pages,
-                &self.world_draw_cmds[slot],
-                &mut p,
-                reflected,
-                frustum,
-                true,
-            );
+            if let Some(prepared) = world_cull.as_ref() {
+                crate::world_objects::GpuPage::draw_world_gpu_culled(
+                    &self.world_pages,
+                    &self.world_draw_cmds[slot],
+                    prepared,
+                    &mut p,
+                    reflected,
+                    true,
+                );
+            } else {
+                crate::world_objects::GpuPage::draw_world_culled(
+                    &self.world_pages,
+                    &self.world_draw_cmds[slot],
+                    &mut p,
+                    reflected,
+                    frustum,
+                    true,
+                );
+            }
         }
     }
     fn draw_models(
