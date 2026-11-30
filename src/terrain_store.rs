@@ -635,7 +635,10 @@ impl Builder {
         };
         if valid {
             fs::remove_file(&self.path).map_err(|error| {
-                format!("removing duplicate terrain session {}: {error}", self.path.display())
+                format!(
+                    "removing duplicate terrain session {}: {error}",
+                    self.path.display()
+                )
             })?;
             self.path = target;
         } else {
@@ -665,7 +668,12 @@ impl Builder {
             let pages_name = self
                 .path
                 .file_name()
-                .ok_or_else(|| format!("terrain cache path {} has no file name", self.path.display()))?
+                .ok_or_else(|| {
+                    format!(
+                        "terrain cache path {} has no file name",
+                        self.path.display()
+                    )
+                })?
                 .to_string_lossy()
                 .into_owned();
             match write_manifest(
