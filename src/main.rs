@@ -3339,7 +3339,7 @@ fn parse_diagnose_args(args: &[String]) -> Result<DiagnoseArgs, i32> {
                     return Err(2);
                 };
                 sdk_dir = path.clone();
-            },
+            }
             "--require-sdk" => require_sdk = true,
             "--require-gpu" => require_gpu = true,
             "--help" | "-h" => return Err(0),
