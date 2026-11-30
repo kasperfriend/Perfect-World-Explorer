@@ -1,3 +1,6 @@
+#[path = "../direct_storage.rs"]
+mod direct_storage;
+
 //! Audit ECWLD sound placements against sfx.pck; no audio device required.
 #[allow(dead_code)]
 #[path = "../pck.rs"]
