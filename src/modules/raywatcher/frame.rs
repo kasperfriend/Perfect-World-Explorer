@@ -806,7 +806,43 @@ pub fn tracked_celestial_light(
     )
 }
 
-/// Everything one ray pass needs that is not in [`LightingRecord`].
+/// Maximum number of independently authored local fog spheres carried to the GPU.
+pub const MAX_LOCAL_FOG_VOLUMES: usize = 8;
+
+/// A finite, independently authored spherical fog region. Density is additive to
+/// the procedural atmosphere and fades smoothly over the outer edge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LocalFogVolume {
+    pub center: Vec3,
+    pub radius: f32,
+    pub density: f32,
+    /// Fraction of radius occupied by the soft boundary (0.02..=1.0).
+    pub edge_softness: f32,
+}
+
+impl Default for LocalFogVolume {
+    fn default() -> Self {
+        Self { center: Vec3::ZERO, radius: 0.0, density: 0.0, edge_softness: 0.25 }
+    }
+}
+
+impl LocalFogVolume {
+    pub fn new(center: Vec3, radius: f32, density: f32, edge_softness: f32) -> Self {
+        let mut volume = Self { center, radius, density, edge_softness };
+        volume.sanitise();
+        volume
+    }
+
+    pub fn sanitise(&mut self) {
+        if !self.center.is_finite() { self.center = Vec3::ZERO; }
+        self.radius = if self.radius.is_finite() { self.radius.clamp(0.0, 4096.0) } else { 0.0 };
+        self.density = if self.density.is_finite() { self.density.clamp(0.0, 4.0) } else { 0.0 };
+        self.edge_softness = if self.edge_softness.is_finite() { self.edge_softness.clamp(0.02, 1.0) } else { 0.25 };
+        if self.radius <= 0.0 { self.density = 0.0; }
+    }
+}
+
+/// Everything one ray pass needs that is not in LightingRecord.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FrameParams {
     /// Camera position, in world units.
@@ -839,6 +875,12 @@ pub struct FrameParams {
     /// Reflection ray budget per pixel.
     pub bounces: u32,
     pub samples: u32,
+    /// Monotonic render time and delta in seconds; fog advection must not depend on FPS.
+    pub elapsed_seconds: f32,
+    pub delta_seconds: f32,
+    /// Fixed-size GPU upload of the independently authored fog regions.
+    pub fog_volumes: [LocalFogVolume; MAX_LOCAL_FOG_VOLUMES],
+    pub fog_volume_count: u32,
 }
 
 impl FrameParams {
