@@ -923,7 +923,7 @@ fn run(
                         }
                         page.placements = Vec::new();
                         page.bounds = Vec::new();
-                        if tx.send(Message::Page(page)).is_err() {
+                        if !send_message(tx, Message::Page(page), "cached page upload") {
                             return Ok(());
                         }
                     }
