@@ -935,6 +935,12 @@ struct FogVolume {
     transmittance: vec3<f32>,
 };
 
+struct FogLocalLightResult {
+    unshadowed_radiance: vec3<f32>,
+    shadowable_radiance: vec3<f32>,
+    visibility: f32,
+};
+
 struct FogFroxelHistory {
     value: vec4<f32>,
     extinction: vec4<f32>,
@@ -1529,13 +1535,15 @@ fn fog_soft_point_visibility(
     max_distance: f32,
     seed: u32,
     aperture: f32,
+    tap_count: u32,
 ) -> f32 {
     let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
     let tangent = normalize(cross(axis, helper));
     let bitangent = cross(axis, tangent);
     var visible = 0.0;
-    for (var tap = 0u; tap < 4u; tap = tap + 1u) {
-        let angle = (f32(tap) + ign(vec2<u32>(seed, tap), seed)) * 1.570796327;
+    let budget = clamp(tap_count, 1u, 4u);
+    for (var tap = 0u; tap < budget; tap = tap + 1u) {
+        let angle = (f32(tap) + ign(vec2<u32>(seed, tap), seed)) * (6.283185307 / f32(budget));
         let radial = tangent * cos(angle) + bitangent * sin(angle);
         let direction = normalize(axis + radial * aperture);
         if (!occluded_point_light(
@@ -1549,7 +1557,7 @@ fn fog_soft_point_visibility(
             visible = visible + 1.0;
         }
     }
-    return visible * 0.25;
+    return visible / f32(budget);
 }
 
 fn fog_soft_sun_visibility(
@@ -1592,15 +1600,16 @@ fn volume_local_light(
     pl_count: u32,
     seed: u32,
     shadows_enabled: bool,
-) -> vec3<f32> {
+) -> FogLocalLightResult {
+    var result = FogLocalLightResult(vec3<f32>(0.0), vec3<f32>(0.0), 1.0);
     if (pl_count == 0u || params.point_light_bvh_meta.x < 0.5) {
-        return vec3<f32>(0.0);
+        return result;
     }
 
-    // Importance-sample one contributor from the complete local-light BVH.
-    // The selected contribution is divided by its selection probability, so
-    // every torch, portal and weaker local light receives shadow coverage over
-    // time without multiplying the per-step ray-query budget by light count.
+    // Two independent weighted reservoirs estimate the visible fraction of the
+    // complete shadow-casting irradiance. Each sample is divided by its actual
+    // selection probability; the non-shadowing emissive contribution stays
+    // exact and never enters the visibility estimator.
     var stack: array<u32, 16>;
     var stack_len = 1u;
     stack[0] = 0u;
@@ -1617,8 +1626,6 @@ fn volume_local_light(
     var shadow_selected_direction_2 = vec3<f32>(0.0, 1.0, 0.0);
     var shadow_selected_radiance_2 = vec3<f32>(0.0);
     var shadow_selected_source_radius_2 = 0.0;
-    var all_radiance = vec3<f32>(0.0);
-    var unshadowed_radiance = vec3<f32>(0.0);
 
     loop {
         if (stack_len == 0u) { break; }
@@ -1643,12 +1650,11 @@ fn volume_local_light(
                 let effective_distance = max(light_distance - source_radius * 0.35, 0.0);
                 let falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 let ci = params.point_lights_col_int[light_index];
-                var direction = to_light / max(light_distance, 1e-4);
+                let direction = to_light / max(light_distance, 1e-4);
                 var shape_weight = 1.0;
                 var contribution = vec3<f32>(0.0);
                 var score = 0.0;
                 if (shape == 2u) {
-                    // Integrate a finite area emitter over four disk samples.
                     let axis = normalize(axis_shape.xyz);
                     let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
                     let tangent = normalize(cross(axis, helper));
@@ -1657,7 +1663,6 @@ fn volume_local_light(
                     var area_score = 0.0;
                     let rotation = ign(vec2<u32>(seed ^ light_index, 0x51ed270bu), seed ^ 0x68bc21ebu) * 6.283185307;
                     for (var tap = 0u; tap < 4u; tap = tap + 1u) {
-                        // sqrt(r) gives a uniform distribution over the emitter disk.
                         let sample_radius = source_radius * sqrt((f32(tap) + 0.5) * 0.25);
                         let angle = f32(tap) * 2.39996323 + rotation;
                         let radial = tangent * cos(angle) + bitangent * sin(angle);
@@ -1678,19 +1683,14 @@ fn volume_local_light(
                         let cone_cos = dot(normalize(axis_shape.xyz), -direction);
                         shape_weight = smoothstep(source.z, max(source.y, source.z + 1e-3), cone_cos);
                     }
-                    let phase = hg_phase(
-                        dot(direction, ray_direction),
-                        clamp(params.fog_scattering.x, -0.2, 0.85),
-                    ) * 12.5663706;
+                    let phase = hg_phase(dot(direction, ray_direction), clamp(params.fog_scattering.x, -0.2, 0.85)) * 12.5663706;
                     contribution = ci.xyz * (ci.w * falloff * shape_weight * phase * 0.18);
                     score = luminance(ci.xyz) * ci.w * falloff * shape_weight;
                 }
                 if (falloff <= 0.0 || score <= 0.0) { continue; }
-                all_radiance = all_radiance + contribution;
 
-                // Only genuine shadow-casting emitters enter the shadow reservoir.
-                // Emissive surfaces and particle sources remain luminous but cheap.
                 if (source.w > 0.5) {
+                    result.shadowable_radiance = result.shadowable_radiance + contribution;
                     let updated_total = shadow_total_score + score;
                     if (ign(vec2<u32>(seed, light_index), seed ^ 0x68bc21ebu) * updated_total < score) {
                         shadow_selected_index = light_index;
@@ -1700,8 +1700,6 @@ fn volume_local_light(
                         shadow_selected_radiance = contribution;
                         shadow_selected_source_radius = source_radius;
                     }
-                    // Independent second weighted reservoir; the two estimates
-                    // are averaged to reduce noise without tracing every light.
                     if (ign(vec2<u32>(seed ^ 0xa511e9b3u, light_index), seed ^ 0x63d83595u) * updated_total < score) {
                         shadow_selected_index_2 = light_index;
                         shadow_selected_score_2 = score;
@@ -1712,7 +1710,7 @@ fn volume_local_light(
                     }
                     shadow_total_score = updated_total;
                 } else {
-                    unshadowed_radiance = unshadowed_radiance + contribution;
+                    result.unshadowed_radiance = result.unshadowed_radiance + contribution;
                 }
             }
         } else {
@@ -1725,44 +1723,55 @@ fn volume_local_light(
         }
     }
 
-    var radiance = all_radiance;
-    if (shadows_enabled && params.point_light_meta.y > 0.5 && shadow_total_score > 0.0) {
-        var shadow_estimate = vec3<f32>(0.0);
-        var shadow_samples = 0.0;
-        if (shadow_selected_index != 0xffffffffu) {
-            var visibility = 1.0;
-            if (shadow_selected_distance > 0.8) {
-                let penumbra = clamp(shadow_selected_distance * 0.0012
-                    + shadow_selected_source_radius / max(shadow_selected_distance, 1.0), 0.006, 0.12);
-                visibility = fog_soft_point_visibility(
-                    position, shadow_selected_direction, shadow_selected_distance,
-                    seed ^ (shadow_selected_index * 0x9e3779b9u), penumbra);
-            }
-            shadow_estimate = shadow_estimate + shadow_selected_radiance
-                * (shadow_total_score / max(shadow_selected_score, 1e-5)) * visibility;
-            shadow_samples = shadow_samples + 1.0;
-        }
-        if (shadow_selected_index_2 != 0xffffffffu) {
-            var visibility = 1.0;
-            if (shadow_selected_distance_2 > 0.8) {
-                let penumbra = clamp(shadow_selected_distance_2 * 0.0012
-                    + shadow_selected_source_radius_2 / max(shadow_selected_distance_2, 1.0), 0.006, 0.12);
-                visibility = fog_soft_point_visibility(
-                    position, shadow_selected_direction_2, shadow_selected_distance_2,
-                    seed ^ (shadow_selected_index_2 * 0x85ebca6bu) ^ 0xc2b2ae35u, penumbra);
-            }
-            shadow_estimate = shadow_estimate + shadow_selected_radiance_2
-                * (shadow_total_score / max(shadow_selected_score_2, 1e-5)) * visibility;
-            shadow_samples = shadow_samples + 1.0;
-        }
-        if (shadow_samples > 0.0) {
-            radiance = unshadowed_radiance + shadow_estimate / shadow_samples;
-        }
+    if (!shadows_enabled || params.point_light_meta.y <= 0.5 || shadow_total_score <= 0.0
+        || luminance(result.shadowable_radiance) <= 1e-6) {
+        return result;
     }
-    let peak = max(radiance.x, max(radiance.y, radiance.z));
-    return max(radiance, vec3<f32>(0.0))
-        * min(1.0, 2.5 / max(peak, 1e-5))
-        * clamp(params.fog_light_controls.y, 0.0, 4.0);
+
+    var visible_estimate = vec3<f32>(0.0);
+    var unoccluded_estimate = vec3<f32>(0.0);
+    var samples = 0.0;
+    if (shadow_selected_index != 0xffffffffu) {
+        let probability = shadow_selected_score / max(shadow_total_score, 1e-5);
+        let tap_budget = select(1u, select(2u, 4u, probability > 0.20), probability > 0.05);
+        var visibility = 1.0;
+        if (shadow_selected_distance > 0.8) {
+            let penumbra = clamp(shadow_selected_distance * 0.0012
+                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0), 0.006, 0.12);
+            visibility = fog_soft_point_visibility(position, shadow_selected_direction,
+                shadow_selected_distance, seed ^ (shadow_selected_index * 0x9e3779b9u),
+                penumbra, tap_budget);
+        }
+        let estimate = shadow_selected_radiance * (shadow_total_score / max(shadow_selected_score, 1e-5));
+        unoccluded_estimate = unoccluded_estimate + estimate;
+        visible_estimate = visible_estimate + estimate * visibility;
+        samples = samples + 1.0;
+    }
+    if (shadow_selected_index_2 != 0xffffffffu) {
+        let probability = shadow_selected_score_2 / max(shadow_total_score, 1e-5);
+        let tap_budget = select(1u, select(2u, 4u, probability > 0.20), probability > 0.05);
+        var visibility = 1.0;
+        if (shadow_selected_distance_2 > 0.8) {
+            let penumbra = clamp(shadow_selected_distance_2 * 0.0012
+                + shadow_selected_source_radius_2 / max(shadow_selected_distance_2, 1.0), 0.006, 0.12);
+            visibility = fog_soft_point_visibility(position, shadow_selected_direction_2,
+                shadow_selected_distance_2,
+                seed ^ (shadow_selected_index_2 * 0x85ebca6bu) ^ 0xc2b2ae35u,
+                penumbra, tap_budget);
+        }
+        let estimate = shadow_selected_radiance_2 * (shadow_total_score / max(shadow_selected_score_2, 1e-5));
+        unoccluded_estimate = unoccluded_estimate + estimate;
+        visible_estimate = visible_estimate + estimate * visibility;
+        samples = samples + 1.0;
+    }
+    if (samples > 0.0 && luminance(unoccluded_estimate) > 1e-6) {
+        result.visibility = clamp(
+            luminance(visible_estimate) / max(luminance(unoccluded_estimate), 1e-6),
+            0.0,
+            1.0,
+        );
+    }
+    return result;
 }
 
 fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
