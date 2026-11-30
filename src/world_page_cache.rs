@@ -624,6 +624,42 @@ fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
 mod tests {
     use super::*;
     use crate::gpu::Vertex;
+    fn temp_cache_file() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("pwe-world-pages-v2-{nonce}.bin"))
+    }
+
+    #[test]
+    fn v2_block_stream_round_trips_multiple_blocks() {
+        let path = temp_cache_file();
+        let original = vec![0x5au8; IO_CHUNK + 37];
+        fs::write(&path, &original).unwrap();
+        encode_blocks(&path).unwrap();
+        let mut reader = BlockReader::open(File::open(&path).unwrap()).unwrap();
+        let mut restored = Vec::new();
+        reader.read_to_end(&mut restored).unwrap();
+        assert_eq!(restored, original);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v2_block_stream_rejects_a_corrupt_block_checksum() {
+        let path = temp_cache_file();
+        fs::write(&path, vec![0x33u8; 64]).unwrap();
+        encode_blocks(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        // Header (8), raw length (4), stored length (4), codec (1), then SHA-256.
+        bytes[17] ^= 0x80;
+        fs::write(&path, bytes).unwrap();
+        let mut reader = BlockReader::open(File::open(&path).unwrap()).unwrap();
+        let mut restored = Vec::new();
+        assert!(reader.read_to_end(&mut restored).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn page_cache_round_trips_page_data_and_checksums() {
         let nonce = std::time::SystemTime::now()
