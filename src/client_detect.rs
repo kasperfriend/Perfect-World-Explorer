@@ -690,7 +690,10 @@ fn io_probe<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Opti
             None
         }
         Err(error) => {
-            eprintln!("[ClientDetect] {operation} {} failed: {error}", path.display());
+            eprintln!(
+                "[ClientDetect] {operation} {} failed: {error}",
+                path.display()
+            );
             None
         }
     }
@@ -717,23 +720,37 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
             current = exact;
             continue;
         }
-        let entries = io_probe("enumerating candidate directory", &current, fs::read_dir(&current))?;
+        let entries = io_probe(
+            "enumerating candidate directory",
+            &current,
+            fs::read_dir(&current),
+        )?;
         let mut matched = None;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    eprintln!("[ClientDetect] reading an entry in {} failed: {error}", current.display());
+                    eprintln!(
+                        "[ClientDetect] reading an entry in {} failed: {error}",
+                        current.display()
+                    );
                     continue;
                 }
             };
-            if !entry.file_name().to_string_lossy().eq_ignore_ascii_case(part) {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(part)
+            {
                 continue;
             }
             let entry_type = match entry.file_type() {
                 Ok(entry_type) => entry_type,
                 Err(error) => {
-                    eprintln!("[ClientDetect] checking {} failed: {error}", entry.path().display());
+                    eprintln!(
+                        "[ClientDetect] checking {} failed: {error}",
+                        entry.path().display()
+                    );
                     continue;
                 }
             };
@@ -757,14 +774,20 @@ fn readable_map_dir(element: &Path) -> Option<PathBuf> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                eprintln!("[ClientDetect] reading an entry in {} failed: {error}", maps.display());
+                eprintln!(
+                    "[ClientDetect] reading an entry in {} failed: {error}",
+                    maps.display()
+                );
                 continue;
             }
         };
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
             Ok(_) => {}
-            Err(error) => eprintln!("[ClientDetect] checking {} failed: {error}", entry.path().display()),
+            Err(error) => eprintln!(
+                "[ClientDetect] checking {} failed: {error}",
+                entry.path().display()
+            ),
         }
     }
     dirs.sort();
@@ -936,16 +959,20 @@ fn parse_release_version_bytes(bytes: &[u8], source: &str) -> Option<String> {
 
 fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, String)> {
     let pack_path = find_file(element, "configs.pck")?;
-    let mut file = io_probe("opening configs.pck", &pack_path, fs::File::open(&pack_path))?;
+    let mut file = io_probe(
+        "opening configs.pck",
+        &pack_path,
+        fs::File::open(&pack_path),
+    )?;
     let mut pck_error = None;
     match crate::pck::directory(&mut file) {
         Ok(entries) => {
             if let Some(entry) = entries.iter().find(|entry| {
-                    entry
-                        .name
-                        .replace('\\', "/")
-                        .eq_ignore_ascii_case("config/element/version.sw")
-                }) {
+                entry
+                    .name
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case("config/element/version.sw")
+            }) {
                 let bytes = match crate::pck::read_entry(&mut file, entry) {
                     Ok(bytes) => bytes,
                     Err(error) => {
@@ -956,7 +983,10 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
                         return None;
                     }
                 };
-                if let Some(version) = parse_release_version_bytes(&bytes, &format!("{}:config/element/version.sw", pack_path.display())) {
+                if let Some(version) = parse_release_version_bytes(
+                    &bytes,
+                    &format!("{}:config/element/version.sw", pack_path.display()),
+                ) {
                     return Some((version, "configs.pck:config/element/version.sw".into()));
                 }
             }
@@ -993,7 +1023,10 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
                     pack_path.display()
                 );
             } else {
-                eprintln!("[ClientDetect] reading {} as Angelica PCK failed: {error}", pack_path.display());
+                eprintln!(
+                    "[ClientDetect] reading {} as Angelica PCK failed: {error}",
+                    pack_path.display()
+                );
             }
         }
     }
@@ -1003,7 +1036,8 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
 fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     if let Some(path) = find_file(element, "config/element/version.sw") {
         if let Some(bytes) = io_probe("reading element release marker", &path, fs::read(&path)) {
-            if let Some(version) = parse_release_version_bytes(&bytes, &path.display().to_string()) {
+            if let Some(version) = parse_release_version_bytes(&bytes, &path.display().to_string())
+            {
                 return Some((version, format!("element:{}", path.display())));
             }
         }
@@ -1011,7 +1045,9 @@ fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     if let Some(parent) = element.parent() {
         if let Some(path) = find_file(parent, "config/element/version.sw") {
             if let Some(bytes) = io_probe("reading parent release marker", &path, fs::read(&path)) {
-                if let Some(version) = parse_release_version_bytes(&bytes, &path.display().to_string()) {
+                if let Some(version) =
+                    parse_release_version_bytes(&bytes, &path.display().to_string())
+                {
                     return Some((version, format!("parent:{}", path.display())));
                 }
             }
@@ -1411,7 +1447,10 @@ fn scan_data_files(element: &Path) -> Vec<DataFileInfo> {
                 continue;
             }
             Err(error) => {
-                eprintln!("[ClientDetect] enumerating {} failed: {error}", dir.display());
+                eprintln!(
+                    "[ClientDetect] enumerating {} failed: {error}",
+                    dir.display()
+                );
                 continue;
             }
         };
@@ -1420,17 +1459,22 @@ fn scan_data_files(element: &Path) -> Vec<DataFileInfo> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    eprintln!("[ClientDetect] reading an entry in {} failed: {error}", dir.display());
+                    eprintln!(
+                        "[ClientDetect] reading an entry in {} failed: {error}",
+                        dir.display()
+                    );
                     continue;
                 }
             };
             let path = entry.path();
             let is_data_file = match fs::metadata(&path) {
-                Ok(metadata) => metadata.is_file()
-                    && path
-                        .extension()
-                        .and_then(OsStr::to_str)
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("data")),
+                Ok(metadata) => {
+                    metadata.is_file()
+                        && path
+                            .extension()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("data"))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => {
                     eprintln!("[ClientDetect] checking {} failed: {error}", path.display());
@@ -1626,7 +1670,10 @@ fn split_continuation(element: &Path, name: &str) -> Option<PathBuf> {
     let mut prefix = [0u8; 12];
     let mut file = io_probe("opening split package", &pck, fs::File::open(&pck))?;
     if let Err(error) = file.read_exact(&mut prefix) {
-        eprintln!("[ClientDetect] reading split-package header {} failed: {error}", pck.display());
+        eprintln!(
+            "[ClientDetect] reading split-package header {} failed: {error}",
+            pck.display()
+        );
         return None;
     }
     if prefix[0..4] != 0x4dca23efu32.to_le_bytes() || prefix[8..12] != 0x56a089b7u32.to_le_bytes() {
@@ -1735,11 +1782,18 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
 /// directory fails still reports its format version.
 fn container_version(path: &Path, kind: ContainerKind) -> Option<u32> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = io_probe("opening archive for version inspection", path, fs::File::open(path))?;
+    let mut file = io_probe(
+        "opening archive for version inspection",
+        path,
+        fs::File::open(path),
+    )?;
     let size = match file.seek(SeekFrom::End(0)) {
         Ok(size) => size,
         Err(error) => {
-            eprintln!("[ClientDetect] seeking {} to its end failed: {error}", path.display());
+            eprintln!(
+                "[ClientDetect] seeking {} to its end failed: {error}",
+                path.display()
+            );
             return None;
         }
     };
@@ -1753,11 +1807,17 @@ fn container_version(path: &Path, kind: ContainerKind) -> Option<u32> {
     // `size - 4` reports whatever happens to be last as a version.
     let mut prefix = [0u8; 12];
     if let Err(error) = file.seek(SeekFrom::Start(0)) {
-        eprintln!("[ClientDetect] seeking {} to its header failed: {error}", path.display());
+        eprintln!(
+            "[ClientDetect] seeking {} to its header failed: {error}",
+            path.display()
+        );
         return None;
     }
     if let Err(error) = file.read_exact(&mut prefix) {
-        eprintln!("[ClientDetect] reading {} header failed: {error}", path.display());
+        eprintln!(
+            "[ClientDetect] reading {} header failed: {error}",
+            path.display()
+        );
         return None;
     }
     let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));
@@ -1778,12 +1838,18 @@ fn container_version(path: &Path, kind: ContainerKind) -> Option<u32> {
         return None;
     }
     if let Err(error) = file.seek(SeekFrom::Start(end - 4)) {
-        eprintln!("[ClientDetect] seeking {} to its version word failed: {error}", path.display());
+        eprintln!(
+            "[ClientDetect] seeking {} to its version word failed: {error}",
+            path.display()
+        );
         return None;
     }
     let mut word = [0u8; 4];
     if let Err(error) = file.read_exact(&mut word) {
-        eprintln!("[ClientDetect] reading {} version word failed: {error}", path.display());
+        eprintln!(
+            "[ClientDetect] reading {} version word failed: {error}",
+            path.display()
+        );
         return None;
     }
     Some(u32::from_le_bytes(word))
