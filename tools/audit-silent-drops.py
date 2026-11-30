@@ -6,6 +6,7 @@ Item 2.1 of the brief: for every `unwrap_or_default()`, every
 a fallible call, decide whether the value is lost
 
   Named    the loss already logs a reason with the file and category, or
+  Probe    a candidate is intentionally rejected and the next candidate is tested, or
   Fix      the value vanishes with no reason at all, or
   Unreachable  it provably cannot lose anything, and here is why.
 
@@ -31,17 +32,19 @@ CHECK = "--check" in sys.argv
 PATTERNS = [
     ("unwrap_or_default", re.compile(r"\.unwrap_or_default\(\)"), "value defaults to empty"),
     ("ok-question", re.compile(r"\.ok\(\)\?"), "error becomes None"),
+    ("ok-map", re.compile(r"\.ok\(\)\s*\.\s*(?:map|and_then)\s*\("), "error becomes absence before mapping"),
+    ("filter-map-result-ok", re.compile(r"\.filter_map\(Result::ok\)"), "iterator errors discarded"),
     ("let-underscore", re.compile(r"(?<![A-Za-z0-9_])let _ = (?!=)"), "result discarded"),
-    ("else-continue", re.compile(r"^\s*else \{\s*$"), "branch falls through"),
+    ("else-continue", re.compile(r"^\s*(?:\}\s*)?else \{\s*$"), "branch falls through"),
 ]
 
 # Files that are not loaders on a player's path.
-SKIP_DIRS = {"bin", "modules"}
-SKIP_FILES = {"diagnostics.rs"}
+SKIP_DIRS = {"bin"}
+SKIP_FILES = set()
 
 
 def rust_sources():
-    """Every .rs under src/, minus tests, bin tools and the excluded set."""
+    """Every .rs under src/, minus tests and standalone bin tools. Runtime modules and diagnostics are included."""
     for base, dirs, files in os.walk(os.path.join(ROOT, "src")):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for f in sorted(files):
@@ -126,10 +129,49 @@ def enclosing_fn(lines, index):
     return ""
 
 
+def branch_contains_continue(lines, index):
+    """Whether the continue belongs to the else block, including nested blocks."""
+    depth = 1
+    for candidate in lines[index + 1 :]:
+        if re.search(r"\bcontinue\s*;", candidate) and depth > 0:
+            return True
+        # Comments do not contribute braces to Rust's block structure.
+        code = candidate.split("//", 1)[0]
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            return False
+    return False
+
+
+def raw_string_line_mask(lines):
+    """Mark Rust raw-string lines so embedded WGSL is not parsed as Rust.
+
+    Several GPU shaders live in r#"..."# literals. Their if/else and
+    continue statements are shader control flow, not loader fall-through.
+    """
+    mask = []
+    closing = None
+    for line in lines:
+        if closing is not None:
+            mask.append(True)
+            if closing in line:
+                closing = None
+            continue
+        match = re.search(r'r(#+)?"', line)
+        if match is None:
+            mask.append(False)
+            continue
+        mask.append(True)
+        closing = '"' + (match.group(1) or "")
+        if closing in line[match.end():]:
+            closing = None
+    return mask
+
+
 def classify(
-    path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None
+    path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None, source_lines=None
 ):
-    """The category for one site: `named`, `fix`, `unreachable` or None."""
+    """The category for one site: `named`, `probe`, `fix`, `unreachable` or None."""
     key = f"{os.path.relpath(path, ROOT)}:{lineno}"
     if key in allowances:
         return allowances[key][0]
@@ -151,7 +193,7 @@ def classify(
     window = "\n".join(context)
     logs = re.search(
         r"eprintln!|println!|crate::diag!|diag_keyed!|log::(?:warn|error|info)|"
-        r"off_reason|drop_reason|record_drop|load_status::dropped|"
+        r"off_reason|drop_reason|record_drop|load_status::dropped|send_status\s*\(|"
         r"format!\(\s*\"[^\"]*(?:unsupported|missing|cannot|failed|invalid|skipped)",
         window,
     )
@@ -165,16 +207,42 @@ def classify(
             return "fix"
         return None
     if kind == "else-continue":
-        # `else { continue; }` only loses a value inside a loop that produces
-        # one. Outside such a loop the next line decides nothing.
-        if "continue;" not in "\n".join(context[:4]):
+        # Search only within the braces opened by this plain else. Looking at
+        # the next few lines alone confused fallback expressions with later
+        # sibling branches, which generated false "fix" entries.
+        if source_lines is None or not branch_contains_continue(source_lines, lineno - 1):
             return None
-        return "fix" if not logs else "named"
+        # These loops intentionally reject out-of-radius effect/grass candidates.
+        if _rel in ("src/gpu.rs", "src/grass_random.rs"):
+            return "probe"
+        # Texture resolution walks every mounted archive until a matching
+        # tag/index pair is found; continuing to the next mount is the search.
+        if _rel == "src/texture_resolution.rs" and "self.mounts.iter()" in window:
+            return "probe"
+        # [DefEnv] also contains settings owned by other subsystems. These
+        # entries are not sky-image candidates; keep scanning for sky_image01..03.
+        if _rel == "src/sky_gpu.rs" and "sky_image01" in window:
+            return "probe"
+        # World-object visibility filtering increments a per-view counter before
+        # continuing, so the skipped placement is accounted for.
+        if re.search(r"counters\.[A-Za-z_][A-Za-z0-9_]*\s*\+=", window):
+            return "named"
+        if _rel == "src/modules/populator/mod.rs":
+            return "probe"
+        return "named" if logs else "fix"
     if kind == "ok-question":
-        # A probe in an `Option`-returning function reports "no answer" to its
-        # caller, which then decides. A `.ok()?` in a `Result`-returning
-        # function turns an error into None and loses the reason.
-        return "probe" if enclosing_returns_option else "fix"
+        # An Option return type is not proof that dropping an I/O error is safe.
+        # Only pure, bounds-checked parsing conversions count as candidate probes.
+        parse_context = "\n".join(context)
+        pure_parse = re.search(
+            r"\.try_into\(\)\.ok\(\)\?|"
+            r"\.parse::<[^>]+>\(\)\.ok\(\)\?|"
+            r"from_utf8|collect::<Result<|\bu\(\s*b\s*,",
+            parse_context,
+        )
+        return "probe" if pure_parse else "fix"
+    if kind in ("ok-map", "filter-map-result-ok"):
+        return "fix"
     if kind == "unwrap_or_default":
         return "fix"
     return None
@@ -186,14 +254,27 @@ def main():
     unclassified = []
     for path in rust_sources():
         lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
+        raw_string_mask = raw_string_line_mask(lines)
         stop = test_module_start(lines)
         limit = stop if stop is not None else len(lines)
         for i in range(limit):
+            if raw_string_mask[i]:
+                continue
             line = lines[i]
             for kind, rx, _desc in PATTERNS:
                 if not rx.search(line):
                     continue
-                context = lines[i : i + 6]
+                # The regex is deliberately cheap and may match any plain
+                # else-open brace. Only blocks that actually contain a
+                # continue belong to this audit category. A branch without
+                # continue is not an unclassified drop; it is not a candidate.
+                if kind == "else-continue" and not branch_contains_continue(lines, i):
+                    continue
+                # Else branches may send their diagnostic through a helper
+                # several lines into the nested match (for example audio sink
+                # creation); include that complete local branch context.
+                context_end = i + 18 if kind == "else-continue" else i + 6
+                context = lines[max(0, i - 4) : min(limit, context_end)]
                 sig = enclosing_fn(lines, i) if kind == "ok-question" else ""
                 enclosing_returns_option = bool(
                     re.search(r"->\s*Option\s*<", sig)
@@ -207,6 +288,7 @@ def main():
                     allowances,
                     enclosing_returns_option,
                     by_code,
+                    lines,
                 )
                 rel = os.path.relpath(path, ROOT)
                 if cat is None:
@@ -226,7 +308,7 @@ def main():
         counts[r[3]] = counts.get(r[3], 0) + 1
     out.append("| category | sites |")
     out.append("|---|---|")
-    for c in ("named", "unreachable", "fix", "?"):
+    for c in ("named", "unreachable", "probe", "fix", "?"):
         out.append(f"| {c} | {counts.get(c, 0)} |")
     out.append("")
     out.append("## Sites")
@@ -273,6 +355,9 @@ def main():
                                 f"found {len(actual_lines)}",
                                 file=sys.stderr,
                             )
+                    print("BEGIN GENERATED SILENT-DROP REPORT", file=sys.stderr)
+                    print(text, end="", file=sys.stderr)
+                    print("END GENERATED SILENT-DROP REPORT", file=sys.stderr)
                     return 1
         except FileNotFoundError:
             print("docs/silent-drops.md is missing", file=sys.stderr)

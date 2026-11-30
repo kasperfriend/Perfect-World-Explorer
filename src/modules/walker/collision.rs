@@ -903,11 +903,20 @@ fn building_worker(
                 return Ok(());
             }
         }
-        let _ = tx.send(BuildingMessage::Done { failed });
+        if tx.send(BuildingMessage::Done { failed }).is_err() {
+            eprintln!(
+                "[WalkerCollision] completion receiver disconnected after processing {} paths",
+                paths.len()
+            );
+        }
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = tx.send(BuildingMessage::Fatal(error));
+        if let Err(send_error) = tx.send(BuildingMessage::Fatal(error.clone())) {
+            eprintln!(
+                "[WalkerCollision] fatal error could not reach the viewer ({send_error}); original error: {error}"
+            );
+        }
     }
 }
 

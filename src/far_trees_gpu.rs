@@ -1767,13 +1767,14 @@ impl FarTrees {
         }
         rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut out = String::new();
-        let _ = writeln!(
+        writeln!(
             out,
             "[SpeedTree RT Diagnostics] species_total={} nearby_species={} max_dist={:.0}",
             self.rt_species.len(),
             rows.len(),
             max_dist
-        );
+        )
+        .expect("writing diagnostic text into String is infallible");
         // Aggregate leaf alpha-mask coverage across all nearby species to help
         // diagnose "patches" in reflections/shadows: sparse masks leave holes.
         let mut total_leaf_tris = 0usize;
@@ -1807,39 +1808,47 @@ impl FarTrees {
         } else {
             0.0
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "  [LEAF COVERAGE] total_leaf_tris={} zero_coverage_tris={} ({:.1}%) low_coverage_species={}",
             total_leaf_tris,
             total_zero_coverage,
             leaf_cov_pct,
             total_low_coverage,
-        );
+        ).expect("writing diagnostic text into String is infallible");
         for (nearest_d, near_cnt, np, sp) in rows {
-            let d0 = sp.lod_diags.first().copied().unwrap_or_default();
-            let warn = if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 {
-                " [WARN: NO_FOLIAGE_IN_LOD0]"
-            } else if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 {
-                " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
-            } else if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) {
-                " [WARN: MANY_LEAVES_SKIPPED]"
-            } else {
-                ""
-            };
-            let has_skipped_leaves = d0.leaves_skipped > 0;
-            let has_leaf_tris = (d0.fixed_3d_leaves + d0.billboard_leaves) > 0;
-            let leaf_cov_warn = if has_skipped_leaves && has_leaf_tris {
-                let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
-                let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
-                if skip_pct > 30.0 {
-                    format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
-                } else {
-                    "".to_string()
+            let d0 = sp.lod_diags.first().copied();
+            let warn = match d0 {
+                None => " [WARN: NO_LOD0_DIAGNOSTICS]",
+                Some(d0) if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 => {
+                    " [WARN: NO_FOLIAGE_IN_LOD0]"
                 }
-            } else {
-                "".to_string()
+                Some(_) if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 => {
+                    " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
+                }
+                Some(d0) if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) => {
+                    " [WARN: MANY_LEAVES_SKIPPED]"
+                }
+                Some(_) => "",
             };
-            let _ = writeln!(
+            let has_skipped_leaves = matches!(d0, Some(d0) if d0.leaves_skipped > 0);
+            let has_leaf_tris = matches!(
+                d0,
+                Some(d0) if d0.fixed_3d_leaves + d0.billboard_leaves > 0
+            );
+            let leaf_cov_warn = match d0 {
+                Some(d0) if has_skipped_leaves && has_leaf_tris => {
+                    let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
+                    let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
+                    if skip_pct > 30.0 {
+                        format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
+            };
+            writeln!(
                 out,
                 "  species #{:03}: near_inst={} nearest={:.1}u at=({:.1},{:.1},{:.1}) h={:.1} comp={}x{} alpha=[{}..{}] lods={}{}{}",
                 sp.species_id,
@@ -1854,9 +1863,9 @@ impl FarTrees {
                 sp.lods.len(),
                 warn,
                 leaf_cov_warn,
-            );
+            ).expect("writing diagnostic text into String is infallible");
             for (li, ld) in sp.lod_diags.iter().enumerate() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "    LOD{}: branch={} frond={} frond_skip={} 3d_leaf={} bb_leaf={} leaf_skip={} masked={} unmasked_foliage={}",
                     li,
@@ -1868,7 +1877,7 @@ impl FarTrees {
                     ld.leaves_skipped,
                     ld.masked_tris,
                     ld.unmasked_foliage_tris,
-                );
+                ).expect("writing diagnostic text into String is infallible");
             }
         }
         out

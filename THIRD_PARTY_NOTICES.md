@@ -230,9 +230,14 @@ print exactly which names were found):
   <https://www.intel.com/content/www/us/en/developer/topic/technology/xess.html>.
 - **Version documented against:** Intel XeSS SDK **3.0.2** (XeSS Super
   Resolution, XeSS Frame Generation, XeLL). Unverified in this build
-  environment — the CI runner has no GPU. XeSS Frame Generation is only
-  exposed with XeSS upscaling or none — cross-vendor frame-generation
-  pairings are not documented by Intel and are not offered.
+  environment — the CI runner has no GPU. XeSS-FG is exposed with XeSS
+  upscaling or native input (Upscaling Off), the documented input pairing.
+  XeSS 2.1.0 added XeSS-FG and XeLL support on non-Intel GPUs with Shader
+  Model 6.4; the SDK's D3D12 CreateContext call is the final device-capability
+  check. This cross-vendor support is single-frame x2 only. XeSS 3.0.0 added
+  Intel-only Multi Frame Generation up to x4 (three generated frames).
+  Standalone XeLL remains unsupported on non-Intel GPUs; it is available
+  cross-vendor only as the XeSS-FG-owned mandatory latency context.
 
 ## Everything else
 

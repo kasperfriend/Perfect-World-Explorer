@@ -16,6 +16,20 @@ const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
 const FORMAT: u64 = 12;
 const MAX_CACHED_PAGES: usize = 100_000;
+
+fn cache_io<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "[WorldPageCache] {operation} {} failed: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
 const MAX_CACHED_PLACEMENTS: usize = 10_000_000;
@@ -50,7 +64,7 @@ pub(crate) fn identity(
     {
         return None;
     }
-    let root = element.canonicalize().ok()?;
+    let root = cache_io("canonicalizing world root", element, element.canonicalize())?;
     let mut hash = Sha256::new();
     hash.update(b"PWWORLD-FINAL-PAGES-V1");
     hash.update(FORMAT.to_le_bytes());
@@ -59,10 +73,30 @@ pub(crate) fn identity(
     hash.update(root.to_string_lossy().as_bytes());
     hash.update((vertex_limit as u64).to_le_bytes());
     for name in ["litmodels.pck", "building.pck"] {
-        let metadata = fs::metadata(root.join(name)).ok()?;
+        let path = root.join(name);
+        let metadata = cache_io("reading source metadata", &path, fs::metadata(&path))?;
         hash.update(name.as_bytes());
         hash.update(metadata.len().to_le_bytes());
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!(
+                    "[WorldPageCache] reading modification time for {} failed: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let modified = match modified.duration_since(UNIX_EPOCH) {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!(
+                    "[WorldPageCache] modification time for {} predates UNIX_EPOCH: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
         hash.update(modified.as_secs().to_le_bytes());
         hash.update(modified.subsec_nanos().to_le_bytes());
     }
@@ -142,10 +176,13 @@ impl Writer {
         let parent = cache_root();
         fs::create_dir_all(&parent)?;
         let final_dir = final_dir(&key);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = match std::time::SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[WorldPageCache] system clock is before UNIX_EPOCH; using process id and cache key only: {error}");
+                0
+            }
+        };
         let temp = parent.join(format!(
             "{}.{}.{}.tmp",
             hex(&key),
@@ -272,7 +309,14 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if !self.published {
-            let _ = fs::remove_dir_all(&self.temp);
+            match fs::remove_dir_all(&self.temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "[WorldPageCache] removing temporary cache directory {} failed: {error}",
+                    self.temp.display()
+                ),
+            }
         }
     }
 }
@@ -290,31 +334,71 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn open(key: &[u8; 32]) -> Option<Self> {
         let dir = final_dir(key);
-        let bytes = fs::read(dir.join("manifest.bin")).ok()?;
-        if bytes.len() != 8 + 32 + 8 * 6 + 32 || &bytes[..8] != CACHE_MAGIC {
-            return None;
+        let manifest = dir.join("manifest.bin");
+        let bytes = cache_io("reading cache manifest", &manifest, fs::read(&manifest))?;
+        let reject = |reason: &str| {
+            eprintln!(
+                "[WorldPageCache] rejecting cache {}: {reason}",
+                dir.display()
+            );
+            None
+        };
+        if bytes.len() != 8 + 32 + 8 * 6 + 32 {
+            return reject("manifest has an invalid length");
+        }
+        if &bytes[..8] != CACHE_MAGIC {
+            return reject("manifest magic does not match");
         }
         let split = bytes.len() - 32;
         if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
-            return None;
+            return reject("manifest checksum does not match");
         }
-        if &bytes[8..40] != key || u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {
-            return None;
+        if &bytes[8..40] != key {
+            return reject("manifest belongs to a different world");
         }
-        let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;
+        let read_u64 = |offset: usize| {
+            u64::from_le_bytes(
+                bytes[offset..offset + 8]
+                    .try_into()
+                    .expect("fixed manifest length was validated above"),
+            )
+        };
+        if read_u64(40) != FORMAT {
+            return reject("manifest format version is unsupported");
+        }
+        let read_usize = |offset: usize| usize::try_from(read_u64(offset));
+        let pages = match read_usize(48) {
+            Ok(value) => value,
+            Err(_) => return reject("cached page count does not fit this build"),
+        };
         if pages > MAX_CACHED_PAGES {
-            return None;
+            return reject("cached page count exceeds the safety limit");
         }
-        let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;
-        let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;
-        let atlas_pages =
-            usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;
-        let atlas_bytes =
-            usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;
+        let processed = match read_usize(56) {
+            Ok(value) => value,
+            Err(_) => return reject("processed-page count does not fit this build"),
+        };
+        let skipped = match read_usize(64) {
+            Ok(value) => value,
+            Err(_) => return reject("skipped-page count does not fit this build"),
+        };
+        let atlas_pages = match read_usize(72) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas-page count does not fit this build"),
+        };
+        let atlas_bytes = match read_usize(80) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas byte count does not fit this build"),
+        };
         if atlas_pages > pages {
-            return None;
+            return reject("atlas-page count exceeds the total page count");
         }
-        let pages_file = File::open(dir.join("pages.bin")).ok()?;
+        let pages_path = dir.join("pages.bin");
+        let pages_file = cache_io(
+            "opening cached page data",
+            &pages_path,
+            File::open(&pages_path),
+        )?;
         Some(Self {
             dir,
             pages_file: Some(pages_file),
@@ -331,7 +415,14 @@ impl Reader {
     }
     pub(crate) fn invalidate(&mut self) {
         self.pages_file = None;
-        let _ = fs::remove_dir_all(&self.dir);
+        match fs::remove_dir_all(&self.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[WorldPageCache] removing invalid cache directory {} failed: {error}",
+                self.dir.display()
+            ),
+        }
     }
     pub(crate) fn complete(&mut self) -> Result<(), String> {
         if self.next_page != self.pages {

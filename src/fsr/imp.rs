@@ -10,6 +10,7 @@ use winapi::shared::dxgiformat::{
     DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::winbase::{WAIT_FAILED, WAIT_OBJECT_0};
 
 pub(crate) const FFX_UPSCALER_VERSION: u32 = (4 << 22) | (1 << 12) | 2;
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = 0x00010000;
@@ -41,6 +42,7 @@ pub(crate) const FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM: u32 = 14;
 pub(crate) const FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB: u32 = 15;
 pub(crate) const FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB: u32 = 12;
 const FFX_UPSCALE_ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
+const FFX_UPSCALE_ENABLE_DEBUG_CHECKING: u32 = 1 << 7;
 const FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE: u32 = 1 << 8;
 const FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB: u32 = 1 << 1;
 
@@ -55,6 +57,18 @@ pub(crate) const D3D12_STATE_UNORDERED_ACCESS: u32 =
 pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+/// State to which FFX must restore its output before wgpu composites it.
+/// wgpu registers an imported HAL texture as UNINITIALIZED, which maps to COMMON
+/// on D3D12. Its generic TEXTURE_BINDING use maps to both pixel and non-pixel
+/// shader-resource states, so only the first dispatch must restore COMMON;
+/// every later dispatch must preserve that combined state.
+fn fsr_output_composite_state(frame_index: u64) -> u32 {
+    if frame_index == 0 {
+        D3D12_STATE_COMMON
+    } else {
+        D3D12_STATE_PIXEL_COMPUTE_READ
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -294,6 +308,18 @@ impl Drop for FfxLoader {
         unsafe {
             winapi::um::libloaderapi::FreeLibrary(self.handle);
         }
+    }
+}
+
+fn destroy_ffx_context(loader: &FfxLoader, context: &mut *mut c_void, operation: &str) {
+    if context.is_null() {
+        return;
+    }
+    let rc = unsafe { (loader.destroy_context)(context, std::ptr::null()) };
+    if rc != FFX_API_RETURN_OK {
+        super::diag(&format!(
+            "[FSR] {operation}: ffxDestroyContext failed (0x{rc:x})"
+        ));
     }
 }
 
@@ -1013,8 +1039,8 @@ impl FsrComposite {
     }
 }
 
-/// Pick the provider version id to force. Prefers the exact version the app
-/// was built against; otherwise the newest enumerated provider wins.
+/// Native resources consumed by the FFX upscaler. All optional texture
+/// bindings are explicit in the create context and dispatch descriptor.
 struct FsrNatives {
     color: NativeTexture2D,
     depth: NativeTexture2D,
@@ -1122,8 +1148,16 @@ pub(crate) struct NativeCommandRing {
     slots: Vec<NativeCommandSlot>,
     next: usize,
     fence: d3d12::Fence,
+    /// Secondary fence used only if the primary queue signal itself fails.
+    /// It lets teardown prove that already-submitted command lists drained.
+    recovery_fence: d3d12::Fence,
+    recovery_fence_value: Option<u64>,
     fence_event: d3d12::Event,
     fence_value: u64,
+    fault: Option<String>,
+    /// True when ExecuteCommandLists succeeded but neither fence can track it.
+    untracked_submission: bool,
+    tag: String,
 }
 
 impl NativeCommandRing {
@@ -1138,6 +1172,12 @@ impl NativeCommandRing {
         let (fence, hr) = raw_device.create_fence(0);
         if hr < 0 {
             return Err(format!("{tag}: create_fence failed (HRESULT 0x{hr:08x})"));
+        }
+        let (recovery_fence, hr) = raw_device.create_fence(0);
+        if hr < 0 {
+            return Err(format!(
+                "{tag}: create recovery fence failed (HRESULT 0x{hr:08x})"
+            ));
         }
         let fence_event = d3d12::Event::create(false, false);
         let mut slots = Vec::with_capacity(6);
@@ -1177,42 +1217,51 @@ impl NativeCommandRing {
             slots,
             next: 0,
             fence,
+            recovery_fence,
+            recovery_fence_value: None,
             fence_event,
             fence_value: 0,
+            fault: None,
+            untracked_submission: false,
+            tag: tag.to_string(),
         })
     }
 
     /// Wait (bounded, only if the slot's previous work has not retired),
     /// reset the slot's allocator and list, and return its index.
     pub(crate) fn acquire(&mut self, tag: &str) -> Result<usize, String> {
+        self.ensure_healthy(tag)?;
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        let slot = &mut self.slots[index];
-        if slot.retired != 0 && self.fence.get_value() < slot.retired {
-            let wait_hr = self
-                .fence
-                .set_event_on_completion(self.fence_event, slot.retired);
-            if wait_hr < 0 {
-                return Err(format!(
-                    "{tag}: ID3D12Fence::SetEventOnCompletion failed (HRESULT 0x{wait_hr:08x})"
-                ));
+        let retired = self.slots[index].retired;
+        if retired != 0 && self.fence.get_value() < retired {
+            let wait_started = std::time::Instant::now();
+            if let Err(error) = self.wait_for_fence(retired, tag) {
+                self.fault = Some(error.clone());
+                return Err(error);
             }
-            self.fence_event.wait(5_000);
-            if self.fence.get_value() < slot.retired {
-                return Err(format!(
-                    "{tag}: timed out waiting for D3D12 fence value {}",
-                    slot.retired
-                ));
+            let waited_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+            if waited_ms >= 1.0 {
+                crate::diag!(
+                    TimingFrame,
+                    "{tag} native command ring waited {:.2} ms for fence {retired}",
+                    waited_ms
+                );
             }
         }
+        let slot = &mut self.slots[index];
+        // The d3d12 crate exposes ID3D12CommandAllocator::Reset as a
+        // unit-returning wrapper (unlike GraphicsCommandList::Reset, whose
+        // HRESULT is exposed below), so there is no status to discard here.
         slot.allocator.reset();
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            ));
+            let error =
+                format!("{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})");
+            self.fault = Some(error.clone());
+            return Err(error);
         }
         Ok(index)
     }
@@ -1222,20 +1271,25 @@ impl NativeCommandRing {
     /// the caller can keep the previous valid AS for this frame instead of
     /// stalling the render thread.
     pub(crate) fn try_acquire(&mut self, tag: &str) -> Result<Option<usize>, String> {
+        self.ensure_healthy(tag)?;
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[index];
         if slot.retired != 0 && self.fence.get_value() < slot.retired {
             return Ok(None);
         }
+        // The d3d12 crate exposes ID3D12CommandAllocator::Reset as a
+        // unit-returning wrapper (unlike GraphicsCommandList::Reset, whose
+        // HRESULT is exposed below), so there is no status to discard here.
         slot.allocator.reset();
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            ));
+            let error =
+                format!("{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})");
+            self.fault = Some(error.clone());
+            return Err(error);
         }
         Ok(Some(index))
     }
@@ -1252,43 +1306,180 @@ impl NativeCommandRing {
         self.fence_value
     }
 
-    /// Close the slot's list, submit it on `queue`, and stamp it with the new
-    /// fence value so the next `acquire` of this slot waits only if needed.
+    fn ensure_healthy(&self, tag: &str) -> Result<(), String> {
+        match self.fault.as_deref() {
+            Some(reason) => Err(format!(
+                "{tag}: native D3D12 command ring is disabled after an earlier submission failure: {reason}"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Close the slot's list, submit it on `queue`, and stamp it only after
+    /// the queue accepts the fence signal. A failed signal must never become a
+    /// fence value that teardown waits for forever.
     pub(crate) fn retire(
         &mut self,
         index: usize,
         queue: &d3d12::CommandQueue,
         tag: &str,
     ) -> Result<(), String> {
-        let slot = &mut self.slots[index];
-        let hr = slot.list.close();
-        if hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})"
-            ));
+        self.ensure_healthy(tag)?;
+        let next_fence = match self.fence_value.checked_add(1) {
+            Some(value) => value,
+            None => {
+                let error = format!("{tag}: D3D12 fence value overflow");
+                self.fault = Some(error.clone());
+                return Err(error);
+            }
+        };
+        {
+            let slot = &mut self.slots[index];
+            let hr = slot.list.close();
+            if hr < 0 {
+                let error =
+                    format!("{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})");
+                self.fault = Some(error.clone());
+                return Err(error);
+            }
+            queue.execute_command_lists(std::slice::from_ref(&slot.list.as_list()));
         }
-        queue.execute_command_lists(std::slice::from_ref(&slot.list.as_list()));
-        self.fence_value += 1;
-        slot.retired = self.fence_value;
-        let signal_hr = queue.signal(&self.fence, self.fence_value);
+        let signal_hr = queue.signal(&self.fence, next_fence);
         if signal_hr < 0 {
-            eprintln!("[FSR] D3D12 fence signal failed (HRESULT 0x{signal_hr:08x})");
+            let error = format!(
+                "{tag}: ID3D12CommandQueue::Signal failed (HRESULT 0x{signal_hr:08x}); the ring cannot safely reuse or wait for this submission"
+            );
+            // The command list was already submitted. Try a second queue
+            // signal on an independent fence so teardown can still wait for
+            // that work to drain before releasing the allocator/resources.
+            self.untracked_submission = true;
+            let recovery_hr = queue.signal(&self.recovery_fence, 1);
+            if recovery_hr >= 0 {
+                self.recovery_fence_value = Some(1);
+            } else {
+                eprintln!(
+                    "[{tag}] recovery fence signal also failed (HRESULT 0x{recovery_hr:08x}); the device/queue may be removed"
+                );
+            }
+            self.fault = Some(error.clone());
+            return Err(error);
+        }
+        self.slots[index].retired = next_fence;
+        self.fence_value = next_fence;
+        Ok(())
+    }
+
+    /// Wait for a fence value, checking the fence itself after every wake.
+    /// The event is auto-reset and may also be signalled by an earlier wait
+    /// that timed out; an event wake is therefore never treated as proof that
+    /// this particular submission has retired.
+    fn wait_for_fence(&self, target: u64, tag: &str) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.fence.get_value() < target {
+            let hr = self.fence.set_event_on_completion(self.fence_event, target);
+            if hr < 0 {
+                return Err(format!(
+                    "{tag}: registering D3D12 fence wait for value {target} failed (HRESULT 0x{hr:08x})"
+                ));
+            }
+
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "{tag}: timed out after 5 s waiting for D3D12 fence value {target} (completed {})",
+                    self.fence.get_value()
+                ));
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let wait_result = self.fence_event.wait(timeout_ms);
+            if wait_result == WAIT_FAILED {
+                return Err(format!(
+                    "{tag}: waiting for D3D12 fence value {target} failed (WAIT_FAILED)"
+                ));
+            }
+            if wait_result != WAIT_OBJECT_0 && self.fence.get_value() < target {
+                return Err(format!(
+                    "{tag}: timed out waiting for D3D12 fence value {target} (completed {})",
+                    self.fence.get_value()
+                ));
+            }
         }
         Ok(())
     }
 
-    /// Block until every submitted slot has retired (Drop paths only).
+    /// The primary fence signal can fail after ExecuteCommandLists was accepted.
+    /// A second fence signalled on the same queue is ordered after that work and
+    /// gives teardown a valid completion target. This wait is bounded because a
+    /// non-completing recovery fence indicates a removed or wedged device.
+    fn wait_for_recovery_fence(&self, target: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.recovery_fence.get_value() < target {
+            let hr = self
+                .recovery_fence
+                .set_event_on_completion(self.fence_event, target);
+            if hr < 0 {
+                eprintln!(
+                    "[{}] registering recovery fence wait failed (HRESULT 0x{hr:08x})",
+                    self.tag
+                );
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                eprintln!(
+                    "[{}] timed out after 10 s waiting for recovery fence {target} (completed {})",
+                    self.tag,
+                    self.recovery_fence.get_value()
+                );
+                return;
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            match self.fence_event.wait(timeout_ms) {
+                WAIT_OBJECT_0 => {}
+                WAIT_FAILED => {
+                    eprintln!(
+                        "[{}] recovery fence event wait failed (WAIT_FAILED)",
+                        self.tag
+                    );
+                    return;
+                }
+                _ if self.recovery_fence.get_value() >= target => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// Stop waiting once the ring is faulted, but still give its last valid
+    /// fence a bounded chance to retire before releasing native resources.
+    /// An untracked submission is different: only the recovery fence can prove
+    /// it drained; if that signal also failed the queue/device is no longer
+    /// trustworthy and an unbounded wait would freeze the render thread.
     pub(crate) fn wait_idle(&self) {
-        if self.fence.get_value() >= self.fence_value {
+        if let Some(reason) = self.fault.as_deref() {
+            if let Some(target) = self.recovery_fence_value {
+                eprintln!(
+                    "[{}] primary fence failed; waiting for recovery fence {target}: {reason}",
+                    self.tag
+                );
+                self.wait_for_recovery_fence(target);
+            } else if self.untracked_submission {
+                eprintln!(
+                    "[{}] skipping native ring teardown wait because both queue signals failed: {reason}",
+                    self.tag
+                );
+            } else if self.fence_value != 0 {
+                if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
+                    eprintln!(
+                        "[{}] last valid D3D12 fence did not retire during teardown: {error}",
+                        self.tag
+                    );
+                }
+            }
             return;
         }
-        let wait_hr = self
-            .fence
-            .set_event_on_completion(self.fence_event, self.fence_value);
-        if wait_hr < 0 {
-            eprintln!("[FSR] D3D12 fence wait registration failed (HRESULT 0x{wait_hr:08x})");
+        if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
+            eprintln!("[{}] D3D12 teardown fence wait failed: {error}", self.tag);
         }
-        self.fence_event.wait(5_000);
     }
 }
 
@@ -1319,33 +1510,28 @@ pub struct FsrUpscaler {
 impl Drop for FsrUpscaler {
     fn drop(&mut self) {
         self.ring.wait_idle();
-        if !self.context.is_null() {
-            unsafe {
-                (self.loader.destroy_context)(&mut self.context, std::ptr::null());
-            }
-        }
+        destroy_ffx_context(&self.loader, &mut self.context, "upscaler teardown");
     }
 }
 
 impl FsrUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         fsr_version_major: u32,
     ) -> Result<FsrUpscaler, String> {
-        let _ = queue;
         let loader = FfxLoader::load(sdk_dir)?;
         // Owned clones of the hal handles; the originals belong to wgpu.
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
 
-        // Enumerate the providers the loader can reach and force the newest
-        // FSR 4.1-compatible one available; GetVersions needs only the device
-        // pointer carried by the query desc itself.
+        // Enumerate providers and honor the user's selected FSR major exactly.
+        // Automatic mode may choose the newest advertised provider. GetVersions
+        // needs only the device pointer carried by the query descriptor.
         let mut count: u64 = 0;
         let mut probe = FfxQueryDescGetVersions {
             header: FfxApiHeader::new(FFX_API_QUERY_DESC_TYPE_GET_VERSIONS),
@@ -1379,7 +1565,7 @@ impl FsrUpscaler {
                 ids.truncate((count as usize).min(ids.len()));
                 ids.retain(|&id| id != 0);
                 enumerated_ids = ids.clone();
-                chosen_version = choose_version_for_major(&ids, fsr_version_major);
+                chosen_version = super::choose_version_for_major(&ids, fsr_version_major);
                 provider_note = format!(
                     "providers {:?}, selected 0x{:x}",
                     ids.iter().map(|i| format!("0x{i:x}")).collect::<Vec<_>>(),
@@ -1392,25 +1578,36 @@ impl FsrUpscaler {
             ));
         }
 
-        // Try the selected provider first, then every other advertised
-        // provider newest-first, and finally the loader's own default choice
-        // when the enumeration came back empty. SDK 2.x providers require a
-        // ffxCreateContextDescUpscaleVersion in the chain; every advertised
-        // id is trusted to be create-able, but hardware the SDK under-filters
-        // still reaches us here.
-        let mut override_ids: Vec<u64> = Vec::new();
-        if let Some(id) = chosen_version {
-            override_ids.push(id);
-        }
-        for id in enumerated_ids.iter().copied() {
-            if Some(id) != chosen_version {
-                override_ids.push(id);
+        // A concrete FSR 2/3/4 choice is a contract, not a preference:
+        // never let an FSR 3.1 selection silently create an FSR 4 context (or
+        // vice versa) when the requested provider is absent or fails. Only
+        // automatic mode may walk the advertised providers newest-first.
+        let candidates: Vec<Option<u64>> = if fsr_version_major == 0 {
+            if enumerated_ids.is_empty() {
+                vec![None]
+            } else {
+                let mut ids = Vec::with_capacity(enumerated_ids.len());
+                if let Some(id) = chosen_version {
+                    ids.push(id);
+                }
+                ids.extend(
+                    enumerated_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| Some(*id) != chosen_version),
+                );
+                ids.into_iter().map(Some).collect()
             }
-        }
-        let candidates: Vec<Option<u64>> = if override_ids.is_empty() {
-            vec![None]
         } else {
-            override_ids.into_iter().map(Some).collect()
+            let selected = chosen_version.ok_or_else(|| {
+                format!(
+                    "FSR {} was requested, but the FFX loader did not advertise an FSR {} provider (available: {:?})",
+                    fsr_version_major,
+                    fsr_version_major,
+                    enumerated_ids.iter().map(|id| format!("{}.{}.{}", (id >> 22) & 0x3ff, (id >> 12) & 0xff, id & 0xfff)).collect::<Vec<_>>()
+                )
+            })?;
+            vec![Some(selected)]
         };
         let mut context: *mut c_void = std::ptr::null_mut();
         let mut last_rc: FfxReturnCode = FFX_API_RETURN_OK;
@@ -1436,7 +1633,15 @@ impl FsrUpscaler {
             });
             let mut upscale = FfxCreateContextDescUpscale {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE),
-                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
+                // Debug resource validation is useful in development, but
+                // must not burden release-frame dispatches on the user's GPU.
+                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+                    | (if cfg!(debug_assertions) {
+                        FFX_UPSCALE_ENABLE_DEBUG_CHECKING
+                    } else {
+                        0
+                    })
+                    | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
                 max_render_size: FfxApiDimensions2D {
                     width: render_extent.0,
                     height: render_extent.1,
@@ -1461,11 +1666,10 @@ impl FsrUpscaler {
             super::diag(&format!(
                 "[FSR] ffxCreateContext with override {}failed (0x{rc:x}); trying the next provider",
                 candidate
-                    .map(|id| format!("0x{id:x} "))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |id| format!("0x{id:x} "))
             ));
             last_rc = rc;
-            context = std::ptr::null_mut();
+            destroy_ffx_context(&loader, &mut context, "failed provider creation cleanup");
         }
         if created_override.is_none() && context.is_null() {
             return Err(format!(
@@ -1492,7 +1696,7 @@ impl FsrUpscaler {
         };
         let rc = unsafe { (loader.query)(&mut context, &mut phase_query.header) };
         if rc != FFX_API_RETURN_OK || phase_count <= 0 {
-            unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
+            destroy_ffx_context(&loader, &mut context, "jitter phase query cleanup");
             return Err(format!(
                 "ffxQueryDescUpscaleGetJitterPhaseCount failed (0x{rc:x})"
             ));
@@ -1503,14 +1707,17 @@ impl FsrUpscaler {
         } {
             Ok(natives) => natives,
             Err(error) => {
-                unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
+                destroy_ffx_context(&loader, &mut context, "native texture creation cleanup");
                 return Err(error);
             }
         };
-        let ring = NativeCommandRing::new(&raw_device, "FSR").map_err(|e| {
-            unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
-            e
-        })?;
+        let ring = match NativeCommandRing::new(&raw_device, "FSR") {
+            Ok(ring) => ring,
+            Err(error) => {
+                destroy_ffx_context(&loader, &mut context, "command ring creation cleanup");
+                return Err(error);
+            }
+        };
         let mv_pass = FsrMotionVectorPass::new(device);
         let composite = FsrComposite::new(device, format);
 
@@ -1735,14 +1942,12 @@ impl FsrUpscaler {
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
-        // The output resource starts in COMMON on frame 0 (the one extra
-        // state D3D12 allows for UAV resources); afterwards the restore
-        // barrier below parks it in PIXEL_COMPUTE_READ.
-        let output_before = if self.frame_index == 0 {
-            D3D12_STATE_COMMON
-        } else {
-            D3D12_STATE_PIXEL_COMPUTE_READ
-        };
+        // Keep the native D3D12 state in lockstep with wgpu's texture tracker.
+        // The imported texture begins UNINITIALIZED/COMMON, so the first
+        // composite needs FFX to restore COMMON before wgpu performs its initial
+        // transition. After that, wgpu tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
+        let output_composite_state = fsr_output_composite_state(self.frame_index);
+        let output_before = output_composite_state;
         let barriers = [
             barrier(
                 &self.natives.color.resource,
@@ -1828,7 +2033,9 @@ impl FsrUpscaler {
             // `enableSharpening` is set) and 1 is FFX's documented maximum.
             enable_sharpening: sharpness > 0.0,
             sharpness: sharpness.clamp(0.0, 1.0),
-            frame_time_delta: frame_time_ms.clamp(0.1, 1000.0),
+            // AMD specifies frameTimeDelta in milliseconds and warns that values
+            // below 1 ms can invalidate temporal auto-exposure history.
+            frame_time_delta: frame_time_ms.clamp(1.0, 1000.0),
             pre_exposure: 1.0,
             reset: self.reset_history,
             // The same numbers the projection matrix was built from. FFX uses
@@ -1843,7 +2050,16 @@ impl FsrUpscaler {
             view_space_to_meters_factor: 1.0,
             flags: FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB,
         };
+        let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.context, &dispatch.header) };
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if dispatch_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[FSR] upscale SDK dispatch CPU {:.2} ms",
+                dispatch_ms
+            );
+        }
         let restore = [
             barrier(
                 &self.natives.color.resource,
@@ -1863,7 +2079,7 @@ impl FsrUpscaler {
             barrier(
                 &self.natives.output.resource,
                 D3D12_STATE_UNORDERED_ACCESS,
-                D3D12_STATE_PIXEL_COMPUTE_READ,
+                output_composite_state,
             ),
         ];
         list.resource_barrier(&restore);
@@ -1920,33 +2136,6 @@ pub(crate) fn raw_dx12(
     Ok((raw_device, raw_queue))
 }
 
-/// Pick the provider version id to force. Prefers the provider whose major
-/// version equals `wanted_major` (2, 3 or 4; 0 = automatic); within a major,
-/// the newest wins. Falls back to the newest enumerated provider overall when
-/// the requested major is not advertised by the DLL.
-pub(crate) fn choose_version_for_major(ids: &[u64], wanted_major: u32) -> Option<u64> {
-    if ids.is_empty() {
-        return None;
-    }
-    let major = |id: u64| ((id >> 22) & 0x3ff) as u32;
-    let real = |id: u64| id != 0;
-    if wanted_major == 0 {
-        return ids.iter().copied().filter(|&id| real(id)).max();
-    }
-    ids.iter()
-        .copied()
-        .filter(|&id| real(id) && major(id) == wanted_major)
-        .max()
-        .or_else(|| {
-            super::diag(&format!(
-                "[FSR] no FSR major.{} provider advertised (found {:?}); using the newest available",
-                wanted_major,
-                ids.iter().map(|i| format!("0x{i:x}")).collect::<Vec<_>>()
-            ));
-            ids.iter().copied().filter(|&id| real(id)).max()
-        })
-}
-
 impl FsrUpscaler {
     /// Native depth (R32_FLOAT, reversed-Z) and motion vector (Rg16Float)
     /// resources, cloned for the frame-generation prepare dispatch.
@@ -1965,5 +2154,27 @@ impl FsrUpscaler {
     /// `true` when this frame is a history reset frame (teleport/cut).
     pub(crate) fn wants_reset(&self) -> bool {
         self.reset_history
+    }
+}
+
+#[cfg(test)]
+mod fsr_output_state_tests {
+    use super::{fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
+
+    #[test]
+    fn first_dispatch_restores_the_imported_common_state() {
+        assert_eq!(fsr_output_composite_state(0), D3D12_STATE_COMMON);
+    }
+
+    #[test]
+    fn later_dispatches_preserve_wgpu_texture_binding_state() {
+        assert_eq!(
+            fsr_output_composite_state(1),
+            D3D12_STATE_PIXEL_COMPUTE_READ
+        );
+        assert_eq!(
+            fsr_output_composite_state(u64::MAX),
+            D3D12_STATE_PIXEL_COMPUTE_READ
+        );
     }
 }

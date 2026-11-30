@@ -74,14 +74,13 @@ use super::gpu::RayParams;
 
 /// Probe whether the active `wgpu::Device` supports real DXR Tier 1.1 hardware
 /// ray tracing on RT cores. Returns `(supported, optional_reason)`.
-pub fn probe_hardware_rt(device: &wgpu::Device) -> (bool, Option<String>) {
+pub fn probe_hardware_rt(_device: &wgpu::Device) -> (bool, Option<String>) {
     #[cfg(windows)]
     {
-        imp::probe_hardware_rt(device)
+        imp::probe_hardware_rt(_device)
     }
     #[cfg(not(windows))]
     {
-        let _ = device;
         (
             false,
             Some(
@@ -194,28 +193,59 @@ mod imp {
             .join(format!("dxr-pso-v1-{key:016x}.bin"))
     }
 
+    fn remove_cache_file(path: &std::path::Path, operation: &str) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[Raywatcher] {operation} {} failed: {error}",
+                path.display()
+            ),
+        }
+    }
+
     fn load_pso_cache(key: u64) -> Option<Vec<u8>> {
         let path = pso_cache_path(key);
-        let metadata = std::fs::metadata(&path).ok()?;
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                eprintln!(
+                    "[Raywatcher] reading DXR PSO cache metadata {} failed: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
         if metadata.len()
             > (super::DXR_PSO_CACHE_HEADER_BYTES + super::DXR_PSO_CACHE_MAX_BYTES) as u64
             || metadata.len() < super::DXR_PSO_CACHE_HEADER_BYTES as u64
         {
-            let _ = std::fs::remove_file(path);
+            remove_cache_file(&path, "removing invalid DXR PSO cache");
             return None;
         }
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "[Raywatcher] reading DXR PSO cache {} failed: {error}",
+                    path.display()
+                );
+                remove_cache_file(&path, "removing unreadable DXR PSO cache");
+                return None;
+            }
+        };
         match super::decode_dxr_pso_cache(key, &bytes) {
             Some(payload) => Some(payload.to_vec()),
             None => {
-                let _ = std::fs::remove_file(path);
+                remove_cache_file(&path, "removing invalid DXR PSO cache");
                 None
             }
         }
     }
 
     fn remove_pso_cache(key: u64) {
-        let _ = std::fs::remove_file(pso_cache_path(key));
+        remove_cache_file(&pso_cache_path(key), "removing DXR PSO cache");
     }
 
     fn store_pso_cache(key: u64, payload: &[u8]) {
@@ -242,14 +272,14 @@ mod imp {
             match std::fs::rename(&temp, &path) {
                 Ok(()) => Ok(()),
                 Err(_err) if path.is_file() => {
-                    let _ = std::fs::remove_file(&temp);
+                    remove_cache_file(&temp, "removing temporary DXR PSO cache");
                     Ok(())
                 }
                 Err(err) => Err(err),
             }
         })();
         if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&temp);
+            remove_cache_file(&temp, "removing temporary DXR PSO cache");
             eprintln!(
                 "[Raywatcher] Could not write DXR PSO cache ({}): {err}",
                 path.display()

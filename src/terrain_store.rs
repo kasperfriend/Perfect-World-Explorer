@@ -404,13 +404,17 @@ impl Builder {
     pub fn new(root: &Path, width: usize, height: usize, side: usize) -> Result<Self, String> {
         Self::validate(width, height, side)?;
         fs::create_dir_all(root).map_err(|e| format!("terrain cache {}: {e}", root.display()))?;
+        let timestamp = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[TerrainStore] system clock predates UNIX_EPOCH while naming a cache file: {error}");
+                0
+            }
+        };
         let path = root.join(format!(
             "session-{}-{}-{}.tmp",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
+            timestamp,
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let file = OpenOptions::new()
@@ -480,7 +484,14 @@ impl Builder {
     fn abandon(&mut self) {
         self.resident = None;
         if self.file.take().is_some() && !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
+            match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "[TerrainStore] removing abandoned session file {} failed: {error}",
+                    self.path.display()
+                ),
+            }
         }
     }
     pub fn block(
@@ -592,23 +603,53 @@ impl Builder {
         let target = self.root.join(name);
         // Never trust existence, timestamps or client filenames as identity.
         // Stream-verify old content before reusing an immutable cache object.
-        let valid = File::open(&target).ok().is_some_and(|mut f| {
-            let mut hash = Sha256::new();
-            let mut buf = [0u8; 65536];
-            loop {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => hash.update(&buf[..n]),
-                    Err(_) => return false,
+        let valid = match File::open(&target) {
+            Ok(mut file) => {
+                let mut hash = Sha256::new();
+                let mut buf = [0u8; 65536];
+                let mut readable = true;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(count) => hash.update(&buf[..count]),
+                        Err(error) => {
+                            eprintln!(
+                                "[TerrainStore] verifying existing cache object {} failed: {error}; keeping the newly built session file",
+                                target.display()
+                            );
+                            readable = false;
+                            break;
+                        }
+                    }
                 }
+                readable && hash.finalize() == digest
             }
-            hash.finalize() == digest
-        });
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                eprintln!(
+                    "[TerrainStore] opening existing cache object {} for verification failed: {error}; keeping the newly built session file",
+                    target.display()
+                );
+                false
+            }
+        };
         if valid {
-            fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+            fs::remove_file(&self.path).map_err(|error| {
+                format!(
+                    "removing duplicate terrain session {}: {error}",
+                    self.path.display()
+                )
+            })?;
             self.path = target;
-        } else if fs::rename(&self.path, &target).is_ok() {
-            self.path = target;
+        } else {
+            match fs::rename(&self.path, &target) {
+                Ok(()) => self.path = target,
+                Err(error) => eprintln!(
+                    "[TerrainStore] publishing {} as {} failed: {error}; continuing with the verified session file",
+                    self.path.display(),
+                    target.display()
+                ),
+            }
         }
         // On Windows a corrupt old file may be held open by another process.
         // In that case keep our verified new session file, never overwrite it.
@@ -627,8 +668,14 @@ impl Builder {
             let pages_name = self
                 .path
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    format!(
+                        "terrain cache path {} has no file name",
+                        self.path.display()
+                    )
+                })?
+                .to_string_lossy()
+                .into_owned();
             match write_manifest(
                 &self.root,
                 &identity,
@@ -673,7 +720,14 @@ impl Builder {
 impl Drop for Builder {
     fn drop(&mut self) {
         if self.file.take().is_some() {
-            let _ = fs::remove_file(&self.path);
+            match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "[TerrainStore] removing unfinished session file {} failed: {error}",
+                    self.path.display()
+                ),
+            }
         }
     }
 }
@@ -686,7 +740,7 @@ fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("writing hexadecimal bytes into String is infallible");
     }
     out
 }
@@ -852,14 +906,47 @@ fn write_manifest(
     let target = root.join(format!("{identity}.index"));
     let temp = root.join(format!("{identity}.index.tmp"));
     fs::write(&temp, &out).map_err(|e| format!("{}: {e}", temp.display()))?;
-    if fs::rename(&temp, &target).is_err() {
-        // Windows refuses to replace an existing file; retry once behind a
-        // removal. The pages object this index names is immutable and already
-        // verified, so either outcome is safe.
-        let _ = fs::remove_file(&target);
-        if let Err(e) = fs::rename(&temp, &target) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("{}: {e}", target.display()));
+    if let Err(first_error) = fs::rename(&temp, &target) {
+        // Windows refuses to replace an existing file; only remove the target
+        // when it is actually present. Do not hide permission or I/O failures.
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::remove_file(&temp) {
+                    Ok(()) => {}
+                    Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(cleanup) => eprintln!(
+                        "[TerrainStore] removing failed temporary index {} failed: {cleanup}",
+                        temp.display()
+                    ),
+                }
+                return Err(format!("{}: {first_error}", target.display()));
+            }
+            Err(error) => {
+                match fs::remove_file(&temp) {
+                    Ok(()) => {}
+                    Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(cleanup) => eprintln!(
+                        "[TerrainStore] removing failed temporary index {} failed: {cleanup}",
+                        temp.display()
+                    ),
+                }
+                return Err(format!(
+                    "replacing {} failed ({first_error}); removing the old index also failed ({error})",
+                    target.display()
+                ));
+            }
+        }
+        if let Err(error) = fs::rename(&temp, &target) {
+            match fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+                Err(cleanup) => eprintln!(
+                    "[TerrainStore] removing failed temporary index {} failed: {cleanup}",
+                    temp.display()
+                ),
+            }
+            return Err(format!("{}: {error}", target.display()));
         }
     }
     Ok(())
@@ -902,7 +989,20 @@ pub fn restore(
     let pages_path = root.join(&pages_name);
     let mut file = match File::open(&pages_path) {
         Ok(file) => file,
-        Err(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "[TerrainStore] cache index {} references missing page data {}; rebuilding from the client",
+                index.display(),
+                pages_path.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "opening terrain cache page data {}: {error}",
+                pages_path.display()
+            ));
+        }
     };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 65536];
@@ -910,7 +1010,12 @@ pub fn restore(
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "reading terrain cache page data {}: {error}",
+                    pages_path.display()
+                ));
+            }
         }
     }
     if hasher.finalize().as_slice() != pages_digest.as_slice() {
@@ -927,6 +1032,12 @@ pub fn restore(
             .checked_add(record.size as u64)
             .is_none_or(|end| end > file_len)
     }) {
+        eprintln!(
+            "[TerrainStore] cache index {} references page data beyond {} bytes in {}; rebuilding from the client",
+            index.display(),
+            file_len,
+            pages_path.display()
+        );
         return Ok(None);
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;

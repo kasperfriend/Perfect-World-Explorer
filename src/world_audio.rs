@@ -104,11 +104,18 @@ impl WorldAudio {
             .map_err(|e| e.to_string())
             .and_then(|mut f| pck::directory(&mut f));
         let catalog_error = catalog.as_ref().err().cloned();
-        let packed: HashMap<String, pck::Entry> = catalog
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| (e.name.to_lowercase(), e))
-            .collect();
+        let packed: HashMap<String, pck::Entry> = match catalog {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| (entry.name.to_lowercase(), entry))
+                .collect(),
+            Err(error) => {
+                eprintln!(
+                    "[WorldAudio] sfx.pck is unavailable ({error}); packed world sounds cannot be resolved"
+                );
+                HashMap::new()
+            }
+        };
         let mut cache = HashMap::new();
         let mut missing = 0;
         let emitters = scene
@@ -211,15 +218,21 @@ impl WorldAudio {
         if enabled {
             self.status.push_str(" (audio playback is Windows-only)");
         }
-        let request = Request {
-            enabled,
-            volume,
-            voices,
-        };
         #[cfg(windows)]
-        let _ = self.tx.send(request);
-        #[cfg(not(windows))]
-        let _ = request;
+        if self
+            .tx
+            .send(Request {
+                enabled,
+                volume,
+                voices,
+            })
+            .is_err()
+        {
+            let message = "World sound worker disconnected".to_string();
+            eprintln!("[WorldAudio] {message}; update was not delivered");
+            self.worker_error = Some(message.clone());
+            self.status = message;
+        }
     }
     pub fn status(&self) -> &str {
         &self.status
@@ -237,6 +250,16 @@ impl WorldAudio {
         } else {
             Some(messages.join("; "))
         }
+    }
+}
+
+#[cfg(windows)]
+fn send_status(status: &std::sync::mpsc::Sender<Option<String>>, message: Option<String>) -> bool {
+    if status.send(message).is_err() {
+        eprintln!("[WorldAudio] status receiver disconnected; stopping audio worker");
+        false
+    } else {
+        true
     }
 }
 
@@ -287,14 +310,21 @@ fn worker(
         });
         failed.retain(|index, _| req.voices.iter().any(|v| v.index == *index));
         if req.voices.is_empty() {
-            let _ = status.send(None);
+            if !send_status(&status, None) {
+                return;
+            }
             continue;
         }
         if output.is_none() && Instant::now() >= retry_output {
             match OutputStream::try_default() {
                 Ok(stream) => output = Some(stream),
                 Err(e) => {
-                    let _ = status.send(Some(format!("World sound output unavailable: {e}")));
+                    if !send_status(
+                        &status,
+                        Some(format!("World sound output unavailable: {e}")),
+                    ) {
+                        return;
+                    }
                     retry_output = Instant::now() + Duration::from_secs(2);
                 }
             }
@@ -319,7 +349,9 @@ fn worker(
                     }),
                     Err(e) => {
                         sink_error = true;
-                        let _ = status.send(Some(format!("World sound output error: {e}")));
+                        if !send_status(&status, Some(format!("World sound output error: {e}"))) {
+                            return;
+                        }
                         continue;
                     }
                 }
@@ -376,13 +408,20 @@ fn worker(
                         Some(Asset::Loose(path)) => path.display().to_string(),
                         None => format!("placement {}", voice.index),
                     };
-                    let _ = status.send(Some(format!("Cannot load world sound {label}: {e}")));
+                    if !send_status(
+                        &status,
+                        Some(format!("Cannot load world sound {label}: {e}")),
+                    ) {
+                        return;
+                    }
                     failed.insert(voice.index, e);
                 }
             }
         }
         if failed.is_empty() && !sink_error {
-            let _ = status.send(None);
+            if !send_status(&status, None) {
+                return;
+            }
         }
         // Delay replay after each source finishes; initial playback is immediate.
         for playing in active.values_mut() {

@@ -14,10 +14,11 @@
 //! * The loader (`amd_fidelityfx_loader_dx12.dll`) is loaded with
 //!   LoadLibraryW/GetProcAddress from the same SDK directory the probe scanned
 //!   (Settings → `upscale_sdk_dir`, `PW_UPSCALER_SDK_DIR`, or `<exe>\sdk\`).
-//!   The provider version is queried with `ffxQueryDescGetVersions` and the
-//!   newest FSR provider is requested with `ffxOverrideVersion`; the provider
-//!   actually selected is logged to stderr. The provider version is never
-//!   hardcoded.
+//!   The provider version is queried with `ffxQueryDescGetVersions`. Automatic
+//!   mode chooses the newest advertised provider; an explicit FSR 2/3/4 choice
+//!   is strict and will not silently fall through to a different major. The
+//!   provider actually selected is logged to stderr. Version ids are queried,
+//!   never hardcoded.
 //! * The dispatch descriptor matches `ffxDispatchDescUpscale` in
 //!   sdk/include/upscalers/ffx_upscale.h (FidelityFX SDK 2.4.0).
 //! * Color is perceptual sRGB and depth is reversed (near→1, far→0), so the
@@ -91,6 +92,20 @@ impl CameraLens {
     pub(crate) fn aspect(width: u32, height: u32) -> f32 {
         width.max(1) as f32 / height.max(1) as f32
     }
+}
+
+/// Pick the provider version id to force. An explicit major is strict:
+/// return `None` when that generation is not actually advertised. Major 0
+/// means automatic selection of the newest real provider.
+pub(crate) fn choose_version_for_major(ids: &[u64], wanted_major: u32) -> Option<u64> {
+    let major = |id: u64| ((id >> 22) & 0x3ff) as u32;
+    if wanted_major == 0 {
+        return ids.iter().copied().filter(|&id| id != 0).max();
+    }
+    ids.iter()
+        .copied()
+        .filter(|&id| id != 0 && major(id) == wanted_major)
+        .max()
 }
 
 // The whole module is a stub off Windows: `FsrUpscaler::new` always fails
@@ -212,6 +227,9 @@ mod fg_stub {
             Err("FSR Frame Generation is only supported on Windows with a DX12 backend".to_string())
         }
 
+        /// Mirrors the Windows queue wait; the unsupported-platform stub never runs.
+        pub fn wait_for_frame_latency(&self) {}
+
         pub fn compose_view(&self) -> wgpu::TextureView {
             unimplemented!()
         }
@@ -276,3 +294,42 @@ mod fg_stub {
 
 #[cfg(not(windows))]
 pub use fg_stub::FrameGeneration;
+
+#[cfg(test)]
+mod provider_selection_tests {
+    use super::choose_version_for_major;
+
+    const fn version(major: u64, minor: u64, patch: u64) -> u64 {
+        (major << 22) | (minor << 12) | patch
+    }
+
+    #[test]
+    fn explicit_fsr_generation_never_falls_through_to_another_major() {
+        let fsr_2 = version(2, 3, 0);
+        let fsr_3_1 = version(3, 1, 2);
+        let fsr_4 = version(4, 0, 1);
+        let providers = [fsr_2, fsr_3_1, fsr_4];
+
+        assert_eq!(choose_version_for_major(&providers, 3), Some(fsr_3_1));
+        assert_eq!(choose_version_for_major(&[fsr_2, fsr_4], 3), None);
+        assert_eq!(choose_version_for_major(&providers, 2), Some(fsr_2));
+    }
+
+    #[test]
+    fn automatic_selection_uses_the_newest_advertised_provider() {
+        let fsr_2 = version(2, 3, 0);
+        let fsr_3_1 = version(3, 1, 2);
+        let fsr_4 = version(4, 0, 1);
+        assert_eq!(
+            choose_version_for_major(&[0, fsr_2, fsr_3_1, fsr_4], 0),
+            Some(fsr_4)
+        );
+        assert_eq!(choose_version_for_major(&[0], 0), None);
+    }
+
+    #[test]
+    fn explicit_selection_rejects_zero_and_unrelated_provider_ids() {
+        assert_eq!(choose_version_for_major(&[0, 0x1_0000], 3), None);
+        assert_eq!(choose_version_for_major(&[], 3), None);
+    }
+}

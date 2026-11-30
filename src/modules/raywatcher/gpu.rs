@@ -4067,9 +4067,14 @@ unsafe impl Send for RaywatcherGpu {}
 fn retire_dxr_async(tracer: super::dxr::DxrTracer) {
     // DxrTracer::drop waits for its native command queue. Keep that wait off
     // the render thread when a scene rebuild, resize or trace failure retires it.
-    let _ = std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("pwe-raywatcher-dxr-retire".to_string())
-        .spawn(move || drop(tracer));
+        .spawn(move || drop(tracer))
+    {
+        eprintln!(
+            "[Raywatcher] could not start asynchronous DXR retirement ({error}); tracer cleanup will occur on this thread"
+        );
+    }
 }
 
 impl RaywatcherGpu {
@@ -5128,7 +5133,11 @@ impl RaywatcherGpu {
                     worker_scene.triangles.len(),
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR scene rebuild result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5172,7 +5181,11 @@ impl RaywatcherGpu {
                     triangle_count,
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR initialization result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5568,68 +5581,87 @@ impl RaywatcherGpu {
             }
         }
 
+        let mut dynamic_update_error = None;
         if requested_hardware {
             if let Some(dxr) = self.dxr.as_mut() {
-                let _ = dxr.update_dynamic_character(walker_rt_verts);
-                // Copy the freshly built G-buffer planes into the shared DX12
-                // inputs and submit the wgpu encoder so the world pass +
-                // G-buffer prep complete on the GPU before DXR dispatches.
-                dxr.copy_gbuf_inputs(
-                    encoder,
-                    &self.grid.gbuf_pos,
-                    &self.grid.gbuf_norm,
-                    &self.grid.gbuf_raster,
-                    &self.output,
-                    plan.effects.reflections || plan.effects.global_illumination,
-                    &self.sky_env_tex,
-                    self.sky_env_dirty,
-                    &self.terrain_map_tex,
-                    self.terrain_map_dirty,
-                );
-                self.sky_env_dirty = false;
-                self.terrain_map_dirty = false;
-                let pending = std::mem::replace(
-                    encoder,
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("raywatcher post-dxr"),
-                    }),
-                );
-                queue.submit(Some(pending.finish()));
-                // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
-                let dst_guide: Option<&wgpu::Texture> = None;
-                let dst_albedo: Option<&wgpu::Texture> = skip_inhouse.then_some(&*self.grid.albedo);
-                packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
-                packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
-                match dxr.trace(
-                    encoder,
-                    &packed,
-                    plan.grid,
-                    &self.grid.colour,
-                    dst_guide,
-                    &self.grid.reflection,
-                    &self.grid.normals,
-                    dst_albedo,
-                ) {
-                    Ok(()) => traced_hw = true,
-                    Err(err) => {
-                        eprintln!(
+                if let Err(error) = dxr.update_dynamic_character(walker_rt_verts) {
+                    dynamic_update_error = Some(error);
+                }
+                if dynamic_update_error.is_none() {
+                    // Copy the freshly built G-buffer planes into the shared DX12
+                    // inputs and submit the wgpu encoder so the world pass +
+                    // G-buffer prep complete on the GPU before DXR dispatches.
+                    dxr.copy_gbuf_inputs(
+                        encoder,
+                        &self.grid.gbuf_pos,
+                        &self.grid.gbuf_norm,
+                        &self.grid.gbuf_raster,
+                        &self.output,
+                        plan.effects.reflections || plan.effects.global_illumination,
+                        &self.sky_env_tex,
+                        self.sky_env_dirty,
+                        &self.terrain_map_tex,
+                        self.terrain_map_dirty,
+                    );
+                    self.sky_env_dirty = false;
+                    self.terrain_map_dirty = false;
+                    let pending = std::mem::replace(
+                        encoder,
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("raywatcher post-dxr"),
+                        }),
+                    );
+                    queue.submit(Some(pending.finish()));
+                    // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
+                    let dst_guide: Option<&wgpu::Texture> = None;
+                    let dst_albedo: Option<&wgpu::Texture> =
+                        skip_inhouse.then_some(&*self.grid.albedo);
+                    packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
+                    packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
+                    match dxr.trace(
+                        encoder,
+                        &packed,
+                        plan.grid,
+                        &self.grid.colour,
+                        dst_guide,
+                        &self.grid.reflection,
+                        &self.grid.normals,
+                        dst_albedo,
+                    ) {
+                        Ok(()) => traced_hw = true,
+                        Err(err) => {
+                            eprintln!(
                             "[Raywatcher] DXR 1.1 trace failed ({err}); falling back to Software"
                         );
-                        if let Some(old) = self.dxr.take() {
-                            retire_dxr_async(old);
-                        }
-                        self.dxr_failed = true;
-                        if !software_fallback_ready(
-                            self.scene.counts.triangles,
-                            self.scene.counts.nodes,
-                        ) {
-                            // Do not produce one invalid, unshadowed frame from
-                            // the triangles-only hardware snapshot.
-                            self.last_traced_hardware = None;
-                            return;
+                            if let Some(old) = self.dxr.take() {
+                                retire_dxr_async(old);
+                            }
+                            self.dxr_failed = true;
+                            if !software_fallback_ready(
+                                self.scene.counts.triangles,
+                                self.scene.counts.nodes,
+                            ) {
+                                // Do not produce one invalid, unshadowed frame from
+                                // the triangles-only hardware snapshot.
+                                self.last_traced_hardware = None;
+                                return;
+                            }
                         }
                     }
                 }
+            }
+        }
+        if let Some(error) = dynamic_update_error {
+            eprintln!(
+                "[Raywatcher] dynamic character BLAS/TLAS update failed ({error}); retiring DXR and falling back to Software"
+            );
+            if let Some(old) = self.dxr.take() {
+                retire_dxr_async(old);
+            }
+            self.dxr_failed = true;
+            if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
+                self.last_traced_hardware = None;
+                return;
             }
         }
 

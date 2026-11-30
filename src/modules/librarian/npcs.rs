@@ -287,7 +287,18 @@ impl Database {
             } else {
                 &monster_types
             };
-            entry.type_name = table.get(&entry.type_id).cloned().unwrap_or_default();
+            entry.type_name = match table.get(&entry.type_id) {
+                Some(name) => name.clone(),
+                None => {
+                    eprintln!(
+                        "[Librarian] {} {} references missing type record {}",
+                        entry.kind.name(),
+                        entry.id,
+                        entry.type_id
+                    );
+                    format!("Unknown type {}", entry.type_id)
+                }
+            };
         }
         Ok(db)
     }
@@ -553,18 +564,29 @@ impl Entry {
             if id == 0 {
                 continue;
             }
-            let record = db.services.get(&table).and_then(|table| table.get(&id));
+            let (name, detail) = match db.services.get(&table).and_then(|table| table.get(&id)) {
+                Some(record) => (
+                    wide(record, 4, 64).trim().to_string(),
+                    service_detail(table, record),
+                ),
+                None => {
+                    eprintln!(
+                        "[Librarian] NPC {} references missing service table {table} record {id}",
+                        self.id
+                    );
+                    (
+                        format!("Missing service {id}"),
+                        format!("Service table {table} record {id} is unavailable"),
+                    )
+                }
+            };
             services.push(Service {
                 label,
                 offset,
                 table: Some(table),
                 id,
-                name: record
-                    .map(|record| wide(record, 4, 64).trim().to_string())
-                    .unwrap_or_default(),
-                detail: record
-                    .map(|record| service_detail(table, record))
-                    .unwrap_or_default(),
+                name,
+                detail,
             });
         }
         let combined = number(&self.record, 844);
@@ -645,22 +667,22 @@ impl Entry {
         if self.kind != Kind::Monster {
             return Vec::new();
         }
-        db.monster_type_addons
-            .get(&self.type_id)
-            .map(|addons| {
-                addons
-                    .iter()
-                    .map(|(id, chance)| {
-                        let (name, params) = db
-                            .monster_addons
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_else(|| (format!("Add-on {id}"), Vec::new()));
-                        (name, *chance, params)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        match db.monster_type_addons.get(&self.type_id) {
+            // Most monster types have no add-on table; an empty list is the
+            // documented representation of that optional relationship.
+            Some(addons) => addons
+                .iter()
+                .map(|(id, chance)| {
+                    let (name, params) = db
+                        .monster_addons
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| (format!("Missing add-on {id}"), Vec::new()));
+                    (name, *chance, params)
+                })
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Everything the details pane shows except the lists that carry links.

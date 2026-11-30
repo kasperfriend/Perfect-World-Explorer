@@ -21,6 +21,44 @@ const FOCUS_ENV: &str = "PWE_WORLD_HANDOFF_FOCUS_FILE";
 const HWND_ENV: &str = "PWE_WORLD_HANDOFF_HWND_FILE";
 const FAILED_PREFIX: &str = "error:";
 
+fn report_io(operation: &str, result: std::io::Result<()>) {
+    if let Err(error) = result {
+        eprintln!("[world handoff] {operation} failed: {error}");
+    }
+}
+
+fn remove_marker(operation: &str, path: &std::path::Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "[world handoff] {operation} {} failed: {error}",
+            path.display()
+        ),
+    }
+}
+
+fn report_send(tx: &Sender<Message>, message: Message) {
+    if let Err(error) = tx.send(message) {
+        eprintln!("[world handoff] watcher message could not reach the old window: {error}");
+    }
+}
+
+fn stop_child(child: &mut Child) {
+    match child.kill() {
+        Ok(()) => {
+            if let Err(error) = child.wait() {
+                eprintln!("[world handoff] waiting for the stopped replacement process failed: {error}");
+            }
+        }
+        Err(kill_error) => match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!("[world handoff] could not stop replacement process: {kill_error}"),
+            Err(wait_error) => eprintln!("[world handoff] could not stop replacement process ({kill_error}) or inspect its exit ({wait_error})"),
+        },
+    }
+}
+
 #[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
@@ -112,10 +150,13 @@ pub struct Files {
 
 impl Files {
     pub fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[WorldHandoff] system clock predates UNIX_EPOCH while naming marker files: {error}");
+                0
+            }
+        };
         let stem = format!("pwe-world-handoff-{}-{nonce}", std::process::id());
         let root = std::env::temp_dir();
         let files = Self {
@@ -124,10 +165,17 @@ impl Files {
             focus: root.join(format!("{stem}.focus")),
             hwnd: root.join(format!("{stem}.hwnd")),
         };
-        let _ = fs::write(&files.focus, b"focused");
-        let _ = fs::remove_file(&files.hwnd);
-        let _ = fs::remove_file(&files.ready);
-        let _ = fs::remove_file(&files.status);
+        report_io(
+            "initialize focus marker",
+            fs::write(&files.focus, b"focused"),
+        );
+        for (label, path) in [
+            ("remove stale HWND marker", &files.hwnd),
+            ("remove stale ready marker", &files.ready),
+            ("remove stale status marker", &files.status),
+        ] {
+            remove_marker(label, path);
+        }
         files
     }
 
@@ -143,26 +191,61 @@ impl Files {
     /// the replacement stays visible but is not forced to the foreground.
     pub fn set_focused(&self, focused: bool) {
         let value: &[u8] = if focused { b"focused" } else { b"unfocused" };
-        let _ = fs::write(&self.focus, value);
+        report_io("write focus marker", fs::write(&self.focus, value));
     }
 
     fn focused(&self) -> bool {
-        fs::read(&self.focus)
-            .map(|status| status == b"focused")
-            .unwrap_or(false)
+        match fs::read(&self.focus) {
+            Ok(status) => status == b"focused",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                eprintln!(
+                    "[world handoff] reading focus marker {} failed: {error}",
+                    self.focus.display()
+                );
+                false
+            }
+        }
     }
 
     fn published_hwnd(&self) -> Option<u64> {
-        fs::read_to_string(&self.hwnd)
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
+        match fs::read_to_string(&self.hwnd) {
+            Ok(value) => match value.trim().parse::<u64>() {
+                Ok(hwnd) if hwnd != 0 => Some(hwnd),
+                Ok(_) => {
+                    eprintln!(
+                        "[world handoff] HWND marker {} contains a null handle",
+                        self.hwnd.display()
+                    );
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[world handoff] parsing HWND marker {} failed: {error}",
+                        self.hwnd.display()
+                    );
+                    None
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                eprintln!(
+                    "[world handoff] reading HWND marker {} failed: {error}",
+                    self.hwnd.display()
+                );
+                None
+            }
+        }
     }
 
     pub fn cleanup(&self) {
-        for path in [&self.ready, &self.status, &self.focus, &self.hwnd] {
-            let _ = fs::remove_file(path);
+        for (label, path) in [
+            ("remove ready marker", &self.ready),
+            ("remove status marker", &self.status),
+            ("remove focus marker", &self.focus),
+            ("remove HWND marker", &self.hwnd),
+        ] {
+            remove_marker(label, path);
         }
     }
 
@@ -193,19 +276,34 @@ impl Files {
                 let mut announced_window = false;
                 let started = Instant::now();
                 loop {
-                    let status = fs::read_to_string(&files.status).ok();
+                    let status = match fs::read_to_string(&files.status) {
+                        Ok(status) => Some(status),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => {
+                            eprintln!("[world handoff] reading status marker {} failed: {error}", files.status.display());
+                            None
+                        }
+                    };
                     if let Some(status) = status.as_ref() {
                         if status != &previous_status && !status.starts_with(FAILED_PREFIX) {
                             previous_status.clone_from(status);
-                            let _ = tx.send(Message::Progress(status.clone()));
+                            report_send(&tx, Message::Progress(status.clone()));
                         }
                     }
-                    if !announced_window && files.published_hwnd().is_some_and(|hwnd| hwnd != 0) {
+                    if !announced_window && files.published_hwnd().is_some() {
                         announced_window = true;
-                        let _ = tx.send(Message::WindowShown);
+                        report_send(&tx, Message::WindowShown);
                     }
+                    let ready = match fs::metadata(&files.ready) {
+                        Ok(metadata) => metadata.is_file(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => {
+                            eprintln!("[world handoff] checking ready marker {} failed: {error}", files.ready.display());
+                            false
+                        }
+                    };
                     let snapshot = WatchSnapshot {
-                        ready: files.ready.is_file(),
+                        ready,
                         focused: files.focused(),
                         hwnd: files.published_hwnd(),
                         status: status.clone(),
@@ -228,14 +326,13 @@ impl Files {
                                 );
                             }
                             files.cleanup();
-                            let _ = tx.send(Message::Ready { activated });
+                            report_send(&tx, Message::Ready { activated });
                             return;
                         }
                         Decision::Fail(reason) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            stop_child(&mut child);
                             files.cleanup();
-                            let _ = tx.send(Message::Failed(reason));
+                            report_send(&tx, Message::Failed(reason));
                             return;
                         }
                     }
@@ -244,8 +341,7 @@ impl Files {
             });
         if let Err(error) = spawned {
             if let Ok(mut child) = child.lock() {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(&mut child);
             }
             files.cleanup();
             return Err(format!("could not start world handoff watcher: {error}"));
@@ -273,7 +369,10 @@ pub fn is_handoff_child() -> bool {
 /// the old foreground process reads this file and may activate that HWND.
 pub fn publish_window_handle(hwnd: usize) {
     if let Some(path) = std::env::var_os(HWND_ENV).map(PathBuf::from) {
-        let _ = fs::write(path, hwnd.to_string());
+        report_io(
+            "publish replacement HWND",
+            fs::write(&path, hwnd.to_string()),
+        );
     }
 }
 
@@ -281,7 +380,10 @@ pub fn publish_window_handle(hwnd: usize) {
 /// overlay. A short direct write avoids a second IPC service or pipe lifetime.
 pub fn publish_progress(message: &str) {
     if let Some(path) = std::env::var_os(STATUS_ENV).map(PathBuf::from) {
-        let _ = fs::write(path, message.as_bytes());
+        report_io(
+            "publish loading progress",
+            fs::write(&path, message.as_bytes()),
+        );
     }
 }
 
@@ -289,7 +391,10 @@ pub fn publish_progress(message: &str) {
 /// this status as a failure even if the child has not exited yet.
 pub fn publish_failure(reason: &str) {
     if let Some(path) = std::env::var_os(STATUS_ENV).map(PathBuf::from) {
-        let _ = fs::write(path, format!("{FAILED_PREFIX}{reason}"));
+        report_io(
+            "publish child failure",
+            fs::write(&path, format!("{FAILED_PREFIX}{reason}")),
+        );
     }
 }
 
@@ -305,7 +410,7 @@ pub fn clear_child_environment(command: &mut Command) {
 /// Called only after a visible window and its first usable frame are presented.
 pub fn signal_ready() {
     if let Some(path) = std::env::var_os(READY_ENV).map(PathBuf::from) {
-        let _ = fs::write(path, b"ready");
+        report_io("publish ready marker", fs::write(&path, b"ready"));
     }
 }
 

@@ -50,23 +50,52 @@ pub struct MovementSound {
 /// falling through to a guessed name.
 pub fn parse_sound_table(text: &str) -> HashMap<u16, String> {
     let mut table = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for (line_number, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
         let Some((id, rest)) = line.split_once(char::is_whitespace) else {
+            eprintln!(
+                "[Walker] configs/sound.txt line {} has no event id/path separator: {line:?}",
+                line_number + 1
+            );
             continue;
         };
-        let Ok(id) = id.trim().parse::<u16>() else {
-            continue;
+        let id = match id.trim().parse::<u16>() {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!(
+                    "[Walker] configs/sound.txt line {} has invalid event id {:?}: {error}",
+                    line_number + 1,
+                    id.trim()
+                );
+                continue;
+            }
         };
         let rest = rest.trim();
-        let path = rest
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"').map(|(p, _)| p))
-            .unwrap_or(rest);
-        table.insert(id, path.replace('\\', "/"));
+        let path = if let Some(quoted) = rest.strip_prefix('"') {
+            match quoted.split_once('"') {
+                Some((path, _)) => path,
+                None => {
+                    eprintln!(
+                        "[Walker] configs/sound.txt line {} has an unterminated quoted path: {line:?}",
+                        line_number + 1
+                    );
+                    continue;
+                }
+            }
+        } else {
+            rest
+        };
+        // A quoted empty string is a real table value: the client uses it for
+        // classes/forms with no footstep. Preserve it instead of dropping the row.
+        if table.insert(id, path.replace('\\', "/")).is_some() {
+            eprintln!(
+                "[Walker] configs/sound.txt line {} duplicates event id {id}; keeping the last entry",
+                line_number + 1
+            );
+        }
     }
     table
 }
@@ -340,11 +369,21 @@ impl CharacterAudio {
             .map_err(|e| e.to_string())
             .and_then(|mut file| pck::directory(&mut file));
         let catalog_error = catalog.as_ref().err().cloned();
-        let packed = catalog
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| (entry.name.to_lowercase(), entry))
-            .collect();
+        let packed = match catalog {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| (entry.name.to_lowercase(), entry))
+                .collect(),
+            Err(error) => {
+                // Keep the error in catalog_error for the diagnostic surface;
+                // missing SFX assets must not look like an empty archive.
+                eprintln!(
+                    "[Walker] could not read {}: {error}",
+                    element.join("sfx.pck").display()
+                );
+                HashMap::new()
+            }
+        };
         #[cfg(windows)]
         let (tx, rx) = {
             let (tx, input) = std::sync::mpsc::channel();
@@ -502,14 +541,19 @@ impl CharacterAudio {
         };
         #[cfg(windows)]
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Request {
+            if let Err(error) = tx.send(Request {
                 enabled,
                 volume: self.volume,
                 commands,
-            });
+            }) {
+                let message = "Character audio worker disconnected".to_string();
+                eprintln!("[Walker] {message}: {error}");
+                self.worker_error = Some(message);
+                self.status = "Character sound playback stopped: worker disconnected".into();
+            }
         }
         #[cfg(not(windows))]
-        let _ = commands;
+        drop(commands);
     }
 
     pub fn stop(&mut self) {
@@ -698,17 +742,32 @@ fn worker(
                             }
                             Err(error) => {
                                 had_error = true;
-                                let _ = status
-                                    .send(Some(format!("Character sound output error: {error}")));
+                                if status
+                                    .send(Some(format!("Character sound output error: {error}")))
+                                    .is_err()
+                                {
+                                    eprintln!(
+                                        "[Walker] audio status receiver disconnected after output failure; stopping worker"
+                                    );
+                                    return;
+                                }
                             }
                         },
                         Err(error) => {
                             had_error = true;
                             failed.insert(play.label.clone());
-                            let _ = status.send(Some(format!(
-                                "Cannot load character sound {}: {error}",
-                                play.label
-                            )));
+                            if status
+                                .send(Some(format!(
+                                    "Cannot load character sound {}: {error}",
+                                    play.label
+                                )))
+                                .is_err()
+                            {
+                                eprintln!(
+                                    "[Walker] audio status receiver disconnected after asset failure; stopping worker"
+                                );
+                                return;
+                            }
                         }
                     }
                 }
@@ -719,8 +778,9 @@ fn worker(
                 .sink
                 .set_volume((request.volume * playing.gain).clamp(0., 1.));
         }
-        if !had_error {
-            let _ = status.send(None);
+        if !had_error && status.send(None).is_err() {
+            eprintln!("[Walker] audio status receiver disconnected; stopping worker");
+            return;
         }
     }
 }
@@ -739,71 +799,71 @@ mod tests {
     /// one -- that is how this test came to name an id the client cannot
     /// produce for the class it asked about.
     const SHIPPED_ROWS: &str = "100	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-101	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-102	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-103	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-104	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-105	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-106	\"\"\r\n\\
-107	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-108	\"SFX\\Character\\FootStep\\LandWalkBeastA.wav\"\r\n\\
-109	\"\"\r\n\\
-110	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-111	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-112	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-113	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-114	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-115	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-116	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-117	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-118	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-119	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-130	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-131	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-132	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-133	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-134	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-135	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-136	\"\"\r\n\\
-137	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-138	\"SFX\\Character\\FootStep\\LandRunBeastA.wav\"\r\n\\
-139	\"\"\r\n\\
-140	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-141	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-142	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-143	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-144	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-145	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-146	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-147	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-148	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-149	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-160	\"SFX\\Character\\FootStep\\Swim.wav\"\r\n\\
-161	\"SFX\\Character\\FootStep\\Float.wav\"\r\n\\
-162	\"\"\r\n\\
-163	\"\"\r\n\\
-164	\"\"\r\n\\
-170	\"SFX\\Character\\FootStep\\LandWalkFoxA.wav\"\r\n\\
-171	\"SFX\\Character\\FootStep\\LandRunFoxA.wav\"\r\n\\
-172	\"SFX\\Character\\FootStep\\LandWalkTigerA.wav\"\r\n\\
-173	\"SFX\\Character\\FootStep\\LandRunTigerA.wav\"\r\n\\
-200	\"SFX\\Character\\FootStep\\LandWalkPetHorse.wav\"\r\n\\
-201	\"SFX\\Character\\FootStep\\LandRunPetHorse.wav\"\r\n\\
-202	\"SFX\\Character\\FootStep\\LandWalkPetBear.wav\"\r\n\\
-203	\"SFX\\Character\\FootStep\\LandRunPetBear.wav\"\r\n\\
-204	\"SFX\\Character\\FootStep\\LandWalkPetPuma.wav\"\r\n\\
-205	\"SFX\\Character\\FootStep\\LandRunPetPuma.wav\"\r\n\\
-206	\"SFX\\Character\\FootStep\\LandWalkPetDinasaur.wav\"\r\n\\
-207	\"SFX\\Character\\FootStep\\LandRunPetDinasaur.wav\"\r\n\\
-208	\"SFX\\Character\\FootStep\\LandWalkPetQilin.wav\"\r\n\\
-209	\"SFX\\Character\\FootStep\\LandRunPetQilin.wav\"\r\n\\
-210	\"SFX\\Character\\FootStep\\LandWalkPetAuto.wav\"\r\n\\
-211	\"SFX\\Character\\FootStep\\LandRunPetAuto.wav\"\r\n\\
-212	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\\
-213	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\\
-214	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\\
-215	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\\
-216	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n\\
+101	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+102	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+103	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+104	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+105	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+106	\"\"\r\n\
+107	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+108	\"SFX\\Character\\FootStep\\LandWalkBeastA.wav\"\r\n\
+109	\"\"\r\n\
+110	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+111	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+112	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+113	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+114	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+115	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+116	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+117	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+118	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+119	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\r\n\
+130	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+131	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+132	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+133	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+134	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+135	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+136	\"\"\r\n\
+137	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+138	\"SFX\\Character\\FootStep\\LandRunBeastA.wav\"\r\n\
+139	\"\"\r\n\
+140	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+141	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+142	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+143	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+144	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+145	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+146	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+147	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+148	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+149	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\r\n\
+160	\"SFX\\Character\\FootStep\\Swim.wav\"\r\n\
+161	\"SFX\\Character\\FootStep\\Float.wav\"\r\n\
+162	\"\"\r\n\
+163	\"\"\r\n\
+164	\"\"\r\n\
+170	\"SFX\\Character\\FootStep\\LandWalkFoxA.wav\"\r\n\
+171	\"SFX\\Character\\FootStep\\LandRunFoxA.wav\"\r\n\
+172	\"SFX\\Character\\FootStep\\LandWalkTigerA.wav\"\r\n\
+173	\"SFX\\Character\\FootStep\\LandRunTigerA.wav\"\r\n\r\n\
+200	\"SFX\\Character\\FootStep\\LandWalkPetHorse.wav\"\r\n\
+201	\"SFX\\Character\\FootStep\\LandRunPetHorse.wav\"\r\n\
+202	\"SFX\\Character\\FootStep\\LandWalkPetBear.wav\"\r\n\
+203	\"SFX\\Character\\FootStep\\LandRunPetBear.wav\"\r\n\
+204	\"SFX\\Character\\FootStep\\LandWalkPetPuma.wav\"\r\n\
+205	\"SFX\\Character\\FootStep\\LandRunPetPuma.wav\"\r\n\
+206	\"SFX\\Character\\FootStep\\LandWalkPetDinasaur.wav\"\r\n\
+207	\"SFX\\Character\\FootStep\\LandRunPetDinasaur.wav\"\r\n\
+208	\"SFX\\Character\\FootStep\\LandWalkPetQilin.wav\"\r\n\
+209	\"SFX\\Character\\FootStep\\LandRunPetQilin.wav\"\r\n\
+210	\"SFX\\Character\\FootStep\\LandWalkPetAuto.wav\"\r\n\
+211	\"SFX\\Character\\FootStep\\LandRunPetAuto.wav\"\r\n\
+212	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\
+213	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\
+214	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\
+215	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\
+216	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n\
 217	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n";
 
     #[test]

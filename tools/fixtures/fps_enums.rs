@@ -90,29 +90,25 @@ pub enum LatencyMode {
     #[default]
     Vsync,
     Xell,
-    Reflex,
 }
 impl LatencyMode {
-    pub const ALL: [Self; 3] = [Self::Vsync, Self::Xell, Self::Reflex];
+    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
     pub fn token(self) -> &'static str {
         match self {
             Self::Vsync => "vsync",
             Self::Xell => "xell",
-            Self::Reflex => "reflex",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Vsync => "VSync",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
-            Self::Reflex => "Reflex (decoupled CPU pacing)",
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "vsync" | "vsync (on)" => Some(Self::Vsync),
+            "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
-            "reflex" | "reflex (decoupled)" => Some(Self::Reflex),
             _ => None,
         }
     }

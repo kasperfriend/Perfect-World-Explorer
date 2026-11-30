@@ -270,7 +270,11 @@ pub const DEFAULT_TEX_BUDGET_MIB: usize = 16;
 /// the viewer's diagnostics module.
 static MODEL_LOAD_LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 pub fn set_model_load_logger(logger: fn(&str, &str)) {
-    let _ = MODEL_LOAD_LOGGER.set(logger);
+    if MODEL_LOAD_LOGGER.set(logger).is_err() {
+        eprintln!(
+            "[Objects] model-load logger was already installed; keeping the original callback"
+        );
+    }
 }
 /// Process-wide "All to VRAM" switch. `Objects` instances read it when their
 /// cache evicts and when a new one is opened, so the whole-world preload and

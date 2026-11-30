@@ -688,8 +688,12 @@ mod dlss_rr {
         fn drop(&mut self) {
             self.ring.wait_idle();
             if !self.handle.is_null() {
-                unsafe {
-                    (self.api.release_feature)(self.handle);
+                let result = unsafe { (self.api.release_feature)(self.handle) };
+                if !crate::dlss::succeeded(result) {
+                    crate::dlss::diag(&format!(
+                        "[Raywatcher] releasing DLSS Ray Reconstruction feature failed ({})",
+                        crate::dlss::result_name(result)
+                    ));
                 }
             }
         }

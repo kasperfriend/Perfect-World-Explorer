@@ -90,14 +90,19 @@ pub(crate) struct Prepared {
 
 /// A named proxy swapchain description to try.
 struct Candidate {
-    label: &'static str,
+    label: String,
     desc: DXGI_SWAP_CHAIN_DESC1,
 }
 
-/// The description both SDKs get first: three buffers, stretching, unspecified
-/// alpha, waitable (XeLL and FSR's own present queue both want the waitable
-/// object, and wgpu's swapchain used the same flag).
-fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DESC1 {
+/// Build a provider-specific preferred proxy description. FSR requests two
+/// application-side buffers; XeSS keeps three. DLSS-G asks for generated-frame
+/// capacity plus two buffers, which can exceed the old 2/3-buffer probe range.
+fn base_desc(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    buffer_count: u32,
+) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
@@ -108,7 +113,7 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 3,
+        BufferCount: buffer_count.clamp(2, 16),
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: 0, // DXGI_ALPHA_MODE_UNSPECIFIED
@@ -116,42 +121,60 @@ fn base_desc(width: u32, height: u32, format: DXGI_FORMAT) -> DXGI_SWAP_CHAIN_DE
     }
 }
 
-fn candidates(width: u32, height: u32, format: DXGI_FORMAT) -> Vec<Candidate> {
-    let base = base_desc(width, height, format);
+fn candidates(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    preferred_buffer_count: u32,
+) -> Vec<Candidate> {
+    let preferred_buffer_count = preferred_buffer_count.clamp(2, 16);
+    let fallback_buffer_count = if preferred_buffer_count == 2 {
+        3
+    } else if preferred_buffer_count > 3 {
+        3
+    } else {
+        2
+    };
+    let base = base_desc(width, height, format, preferred_buffer_count);
+    let preferred_label =
+        format!("{preferred_buffer_count} buffers, stretch, alpha unspecified, waitable");
     let mut list = vec![Candidate {
-        label: "3 buffers, stretch, alpha unspecified, waitable",
+        label: preferred_label,
         desc: base,
     }];
     let mut desc = base;
     desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
-        label: "3 buffers, stretch, alpha unspecified, waitable + allow tearing",
+        label: format!(
+            "{preferred_buffer_count} buffers, stretch, alpha unspecified, waitable + allow tearing"
+        ),
         desc,
     });
     let mut desc = base;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     list.push(Candidate {
-        label: "3 buffers, stretch, alpha ignore, waitable",
+        label: format!("{preferred_buffer_count} buffers, stretch, alpha ignore, waitable"),
         desc,
     });
     let mut desc = base;
     desc.Scaling = DXGI_SCALING_NONE;
     list.push(Candidate {
-        label: "3 buffers, no scaling, alpha unspecified, waitable",
+        label: format!("{preferred_buffer_count} buffers, no scaling, alpha unspecified, waitable"),
         desc,
     });
     let mut desc = base;
-    desc.BufferCount = 2;
-    list.push(Candidate {
-        label: "2 buffers, stretch, alpha unspecified, waitable",
-        desc,
-    });
-    let mut desc = base;
-    desc.BufferCount = 2;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     list.push(Candidate {
-        label: "2 buffers, stretch, alpha unspecified, allow tearing",
+        label: format!(
+            "{preferred_buffer_count} buffers, stretch, alpha unspecified, allow tearing"
+        ),
         desc,
+    });
+    list.push(Candidate {
+        label: format!(
+            "{fallback_buffer_count} buffers, stretch, alpha unspecified, waitable compatibility fallback"
+        ),
+        desc: base_desc(width, height, format, fallback_buffer_count),
     });
     list
 }
@@ -285,6 +308,7 @@ pub(crate) fn prepare(
     width: u32,
     height: u32,
     backbuffer_format: DXGI_FORMAT,
+    preferred_buffer_count: u32,
 ) -> Result<Prepared, String> {
     let (raw_device, raw_queue) = super::raw_dx12(device)?;
     let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -309,7 +333,7 @@ pub(crate) fn prepare(
     }
 
     let fullscreen = windowed_fullscreen();
-    let list = candidates(width, height, backbuffer_format);
+    let list = candidates(width, height, backbuffer_format, preferred_buffer_count);
     let mut report = String::new();
     let mut attempts = 0u32;
     let mut last_hr: Option<i32> = None;

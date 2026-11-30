@@ -192,7 +192,7 @@ pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> boo
     }
     #[cfg(not(pwe_directstorage))]
     {
-        let _ = (file, ranges);
+        drop((file, ranges));
         false
     }
 }

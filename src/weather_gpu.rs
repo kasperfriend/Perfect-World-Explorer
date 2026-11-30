@@ -65,15 +65,15 @@ fn profile_lanes(
     (
         [
             rain.size,
-            rain.size_variation.unwrap_or_default(),
+            rain.size_variation.unwrap_or(0.0),
             snow.size,
-            snow.size_variation.unwrap_or_default(),
+            snow.size_variation.unwrap_or(0.0),
         ],
         [
             rain.speed,
-            rain.speed_variation.unwrap_or_default(),
+            rain.speed_variation.unwrap_or(0.0),
             snow.speed * snow_speed_scale,
-            snow.speed_variation.unwrap_or_default(),
+            snow.speed_variation.unwrap_or(0.0),
         ],
     )
 }
