@@ -5298,6 +5298,8 @@ impl Renderer {
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             q.texture.hash(&mut hasher);
                             q.layer.hash(&mut hasher);
+                            q.priority.hash(&mut hasher);
+                            q.tile.hash(&mut hasher);
                             q.source_blend.hash(&mut hasher);
                             q.destination_blend.hash(&mut hasher);
                             q.depth_test.hash(&mut hasher);
@@ -5306,9 +5308,6 @@ impl Renderer {
                                 ((coordinate * 4.0).round() as i32).hash(&mut hasher);
                             }
                             ((extent * 4.0).round() as i32).hash(&mut hasher);
-                            for uv in q.uv.iter().flatten() {
-                                ((uv * 64.0).round() as i32).hash(&mut hasher);
-                            }
                             let source_key = hasher.finish();
                             let size_boost = (1.0 + extent * 0.03).min(1.45);
                             let intensity = ((1.60 + peak * 2.00) * size_boost * night_boost)
