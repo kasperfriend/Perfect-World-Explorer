@@ -288,7 +288,6 @@ pub struct BuildTimings {
     pub cache_hit: bool,
 }
 static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
-static PENDING_SHADER_MICROS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
     build_id: 0,
     cpu_build_ms: 0.0,
@@ -409,11 +408,17 @@ fn update_latest_build_timings(update: impl FnOnce(&mut BuildTimings)) {
     write_build_timing_line(*timings);
 }
 
-/// Called by shader-module creation; includes cache hits and misses.
-pub(super) fn record_shader_compile_ms(ms: f64) {
+/// Called by shader-module creation; includes cache hits and misses. Update the
+/// active build immediately so warm scene-cache hits (which publish before
+/// GPU initialization begins) retain their shader timing as well.
+fn add_shader_compile_ms(timings: &mut BuildTimings, ms: f64) {
     if ms.is_finite() && ms > 0.0 {
-        PENDING_SHADER_MICROS.fetch_add((ms * 1000.0).round() as u64, Ordering::Relaxed);
+        timings.shader_compile_ms += ms;
     }
+}
+
+pub(super) fn record_shader_compile_ms(ms: f64) {
+    update_latest_build_timings(|timings| add_shader_compile_ms(timings, ms));
 }
 
 /// Called after the immutable scene buffers have been uploaded to wgpu.
@@ -449,7 +454,6 @@ fn record_background_build_timings(
     cpu_total_ms: f64,
     cache_hit: bool,
 ) {
-    let shader_compile_ms = PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     let previous = *timings;
     let same_build = previous.build_id == build_id;
@@ -458,12 +462,11 @@ fn record_background_build_timings(
     } else {
         0.0
     };
-    let shader_compile_ms = shader_compile_ms
-        + if same_build {
-            previous.shader_compile_ms
-        } else {
-            0.0
-        };
+    let shader_compile_ms = if same_build {
+        previous.shader_compile_ms
+    } else {
+        0.0
+    };
     let dxr_blas_tlas_ms = if same_build {
         previous.dxr_blas_tlas_ms
     } else {
@@ -3828,6 +3831,18 @@ mod tests {
             harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
         }
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn shader_module_timing_updates_an_already_published_build() {
+        let mut timings = BuildTimings {
+            cpu_build_ms: 20.0,
+            ..BuildTimings::default()
+        };
+        add_shader_compile_ms(&mut timings, 3.5);
+        add_shader_compile_ms(&mut timings, 1.5);
+        assert_eq!(timings.shader_compile_ms, 5.0);
+        assert_eq!(aggregate_build_work_ms(&timings), 25.0);
     }
 
     #[test]
