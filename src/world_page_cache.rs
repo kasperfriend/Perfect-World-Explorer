@@ -14,7 +14,7 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE2";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG002";
-const FORMAT: u64 = 11;
+const FORMAT: u64 = 12;
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
@@ -151,7 +151,6 @@ impl Writer {
             temp,
             final_dir,
             pages_file: Some(pages_file),
-            gpu_file: Some(gpu_file),
             pages: 0,
             published: false,
         })
@@ -441,7 +440,7 @@ fn write_gpu_page_metadata(
     meta: Option<&GpuPageUploadMeta>,
 ) -> std::io::Result<()> {
     let Some(meta) = meta else {
-        for value in [0u64; 4] {
+        for value in [0u64; 5] {
             write_u64(file, hash, value)?;
         }
         return Ok(());
@@ -513,7 +512,7 @@ fn read_gpu_page_metadata(
         read_hashed(file, hash, &mut checksum)?;
         if codec[0] != 1 || stored_size == 0 || raw_size == 0 || raw_size as usize > IO_CHUNK
             || raw_offset != expected_raw_offset || file_offset != *gpu_end
-            || file_offset.checked_add(u64::from(stored_size)).is_none_or(|end| end > gpu_file_len) {
+            || file_offset.checked_add(u64::from(stored_size)).map_or(true, |end| end > gpu_file_len) {
             return Err("invalid or non-contiguous GPU page sidecar block".into());
         }
         expected_raw_offset = expected_raw_offset.checked_add(u64::from(raw_size))
@@ -537,7 +536,7 @@ fn read_gpu_page_metadata(
     }
     let mut regions = Vec::with_capacity(region_count);
     let mut previous_mip = None;
-    let mut end_of_regions = vertex_bytes.checked_add(index_bytes).ok_or("GPU geometry length overflow")?;
+    let mut end_of_regions = u64::try_from(vertex_bytes.checked_add(index_bytes).ok_or("GPU geometry length overflow")?).map_err(|_| "GPU geometry length overflow")?;
     for _ in 0..region_count {
         let mip_level = read_u32(file, hash)?;
         let offset = read_u64(file, hash)?;
@@ -560,7 +559,7 @@ fn read_gpu_page_metadata(
             || offset < end_of_regions || region_end > raw_size as u64 {
             return Err("invalid GPU atlas mip region".into());
         }
-        end_of_regions = usize::try_from(region_end).map_err(|_| "GPU atlas region offset overflow")?;
+        end_of_regions = region_end;
         previous_mip = Some(mip_level);
         regions.push(crate::world_objects::GpuPageUploadRegion {
             mip_level,
