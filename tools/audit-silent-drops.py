@@ -266,9 +266,6 @@ def main():
                                 file=sys.stderr,
                             )
                             break
-                    print("BEGIN GENERATED SILENT-DROP REPORT", file=sys.stderr)
-                    print(text, end="", file=sys.stderr)
-                    print("END GENERATED SILENT-DROP REPORT", file=sys.stderr)
                     else:
                         if len(expected_lines) != len(actual_lines):
                             print(
@@ -276,6 +273,9 @@ def main():
                                 f"found {len(actual_lines)}",
                                 file=sys.stderr,
                             )
+                    print("BEGIN GENERATED SILENT-DROP REPORT", file=sys.stderr)
+                    print(text, end="", file=sys.stderr)
+                    print("END GENERATED SILENT-DROP REPORT", file=sys.stderr)
                     return 1
         except FileNotFoundError:
             print("docs/silent-drops.md is missing", file=sys.stderr)
