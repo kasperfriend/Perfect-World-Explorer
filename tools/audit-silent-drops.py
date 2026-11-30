@@ -133,7 +133,7 @@ def branch_contains_continue(lines, index):
     """Whether the continue belongs to the else block, including nested blocks."""
     depth = 1
     for candidate in lines[index + 1 :]:
-        if re.search(r"\\bcontinue\\s*;", candidate) and depth > 0:
+        if re.search(r"\bcontinue\s*;", candidate) and depth > 0:
             return True
         # Comments do not contribute braces to Rust's block structure.
         code = candidate.split("//", 1)[0]
@@ -192,7 +192,7 @@ def classify(
             return "probe"
         # World-object visibility filtering increments a per-view counter before
         # continuing, so the skipped placement is accounted for.
-        if re.search(r"counters\\.[A-Za-z_][A-Za-z0-9_]*\\s*\\+=", window):
+        if re.search(r"counters\.[A-Za-z_][A-Za-z0-9_]*\s*\+=", window):
             return "named"
         if _rel == "src/modules/populator/mod.rs":
             return "probe"
