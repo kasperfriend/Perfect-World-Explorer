@@ -1745,7 +1745,6 @@ fn fingerprint_rt_page(
     hash.finalize().into()
 }
 
-
 fn page_index_format(vertex_count: usize) -> wgpu::IndexFormat {
     if vertex_count <= u16::MAX as usize + 1 {
         wgpu::IndexFormat::Uint16

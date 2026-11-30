@@ -1,5 +1,5 @@
 //! Versioned, checksummed persistent cache for harvested Raywatcher scenes.
-use super::bvh::{BvhNode, Bounds, RayMaterial, RayTriangle, SceneGeometry};
+use super::bvh::{Bounds, BvhNode, RayMaterial, RayTriangle, SceneGeometry};
 use glam::Vec3;
 use sha2::{Digest, Sha256};
 use std::{

@@ -411,12 +411,8 @@ fn write_build_timing_line(t: BuildTimings) {
         }
     };
     let prefix = format!("build={} ", t.build_id);
-    let contents = updated_build_timing_log(
-        &previous,
-        &prefix,
-        &line,
-        MAX_BUILD_TIMING_LOG_ENTRIES,
-    );
+    let contents =
+        updated_build_timing_log(&previous, &prefix, &line, MAX_BUILD_TIMING_LOG_ENTRIES);
     if let Err(error) = std::fs::write(&path, contents) {
         eprintln!(
             "[Raywatcher] cannot write timing log {}: {error}",
@@ -600,9 +596,7 @@ pub(crate) fn view_direction_sector(direction: Vec3) -> [u8; 2] {
     let yaw_step = TAU / 16.0;
     let pitch_step = PI / 8.0;
     let yaw_sector = ((yaw / yaw_step).round() as i32).rem_euclid(16) as u8;
-    let pitch_sector = ((pitch + PI * 0.5) / pitch_step)
-        .round()
-        .clamp(0.0, 8.0) as u8;
+    let pitch_sector = ((pitch + PI * 0.5) / pitch_step).round().clamp(0.0, 8.0) as u8;
     [yaw_sector, pitch_sector]
 }
 
@@ -4013,7 +4007,10 @@ mod tests {
             pipeline_prewarm_ms: 80.0,
             ..BuildTimings::default()
         };
-        assert_eq!(pipeline_prewarm_time_carried_into_new_build(&prewarmed), 80.0);
+        assert_eq!(
+            pipeline_prewarm_time_carried_into_new_build(&prewarmed),
+            80.0
+        );
 
         let later = BuildTimings {
             build_id: 2,
