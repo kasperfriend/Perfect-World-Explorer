@@ -66,7 +66,6 @@ pub(crate) struct Uniform {
 /// time, ticks wind/glow/celestial/model playback and publishes scene lights
 /// exactly once; reflection, refraction, minimap and full-map views reuse this
 /// snapshot instead of advancing time or consuming a second publication.
-#[derive(Clone, Copy)]
 fn effect_emissive_rgb(material: [f32; 4], tint: [f32; 3]) -> glam::Vec3 {
     let scaled = crate::model_material::scale_rgba(
         material,
@@ -79,6 +78,7 @@ fn effect_emissive_rgb(material: [f32; 4], tint: [f32; 3]) -> glam::Vec3 {
     )
 }
 
+#[derive(Clone, Copy)]
 struct CachedEffectLight {
     pos: glam::Vec3,
     direction: glam::Vec3,
@@ -5193,7 +5193,17 @@ impl Renderer {
                     // parsed SKI material coefficients, never texture brightness.
                     for light in models.emissive_material_lights(camera.pos, params.far) {
                         let distance_sq = light.position.distance_squared(camera.pos);
-                        point_lights.push((distance_sq, light));
+                        point_lights.push((
+                            distance_sq,
+                            crate::modules::raywatcher::frame::PointLight::area(
+                                light.position,
+                                light.direction,
+                                light.radius,
+                                light.source_radius,
+                                light.colour,
+                                light.intensity,
+                            ),
+                        ));
                     }
                 }
                 // Reserve up to 24 slots for static/dynamic point lights and leave 24..48
