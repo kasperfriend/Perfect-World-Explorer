@@ -170,6 +170,7 @@ impl Raywatcher {
             || settings.replace_raster != self.settings.replace_raster
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
+            || settings.enable_nrd_denoiser != self.settings.enable_nrd_denoiser
         {
             self.pending_reset = true;
         }
@@ -339,7 +340,9 @@ impl Raywatcher {
     pub fn status(&mut self, render_extent: (u32, u32), history_valid: bool) -> Status {
         let plan = self.plan(render_extent, history_valid);
         let overrides = frame::RasterOverrides::for_plan(&plan);
-        let note = if !self.settings.mode.enabled() {
+        let note = if self.settings.enable_nrd_denoiser {
+            Some("NRD requested, but its native DX12 backend is not present in this build; the existing Raywatcher denoiser remains active.".to_string())
+        } else if !self.settings.mode.enabled() {
             None
         } else if !plan.trace {
             Some(
@@ -543,6 +546,11 @@ impl Raywatcher {
                 }
             });
         ui.separator();
+        ui.heading("NVIDIA NRD denoiser");
+        ui.checkbox(&mut settings.enable_nrd_denoiser, "Enable NRD denoiser")
+            .on_hover_text("Opt-in is persisted in Raywatcher settings. This build does not yet contain the native NRD backend, so enabling it keeps the current denoiser and reports the limitation.");
+        ui.small("NRD backend: not integrated in this build; current denoiser is unchanged.");
+        ui.separator();
         ui.heading("Ray reconstruction");
         ui.horizontal(|ui| {
             for provider in [
@@ -643,6 +651,7 @@ impl Raywatcher {
         use std::fmt::Write;
         let _ = writeln!(out, "[{SECTION}]");
         let _ = writeln!(out, "mode={}", self.settings.mode.token());
+        let _ = writeln!(out, "enable_nrd_denoiser={}", u8::from(self.settings.enable_nrd_denoiser));
         let _ = writeln!(
             out,
             "reconstruction={}",
@@ -724,6 +733,9 @@ impl Raywatcher {
         if let Some(provider) = get("reconstruction").and_then(|v| RayReconstruction::parse(&v)) {
             s.reconstruction = provider;
         }
+        if let Some(enabled) = get("enable_nrd_denoiser").and_then(parse_flag) {
+            s.enable_nrd_denoiser = enabled;
+        }
         if let Some(v) = get("bounces").and_then(|v| v.parse().ok()) {
             s.bounces = v;
         }
@@ -797,7 +809,8 @@ impl Raywatcher {
             || s.samples != self.settings.samples
             || s.replace_raster != self.settings.replace_raster
             || s.point_light_shadows != self.settings.point_light_shadows
-            || s.debug_view != self.settings.debug_view;
+            || s.debug_view != self.settings.debug_view
+            || s.enable_nrd_denoiser != self.settings.enable_nrd_denoiser;
         self.settings = s;
         if reset {
             self.pending_reset = true;
