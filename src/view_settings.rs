@@ -123,6 +123,11 @@ pub struct ViewSettings {
     /// dramatically faster at load and while flying, and it trades memory for
     /// that speed. Applied at startup.
     pub all_to_vram: bool,
+    /// Opt in to experimental cluster LOD for static world scenery.
+    /// Applied on the next world load; the default path remains full detail.
+    pub scenery_lod: bool,
+    /// Compresses only LOD vertices, not the full-detail or RT geometry.
+    pub scenery_lod_quant: bool,
     pub whole_world: bool,
     pub water_reflections: bool,
     /// Draw the world's own animated effects: the roots `world.ecwld` and the
@@ -291,6 +296,8 @@ impl Default for ViewSettings {
             time_pass_enabled: false,
             time_pass_speed: 1.,
             all_to_vram: false,
+            scenery_lod: false,
+            scenery_lod_quant: false,
             whole_world: false,
             water_reflections: true,
             world_effects: true,
@@ -430,6 +437,8 @@ impl ViewSettings {
                 "time_pass_enabled" => flag!(s.time_pass_enabled),
                 "time_pass_speed" => number!(s.time_pass_speed, 0.1, 600.),
                 "all_to_vram" => flag!(s.all_to_vram),
+                "scenery_lod" => flag!(s.scenery_lod),
+                "scenery_lod_quant" => flag!(s.scenery_lod_quant),
                 "grass_wind_enabled" => flag!(s.grass_wind_enabled),
                 "grass_wind_amplitude" => number!(s.grass_wind_amplitude, 0., 2.),
                 // Older files stored the removed strength slider: any value
@@ -625,11 +634,11 @@ impl ViewSettings {
     }
     fn encode(&self) -> String {
         format!(concat!("# Perfect World Explorer settings, version 2\n",
-            "radius={}\nterrain_cutoff={}\ntree_lod_scale={}\nscenery_quality={}\ncamera_speed={}\nboost={}\nsensitivity={}\nfar={}\ntime_of_day={}\ntime_pass_enabled={}\ntime_pass_speed={}\nall_to_vram={}\n",
+            "radius={}\nterrain_cutoff={}\ntree_lod_scale={}\nscenery_quality={}\ncamera_speed={}\nboost={}\nsensitivity={}\nfar={}\ntime_of_day={}\ntime_pass_enabled={}\ntime_pass_speed={}\nall_to_vram={}\nscenery_lod={}\nscenery_lod_quant={}\n",
             "whole_world={}\nwater_reflections={}\nworld_effects={}\natmospheric_fog={}\natmospheric_fog_explicit={}\nbloom={}\nbloom_strength={}\nbloom_mode={}\nbloom_tint={}\nbloom_brightness_fade={}\nbloom_opacity_fade={}\nclient_gamma={}\ngamma_setting={}\n",
             "terrain_lightmaps={}\nmodel_backface_culling={}\nmusic_enabled={}\nmusic_volume={}\nambience_enabled={}\nsound_volume={}\neffects_enabled={}\neffects_volume={}\nfullscreen={}\nshow_zone_entry={}\n",
             "show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
-            self.detail.radius,self.detail.terrain_cutoff,self.detail.tree_lod_scale,self.detail.scenery_quality,self.camera_speed,self.boost,self.sensitivity,self.far,self.time_of_day,self.time_pass_enabled,self.time_pass_speed,self.all_to_vram,
+            self.detail.radius,self.detail.terrain_cutoff,self.detail.tree_lod_scale,self.detail.scenery_quality,self.camera_speed,self.boost,self.sensitivity,self.far,self.time_of_day,self.time_pass_enabled,self.time_pass_speed,self.all_to_vram,self.scenery_lod,self.scenery_lod_quant,
             self.whole_world,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
             self.terrain_lightmaps,self.model_backface_culling,self.music_enabled,self.music_volume,self.ambience_enabled,self.sound_volume,self.effects_enabled,self.effects_volume,self.fullscreen,self.show_zone_entry,
             self.show_minimap,self.minimap_range,self.tree_wind_strength,self.client_tree_wind_preview,self.regional_tree_lighting,self.grass_distance_fade,self.grass_wind_enabled,self.grass_wind_amplitude,self.streamed_regions,self.area_grass_lightmaps,self.vegetation_authored_mips,self.celestial_discs,self.celestial_brightness,self.ignore_celestial_flags,self.cloud_detail,self.sharpen,self.resolution_scale,
@@ -711,6 +720,20 @@ mod tests {
         );
         let loaded = ViewSettings::decode(&text);
         assert_eq!(loaded.raywatcher, section);
+    }
+
+    #[test]
+    fn scenery_lod_options_default_off_and_round_trip() {
+        let defaults = ViewSettings::default();
+        assert!(!defaults.scenery_lod);
+        assert!(!defaults.scenery_lod_quant);
+        let enabled = ViewSettings::decode("scenery_lod=true\nscenery_lod_quant=true");
+        assert!(enabled.scenery_lod);
+        assert!(enabled.scenery_lod_quant);
+        assert_eq!(ViewSettings::decode(&enabled.encode()), enabled);
+        let invalid = ViewSettings::decode("scenery_lod=invalid\nscenery_lod_quant=invalid");
+        assert!(!invalid.scenery_lod);
+        assert!(!invalid.scenery_lod_quant);
     }
 
     #[test]
