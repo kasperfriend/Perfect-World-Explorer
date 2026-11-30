@@ -44,6 +44,7 @@ mod cloud_gpu;
 mod cloud_surface;
 mod color_chain;
 mod diagnostics;
+mod direct_storage;
 mod sound_key;
 // The effect activation census: which gate leaves a root out, as a partition.
 mod direct_storage_readout;
