@@ -709,9 +709,13 @@ pub fn to_bgra(rgba: &[u8]) -> Vec<u8> {
 /// without pulling in a random-number dependency.
 pub fn random_word() -> u64 {
     let mut word = std::process::id() as u64;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(now) => now,
+        Err(error) => {
+            eprintln!("[LoadingScreen] system clock predates UNIX_EPOCH while choosing a background: {error}");
+            std::time::Duration::ZERO
+        }
+    };
     word = word
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
         .wrapping_add(now.as_nanos() as u64);
