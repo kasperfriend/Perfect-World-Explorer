@@ -89,7 +89,7 @@ pub(crate) fn identity(
 }
 
 fn cache_root() -> PathBuf {
-    crate::app_paths::cache_root().join("world-pages-v2")
+    crate::app_paths::cache_root().join("world-pages-v1")
 }
 fn final_dir(key: &[u8; 32]) -> PathBuf {
     cache_root().join(hex(key))
