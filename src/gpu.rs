@@ -68,11 +68,7 @@ pub(crate) struct Uniform {
 /// snapshot instead of advancing time or consuming a second publication.
 fn effect_emissive_rgb(material: [f32; 4], tint: [f32; 4]) -> glam::Vec3 {
     let scaled = crate::model_material::scale_rgba(material, tint);
-    glam::Vec3::new(
-        scaled[0].max(0.0),
-        scaled[1].max(0.0),
-        scaled[2].max(0.0),
-    )
+    glam::Vec3::new(scaled[0].max(0.0), scaled[1].max(0.0), scaled[2].max(0.0))
 }
 
 #[derive(Clone, Copy)]
@@ -5233,10 +5229,7 @@ impl Renderer {
                             if mesh.vertices.is_empty() {
                                 continue;
                             }
-                            let emission = effect_emissive_rgb(
-                                material.emissive,
-                                q.color,
-                            );
+                            let emission = effect_emissive_rgb(material.emissive, q.color);
                             let peak = emission.max_element();
                             if !peak.is_finite() || peak <= 1e-4 {
                                 continue;
@@ -5302,11 +5295,12 @@ impl Renderer {
                                 .entry(source_key)
                                 .and_modify(|cached| {
                                     cached.pos = cached.pos.lerp(center, 0.18);
-                                    cached.direction = cached.direction.lerp(direction, 0.18)
-                                        .normalize_or_zero();
+                                    cached.direction =
+                                        cached.direction.lerp(direction, 0.18).normalize_or_zero();
                                     cached.colour = cached.colour.lerp(colour, 0.18);
                                     cached.radius += (radius - cached.radius) * 0.18;
-                                    cached.source_radius += (source_radius - cached.source_radius) * 0.18;
+                                    cached.source_radius +=
+                                        (source_radius - cached.source_radius) * 0.18;
                                     cached.intensity += (peak - cached.intensity) * 0.18;
                                     cached.miss_frames = 0;
                                 })
@@ -11416,7 +11410,6 @@ mod raywatcher_camera_cut_tests {
     }
 }
 
-
 #[cfg(test)]
 mod raywatcher_emissive_material_tests {
     use super::*;
@@ -11426,7 +11419,10 @@ mod raywatcher_emissive_material_tests {
         let emission = effect_emissive_rgb([0.8, 0.4, 0.2, 1.0], [1.0, 0.5, 0.25, 1.0]);
         let expected = glam::Vec3::new(0.8, 0.2, 0.05);
         assert!((emission - expected).length() < 1e-6);
-        assert_eq!(effect_emissive_rgb([0.0, 0.0, 0.0, 1.0], [10.0, 10.0, 10.0, 1.0]), glam::Vec3::ZERO);
+        assert_eq!(
+            effect_emissive_rgb([0.0, 0.0, 0.0, 1.0], [10.0, 10.0, 10.0, 1.0]),
+            glam::Vec3::ZERO
+        );
         let alpha_independent = effect_emissive_rgb([0.8, 0.4, 0.2, 1.0], [1.0, 0.5, 0.25, 0.5]);
         assert!((alpha_independent - glam::Vec3::new(0.8, 0.2, 0.05)).length() < 1e-6);
     }
@@ -11434,9 +11430,13 @@ mod raywatcher_emissive_material_tests {
     #[test]
     fn effect_light_collector_requires_an_authored_mesh_material() {
         let source = include_str!("gpu.rs");
-        let start = source.find("// Effect meshes are the only GFX").expect("emissive collector");
+        let start = source
+            .find("// Effect meshes are the only GFX")
+            .expect("emissive collector");
         let tail = &source[start..];
-        let end = tail.find("let prune_distance = params.far + 128.0;").expect("end of collector");
+        let end = tail
+            .find("let prune_distance = params.far + 128.0;")
+            .expect("end of collector");
         let collector = &tail[..end];
         assert!(collector.contains("let Some(mesh) = q.mesh.as_ref()"));
         assert!(collector.contains("let Some(material) = mesh.material"));
