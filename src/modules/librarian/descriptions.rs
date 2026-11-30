@@ -23,14 +23,20 @@ pub fn numeric_pairs(bytes: &[u8]) -> HashMap<u32, u32> {
         };
         let Some(raw_value) = parts.next() else {
             if !line.trim().is_empty() {
-                eprintln!("[Librarian] configs numeric-pair line {} has no value: {line:?}", line_index + 1);
+                eprintln!(
+                    "[Librarian] configs numeric-pair line {} has no value: {line:?}",
+                    line_index + 1
+                );
             }
             continue;
         };
         let id = match raw_id.parse::<u32>() {
             Ok(id) => id,
             Err(error) => {
-                eprintln!("[Librarian] configs numeric-pair line {} has invalid id {raw_id:?}: {error}", line_index + 1);
+                eprintln!(
+                    "[Librarian] configs numeric-pair line {} has invalid id {raw_id:?}: {error}",
+                    line_index + 1
+                );
                 continue;
             }
         };
