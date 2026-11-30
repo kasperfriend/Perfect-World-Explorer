@@ -264,7 +264,6 @@ pub fn rebuild_distance_threshold(view_distance: f32) -> f32 {
     (view_distance * 0.25).max(256.0)
 }
 
-
 /// Latest Raywatcher scene-build timings. The snapshot is shared with shader,
 /// GPU-upload and DXR initialization so the settings tab and diagnostics log
 /// show one correlated build rather than independent startup messages.
@@ -306,7 +305,10 @@ fn write_build_timing_line(t: BuildTimings) {
     use std::fmt::Write as _;
     let dir = crate::diagnostics::dir().unwrap_or_else(crate::diagnostics::default_log_dir);
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("[Raywatcher] cannot create timing log directory {}: {error}", dir.display());
+        eprintln!(
+            "[Raywatcher] cannot create timing log directory {}: {error}",
+            dir.display()
+        );
         return;
     }
     let path = dir.join("raywatcher-builds.log");
@@ -331,7 +333,10 @@ fn write_build_timing_line(t: BuildTimings) {
     contents.push_str(line.trim_end());
     contents.push('\n');
     if let Err(error) = std::fs::write(&path, contents) {
-        eprintln!("[Raywatcher] cannot write timing log {}: {error}", path.display());
+        eprintln!(
+            "[Raywatcher] cannot write timing log {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -387,8 +392,7 @@ fn record_background_build_timings(
     bvh_build_ms: f64,
     cpu_total_ms: f64,
 ) {
-    let shader_compile_ms =
-        PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+    let shader_compile_ms = PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     *timings = BuildTimings {
         build_id,
@@ -418,7 +422,6 @@ struct BgBuildResult {
     instances: usize,
     note: Option<String>,
 }
-
 
 /// Partition the hard scene cap before expensive geometry generation. Ten
 /// percent remains available to instance proxies even when terrain is dense;
@@ -576,7 +579,9 @@ impl Harvester {
             || self.last_build_content_hash != content_hash
             || self.last_build_far_bucket != far_bucket;
         if content_changed {
-            let dirty_since = self.content_dirty_since.get_or_insert_with(std::time::Instant::now);
+            let dirty_since = self
+                .content_dirty_since
+                .get_or_insert_with(std::time::Instant::now);
             return dirty_since.elapsed() >= std::time::Duration::from_millis(1500);
         }
         self.content_dirty_since = None;
@@ -1035,7 +1040,13 @@ impl Harvester {
             .unwrap_or([0; 4]);
         }
         self.instances = push_instances_chunked(
-            &mut triangles, &mut materials, instances, eye, &frustum, far, config,
+            &mut triangles,
+            &mut materials,
+            instances,
+            eye,
+            &frustum,
+            far,
+            config,
         );
         let proxy_tris = triangles.len() - before_proxy;
 
@@ -1805,8 +1816,16 @@ fn push_terrain_frustum(
     ground: &dyn Fn(f32, f32) -> f32,
 ) -> [usize; 4] {
     push_terrain_frustum_cancellable(
-        triangles, materials, eye, frustum, far, base_cell, config, ground,
-        MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()), None,
+        triangles,
+        materials,
+        eye,
+        frustum,
+        far,
+        base_cell,
+        config,
+        ground,
+        MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()),
+        None,
     )
     .unwrap_or([0; 4])
 }
@@ -1859,8 +1878,20 @@ fn push_terrain_frustum_cancellable(
             let x1 = x0 + chunk_size;
             let z0 = cz as f32 * chunk_size;
             let z1 = z0 + chunk_size;
-            let dx = if eye.x < x0 { x0 - eye.x } else if eye.x > x1 { eye.x - x1 } else { 0.0 };
-            let dz = if eye.z < z0 { z0 - eye.z } else if eye.z > z1 { eye.z - z1 } else { 0.0 };
+            let dx = if eye.x < x0 {
+                x0 - eye.x
+            } else if eye.x > x1 {
+                eye.x - x1
+            } else {
+                0.0
+            };
+            let dz = if eye.z < z0 {
+                z0 - eye.z
+            } else if eye.z > z1 {
+                eye.z - z1
+            } else {
+                0.0
+            };
             let dist = (dx * dx + dz * dz).sqrt();
             if dist <= clamped_far {
                 chunks.push((dist, cz, cx));
@@ -1873,238 +1904,238 @@ fn push_terrain_frustum_cancellable(
             .then_with(|| a.2.cmp(&b.2))
     });
     for (dist, cz, cx) in chunks {
+        if harvest_cancelled(cancel) {
+            return None;
+        }
+        if remaining_budget < 128 {
+            break;
+        }
+        let z0 = cz as f32 * chunk_size;
+        let x0 = cx as f32 * chunk_size;
+        let _ = frustum;
+        // Phase 2: Use power-of-two subdivisions aligned to the raster
+        // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
+        // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
+        // and `MapSpace::ground`). Cells immediately around the camera use
+        // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
+        // within 0.1 world units on slopes and paths (no sharp wedges).
+        let _ = fine_step;
+        let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
+        let (lod_band, mut divs) = if dist <= 160.0 {
+            (0usize, cells_per_chunk.min(128))
+        } else if dist <= near_r.max(320.0) {
+            (0usize, (cells_per_chunk / 2).clamp(24, 64))
+        } else if dist <= mid_r.max(640.0) {
+            (1usize, (cells_per_chunk / 4).clamp(16, 32))
+        } else if dist <= far_r {
+            (2usize, (cells_per_chunk / 8).clamp(8, 16))
+        } else {
+            (3usize, (cells_per_chunk / 16).clamp(4, 8))
+        };
+        // A cell can emit at most eight triangles (the watertight
+        // centre/edge fan). Step down LOD until the whole chunk fits; if
+        // even the coarsest chunk cannot fit, all later chunks are farther.
+        while divs > 4
+            && (divs as usize).saturating_mul(divs as usize).saturating_mul(8)
+                > remaining_budget
+        {
+            divs = (divs / 2).max(4);
+        }
+        let worst_case_chunk = (divs as usize)
+            .saturating_mul(divs as usize)
+            .saturating_mul(8);
+        if worst_case_chunk > remaining_budget {
+            break;
+        }
+        let chunk_start_triangles = triangles.len();
+        let step = chunk_size / divs as f32;
+        let side = (divs + 1) as usize;
+        let mut heights = Vec::with_capacity(side * side);
+        for iz in 0..side {
             if harvest_cancelled(cancel) {
                 return None;
             }
-            if remaining_budget < 128 {
-                break;
+            let wz = z0 + iz as f32 * step;
+            for ix in 0..side {
+                let wx = x0 + ix as f32 * step;
+                heights.push(ground(wx, wz));
             }
-            let z0 = cz as f32 * chunk_size;
-            let x0 = cx as f32 * chunk_size;
-            let _ = frustum;
-            // Phase 2: Use power-of-two subdivisions aligned to the raster
-            // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
-            // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
-            // and `MapSpace::ground`). Cells immediately around the camera use
-            // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
-            // within 0.1 world units on slopes and paths (no sharp wedges).
-            let _ = fine_step;
-            let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
-            let (lod_band, mut divs) = if dist <= 160.0 {
-                (0usize, cells_per_chunk.min(128))
-            } else if dist <= near_r.max(320.0) {
-                (0usize, (cells_per_chunk / 2).clamp(24, 64))
-            } else if dist <= mid_r.max(640.0) {
-                (1usize, (cells_per_chunk / 4).clamp(16, 32))
-            } else if dist <= far_r {
-                (2usize, (cells_per_chunk / 8).clamp(8, 16))
+        }
+        // Phase R2: Emit terrain triangles with CCW upward-facing (+Y)
+        // winding so geometric normal `(b - a).cross(c - a)` matches the
+        // stored normal on every subdivision (2-tri quads and 4-tri fans).
+        let tri_normal = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            if n.length_squared() > 0.5 {
+                n
             } else {
-                (3usize, (cells_per_chunk / 16).clamp(4, 8))
-            };
-            // A cell can emit at most eight triangles (the watertight
-            // centre/edge fan). Step down LOD until the whole chunk fits; if
-            // even the coarsest chunk cannot fit, all later chunks are farther.
-            while divs > 4
-                && (divs as usize).saturating_mul(divs as usize).saturating_mul(8)
-                    > remaining_budget
-            {
-                divs = (divs / 2).max(4);
+                Vec3::Y
             }
-            let worst_case_chunk = (divs as usize)
-                .saturating_mul(divs as usize)
-                .saturating_mul(8);
-            if worst_case_chunk > remaining_budget {
-                break;
-            }
-            let chunk_start_triangles = triangles.len();
-            let step = chunk_size / divs as f32;
-            let side = (divs + 1) as usize;
-            let mut heights = Vec::with_capacity(side * side);
+        };
+        // Boost #10: On 1:1 raster cells (`step <= base_cell + 0.01`), `ground()`
+        // is piecewise-linear inside each cell so midpoints match linear edges
+        // exactly; skip all 5 redundant midpoint queries per cell (5x faster!).
+        // On coarser LOD chunks, pre-sample shared horizontal/vertical edge
+        // midpoints once instead of redundantly querying each shared edge twice.
+        let is_unit_cell = step <= base_cell + 0.01;
+        let (h_edges, v_edges) = if is_unit_cell {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut he = Vec::with_capacity(side * divs as usize);
             for iz in 0..side {
                 if harvest_cancelled(cancel) {
                     return None;
                 }
                 let wz = z0 + iz as f32 * step;
-                for ix in 0..side {
-                    let wx = x0 + ix as f32 * step;
-                    heights.push(ground(wx, wz));
+                for ix in 0..divs as usize {
+                    he.push(ground(x0 + (ix as f32 + 0.5) * step, wz));
                 }
             }
-            // Phase R2: Emit terrain triangles with CCW upward-facing (+Y)
-            // winding so geometric normal `(b - a).cross(c - a)` matches the
-            // stored normal on every subdivision (2-tri quads and 4-tri fans).
-            let tri_normal = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
-                let n = (b - a).cross(c - a).normalize_or_zero();
-                if n.length_squared() > 0.5 {
-                    n
-                } else {
-                    Vec3::Y
-                }
-            };
-            // Boost #10: On 1:1 raster cells (`step <= base_cell + 0.01`), `ground()`
-            // is piecewise-linear inside each cell so midpoints match linear edges
-            // exactly; skip all 5 redundant midpoint queries per cell (5x faster!).
-            // On coarser LOD chunks, pre-sample shared horizontal/vertical edge
-            // midpoints once instead of redundantly querying each shared edge twice.
-            let is_unit_cell = step <= base_cell + 0.01;
-            let (h_edges, v_edges) = if is_unit_cell {
-                (Vec::new(), Vec::new())
-            } else {
-                let mut he = Vec::with_capacity(side * divs as usize);
-                for iz in 0..side {
-                    if harvest_cancelled(cancel) {
-                        return None;
-                    }
-                    let wz = z0 + iz as f32 * step;
-                    for ix in 0..divs as usize {
-                        he.push(ground(x0 + (ix as f32 + 0.5) * step, wz));
-                    }
-                }
-                let mut ve = Vec::with_capacity(divs as usize * side);
-                for iz in 0..divs as usize {
-                    if harvest_cancelled(cancel) {
-                        return None;
-                    }
-                    let wzc = z0 + (iz as f32 + 0.5) * step;
-                    for ix in 0..side {
-                        ve.push(ground(x0 + ix as f32 * step, wzc));
-                    }
-                }
-                (he, ve)
-            };
-            triangles.reserve((divs * divs * 2) as usize);
-            let divs_u = divs as usize;
-            for iz in 0..divs_u {
+            let mut ve = Vec::with_capacity(divs as usize * side);
+            for iz in 0..divs as usize {
                 if harvest_cancelled(cancel) {
                     return None;
                 }
-                let wz0 = z0 + iz as f32 * step;
-                let wz1 = wz0 + step;
-                let wzc = (wz0 + wz1) * 0.5;
-                let row0 = iz * side;
-                let row1 = (iz + 1) * side;
-                for ix in 0..divs_u {
-                    let wx0 = x0 + ix as f32 * step;
-                    let wx1 = wx0 + step;
-                    let wxc = (wx0 + wx1) * 0.5;
-                    let h0 = heights[row0 + ix];
-                    let h1 = heights[row0 + ix + 1];
-                    let h2 = heights[row1 + ix + 1];
-                    let h3 = heights[row1 + ix];
-                    let (hc, hm_n, hm_s, hm_w, hm_e, err_c, edge_err) = if is_unit_cell {
-                        ((h0 + h2) * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                    } else {
-                        let hc = ground(wxc, wzc);
-                        let hm_n = h_edges[iz * divs_u + ix];
-                        let hm_s = h_edges[(iz + 1) * divs_u + ix];
-                        let hm_w = v_edges[iz * side + ix];
-                        let hm_e = v_edges[iz * side + ix + 1];
-                        let err_c = ((h0 + h2) * 0.5 - hc).abs();
-                        let edge_err = ((h0 + h1) * 0.5 - hm_n)
-                            .abs()
-                            .max(((h3 + h2) * 0.5 - hm_s).abs())
-                            .max(((h0 + h3) * 0.5 - hm_w).abs())
-                            .max(((h1 + h2) * 0.5 - hm_e).abs());
-                        (hc, hm_n, hm_s, hm_w, hm_e, err_c, edge_err)
-                    };
-
-                    if edge_err > 0.04 {
-                        // Watertight 8-triangle star pinning both the cell
-                        // centre AND all 4 edge midpoints to exact `ground()`
-                        // heights: eliminates elevated bridges over valley
-                        // roads between hills and seals LOD-boundary T-junctions
-                        // on curved slopes.
-                        let p0 = Vec3::new(wx0, h0, wz0);
-                        let pm_n = Vec3::new(wxc, hm_n, wz0);
-                        let p1 = Vec3::new(wx1, h1, wz0);
-                        let pm_e = Vec3::new(wx1, hm_e, wzc);
-                        let p2 = Vec3::new(wx1, h2, wz1);
-                        let pm_s = Vec3::new(wxc, hm_s, wz1);
-                        let p3 = Vec3::new(wx0, h3, wz1);
-                        let pm_w = Vec3::new(wx0, hm_w, wzc);
-                        let pc = Vec3::new(wxc, hc, wzc);
-                        let ring = [p0, pm_n, p1, pm_e, p2, pm_s, p3, pm_w];
-                        for k in 0..8 {
-                            let a = ring[k];
-                            let b = ring[(k + 1) & 7];
-                            triangles.push(RayTriangle::with_kind(
-                                a,
-                                pc,
-                                b,
-                                tri_normal(a, pc, b),
-                                material,
-                                KIND_TERRAIN_LOD,
-                            ));
-                        }
-                        lod_tris[lod_band] += 8;
-                    } else if err_c > 0.04 {
-                        // Watertight 4-triangle fan through the exact centre
-                        // height when all 4 perimeter edges are linear.
-                        let p0 = Vec3::new(wx0, h0, wz0);
-                        let p1 = Vec3::new(wx1, h1, wz0);
-                        let p2 = Vec3::new(wx1, h2, wz1);
-                        let p3 = Vec3::new(wx0, h3, wz1);
-                        let pc = Vec3::new(wxc, hc, wzc);
-                        triangles.push(RayTriangle::with_kind(
-                            p0,
-                            pc,
-                            p1,
-                            tri_normal(p0, pc, p1),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        triangles.push(RayTriangle::with_kind(
-                            p1,
-                            pc,
-                            p2,
-                            tri_normal(p1, pc, p2),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        triangles.push(RayTriangle::with_kind(
-                            p2,
-                            pc,
-                            p3,
-                            tri_normal(p2, pc, p3),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        triangles.push(RayTriangle::with_kind(
-                            p3,
-                            pc,
-                            p0,
-                            tri_normal(p3, pc, p0),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        lod_tris[lod_band] += 4;
-                    } else {
-                        let p0 = Vec3::new(wx0, h0, wz0);
-                        let p1 = Vec3::new(wx1, h1, wz0);
-                        let p2 = Vec3::new(wx1, h2, wz1);
-                        let p3 = Vec3::new(wx0, h3, wz1);
-                        triangles.push(RayTriangle::with_kind(
-                            p0,
-                            p2,
-                            p1,
-                            tri_normal(p0, p2, p1),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        triangles.push(RayTriangle::with_kind(
-                            p0,
-                            p3,
-                            p2,
-                            tri_normal(p0, p3, p2),
-                            material,
-                            KIND_TERRAIN_LOD,
-                        ));
-                        lod_tris[lod_band] += 2;
-                    }
+                let wzc = z0 + (iz as f32 + 0.5) * step;
+                for ix in 0..side {
+                    ve.push(ground(x0 + ix as f32 * step, wzc));
                 }
             }
-            remaining_budget = remaining_budget.saturating_sub(triangles.len() - chunk_start_triangles);
+            (he, ve)
+        };
+        triangles.reserve((divs * divs * 2) as usize);
+        let divs_u = divs as usize;
+        for iz in 0..divs_u {
+            if harvest_cancelled(cancel) {
+                return None;
+            }
+            let wz0 = z0 + iz as f32 * step;
+            let wz1 = wz0 + step;
+            let wzc = (wz0 + wz1) * 0.5;
+            let row0 = iz * side;
+            let row1 = (iz + 1) * side;
+            for ix in 0..divs_u {
+                let wx0 = x0 + ix as f32 * step;
+                let wx1 = wx0 + step;
+                let wxc = (wx0 + wx1) * 0.5;
+                let h0 = heights[row0 + ix];
+                let h1 = heights[row0 + ix + 1];
+                let h2 = heights[row1 + ix + 1];
+                let h3 = heights[row1 + ix];
+                let (hc, hm_n, hm_s, hm_w, hm_e, err_c, edge_err) = if is_unit_cell {
+                    ((h0 + h2) * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let hc = ground(wxc, wzc);
+                    let hm_n = h_edges[iz * divs_u + ix];
+                    let hm_s = h_edges[(iz + 1) * divs_u + ix];
+                    let hm_w = v_edges[iz * side + ix];
+                    let hm_e = v_edges[iz * side + ix + 1];
+                    let err_c = ((h0 + h2) * 0.5 - hc).abs();
+                    let edge_err = ((h0 + h1) * 0.5 - hm_n)
+                        .abs()
+                        .max(((h3 + h2) * 0.5 - hm_s).abs())
+                        .max(((h0 + h3) * 0.5 - hm_w).abs())
+                        .max(((h1 + h2) * 0.5 - hm_e).abs());
+                    (hc, hm_n, hm_s, hm_w, hm_e, err_c, edge_err)
+                };
+
+                if edge_err > 0.04 {
+                    // Watertight 8-triangle star pinning both the cell
+                    // centre AND all 4 edge midpoints to exact `ground()`
+                    // heights: eliminates elevated bridges over valley
+                    // roads between hills and seals LOD-boundary T-junctions
+                    // on curved slopes.
+                    let p0 = Vec3::new(wx0, h0, wz0);
+                    let pm_n = Vec3::new(wxc, hm_n, wz0);
+                    let p1 = Vec3::new(wx1, h1, wz0);
+                    let pm_e = Vec3::new(wx1, hm_e, wzc);
+                    let p2 = Vec3::new(wx1, h2, wz1);
+                    let pm_s = Vec3::new(wxc, hm_s, wz1);
+                    let p3 = Vec3::new(wx0, h3, wz1);
+                    let pm_w = Vec3::new(wx0, hm_w, wzc);
+                    let pc = Vec3::new(wxc, hc, wzc);
+                    let ring = [p0, pm_n, p1, pm_e, p2, pm_s, p3, pm_w];
+                    for k in 0..8 {
+                        let a = ring[k];
+                        let b = ring[(k + 1) & 7];
+                        triangles.push(RayTriangle::with_kind(
+                            a,
+                            pc,
+                            b,
+                            tri_normal(a, pc, b),
+                            material,
+                            KIND_TERRAIN_LOD,
+                        ));
+                    }
+                    lod_tris[lod_band] += 8;
+                } else if err_c > 0.04 {
+                    // Watertight 4-triangle fan through the exact centre
+                    // height when all 4 perimeter edges are linear.
+                    let p0 = Vec3::new(wx0, h0, wz0);
+                    let p1 = Vec3::new(wx1, h1, wz0);
+                    let p2 = Vec3::new(wx1, h2, wz1);
+                    let p3 = Vec3::new(wx0, h3, wz1);
+                    let pc = Vec3::new(wxc, hc, wzc);
+                    triangles.push(RayTriangle::with_kind(
+                        p0,
+                        pc,
+                        p1,
+                        tri_normal(p0, pc, p1),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    triangles.push(RayTriangle::with_kind(
+                        p1,
+                        pc,
+                        p2,
+                        tri_normal(p1, pc, p2),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    triangles.push(RayTriangle::with_kind(
+                        p2,
+                        pc,
+                        p3,
+                        tri_normal(p2, pc, p3),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    triangles.push(RayTriangle::with_kind(
+                        p3,
+                        pc,
+                        p0,
+                        tri_normal(p3, pc, p0),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    lod_tris[lod_band] += 4;
+                } else {
+                    let p0 = Vec3::new(wx0, h0, wz0);
+                    let p1 = Vec3::new(wx1, h1, wz0);
+                    let p2 = Vec3::new(wx1, h2, wz1);
+                    let p3 = Vec3::new(wx0, h3, wz1);
+                    triangles.push(RayTriangle::with_kind(
+                        p0,
+                        p2,
+                        p1,
+                        tri_normal(p0, p2, p1),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    triangles.push(RayTriangle::with_kind(
+                        p0,
+                        p3,
+                        p2,
+                        tri_normal(p0, p3, p2),
+                        material,
+                        KIND_TERRAIN_LOD,
+                    ));
+                    lod_tris[lod_band] += 2;
+                }
+            }
         }
+        remaining_budget = remaining_budget.saturating_sub(triangles.len() - chunk_start_triangles);
+    }
     Some(lod_tris)
 }
 
