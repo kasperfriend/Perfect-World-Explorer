@@ -332,9 +332,7 @@ fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
             (Some(file), entries)
         }
         Err(error) => {
-            eprintln!(
-                "Native weather textures.pck is unavailable; using fallback masks: {error}"
-            );
+            eprintln!("Native weather textures.pck is unavailable; using fallback masks: {error}");
             (None, Vec::new())
         }
     };
@@ -639,8 +637,16 @@ impl WeatherGpu {
                 module: &module,
                 entry_point: "cover",
                 targets: &[
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rg16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
                 ],
             }),
             primitive: wgpu::PrimitiveState {
@@ -812,10 +818,22 @@ impl WeatherGpu {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world precipitation motion"),
             color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment { view: object_mv, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
-                Some(wgpu::RenderPassColorAttachment { view: object_coverage, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: object_mv,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: object_coverage,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
