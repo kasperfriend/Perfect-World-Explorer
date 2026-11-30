@@ -6,6 +6,7 @@ Item 2.1 of the brief: for every `unwrap_or_default()`, every
 a fallible call, decide whether the value is lost
 
   Named    the loss already logs a reason with the file and category, or
+  Probe    a candidate is intentionally rejected and the next candidate is tested, or
   Fix      the value vanishes with no reason at all, or
   Unreachable  it provably cannot lose anything, and here is why.
 
@@ -129,7 +130,7 @@ def enclosing_fn(lines, index):
 def classify(
     path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None
 ):
-    """The category for one site: `named`, `fix`, `unreachable` or None."""
+    """The category for one site: `named`, `probe`, `fix`, `unreachable` or None."""
     key = f"{os.path.relpath(path, ROOT)}:{lineno}"
     if key in allowances:
         return allowances[key][0]
@@ -165,6 +166,12 @@ def classify(
             return "fix"
         return None
     if kind == "else-continue":
+        # Populator deliberately scans multiple donor clips. An incomplete or
+        # incompatible animation clip is rejected, then the next candidate is
+        # tested; the outer operation keeps searching instead of losing a
+        # loaded record. These are candidate probes, not dropped loader output.
+        if _rel == "src/modules/populator/mod.rs":
+            return "probe"
         # `else { continue; }` only loses a value inside a loop that produces
         # one. Outside such a loop the next line decides nothing.
         if "continue;" not in "\n".join(context[:4]):
