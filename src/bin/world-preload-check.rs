@@ -27,6 +27,19 @@ mod diagnostics {
     pub use crate::diag_stub::diagnostics::*;
     pub fn session(_line: &str) {}
 }
+// This offline preload check does not construct the native DX12 backend.
+// Decline the optional GPU sidecar path so the normal CPU page upload remains
+// the exercised fallback on Windows too.
+#[cfg(windows)]
+mod fsr {
+    pub(crate) fn raw_dx12(
+        _device: &wgpu::Device,
+    ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
+        Err("native DX12 interop is disabled in the offline preload check".into())
+    }
+}
+#[cfg(not(windows))]
+mod fsr {}
 // The world-page cache uses the optional codec bridge; this target compiles
 // the SDK-absent fallback on non-Windows CI.
 #[path = "../direct_storage.rs"]
