@@ -271,6 +271,9 @@ pub fn rebuild_distance_threshold(view_distance: f32) -> f32 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildTimings {
     pub build_id: u64,
+    /// CPU worker elapsed time from cache-key calculation through the final scene.
+    /// This already includes near_pass_ms; the latter is a diagnostic sub-phase.
+    pub cpu_build_ms: f64,
     pub near_pass_ms: f64,
     pub terrain_sampling_ms: f64,
     pub tree_harvest_ms: f64,
@@ -288,6 +291,7 @@ static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING_SHADER_MICROS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
     build_id: 0,
+    cpu_build_ms: 0.0,
     near_pass_ms: 0.0,
     terrain_sampling_ms: 0.0,
     tree_harvest_ms: 0.0,
@@ -337,8 +341,8 @@ fn write_build_timing_line(t: BuildTimings) {
     let mut line = String::new();
     let _ = writeln!(
         line,
-        "build={} cache_hit={} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
-        t.build_id, t.cache_hit, t.near_pass_ms, t.terrain_sampling_ms, t.tree_harvest_ms,
+        "build={} cache_hit={} cpu_build_ms={:.2} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
+        t.build_id, t.cache_hit, t.cpu_build_ms, t.near_pass_ms, t.terrain_sampling_ms, t.tree_harvest_ms,
         t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
         t.shader_compile_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
         t.dxr_resources_ms, t.total_ms
@@ -363,22 +367,24 @@ fn write_build_timing_line(t: BuildTimings) {
     }
 }
 
+/// Aggregate worker and device work once. Near-pass time is nested in the
+/// worker elapsed time and must not be added as an independent phase.
+fn aggregate_build_work_ms(timings: &BuildTimings) -> f64 {
+    timings.cpu_build_ms
+        + timings.gpu_upload_ms
+        + timings.shader_compile_ms
+        + timings.dxr_blas_tlas_ms
+        + timings.dxr_pso_compile_ms
+        + timings.dxr_resources_ms
+}
+
 fn update_latest_build_timings(update: impl FnOnce(&mut BuildTimings)) {
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     if timings.build_id == 0 {
         return;
     }
     update(&mut timings);
-    timings.total_ms = timings.near_pass_ms
-        + timings.terrain_sampling_ms
-        + timings.tree_harvest_ms
-        + timings.real_mesh_proxy_ms
-        + timings.bvh_build_ms
-        + timings.gpu_upload_ms
-        + timings.shader_compile_ms
-        + timings.dxr_blas_tlas_ms
-        + timings.dxr_pso_compile_ms
-        + timings.dxr_resources_ms;
+    timings.total_ms = aggregate_build_work_ms(&timings);
     write_build_timing_line(*timings);
 }
 
@@ -454,6 +460,7 @@ fn record_background_build_timings(
     };
     *timings = BuildTimings {
         build_id,
+        cpu_build_ms: cpu_total_ms,
         near_pass_ms,
         terrain_sampling_ms,
         tree_harvest_ms,
@@ -464,15 +471,10 @@ fn record_background_build_timings(
         dxr_blas_tlas_ms,
         dxr_pso_compile_ms,
         dxr_resources_ms,
-        total_ms: near_pass_ms
-            + cpu_total_ms
-            + gpu_upload_ms
-            + shader_compile_ms
-            + dxr_blas_tlas_ms
-            + dxr_pso_compile_ms
-            + dxr_resources_ms,
+        total_ms: 0.0,
         cache_hit,
     };
+    timings.total_ms = aggregate_build_work_ms(&timings);
     write_build_timing_line(*timings);
 }
 
@@ -3763,5 +3765,20 @@ mod tests {
             harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
         }
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn build_work_total_does_not_count_near_pass_twice() {
+        let timings = BuildTimings {
+            cpu_build_ms: 25.0,
+            near_pass_ms: 7.0,
+            gpu_upload_ms: 3.0,
+            shader_compile_ms: 2.0,
+            dxr_blas_tlas_ms: 4.0,
+            dxr_pso_compile_ms: 5.0,
+            dxr_resources_ms: 6.0,
+            ..BuildTimings::default()
+        };
+        assert_eq!(aggregate_build_work_ms(&timings), 45.0);
     }
 }
