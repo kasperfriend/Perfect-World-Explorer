@@ -1737,7 +1737,7 @@ impl Player {
     /// reported once through `warnings`.
     pub fn load_models(
         &mut self,
-        root_path: &str,
+        _root_path: &str,
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         let mut models = std::mem::take(&mut self.models);
@@ -1745,7 +1745,6 @@ impl Player {
         // the parent is the same string for every root in the archive. The
         // argument is kept because a host may pass an already-extracted member
         // name, and the join below tolerates a path that already starts there.
-        let _ = root_path;
         let parent = "gfx/models";
         // One parsed rig per `.SMD` for this load: the 447 shipped blocks name
         // 113 distinct models and a root may name the same one twice, so the
