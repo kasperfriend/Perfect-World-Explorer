@@ -619,8 +619,11 @@ impl Builder {
         }
     }
     fn page(self, processed: usize) -> Page {
-        if self.deduplicated_tiles>0 {
-            eprintln!("[MEM] scenery BC tiles deduplicated={} raw_atlas_bytes_saved={}",self.deduplicated_tiles,self.deduplicated_tile_bytes);
+        if self.deduplicated_tiles > 0 {
+            eprintln!(
+                "[MEM] scenery BC tiles deduplicated={} raw_atlas_bytes_saved={}",
+                self.deduplicated_tiles, self.deduplicated_tile_bytes
+            );
         }
         Page {
             vertices: self.vertices,
