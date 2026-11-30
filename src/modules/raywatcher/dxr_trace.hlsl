@@ -851,11 +851,14 @@ float3 volume_local_light(
                     float3 bitangent = cross(axis, tangent);
                     float3 area_radiance = 0.0;
                     float area_score = 0.0;
+                    float rotation = ign(uint2(seed ^ light_index, 0x51ed270bu), seed ^ 0x68bc21ebu) * 6.283185307;
                     [unroll]
                     for (uint tap = 0u; tap < 4u; ++tap) {
-                        float angle = (float(tap) + ign(uint2(seed ^ light_index, tap), seed ^ 0x51ed270bu)) * 1.570796327;
+                        // sqrt(r) distributes samples uniformly over the emitter disk.
+                        float sample_radius = source_radius * sqrt((float(tap) + 0.5) * 0.25);
+                        float angle = float(tap) * 2.39996323 + rotation;
                         float3 radial = tangent * cos(angle) + bitangent * sin(angle);
-                        float3 emitter_position = light_pos_rad.xyz + radial * source_radius * 0.75;
+                        float3 emitter_position = light_pos_rad.xyz + radial * sample_radius;
                         float3 sample_to_light = emitter_position - position;
                         float sample_distance = length(sample_to_light);
                         float3 sample_direction = sample_to_light / max(sample_distance, 1e-4);
