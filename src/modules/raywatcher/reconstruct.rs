@@ -690,7 +690,10 @@ mod dlss_rr {
             if !self.handle.is_null() {
                 let result = unsafe { (self.api.release_feature)(self.handle) };
                 if !crate::dlss::succeeded(result) {
-                    crate::dlss::diag(&format!("[Raywatcher] releasing DLSS Ray Reconstruction feature failed ({})", crate::dlss::result_name(result)));
+                    crate::dlss::diag(&format!(
+                        "[Raywatcher] releasing DLSS Ray Reconstruction feature failed ({})",
+                        crate::dlss::result_name(result)
+                    ));
                 }
             }
         }
