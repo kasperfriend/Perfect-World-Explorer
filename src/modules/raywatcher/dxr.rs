@@ -581,6 +581,9 @@ mod imp {
         size: u64,
         mapped: *mut u8,
         category: Category,
+        /// True only for DXR AS-build scratch allocations, so fence retirement
+        /// can report the memory actually released without counting staging.
+        is_scratch: bool,
         _allocation: Allocation,
     }
 
@@ -666,6 +669,7 @@ mod imp {
                 size,
                 mapped: null_mut(),
                 category,
+                is_scratch: false,
                 _allocation: Allocation::new(category, size),
             })
         }
@@ -1609,7 +1613,7 @@ mod imp {
                     // scratch_size is already 256-byte aligned; avoid keeping
                     // an unused growth cushion in this long-lived GPU allocation.
                     let new_cap = scratch_size;
-                    let buf = RawBuffer::create_with_category(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         new_cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
@@ -1617,6 +1621,7 @@ mod imp {
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         Category::Dynamic,
                     )?;
+                    buf.is_scratch = true;
                     *reusable_scratch = Some((new_cap, buf));
                 }
                 let scratch_after_bytes = reusable_scratch.as_ref().unwrap().0;
@@ -2105,6 +2110,14 @@ mod imp {
                 return;
             }
             let done = self.ring.completed_fence();
+            let freed_scratch = self
+                .retired_buffers
+                .iter()
+                .filter(|(fence, _)| *fence <= done)
+                .flat_map(|(_, buffers)| buffers.iter())
+                .filter(|buffer| buffer.is_scratch)
+                .map(|buffer| buffer.size)
+                .sum::<u64>();
             let freed_compacted_blas = self
                 .retired_buffers
                 .iter()
@@ -2119,8 +2132,16 @@ mod imp {
                     freed_compacted_blas as f64 / (1024.0 * 1024.0)
                 );
             }
+            // Drop completed-fence resources before reporting the released
+            // bytes; no scratch allocation is freed while the GPU may use it.
             self.retired_buffers.retain(|(f, _)| *f > done);
             self.retired_scenes.retain(|(f, _)| *f > done);
+            if freed_scratch > 0 {
+                eprintln!(
+                    "[MEM] scratch freed {:.1} MiB fence={done}",
+                    freed_scratch as f64 / (1024.0 * 1024.0)
+                );
+            }
         }
 
         pub fn set_scene(&mut self, scene: &Arc<SceneGeometry>) -> Result<(), String> {
@@ -2360,7 +2381,7 @@ mod imp {
                     }
                     // scratch_needed is already aligned to the DXR requirement.
                     let cap = scratch_needed;
-                    let buf = RawBuffer::create_with_category(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
@@ -2368,6 +2389,7 @@ mod imp {
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         Category::Dynamic,
                     )?;
+                    buf.is_scratch = true;
                     self.reusable_scratch = Some((cap, buf));
                 }
                 let scratch_after_bytes = self.reusable_scratch.as_ref().unwrap().0;
