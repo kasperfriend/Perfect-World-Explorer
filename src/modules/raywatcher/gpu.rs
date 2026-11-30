@@ -1706,6 +1706,9 @@ fn volume_local_light(
                     contribution = ci.xyz * (ci.w * falloff * shape_weight * phase * 0.18);
                     score = luminance(ci.xyz) * ci.w * falloff * shape_weight;
                 }
+                // Importance follows actual phase-weighted irradiance, not only
+                // source power, so visually insignificant lights get fewer rays.
+                score = luminance(contribution);
                 if (falloff <= 0.0 || score <= 0.0) { continue; }
 
                 if (source.w > 0.5) {
