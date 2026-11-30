@@ -39,3 +39,7 @@ raw-window-handle = "0.6"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[workspace]
+members = ["tools/cluster-build"]
+resolver = "2"

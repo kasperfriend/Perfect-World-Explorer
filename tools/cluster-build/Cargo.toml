@@ -1,0 +1,8 @@
+[package]
+name = "cluster-build"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+meshopt = "=0.6.2"

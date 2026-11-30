@@ -890,3 +890,23 @@ jobs:
           if (Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object { $_.Name -match '(?i)bmd.*survey|survey.*bmd' }) {
             throw 'The uploaded artifact contains a BMD survey executable.'
           }
+
+  cluster-builder-linux:
+    name: Cluster builder (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and lint cluster builder
+        run: |
+          cargo test --locked --manifest-path tools/cluster-build/Cargo.toml
+          cargo clippy --locked --manifest-path tools/cluster-build/Cargo.toml -- -D warnings
+
+  cluster-builder-windows:
+    name: Cluster builder (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test cluster builder
+        run: cargo test --locked --manifest-path tools/cluster-build/Cargo.toml
