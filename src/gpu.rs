@@ -69,10 +69,11 @@ pub(crate) struct Uniform {
 #[derive(Clone, Copy)]
 struct CachedEffectLight {
     pos: glam::Vec3,
+    direction: glam::Vec3,
     colour: glam::Vec3,
     radius: f32,
+    source_radius: f32,
     intensity: f32,
-    shape: crate::modules::raywatcher::frame::VolumetricLightShape,
     miss_frames: u32,
 }
 
@@ -5176,6 +5177,12 @@ impl Renderer {
                             ),
                         ));
                     }
+                    // Ordinary world-model emissive sources come from their
+                    // parsed SKI material coefficients, never texture brightness.
+                    for light in models.emissive_material_lights(camera.pos, params.far) {
+                        let distance_sq = light.position.distance_squared(camera.pos);
+                        point_lights.push((distance_sq, light));
+                    }
                 }
                 // Reserve up to 24 slots for static/dynamic point lights and leave 24..48
                 // slots for active world effects (Archosaur ring beams, wandering lights,
@@ -5188,139 +5195,78 @@ impl Renderer {
                 let eff_slots = 128usize.saturating_sub(point_lights.len());
                 if eff_slots > 0 {
                     if let Some(models) = &self.models {
-                        // Keep every effect quad/model as an independent emitter. Spatial
-                        // clustering averaged away colour, source shape, and the identity of
-                        // individual fires/portals, so a mixed cell could become one giant light.
+                        // Effect meshes are the only GFX geometry with authored SKI
+                        // emissive coefficients. Sprite brightness is not an emissive
+                        // material and must not be promoted into a synthetic point light.
                         use std::hash::{Hash, Hasher};
                         let max_eff_d = params.far + 64.0;
                         let max_eff_d_sq = max_eff_d * max_eff_d;
                         let mut seen_sources = std::collections::HashSet::with_capacity(
                             models.effect_quads().len().min(512),
                         );
-                        let night_boost =
-                            if crate::environment::night_factor(camera.time_of_day) > 0.4 {
-                                1.30
-                            } else {
-                                1.0
-                            };
                         for q in models.effect_quads() {
-                            let is_additive = q.destination_blend == 2
-                                || q.source_blend == 2
-                                || q.destination_blend == 4;
-                            let (center, extent, vert_rgba, tex_name, mat_emissive) =
-                                if let Some(ref mesh) = q.mesh {
-                                    if mesh.vertices.is_empty() {
-                                        continue;
-                                    }
-                                    let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                                    let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                                    let step = (mesh.vertices.len() / 24).max(1);
-                                    let mut idx = 0usize;
-                                    while idx < mesh.vertices.len() {
-                                        let point =
-                                            glam::Vec3::from_array(mesh.vertices[idx].position);
-                                        vmin = vmin.min(point);
-                                        vmax = vmax.max(point);
-                                        idx += step;
-                                    }
-                                    let center = (vmin + vmax) * 0.5;
-                                    let extent = (vmax - vmin).length().clamp(1.0, 28.0);
-                                    let emissive = mesh
-                                        .material
-                                        .map(|material| {
-                                            glam::Vec3::new(
-                                                material.emissive[0].max(0.0),
-                                                material.emissive[1].max(0.0),
-                                                material.emissive[2].max(0.0),
-                                            )
-                                        })
-                                        .unwrap_or(glam::Vec3::ZERO);
-                                    (center, extent, q.color, mesh.texture.as_str(), emissive)
-                                } else {
-                                    let p0 = glam::Vec3::from_array(q.positions[0]);
-                                    if (p0.x - camera.pos.x).abs() > max_eff_d
-                                        || (p0.z - camera.pos.z).abs() > max_eff_d
-                                    {
-                                        continue;
-                                    }
-                                    let p1 = glam::Vec3::from_array(q.positions[1]);
-                                    let p2 = glam::Vec3::from_array(q.positions[2]);
-                                    let p3 = glam::Vec3::from_array(q.positions[3]);
-                                    let center = (p0 + p1 + p2 + p3) * 0.25;
-                                    let extent =
-                                        p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                    let rgba = if let Some(colors) = q.vertex_colors {
-                                        [
-                                            (colors[0][0]
-                                                + colors[1][0]
-                                                + colors[2][0]
-                                                + colors[3][0])
-                                                * 0.25,
-                                            (colors[0][1]
-                                                + colors[1][1]
-                                                + colors[2][1]
-                                                + colors[3][1])
-                                                * 0.25,
-                                            (colors[0][2]
-                                                + colors[1][2]
-                                                + colors[2][2]
-                                                + colors[3][2])
-                                                * 0.25,
-                                            (colors[0][3]
-                                                + colors[1][3]
-                                                + colors[2][3]
-                                                + colors[3][3])
-                                                * 0.25,
-                                        ]
-                                    } else {
-                                        q.color
-                                    };
-                                    (center, extent, rgba, q.texture.as_str(), glam::Vec3::ZERO)
-                                };
+                            let Some(mesh) = q.mesh.as_ref() else {
+                                continue;
+                            };
+                            let Some(material) = mesh.material else {
+                                continue;
+                            };
+                            if mesh.vertices.is_empty() {
+                                continue;
+                            }
+                            let scale = [q.color[0], q.color[1], q.color[2], 1.0];
+                            let emissive = crate::model_material::scale_rgba(material.emissive, scale);
+                            let emission = glam::Vec3::new(
+                                emissive[0].max(0.0),
+                                emissive[1].max(0.0),
+                                emissive[2].max(0.0),
+                            );
+                            let peak = emission.max_element();
+                            if !peak.is_finite() || peak <= 1e-4 {
+                                continue;
+                            }
+
+                            // The mesh vertices are already posed into world space.
+                            // Use all valid vertices for bounds and the authored
+                            // normal; geometry affects emitter shape, not intensity.
+                            let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                            let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                            let mut normal_sum = glam::Vec3::ZERO;
+                            let mut vertex_count = 0u32;
+                            for vertex in &mesh.vertices {
+                                let position = glam::Vec3::from_array(vertex.position);
+                                let normal = glam::Vec3::from_array(vertex.normal);
+                                if !position.is_finite() || !normal.is_finite() {
+                                    continue;
+                                }
+                                vmin = vmin.min(position);
+                                vmax = vmax.max(position);
+                                normal_sum += normal.normalize_or_zero();
+                                vertex_count += 1;
+                            }
+                            if vertex_count == 0 || !vmin.is_finite() || !vmax.is_finite() {
+                                continue;
+                            }
+                            let center = (vmin + vmax) * 0.5;
+                            let extent = (vmax - vmin).length();
                             if !center.is_finite()
+                                || !extent.is_finite()
+                                || extent <= 1e-3
                                 || center.distance_squared(camera.pos) > max_eff_d_sq
                             {
                                 continue;
                             }
-                            let is_mesh = q.mesh.is_some();
-                            let alpha = if is_mesh {
-                                vert_rgba[3].clamp(0.45, 1.0)
+                            let direction = normal_sum.normalize_or_zero();
+                            let direction = if direction.length_squared() > 0.5 {
+                                direction
                             } else {
-                                vert_rgba[3].clamp(0.0, 1.0)
+                                glam::Vec3::Y
                             };
-                            if !is_mesh && alpha < (if is_additive { 0.02 } else { 0.03 }) {
-                                continue;
-                            }
-                            let raw_texture =
-                                glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
-                            let texture_rgb =
-                                if raw_texture.x.max(raw_texture.y).max(raw_texture.z) < 0.05 {
-                                    glam::Vec3::ONE
-                                } else {
-                                    raw_texture
-                                };
-                            let vertex_rgb = glam::Vec3::new(
-                                vert_rgba[0].max(0.0),
-                                vert_rgba[1].max(0.0),
-                                vert_rgba[2].max(0.0),
-                            );
-                            let mut colour = vertex_rgb * texture_rgb * alpha.max(0.35)
-                                + mat_emissive * texture_rgb;
-                            if is_mesh && colour.x.max(colour.y).max(colour.z) < 0.05 {
-                                colour += texture_rgb * 0.55;
-                            }
-                            let peak = colour.x.max(colour.y).max(colour.z);
-                            let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
-                            if peak < min_peak {
-                                continue;
-                            }
-                            if !is_additive {
-                                colour *= 0.85;
-                            }
-                            let radius = (extent * 4.2).clamp(18.0, 60.0);
+                            let radius = (extent * 2.2).clamp(8.0, 48.0);
+                            let source_radius = (extent * 0.08).clamp(0.5, 4.0);
 
-                            // Geometry-derived identity is stable across frames but
-                            // differentiates nearby emitters sharing one texture.
+                            // Stable identity lets the animated mesh move without
+                            // merging it into unrelated nearby effect materials.
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             q.texture.hash(&mut hasher);
                             q.layer.hash(&mut hasher);
@@ -5329,37 +5275,32 @@ impl Renderer {
                             q.source_blend.hash(&mut hasher);
                             q.destination_blend.hash(&mut hasher);
                             q.depth_test.hash(&mut hasher);
-                            is_mesh.hash(&mut hasher);
                             for coordinate in center.to_array() {
                                 ((coordinate * 4.0).round() as i32).hash(&mut hasher);
                             }
                             ((extent * 4.0).round() as i32).hash(&mut hasher);
                             let source_key = hasher.finish();
-                            let size_boost = (1.0 + extent * 0.03).min(1.45);
-                            let intensity =
-                                ((1.60 + peak * 2.00) * size_boost * night_boost).clamp(1.60, 5.0);
-                            let shape = if is_mesh {
-                                crate::modules::raywatcher::frame::VolumetricLightShape::Emissive
-                            } else {
-                                crate::modules::raywatcher::frame::VolumetricLightShape::Particle
-                            };
+                            let colour = emission / peak;
                             seen_sources.insert(source_key);
                             self.raywatcher_eff_light_cache
                                 .entry(source_key)
                                 .and_modify(|cached| {
                                     cached.pos = cached.pos.lerp(center, 0.18);
+                                    cached.direction = cached.direction.lerp(direction, 0.18)
+                                        .normalize_or_zero();
                                     cached.colour = cached.colour.lerp(colour, 0.18);
                                     cached.radius += (radius - cached.radius) * 0.18;
-                                    cached.intensity += (intensity - cached.intensity) * 0.18;
-                                    cached.shape = shape;
+                                    cached.source_radius += (source_radius - cached.source_radius) * 0.18;
+                                    cached.intensity += (peak - cached.intensity) * 0.18;
                                     cached.miss_frames = 0;
                                 })
                                 .or_insert(CachedEffectLight {
                                     pos: center,
+                                    direction,
                                     colour,
                                     radius,
-                                    intensity: intensity * 0.40,
-                                    shape,
+                                    source_radius,
+                                    intensity: peak,
                                     miss_frames: 0,
                                 });
                         }
@@ -5387,36 +5328,14 @@ impl Renderer {
                                     return None;
                                 }
                                 Some((distance_sq, {
-                                    use crate::modules::raywatcher::frame::{
-                                        PointLight, VolumetricLightShape,
-                                    };
-                                    let source_radius = (cached.radius * 0.12).clamp(0.5, 6.0);
-                                    match cached.shape {
-                                        VolumetricLightShape::Emissive => {
-                                            let mut light = PointLight::emissive(
-                                                cached.pos,
-                                                cached.radius,
-                                                source_radius,
-                                                cached.colour,
-                                                cached.intensity,
-                                            );
-                                            light.casts_shadow = true;
-                                            light
-                                        }
-                                        VolumetricLightShape::Particle => PointLight::particle(
-                                            cached.pos,
-                                            cached.radius,
-                                            source_radius,
-                                            cached.colour,
-                                            cached.intensity,
-                                        ),
-                                        _ => PointLight::point(
-                                            cached.pos,
-                                            cached.radius,
-                                            cached.colour,
-                                            cached.intensity,
-                                        ),
-                                    }
+                                    crate::modules::raywatcher::frame::PointLight::area(
+                                        cached.pos,
+                                        cached.direction,
+                                        cached.radius,
+                                        cached.source_radius,
+                                        cached.colour,
+                                        cached.intensity,
+                                    )
                                 }))
                             })
                             .collect();
