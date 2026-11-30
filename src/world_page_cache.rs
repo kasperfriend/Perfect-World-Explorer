@@ -383,10 +383,19 @@ fn build_gpu_page_payload(_page: &Page) -> std::io::Result<Option<(Vec<u8>, u32,
 }
 
 fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<Option<GpuPageUploadMeta>> {
-    let Some((raw, vertex_bytes, index_bytes, atlas_regions)) = build_gpu_page_payload(page)? else {
+    let start = gpu_file.seek(SeekFrom::End(0))?;
+    let payload = match build_gpu_page_payload(page) {
+        Ok(payload) => payload,
+        Err(error) => {
+            crate::diagnostics::session(&format!(
+                "[WorldPageCache] GPU page mirror skipped ({error}); keeping the checksummed CPU page"
+            ));
+            return Ok(None);
+        }
+    };
+    let Some((raw, vertex_bytes, index_bytes, atlas_regions)) = payload else {
         return Ok(None);
     };
-    let start = gpu_file.seek(SeekFrom::End(0))?;
     let mut chunks = Vec::new();
     let mut raw_offset = 0u64;
     for raw_chunk in raw.chunks(IO_CHUNK) {
