@@ -32,8 +32,10 @@ CHECK = "--check" in sys.argv
 PATTERNS = [
     ("unwrap_or_default", re.compile(r"\.unwrap_or_default\(\)"), "value defaults to empty"),
     ("ok-question", re.compile(r"\.ok\(\)\?"), "error becomes None"),
+    ("ok-map", re.compile(r"\.ok\(\)\s*\.\s*(?:map|and_then)\s*\("), "error becomes absence before mapping"),
+    ("filter-map-result-ok", re.compile(r"\.filter_map\(Result::ok\)"), "iterator errors discarded"),
     ("let-underscore", re.compile(r"(?<![A-Za-z0-9_])let _ = (?!=)"), "result discarded"),
-    ("else-continue", re.compile(r"^\s*else \{\s*$"), "branch falls through"),
+    ("else-continue", re.compile(r"\belse \{\s*$"), "branch falls through"),
 ]
 
 # Files that are not loaders on a player's path.
@@ -175,16 +177,30 @@ def classify(
             and "continue;" in "\\n".join(context[:8])
         ):
             return "probe"
+        if (
+            _rel == "src/grass_random.rs"
+            and "find(|&cell|" in window
+            and "continue;" in window
+        ):
+            return "probe"
         # `else { continue; }` only loses a value inside a loop that produces
         # one. Outside such a loop the next line decides nothing.
         if "continue;" not in "\n".join(context[:4]):
             return None
         return "fix" if not logs else "named"
     if kind == "ok-question":
-        # A probe in an `Option`-returning function reports "no answer" to its
-        # caller, which then decides. A `.ok()?` in a `Result`-returning
-        # function turns an error into None and loses the reason.
-        return "probe" if enclosing_returns_option else "fix"
+        # An Option return type is not proof that dropping an I/O error is safe.
+        # Only pure, bounds-checked parsing conversions count as candidate probes.
+        parse_context = "\\n".join(context)
+        pure_parse = re.search(
+            r"\.try_into\(\)\.ok\(\)\?|"
+            r"\.parse::<[^>]+>\(\)\.ok\(\)\?|"
+            r"from_utf8|collect::<Result<|\bu\(\s*b\s*,",
+            parse_context,
+        )
+        return "probe" if pure_parse else "fix"
+    if kind in ("ok-map", "filter-map-result-ok"):
+        return "fix"
     if kind == "unwrap_or_default":
         return "fix"
     return None
@@ -203,7 +219,7 @@ def main():
             for kind, rx, _desc in PATTERNS:
                 if not rx.search(line):
                     continue
-                context = lines[i : i + 6]
+                context = lines[max(0, i - 4) : min(limit, i + 6)]
                 sig = enclosing_fn(lines, i) if kind == "ok-question" else ""
                 enclosing_returns_option = bool(
                     re.search(r"->\s*Option\s*<", sig)

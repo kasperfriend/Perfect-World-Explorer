@@ -104,11 +104,18 @@ impl WorldAudio {
             .map_err(|e| e.to_string())
             .and_then(|mut f| pck::directory(&mut f));
         let catalog_error = catalog.as_ref().err().cloned();
-        let packed: HashMap<String, pck::Entry> = catalog
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| (e.name.to_lowercase(), e))
-            .collect();
+        let packed: HashMap<String, pck::Entry> = match catalog {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| (entry.name.to_lowercase(), entry))
+                .collect(),
+            Err(error) => {
+                eprintln!(
+                    "[WorldAudio] sfx.pck is unavailable ({error}); packed world sounds cannot be resolved"
+                );
+                HashMap::new()
+            }
+        };
         let mut cache = HashMap::new();
         let mut missing = 0;
         let emitters = scene

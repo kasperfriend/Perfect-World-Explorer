@@ -394,7 +394,18 @@ pub fn choose_for_location<S: AsRef<str>>(
 /// own notes, and pins it per session. [`Pic::matched`] says where the number
 /// came from so the log is never a bare integer.
 pub fn pinned_picture() -> Option<Pic> {
-    let raw = std::env::var("PWE_LOADING_PICTURE").ok()?;
+    let Some(raw) = std::env::var_os("PWE_LOADING_PICTURE") else {
+        return None;
+    };
+    let raw = match raw.into_string() {
+        Ok(raw) => raw,
+        Err(raw) => {
+            eprintln!(
+                "PWE_LOADING_PICTURE is not valid Unicode ({raw:?}); ignoring the pin"
+            );
+            return None;
+        }
+    };
     let raw = raw.trim();
     if raw.is_empty() {
         return None;

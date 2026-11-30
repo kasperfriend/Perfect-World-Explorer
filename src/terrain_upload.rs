@@ -23,7 +23,21 @@ pub fn native_group(source: &[u8], enabled: bool) -> Option<usize> {
     if !enabled {
         return None;
     }
-    let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;
+    let info = match crate::terrain_sampling::parse_terrain_dds(source) {
+        Ok(info) => info,
+        Err(error) => {
+            // TGA and other loose image formats intentionally take the decoded
+            // path. A file that advertises itself as DDS but cannot be parsed is
+            // different: name the rejected native-upload fast path before the
+            // caller falls back to the decoded image.
+            if source.starts_with(b"DDS ") {
+                eprintln!(
+                    "[TerrainUpload] invalid terrain DDS; using decoded fallback: {error}"
+                );
+            }
+            return None;
+        }
+    };
     if info.width != info.height
         || ![256, 512, 1024].contains(&info.width)
         || info.authored_mips != info.width.ilog2() + 1

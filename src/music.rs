@@ -474,17 +474,44 @@ impl DirectoryIndex {
             let mut found = true;
             for part in parts {
                 if !self.directories.contains_key(&path) {
-                    let entries = fs::read_dir(&path).ok().map(|entries| {
-                        entries
-                            .filter_map(Result::ok)
-                            .map(|entry| {
-                                (
+                    let entries = match fs::read_dir(&path) {
+                        Ok(entries) => {
+                            let mut names = HashMap::new();
+                            for entry in entries {
+                                let entry = match entry {
+                                    Ok(entry) => entry,
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[Music] reading an entry in {} failed: {error}",
+                                            path.display()
+                                        );
+                                        continue;
+                                    }
+                                };
+                                names.insert(
                                     entry.file_name().to_string_lossy().to_lowercase(),
                                     entry.path(),
-                                )
-                            })
-                            .collect::<HashMap<_, _>>()
-                    });
+                                );
+                            }
+                            Some(names)
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            None
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[Music] enumerating music directory {} failed: {error}",
+                                path.display()
+                            );
+                            None
+                        }
+                    };
                     self.directories.insert(path.clone(), entries);
                 }
                 match self
