@@ -299,17 +299,15 @@ impl Drop for FfxLoader {
     }
 }
 
-fn destroy_ffx_context(
-    loader: &FfxLoader,
-    context: &mut *mut c_void,
-    operation: &str,
-) {
+fn destroy_ffx_context(loader: &FfxLoader, context: &mut *mut c_void, operation: &str) {
     if context.is_null() {
         return;
     }
     let rc = unsafe { (loader.destroy_context)(context, std::ptr::null()) };
     if rc != FFX_API_RETURN_OK {
-        super::diag(&format!("[FSR] {operation}: ffxDestroyContext failed (0x{rc:x})"));
+        super::diag(&format!(
+            "[FSR] {operation}: ffxDestroyContext failed (0x{rc:x})"
+        ));
     }
 }
 
@@ -1165,7 +1163,9 @@ impl NativeCommandRing {
         }
         let (recovery_fence, hr) = raw_device.create_fence(0);
         if hr < 0 {
-            return Err(format!("{tag}: create recovery fence failed (HRESULT 0x{hr:08x})"));
+            return Err(format!(
+                "{tag}: create recovery fence failed (HRESULT 0x{hr:08x})"
+            ));
         }
         let fence_event = d3d12::Event::create(false, false);
         let mut slots = Vec::with_capacity(6);
@@ -1246,9 +1246,8 @@ impl NativeCommandRing {
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            let error = format!(
-                "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            );
+            let error =
+                format!("{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})");
             self.fault = Some(error.clone());
             return Err(error);
         }
@@ -1275,9 +1274,8 @@ impl NativeCommandRing {
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            let error = format!(
-                "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            );
+            let error =
+                format!("{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})");
             self.fault = Some(error.clone());
             return Err(error);
         }
@@ -1327,9 +1325,8 @@ impl NativeCommandRing {
             let slot = &mut self.slots[index];
             let hr = slot.list.close();
             if hr < 0 {
-                let error = format!(
-                    "{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})"
-                );
+                let error =
+                    format!("{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})");
                 self.fault = Some(error.clone());
                 return Err(error);
             }
@@ -1428,7 +1425,10 @@ impl NativeCommandRing {
             match self.fence_event.wait(timeout_ms) {
                 WAIT_OBJECT_0 => {}
                 WAIT_FAILED => {
-                    eprintln!("[{}] recovery fence event wait failed (WAIT_FAILED)", self.tag);
+                    eprintln!(
+                        "[{}] recovery fence event wait failed (WAIT_FAILED)",
+                        self.tag
+                    );
                     return;
                 }
                 _ if self.recovery_fence.get_value() >= target => return,
@@ -1578,7 +1578,12 @@ impl FsrUpscaler {
                 if let Some(id) = chosen_version {
                     ids.push(id);
                 }
-                ids.extend(enumerated_ids.iter().copied().filter(|id| Some(*id) != chosen_version));
+                ids.extend(
+                    enumerated_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| Some(*id) != chosen_version),
+                );
                 ids.into_iter().map(Some).collect()
             }
         } else {
@@ -1617,14 +1622,14 @@ impl FsrUpscaler {
             let mut upscale = FfxCreateContextDescUpscale {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE),
                 // Debug resource validation is useful in development, but
-            // must not burden release-frame dispatches on the user's GPU.
-            flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
-                | (if cfg!(debug_assertions) {
-                    FFX_UPSCALE_ENABLE_DEBUG_CHECKING
-                } else {
-                    0
-                })
-                | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
+                // must not burden release-frame dispatches on the user's GPU.
+                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+                    | (if cfg!(debug_assertions) {
+                        FFX_UPSCALE_ENABLE_DEBUG_CHECKING
+                    } else {
+                        0
+                    })
+                    | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
                 max_render_size: FfxApiDimensions2D {
                     width: render_extent.0,
                     height: render_extent.1,
