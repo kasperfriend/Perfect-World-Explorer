@@ -415,7 +415,10 @@ impl Drop for XefgLoader {
         if !self.context.is_null() {
             let rc = unsafe { (self.destroy_context)(self.context) };
             if rc != 0 {
-                crate::xess::diag(&format!("[XeSS FG] destroying loader context failed ({})", xefg_result_name(rc)));
+                crate::xess::diag(&format!(
+                    "[XeSS FG] destroying loader context failed ({})",
+                    xefg_result_name(rc)
+                ));
             }
             self.context = std::ptr::null_mut();
         }
@@ -479,7 +482,10 @@ impl Drop for XessFrameGeneration {
             self.loader.context = std::ptr::null_mut();
             let rc = unsafe { (self.loader.destroy_context)(context) };
             if rc != 0 {
-                crate::xess::diag(&format!("[XeSS FG] destroying frame-generation context failed ({})", xefg_result_name(rc)));
+                crate::xess::diag(&format!(
+                    "[XeSS FG] destroying frame-generation context failed ({})",
+                    xefg_result_name(rc)
+                ));
             }
         }
         // XeSS-FG is gone; only now destroy XeLL.
@@ -579,7 +585,10 @@ impl XessFrameGeneration {
             )
         };
         if logging_rc != 0 {
-            crate::xess::diag(&format!("[XeSS FG] xefgSwapChainSetLoggingCallback failed ({})", xefg_result_name(logging_rc)));
+            crate::xess::diag(&format!(
+                "[XeSS FG] xefgSwapChainSetLoggingCallback failed ({})",
+                xefg_result_name(logging_rc)
+            ));
         }
         let init_flags = XEFG_INIT_FLAG_INVERTED_DEPTH;
         // UI handling. `BACKBUFFER_HUDLESS` is the mode that keeps the HUD out
@@ -842,7 +851,10 @@ impl XessFrameGeneration {
                 loader.context = std::ptr::null_mut();
                 let rc = unsafe { (loader.destroy_context)(context) };
                 if rc != 0 {
-                    crate::xess::diag(&format!("[XeSS FG] destroying context during unwind failed ({})", xefg_result_name(rc)));
+                    crate::xess::diag(&format!(
+                        "[XeSS FG] destroying context during unwind failed ({})",
+                        xefg_result_name(rc)
+                    ));
                 }
             }
         };
