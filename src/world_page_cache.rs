@@ -12,9 +12,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
-const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
-const FORMAT: u64 = 10;
+const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE2";
+const PAGE_MAGIC: &[u8; 8] = b"PWWPG002";
+const FORMAT: u64 = 11;
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
@@ -89,7 +89,7 @@ pub(crate) fn identity(
 }
 
 fn cache_root() -> PathBuf {
-    crate::app_paths::cache_root().join("world-pages-v1")
+    crate::app_paths::cache_root().join("world-pages-v2")
 }
 fn final_dir(key: &[u8; 32]) -> PathBuf {
     cache_root().join(hex(key))
@@ -113,7 +113,7 @@ pub(crate) struct Writer {
     key: [u8; 32],
     temp: PathBuf,
     final_dir: PathBuf,
-    pages_file: Option<File>,
+    pages_file: Option<BlockReader>,
     pages: usize,
     published: bool,
 }
@@ -209,6 +209,7 @@ impl Writer {
         pages_file.flush()?;
         pages_file.sync_all()?;
         drop(pages_file);
+        encode_blocks(&self.temp.join("pages.bin"))?;
         let manifest_tmp = self.temp.join("manifest.tmp");
         let mut file = File::create(&manifest_tmp)?;
         let mut bytes = Vec::with_capacity(88);
@@ -239,6 +240,110 @@ impl Drop for Writer {
         if !self.published {
             let _ = fs::remove_dir_all(&self.temp);
         }
+    }
+}
+
+
+const BLOCK_MAGIC: &[u8; 8] = b"PWWBLK02";
+const MAX_STORED_BLOCK: usize = IO_CHUNK * 4;
+
+fn encode_blocks(path: &Path) -> std::io::Result<()> {
+    let mut input = File::open(path)?;
+    let tmp = path.with_extension("blocks.tmp");
+    let mut output = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    output.write_all(BLOCK_MAGIC)?;
+    let mut raw = vec![0u8; IO_CHUNK];
+    loop {
+        let mut used = 0;
+        while used < raw.len() {
+            let n = input.read(&mut raw[used..])?;
+            if n == 0 { break; }
+            used += n;
+        }
+        if used == 0 { break; }
+        let block = &raw[..used];
+        let compressed = crate::direct_storage::gdeflate_compress(block);
+        let (codec, payload) = match compressed {
+            Some(bytes) if bytes.len() < block.len() => (1u8, bytes),
+            _ => (0u8, block.to_vec()),
+        };
+        let stored_len = u32::try_from(payload.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stored block too large"))?;
+        let raw_len = u32::try_from(used)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "raw block too large"))?;
+        output.write_all(&raw_len.to_le_bytes())?;
+        output.write_all(&stored_len.to_le_bytes())?;
+        output.write_all(&[codec])?;
+        output.write_all(&Sha256::digest(block))?;
+        output.write_all(&payload)?;
+        if used < raw.len() { break; }
+    }
+    output.sync_all()?;
+    drop(output);
+    drop(input);
+    fs::remove_file(path)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+struct BlockReader {
+    file: File,
+    block: Vec<u8>,
+    offset: usize,
+    eof: bool,
+}
+impl BlockReader {
+    fn open(mut file: File) -> std::io::Result<Self> {
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != BLOCK_MAGIC {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad world-page block stream"));
+        }
+        Ok(Self { file, block: Vec::new(), offset: 0, eof: false })
+    }
+
+    fn next_block(&mut self) -> std::io::Result<bool> {
+        let mut raw_len = [0u8; 4];
+        let first = self.file.read(&mut raw_len)?;
+        if first == 0 { self.eof = true; return Ok(false); }
+        if first != raw_len.len() { self.file.read_exact(&mut raw_len[first..])?; }
+        let raw_len = u32::from_le_bytes(raw_len) as usize;
+        let mut stored_len = [0u8; 4];
+        self.file.read_exact(&mut stored_len)?;
+        let stored_len = u32::from_le_bytes(stored_len) as usize;
+        let mut codec = [0u8; 1];
+        self.file.read_exact(&mut codec)?;
+        let mut expected_hash = [0u8; 32];
+        self.file.read_exact(&mut expected_hash)?;
+        if raw_len == 0 || raw_len > IO_CHUNK || stored_len == 0 || stored_len > MAX_STORED_BLOCK {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid world-page block lengths"));
+        }
+        let mut payload = vec![0u8; stored_len];
+        self.file.read_exact(&mut payload)?;
+        let decoded = match codec[0] {
+            0 if stored_len == raw_len => payload,
+            1 => crate::direct_storage::gdeflate_decompress(&payload, raw_len)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "GDeflate decode unavailable or failed"))?,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown world-page block codec")),
+        };
+        if Sha256::digest(&decoded).as_slice() != expected_hash {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "world-page block checksum mismatch"));
+        }
+        self.block = decoded;
+        self.offset = 0;
+        Ok(true)
+    }
+}
+impl Read for BlockReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.offset == self.block.len() {
+            if self.eof || !self.next_block()? { return Ok(0); }
+        }
+        let n = out.len().min(self.block.len() - self.offset);
+        out[..n].copy_from_slice(&self.block[self.offset..self.offset + n]);
+        self.offset += n;
+        Ok(n)
     }
 }
 
@@ -279,7 +384,7 @@ impl Reader {
         if atlas_pages > pages {
             return None;
         }
-        let pages_file = File::open(dir.join("pages.bin")).ok()?;
+        let pages_file = BlockReader::open(File::open(dir.join("pages.bin")).ok()?).ok()?;
         Some(Self {
             dir,
             pages_file: Some(pages_file),
@@ -449,25 +554,25 @@ fn checked_count(value: u64, max: usize) -> Result<usize, String> {
     }
     Ok(value)
 }
-fn read_hashed(file: &mut File, hash: &mut Sha256, bytes: &mut [u8]) -> Result<(), String> {
+fn read_hashed<R: Read>(file: &mut R, hash: &mut Sha256, bytes: &mut [u8]) -> Result<(), String> {
     file.read_exact(bytes).map_err(|e| e.to_string())?;
     hash.update(bytes);
     Ok(())
 }
-fn read_u64(file: &mut File, hash: &mut Sha256) -> Result<u64, String> {
+fn read_u64(file: &mut impl Read, hash: &mut Sha256) -> Result<u64, String> {
     let mut b = [0; 8];
     read_hashed(file, hash, &mut b)?;
     Ok(u64::from_le_bytes(b))
 }
-fn read_u32(file: &mut File, hash: &mut Sha256) -> Result<u32, String> {
+fn read_u32(file: &mut impl Read, hash: &mut Sha256) -> Result<u32, String> {
     let mut b = [0; 4];
     read_hashed(file, hash, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
-fn read_f32(file: &mut File, hash: &mut Sha256) -> Result<f32, String> {
+fn read_f32(file: &mut impl Read, hash: &mut Sha256) -> Result<f32, String> {
     Ok(f32::from_bits(read_u32(file, hash)?))
 }
-fn read_byte_vec(file: &mut File, hash: &mut Sha256, len: usize) -> Result<Vec<u8>, String> {
+fn read_byte_vec(file: &mut impl Read, hash: &mut Sha256, len: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(len);
     let mut scratch = vec![0; IO_CHUNK.min(len.max(1))];
     let mut left = len;
@@ -480,7 +585,7 @@ fn read_byte_vec(file: &mut File, hash: &mut Sha256, len: usize) -> Result<Vec<u
     Ok(out)
 }
 fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
-    file: &mut File,
+    file: &mut impl Read,
     hash: &mut Sha256,
     count: usize,
 ) -> Result<Vec<T>, String> {
