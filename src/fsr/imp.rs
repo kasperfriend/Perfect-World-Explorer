@@ -1145,6 +1145,8 @@ pub(crate) struct NativeCommandRing {
     fence_event: d3d12::Event,
     fence_value: u64,
     fault: Option<String>,
+    /// True when ExecuteCommandLists succeeded but neither fence can track it.
+    untracked_submission: bool,
     tag: String,
 }
 
@@ -1208,6 +1210,7 @@ impl NativeCommandRing {
             fence_event,
             fence_value: 0,
             fault: None,
+            untracked_submission: false,
             tag: tag.to_string(),
         })
     }
@@ -1221,7 +1224,10 @@ impl NativeCommandRing {
         let retired = self.slots[index].retired;
         if retired != 0 && self.fence.get_value() < retired {
             let wait_started = std::time::Instant::now();
-            self.wait_for_fence(retired, tag)?;
+            if let Err(error) = self.wait_for_fence(retired, tag) {
+                self.fault = Some(error.clone());
+                return Err(error);
+            }
             let waited_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
             if waited_ms >= 1.0 {
                 crate::diag!(
@@ -1240,9 +1246,11 @@ impl NativeCommandRing {
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            return Err(format!(
+            let error = format!(
                 "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            ));
+            );
+            self.fault = Some(error.clone());
+            return Err(error);
         }
         Ok(index)
     }
@@ -1267,9 +1275,11 @@ impl NativeCommandRing {
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
         if hr < 0 {
-            return Err(format!(
+            let error = format!(
                 "{tag}: ID3D12GraphicsCommandList::Reset failed (HRESULT 0x{hr:08x})"
-            ));
+            );
+            self.fault = Some(error.clone());
+            return Err(error);
         }
         Ok(Some(index))
     }
@@ -1305,16 +1315,23 @@ impl NativeCommandRing {
         tag: &str,
     ) -> Result<(), String> {
         self.ensure_healthy(tag)?;
-        let next_fence = self.fence_value.checked_add(1).ok_or_else(|| {
-            format!("{tag}: D3D12 fence value overflow")
-        })?;
+        let next_fence = match self.fence_value.checked_add(1) {
+            Some(value) => value,
+            None => {
+                let error = format!("{tag}: D3D12 fence value overflow");
+                self.fault = Some(error.clone());
+                return Err(error);
+            }
+        };
         {
             let slot = &mut self.slots[index];
             let hr = slot.list.close();
             if hr < 0 {
-                return Err(format!(
+                let error = format!(
                     "{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})"
-                ));
+                );
+                self.fault = Some(error.clone());
+                return Err(error);
             }
             queue.execute_command_lists(std::slice::from_ref(&slot.list.as_list()));
         }
@@ -1326,6 +1343,7 @@ impl NativeCommandRing {
             // The command list was already submitted. Try a second queue
             // signal on an independent fence so teardown can still wait for
             // that work to drain before releasing the allocator/resources.
+            self.untracked_submission = true;
             let recovery_hr = queue.signal(&self.recovery_fence, 1);
             if recovery_hr >= 0 {
                 self.recovery_fence_value = Some(1);
@@ -1419,11 +1437,11 @@ impl NativeCommandRing {
         }
     }
 
-    /// Wait for every successfully signalled submission before releasing its
-    /// allocator/list resources. A known fence value must complete before the
-    /// resources can be destroyed; D3D12 signals the fence with UINT64_MAX on
-    /// device removal, which also releases this wait. A failed Signal is handled
-    /// separately by `fault`, because that value is not a valid completion target.
+    /// Stop waiting once the ring is faulted, but still give its last valid
+    /// fence a bounded chance to retire before releasing native resources.
+    /// An untracked submission is different: only the recovery fence can prove
+    /// it drained; if that signal also failed the queue/device is no longer
+    /// trustworthy and an unbounded wait would freeze the render thread.
     pub(crate) fn wait_idle(&self) {
         if let Some(reason) = self.fault.as_deref() {
             if let Some(target) = self.recovery_fence_value {
@@ -1432,36 +1450,23 @@ impl NativeCommandRing {
                     self.tag
                 );
                 self.wait_for_recovery_fence(target);
-            } else {
+            } else if self.untracked_submission {
                 eprintln!(
-                    "[{}] skipping D3D12 fence wait after both primary and recovery signals failed: {reason}",
+                    "[{}] skipping native ring teardown wait because both queue signals failed: {reason}",
                     self.tag
                 );
+            } else if self.fence_value != 0 {
+                if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
+                    eprintln!(
+                        "[{}] last valid D3D12 fence did not retire during teardown: {error}",
+                        self.tag
+                    );
+                }
             }
             return;
         }
-        while self.fence.get_value() < self.fence_value {
-            let hr = self.fence.set_event_on_completion(self.fence_event, self.fence_value);
-            if hr < 0 {
-                eprintln!(
-                    "[{}] registering teardown fence wait failed (HRESULT 0x{hr:08x}); checking again",
-                    self.tag
-                );
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-            match self.fence_event.wait(1000) {
-                WAIT_OBJECT_0 => {}
-                WAIT_FAILED => {
-                    eprintln!("[{}] teardown fence event wait failed; checking again", self.tag);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                _ => {
-                    // WAIT_TIMEOUT is expected while GPU work is still in flight.
-                    // Always re-check the fence, rather than treating an event
-                    // wake as proof that this target completed.
-                }
-            }
+        if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
+            eprintln!("[{}] D3D12 teardown fence wait failed: {error}", self.tag);
         }
     }
 }
