@@ -726,7 +726,7 @@ impl Raywatcher {
                 "Preparing Raywatcher GPU pipelines and hardware acceleration structures in the background…",
             );
         }
-        let timing = super::harvest::latest_build_timings();
+        let timing = harvest::latest_build_timings();
         if timing.build_id != 0 {
             ui.separator();
             ui.heading("Latest scene-build timings");
