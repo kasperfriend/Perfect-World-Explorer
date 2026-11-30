@@ -358,6 +358,18 @@ DirectStorage GPU decompression queue is wired to the renderer.
 The existing PCK encoding is not changed. No DirectStorage hardware benchmark
 has been run here; no speedup is claimed.
 
+### Raywatcher NRD status
+
+The Raywatcher settings UI contains a persisted, default-off NRD request toggle,
+but the NVIDIA NRD backend is not integrated and the existing denoiser remains
+active when the toggle is selected. The official NVIDIA-RTX/NRD revision pinned
+during investigation carries NVIDIA's proprietary RTX SDK license, not an MIT
+license; its source redistribution terms conflict with the requested
+GPL-2.0-or-later source-vendoring arrangement. No NRD SDK files are included.
+See [Graphics technologies](GRAPHICS_TECHNOLOGIES.md#world-page-gdeflate-gpu-culling-and-nrd-status)
+and [Third-party notices](THIRD_PARTY_NOTICES.md#nvidia-real-time-denoisers-nrd)
+for the exact license finding and remaining implementation gap.
+
 ### Raywatcher shader cache
 
 Raywatcher translates each WGSL shader to a validated SPIR-V intermediate on a cold cache entry and stores it under `<viewer root>/cache/raywatcher/shaders-v1/`. The artifact key includes the shader source, cache format and pinned Naga compiler version, so an edited shader or compiler/cache-version change produces a fresh entry. Warm launches load the stored SPIR-V instead of rerunning the WGSL front end. wgpu still creates device-specific shader modules and render/compute pipelines for the active adapter; the DXR driver-specific PSO cache remains separately stored under `cache/raywatcher/`. Corrupt or stale artifacts are discarded and rebuilt. These files are derived local cache data and are not part of a portable release.
