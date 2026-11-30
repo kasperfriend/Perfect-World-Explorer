@@ -1034,7 +1034,7 @@ impl Harvester {
         page_tri_budget: usize,
         mut real_meshes: Vec<MeshTriangle>,
         instances: Vec<InstanceProxy>,
-        _water: Vec<WaterSurface>,
+        water: Vec<WaterSurface>,
         tree_species: std::sync::Arc<[crate::far_trees_gpu::RtTreeSpecies]>,
         tree_harvest: TreeHarvestConfig,
         skip_cpu_bvh: bool,

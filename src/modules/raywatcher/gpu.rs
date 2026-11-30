@@ -6339,7 +6339,10 @@ impl RaywatcherGpu {
             self.restir_reservoirs = reservoirs;
             self.restir_reservoirs_enabled = enabled;
             let (fog_buffers, fog_enabled) = create_fog_history_buffers(device, grid_extent);
-            self.fog_history_buffers = fog_buffers;
+            self.fog_history_buffers = crate::mem_stats::TrackedGpuBuffer::new(
+                fog_buffers,
+                crate::mem_stats::Category::Other,
+            );
             self.fog_history_enabled = fog_enabled;
             self.fog_history_bind_group =
                 Self::fog_history_binding(device, &self.pipelines, &self.fog_history_buffers);

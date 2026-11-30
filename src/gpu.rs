@@ -9340,10 +9340,7 @@ pub fn run(
                     let dt = simulation_elapsed_seconds.clamp(0.0, 0.1);
                     let movement_speed = settings.camera_speed
                         * if keys.contains(&KeyCode::ShiftLeft) { settings.boost } else { 1.0 };
-                    last_projection_extent = projection_extent;
-                    last_projection_far = camera.far;
-                    last_projection_scale = settings.resolution_scale;
-                    last_projection_upscaling = settings.upscaling;
+
                     if settings != saved_settings && last_settings_save.elapsed().as_secs_f32() >= 1. {
                         if let Err(e)=settings.save(){eprintln!("Settings save: {e}");} else {saved_settings=settings.clone();}
                         last_settings_save=Instant::now();
