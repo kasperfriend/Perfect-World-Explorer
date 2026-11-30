@@ -1344,8 +1344,11 @@ impl World {
                     Some(material) => material,
                     None => continue,
                 };
-                let authored_color =
-                    asset.mesh_color(posed_mesh.skin, posed_mesh.mesh, model_settings.original_color);
+                let authored_color = asset.mesh_color(
+                    posed_mesh.skin,
+                    posed_mesh.mesh,
+                    model_settings.original_color,
+                );
                 let emission = authored_emissive_rgb(material.emissive, authored_color);
                 let peak = emission.max_element();
                 if !peak.is_finite() || peak <= 1e-4 || mesh.indices.is_empty() {
@@ -2221,12 +2224,24 @@ mod tests {
     fn emissive_light_extraction_uses_only_the_authored_scaled_material() {
         let raw = [0.8, 0.4, 0.2, 1.0];
         let scaled = authored_emissive_rgb(raw, 0xffff8040);
-        assert!((scaled - glam::Vec3::new(0.8, 0.4 * 128.0 / 255.0, 0.2 * 64.0 / 255.0)).length() < 1e-5);
-        assert_eq!(authored_emissive_rgb([0.0, 0.0, 0.0, 1.0], u32::MAX), glam::Vec3::ZERO);
-        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], u32::MAX), glam::Vec3::new(0.2, 0.4, 0.6));
+        assert!(
+            (scaled - glam::Vec3::new(0.8, 0.4 * 128.0 / 255.0, 0.2 * 64.0 / 255.0)).length()
+                < 1e-5
+        );
+        assert_eq!(
+            authored_emissive_rgb([0.0, 0.0, 0.0, 1.0], u32::MAX),
+            glam::Vec3::ZERO
+        );
+        assert_eq!(
+            authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], u32::MAX),
+            glam::Vec3::new(0.2, 0.4, 0.6)
+        );
         // ARGB alpha scales the emissive alpha channel independently; it must
         // not be incorrectly folded into the RGB radiance channels.
-        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], 0x800000ff), glam::Vec3::new(0.0, 0.0, 0.6));
+        assert_eq!(
+            authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], 0x800000ff),
+            glam::Vec3::new(0.0, 0.0, 0.6)
+        );
     }
 
     #[test]
