@@ -327,28 +327,62 @@ impl Reader {
         let dir = final_dir(key);
         let manifest = dir.join("manifest.bin");
         let bytes = cache_io("reading cache manifest", &manifest, fs::read(&manifest))?;
-        if bytes.len() != 8 + 32 + 8 * 6 + 32 || &bytes[..8] != CACHE_MAGIC {
-            return None;
+        let reject = |reason: &str| {
+            eprintln!(
+                "[WorldPageCache] rejecting cache {}: {reason}",
+                dir.display()
+            );
+            None
+        };
+        if bytes.len() != 8 + 32 + 8 * 6 + 32 {
+            return reject("manifest has an invalid length");
+        }
+        if &bytes[..8] != CACHE_MAGIC {
+            return reject("manifest magic does not match");
         }
         let split = bytes.len() - 32;
         if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
-            return None;
+            return reject("manifest checksum does not match");
         }
-        if &bytes[8..40] != key || u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {
-            return None;
+        if &bytes[8..40] != key {
+            return reject("manifest belongs to a different world");
         }
-        let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;
+        let read_u64 = |offset: usize| {
+            u64::from_le_bytes(
+                bytes[offset..offset + 8]
+                    .try_into()
+                    .expect("fixed manifest length was validated above"),
+            )
+        };
+        if read_u64(40) != FORMAT {
+            return reject("manifest format version is unsupported");
+        }
+        let read_usize = |offset: usize| usize::try_from(read_u64(offset));
+        let pages = match read_usize(48) {
+            Ok(value) => value,
+            Err(_) => return reject("cached page count does not fit this build"),
+        };
         if pages > MAX_CACHED_PAGES {
-            return None;
+            return reject("cached page count exceeds the safety limit");
         }
-        let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;
-        let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;
-        let atlas_pages =
-            usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;
-        let atlas_bytes =
-            usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;
+        let processed = match read_usize(56) {
+            Ok(value) => value,
+            Err(_) => return reject("processed-page count does not fit this build"),
+        };
+        let skipped = match read_usize(64) {
+            Ok(value) => value,
+            Err(_) => return reject("skipped-page count does not fit this build"),
+        };
+        let atlas_pages = match read_usize(72) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas-page count does not fit this build"),
+        };
+        let atlas_bytes = match read_usize(80) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas byte count does not fit this build"),
+        };
         if atlas_pages > pages {
-            return None;
+            return reject("atlas-page count exceeds the total page count");
         }
         let pages_path = dir.join("pages.bin");
         let pages_file = cache_io("opening cached page data", &pages_path, File::open(&pages_path))?;
