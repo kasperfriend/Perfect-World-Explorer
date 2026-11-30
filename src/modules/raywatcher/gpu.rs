@@ -8723,7 +8723,7 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float fog_noise(float3 position)"));
         assert!(RAY_SHADER.contains("fn fog_density(position: vec3<f32>)"));
         assert!(dxr.contains("float fog_density(float3 position)"));
-        assert_eq!(FOG_FROXEL_SLICES, 32);
+        assert_eq!(super::FOG_FROXEL_SLICES, 32);
         assert!(RAY_SHADER.contains("fn fog_froxel_sample_previous_trilinear"));
         assert!(dxr.contains("fog_froxel_sample_previous_trilinear"));
         assert!(RAY_SHADER.contains("fn fog_froxel_depth_aware"));
