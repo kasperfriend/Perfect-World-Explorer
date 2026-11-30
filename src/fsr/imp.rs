@@ -57,18 +57,16 @@ pub(crate) const D3D12_STATE_UNORDERED_ACCESS: u32 =
 pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-pub(crate) const D3D12_STATE_PIXEL_SHADER_RESOURCE: u32 =
-    d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-
-/// State to which the FFX output must be restored before wgpu composites it.
-/// The imported HAL texture starts UNINITIALIZED/COMMON in wgpu's tracker.
-/// Its first wgpu use transitions it to PIXEL_SHADER_RESOURCE; later composites
-/// keep that state, so native FFX dispatches must preserve the same sequence.
+/// State to which FFX must restore its output before wgpu composites it.
+/// wgpu registers an imported HAL texture as UNINITIALIZED, which maps to COMMON
+/// on D3D12. Its generic TEXTURE_BINDING use maps to both pixel and non-pixel
+/// shader-resource states, so only the first dispatch must restore COMMON;
+/// every later dispatch must preserve that combined state.
 fn fsr_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
         D3D12_STATE_COMMON
     } else {
-        D3D12_STATE_PIXEL_SHADER_RESOURCE
+        D3D12_STATE_PIXEL_COMPUTE_READ
     }
 }
 
@@ -1945,10 +1943,9 @@ impl FsrUpscaler {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
         // Keep the native D3D12 state in lockstep with wgpu's texture tracker.
-        // The imported texture begins in COMMON; the first composite transitions
-        // it to PIXEL_SHADER_RESOURCE, which every later FSR dispatch must use
-        // as its before-state and restore after the UAV write. Using the combined
-        // PIXEL_COMPUTE_READ state here leaves wgpu's fragment-only state stale.
+        // The imported texture begins UNINITIALIZED/COMMON, so the first
+        // composite needs FFX to restore COMMON before wgpu performs its initial
+        // transition. After that, wgpu tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
         let output_composite_state = fsr_output_composite_state(self.frame_index);
         let output_before = output_composite_state;
         let barriers = [
@@ -2162,9 +2159,7 @@ impl FsrUpscaler {
 
 #[cfg(test)]
 mod fsr_output_state_tests {
-    use super::{
-        fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_SHADER_RESOURCE,
-    };
+    use super::{fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
 
     #[test]
     fn first_dispatch_restores_the_imported_common_state() {
@@ -2172,14 +2167,14 @@ mod fsr_output_state_tests {
     }
 
     #[test]
-    fn later_dispatches_restore_the_fragment_sampling_state() {
+    fn later_dispatches_preserve_wgpu_texture_binding_state() {
         assert_eq!(
             fsr_output_composite_state(1),
-            D3D12_STATE_PIXEL_SHADER_RESOURCE
+            D3D12_STATE_PIXEL_COMPUTE_READ
         );
         assert_eq!(
             fsr_output_composite_state(u64::MAX),
-            D3D12_STATE_PIXEL_SHADER_RESOURCE
+            D3D12_STATE_PIXEL_COMPUTE_READ
         );
     }
 }
