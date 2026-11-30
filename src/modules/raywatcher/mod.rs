@@ -170,8 +170,9 @@ impl Raywatcher {
             || settings.replace_raster != self.settings.replace_raster
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
-            || settings.enable_nrd_denoiser != self.settings.enable_nrd_denoiser
         {
+            // NRD is currently UI/state groundwork only. Toggling its persisted
+            // request must not reset the live history or change current output.
             self.pending_reset = true;
         }
         self.settings = settings;
@@ -813,8 +814,9 @@ impl Raywatcher {
             || s.samples != self.settings.samples
             || s.replace_raster != self.settings.replace_raster
             || s.point_light_shadows != self.settings.point_light_shadows
-            || s.debug_view != self.settings.debug_view
-            || s.enable_nrd_denoiser != self.settings.enable_nrd_denoiser;
+            || s.debug_view != self.settings.debug_view;
+        // The NRD request is inert until a native backend is integrated, so it
+        // deliberately does not invalidate the existing denoiser history.
         self.settings = s;
         if reset {
             self.pending_reset = true;
