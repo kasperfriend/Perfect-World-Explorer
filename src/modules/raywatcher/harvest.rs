@@ -2400,7 +2400,7 @@ fn push_terrain_frustum_cancellable(
     triangles: &mut Vec<RayTriangle>,
     materials: &mut Vec<RayMaterial>,
     eye: Vec3,
-    _frustum: &Frustum,
+    frustum: &Frustum,
     far: f32,
     base_cell: f32,
     config: HarvestConfig,
@@ -2420,6 +2420,7 @@ fn push_terrain_frustum_cancellable(
     let near_r = config.radius.max(64.0);
     let mid_r = near_r * 3.0;
     let far_r = near_r * 6.0;
+    let fine_step = (base_cell * config.stride.max(1) as f32).max(2.0);
 
     let material = materials.len() as u32;
     materials.push(RayMaterial {
@@ -2460,21 +2461,80 @@ fn push_terrain_frustum_cancellable(
             if dist <= clamped_far {
                 chunks.push((dist, cz, cx));
             }
-            // Phase 2: Use power-of-two subdivisions aligned to the raster
-            // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
-            // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
-            // and `MapSpace::ground`). Cells immediately around the camera use
-            // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
-            // within 0.1 world units on slopes and paths (no sharp wedges).
-            let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
-            let (lod_band, divs) = if dist <= 160.0 {
-                (0usize, cells_per_chunk.min(128))
-            } else if dist <= near_r.max(320.0) {
-                (0usize, (cells_per_chunk / 2).clamp(24, 64))
-            } else if dist <= mid_r.max(640.0) {
-                (1usize, (cells_per_chunk / 4).clamp(16, 32))
-            } else if dist <= far_r {
-                (2usize, (cells_per_chunk / 8).clamp(8, 16))
+        }
+    }
+    chunks.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (dist, cz, cx) in chunks {
+        if harvest_cancelled(cancel) {
+            return None;
+        }
+        if remaining_budget < 128 {
+            break;
+        }
+        let z0 = cz as f32 * chunk_size;
+        let x0 = cx as f32 * chunk_size;
+        let _ = frustum;
+        // Phase 2: Use power-of-two subdivisions aligned to the raster
+        // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
+        // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
+        // and `MapSpace::ground`). Cells immediately around the camera use
+        // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
+        // within 0.1 world units on slopes and paths (no sharp wedges).
+        let _ = fine_step;
+        let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
+        let (lod_band, mut divs) = if dist <= 160.0 {
+            (0usize, cells_per_chunk.min(128))
+        } else if dist <= near_r.max(320.0) {
+            (0usize, (cells_per_chunk / 2).clamp(24, 64))
+        } else if dist <= mid_r.max(640.0) {
+            (1usize, (cells_per_chunk / 4).clamp(16, 32))
+        } else if dist <= far_r {
+            (2usize, (cells_per_chunk / 8).clamp(8, 16))
+        } else {
+            (3usize, (cells_per_chunk / 16).clamp(4, 8))
+        };
+        // A cell can emit at most eight triangles (the watertight
+        // centre/edge fan). Step down LOD until the whole chunk fits; if
+        // even the coarsest chunk cannot fit, all later chunks are farther.
+        while divs > 4
+            && (divs as usize)
+                .saturating_mul(divs as usize)
+                .saturating_mul(8)
+                > remaining_budget
+        {
+            divs = (divs / 2).max(4);
+        }
+        let worst_case_chunk = (divs as usize)
+            .saturating_mul(divs as usize)
+            .saturating_mul(8);
+        if worst_case_chunk > remaining_budget {
+            break;
+        }
+        let chunk_start_triangles = triangles.len();
+        let step = chunk_size / divs as f32;
+        let side = (divs + 1) as usize;
+        let mut heights = Vec::with_capacity(side * side);
+        for iz in 0..side {
+            if harvest_cancelled(cancel) {
+                return None;
+            }
+            let wz = z0 + iz as f32 * step;
+            for ix in 0..side {
+                let wx = x0 + ix as f32 * step;
+                heights.push(ground(wx, wz));
+            }
+        }
+        // Phase R2: Emit terrain triangles with CCW upward-facing (+Y)
+        // winding so geometric normal `(b - a).cross(c - a)` matches the
+        // stored normal on every subdivision (2-tri quads and 4-tri fans).
+        let tri_normal = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            if n.length_squared() > 0.5 {
+                n
             } else {
                 Vec3::Y
             }
@@ -3585,6 +3645,45 @@ mod tests {
             .iter()
             .any(|triangle| (triangle.kind() - KIND_PROXY).abs() < 0.25));
         assert!(triangles.len() <= TEST_CAP);
+    }
+
+    #[test]
+    fn terrain_budget_selects_the_nearest_chunk_before_far_chunks() {
+        let eye = Vec3::new(32.0, 10.0, 32.0);
+        let mut triangles = Vec::new();
+        let mut materials = Vec::new();
+        let flat_ground = |_x: f32, _z: f32| 0.0;
+        let terrain = push_terrain_frustum_cancellable(
+            &mut triangles,
+            &mut materials,
+            eye,
+            &Frustum::from_view_projection(Mat4::IDENTITY),
+            256.0,
+            2.0,
+            HarvestConfig {
+                radius: 64.0,
+                chunk_size: 64.0,
+                ..HarvestConfig::default()
+            },
+            &flat_ground,
+            128,
+            None,
+        )
+        .expect("nearest terrain chunk");
+        assert!(terrain.iter().sum::<usize>() > 0);
+        assert!(triangles.len() <= 128);
+        for triangle in &triangles {
+            for point in [triangle.a, triangle.b, triangle.c] {
+                assert!(
+                    (0.0..=64.0).contains(&point[0]),
+                    "tight terrain budget must spend its first chunk near the camera: {point:?}"
+                );
+                assert!(
+                    (0.0..=64.0).contains(&point[2]),
+                    "tight terrain budget must spend its first chunk near the camera: {point:?}"
+                );
+            }
+        }
     }
 
     #[test]
