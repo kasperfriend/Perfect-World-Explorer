@@ -2449,7 +2449,13 @@ mod imp {
                     },
                 ];
                 let mut injection_params = dxr_params;
-                injection_params.fog_history_meta[3] = dxr_params.fog_froxel_meta[3];
+                injection_params.fog_history_meta[3] = if params.fog_history_meta[3] > 0.5
+                    && dxr_params.fog_froxel_meta[3] > 0.5
+                {
+                    1.0
+                } else {
+                    0.0
+                };
                 self.fog_pass_cbvs[slot_idx].write_upload(bytemuck::bytes_of(&injection_params))?;
                 self.cbvs[slot_idx].write_upload(bytemuck::bytes_of(&dxr_params))?;
                 let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
@@ -2580,7 +2586,7 @@ mod imp {
                 (*list).SetPipelineState(self.pso);
                 (*list).SetComputeRootDescriptorTable(1, self.gpu_handle(0));
                 (*list).SetComputeRootDescriptorTable(2, self.gpu_handle(9));
-                if dxr_params.fog_froxel_meta[3] > 0.5 {
+                if injection_params.fog_history_meta[3] > 0.5 {
                     (*list)
                         .SetComputeRootConstantBufferView(0, self.fog_pass_cbvs[slot_idx].gpu_va);
                     (*list).Dispatch(
