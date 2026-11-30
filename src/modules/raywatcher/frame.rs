@@ -378,6 +378,62 @@ pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
     (window * window) / (1.0 + distance * distance * 0.08)
 }
 
+/// Normalise an authored RGB absorption tint to unit luminance. The tint changes
+/// the spectrum of absorption, not the total extinction energy. This keeps
+/// neutral tint exactly neutral and prevents saturated tints from increasing
+/// average optical depth.
+pub fn normalise_absorption_tint(tint: Vec3) -> Vec3 {
+    let safe = Vec3::new(
+        if tint.x.is_finite() { tint.x.max(1e-4) } else { 1.0 },
+        if tint.y.is_finite() { tint.y.max(1e-4) } else { 1.0 },
+        if tint.z.is_finite() { tint.z.max(1e-4) } else { 1.0 },
+    );
+    let luminance = safe.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-4);
+    safe / luminance
+}
+
+/// Physical RGB extinction coefficients for a scalar density field and a
+/// wavelength-independent scattering albedo. RGB tint only redistributes the
+/// absorption spectrum; its luminance stays one, so luminance(sigma_t_rgb)
+/// remains the original scalar extinction.
+pub fn volumetric_extinction_coefficients(
+    sigma_t: f32,
+    scattering_albedo: f32,
+    absorption_tint: Vec3,
+) -> (f32, Vec3) {
+    let extinction = if sigma_t.is_finite() { sigma_t.max(0.0) } else { 0.0 };
+    let albedo = if scattering_albedo.is_finite() {
+        scattering_albedo.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let sigma_s = extinction * albedo;
+    let sigma_a = normalise_absorption_tint(absorption_tint) * (extinction * (1.0 - albedo));
+    (sigma_s, Vec3::splat(sigma_s) + sigma_a)
+}
+
+/// Bounded second-and-higher-order scattering return. optical_depth is
+/// estimated over a 96-unit characteristic path; the geometric denominator
+/// models repeated isotropic returns, while the 0.85 ceiling prevents the
+/// approximation from creating more returned radiance than the incident field.
+pub fn volumetric_multiple_scattering_gain(
+    sigma_t: f32,
+    scattering_albedo: f32,
+    strength: f32,
+) -> f32 {
+    let extinction = if sigma_t.is_finite() { sigma_t.max(0.0) } else { 0.0 };
+    let albedo = if scattering_albedo.is_finite() {
+        scattering_albedo.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let control = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+    let optical_depth = extinction * 96.0;
+    let interaction_probability = 1.0 - (-optical_depth).exp();
+    let loop_gain = (albedo * interaction_probability).clamp(0.0, 0.85);
+    (control * loop_gain * loop_gain / (1.0 - loop_gain).max(0.15)).clamp(0.0, 0.85)
+}
+
 /// Phase 2 sun/ambient energy split: decomposes the raster surface's lighting
 /// into `(sun_fraction, ambient_fraction)` using the exact sun vs ambient
 /// luminance ratio (`sun_lum * N·L` vs `ambient_lum * ambient_strength`) so RT
@@ -1529,6 +1585,43 @@ mod tests {
         assert_eq!(emissive.shape, VolumetricLightShape::Emissive);
         assert_eq!(particle.shape, VolumetricLightShape::Particle);
         assert!(!emissive.casts_shadow && !particle.casts_shadow);
+    }
+
+    #[test]
+    fn absorption_tint_redistributes_spectrum_without_changing_mean_extinction() {
+        let neutral = normalise_absorption_tint(Vec3::ONE);
+        assert!((neutral - Vec3::ONE).length() < 1e-6);
+        let tint = normalise_absorption_tint(Vec3::new(0.25, 1.0, 2.5));
+        let y = tint.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        assert!((y - 1.0).abs() < 1e-5);
+        assert!(tint.x < tint.y && tint.y < tint.z);
+        let (sigma_s, sigma_t_rgb) =
+            volumetric_extinction_coefficients(0.2, 0.7, Vec3::new(0.25, 1.0, 2.5));
+        let mean = sigma_t_rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        assert!((sigma_s - 0.14).abs() < 1e-6);
+        assert!((mean - 0.2).abs() < 1e-5);
+        assert!(sigma_t_rgb.min_element() >= sigma_s - 1e-6);
+        let (zero_scatter, absorbing) =
+            volumetric_extinction_coefficients(0.2, 0.0, Vec3::ONE);
+        assert_eq!(zero_scatter, 0.0);
+        assert!((absorbing - Vec3::splat(0.2)).length() < 1e-6);
+        let (all_scatter, no_absorption) =
+            volumetric_extinction_coefficients(0.2, 1.0, Vec3::new(4.0, 0.1, 0.3));
+        assert!((all_scatter - 0.2).abs() < 1e-6);
+        assert!((no_absorption - Vec3::splat(0.2)).length() < 1e-6);
+    }
+
+    #[test]
+    fn multiple_scattering_uses_density_and_albedo_with_a_bounded_energy_return() {
+        assert_eq!(volumetric_multiple_scattering_gain(0.0, 1.0, 1.0), 0.0);
+        assert_eq!(volumetric_multiple_scattering_gain(1.0, 0.0, 1.0), 0.0);
+        assert_eq!(volumetric_multiple_scattering_gain(1.0, 1.0, 0.0), 0.0);
+        let thin = volumetric_multiple_scattering_gain(0.0005, 0.8, 1.0);
+        let dense = volumetric_multiple_scattering_gain(0.02, 0.8, 1.0);
+        let low_albedo = volumetric_multiple_scattering_gain(0.02, 0.25, 1.0);
+        assert!(dense > thin && dense > low_albedo);
+        assert!(volumetric_multiple_scattering_gain(100.0, 1.0, 1.0) <= 0.85);
+        assert!(volumetric_multiple_scattering_gain(f32::NAN, 1.0, 1.0).is_finite());
     }
 
     #[test]
