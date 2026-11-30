@@ -437,7 +437,11 @@ pub fn volumetric_multiple_scattering_gain(
     scattering_albedo: f32,
     strength: f32,
 ) -> f32 {
-    let extinction = if sigma_t.is_finite() { sigma_t.max(0.0) } else { 0.0 };
+    let extinction = if sigma_t.is_finite() {
+        sigma_t.max(0.0)
+    } else {
+        0.0
+    };
     let albedo = if scattering_albedo.is_finite() {
         scattering_albedo.clamp(0.0, 1.0)
     } else {
