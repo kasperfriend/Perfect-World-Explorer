@@ -419,6 +419,27 @@ struct BgBuildResult {
     note: Option<String>,
 }
 
+
+/// Partition the hard scene cap before expensive geometry generation. Ten
+/// percent remains available to instance proxies even when terrain is dense;
+/// page meshes receive at most one quarter of the cap, after resident tree
+/// triangles have been accounted for.
+fn harvest_triangle_budgets(
+    scene_cap: usize,
+    resident_mesh_triangles: usize,
+    requested_page_triangles: usize,
+) -> (usize, usize, usize) {
+    let proxy_reserve = scene_cap / 10;
+    let remaining_after_resident = scene_cap
+        .saturating_sub(resident_mesh_triangles)
+        .saturating_sub(proxy_reserve);
+    let page_budget = requested_page_triangles
+        .min(scene_cap / 4)
+        .min(remaining_after_resident);
+    let terrain_budget = remaining_after_resident.saturating_sub(page_budget);
+    (terrain_budget, page_budget, proxy_reserve)
+}
+
 fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
@@ -704,7 +725,8 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                real_meshes.reserve(tree_tris.len());
+                let tree_triangle_count = tree_tris.len();
+                real_meshes.reserve(tree_triangle_count);
                 for t in tree_tris {
                     real_meshes.push(MeshTriangle {
                         a: t.a,
@@ -718,6 +740,11 @@ impl Harvester {
                     });
                 }
                 let tree_harvest_ms = tree_started.elapsed().as_secs_f64() * 1000.0;
+                let (terrain_budget, page_mesh_budget, proxy_reserve) = harvest_triangle_budgets(
+                    MAX_SCENE_TRIANGLES,
+                    tree_triangle_count,
+                    page_tri_budget,
+                );
                 let terrain_started = std::time::Instant::now();
                 if let Some(ground_fn) = ground {
                     let Some(lod) = push_terrain_frustum_cancellable(
@@ -729,6 +756,7 @@ impl Harvester {
                         base_cell.max(0.5),
                         config,
                         ground_fn.as_ref(),
+                        terrain_budget,
                         Some(worker_cancel.as_ref()),
                     ) else {
                         return;
@@ -750,8 +778,9 @@ impl Harvester {
                 let max_z = eye.z + cull_r;
                 let remaining_cap = MAX_SCENE_TRIANGLES
                     .saturating_sub(triangles.len())
-                    .saturating_sub(real_meshes.len());
-                let eff_page_budget = page_tri_budget.min(remaining_cap);
+                    .saturating_sub(real_meshes.len())
+                    .saturating_sub(proxy_reserve);
+                let eff_page_budget = page_mesh_budget.min(remaining_cap);
                 let mut page_added = 0usize;
                 for tris in &page_tris {
                     if worker_cancel.load(Ordering::Relaxed) {
@@ -805,6 +834,7 @@ impl Harvester {
 
                 let before_proxy = triangles.len();
                 let proxy_triangle_budget = MAX_SCENE_TRIANGLES.saturating_sub(triangles.len());
+                debug_assert!(proxy_triangle_budget >= proxy_reserve, "terrain/page reservations must preserve the proxy budget");
                 let Some(instance_count) = push_instances_chunked_cancellable(
                     &mut triangles,
                     &mut materials,
@@ -951,27 +981,23 @@ impl Harvester {
         let mut materials = Vec::new();
 
         let t_harvest = std::time::Instant::now();
+        // Preserve space for terrain and instance proxies even if the caller
+        // hands this synchronous helper an unusually large mesh batch.
+        let direct_proxy_reserve = MAX_SCENE_TRIANGLES / 10;
+        let direct_mesh_limit = MAX_SCENE_TRIANGLES
+            .saturating_sub(direct_proxy_reserve)
+            .saturating_sub(MAX_SCENE_TRIANGLES / 3);
         // 1. Real mesh triangles (near-camera buildings/props with real
         //    normals and baked vertex diffuse albedo).
         let before_mesh = triangles.len();
-        push_real_meshes(&mut triangles, &mut materials, real_meshes);
+        let direct_meshes = &real_meshes[..real_meshes.len().min(direct_mesh_limit)];
+        push_real_meshes(&mut triangles, &mut materials, direct_meshes);
         let real_mesh_tris = triangles.len() - before_mesh;
 
-        // 2. Chunked instance proxies (distant buildings/props and trees:
-        //    proxies are much cheaper than full foliage/distant meshes and
-        //    still cast accurate silhouettes and reflections). `max_instances`
-        //    is enforced per spatial chunk with nearest instances winning.
+        // 2. Proxies are added after terrain so the far end of the scene
+        //    cannot starve them; their exact remaining budget is computed below.
         let before_proxy = triangles.len();
-        self.instances = push_instances_chunked(
-            &mut triangles,
-            &mut materials,
-            instances,
-            eye,
-            &frustum,
-            far,
-            config,
-        );
-        let proxy_tris = triangles.len() - before_proxy;
+        let proxy_tris = 0usize;
 
         // 3. Phase 1: Water sheets are excluded from the occluder BVH so they
         //    never cast phantom shadows/AO or wedges on dry ground.
@@ -991,8 +1017,13 @@ impl Harvester {
                 base_cell.max(0.5),
                 config,
                 ground_fn,
+                MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()).saturating_sub(direct_proxy_reserve),
             );
         }
+        self.instances = push_instances_chunked(
+            &mut triangles, &mut materials, instances, eye, &frustum, far, config,
+        );
+        let proxy_tris = triangles.len() - before_proxy;
 
         self.note = if triangles.is_empty() {
             Some("no geometry inside the visible frustum yet".to_string())
@@ -1760,7 +1791,8 @@ fn push_terrain_frustum(
     ground: &dyn Fn(f32, f32) -> f32,
 ) -> [usize; 4] {
     push_terrain_frustum_cancellable(
-        triangles, materials, eye, frustum, far, base_cell, config, ground, None,
+        triangles, materials, eye, frustum, far, base_cell, config, ground,
+        MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()), None,
     )
     .unwrap_or([0; 4])
 }
@@ -1775,12 +1807,17 @@ fn push_terrain_frustum_cancellable(
     base_cell: f32,
     config: HarvestConfig,
     ground: &dyn Fn(f32, f32) -> f32,
+    triangle_budget: usize,
     cancel: Option<&AtomicBool>,
 ) -> Option<[usize; 4]> {
     if harvest_cancelled(cancel) {
         return None;
     }
     let mut lod_tris = [0usize; 4];
+    let mut remaining_budget = triangle_budget;
+    if remaining_budget < 128 {
+        return Some(lod_tris);
+    }
     let chunk_size = config.chunk_size.max(64.0);
     let near_r = config.radius.max(64.0);
     let mid_r = near_r * 3.0;
@@ -1799,37 +1836,37 @@ fn push_terrain_frustum_cancellable(
     let min_cz = ((eye.z - clamped_far) / chunk_size).floor() as i32;
     let max_cz = ((eye.z + clamped_far) / chunk_size).floor() as i32;
 
+    // Stable distance ordering is essential when the cap is reached: near
+    // chunks must not be displaced by arbitrary negative/positive coordinates.
+    let mut chunks = Vec::new();
     for cz in min_cz..=max_cz {
-        if harvest_cancelled(cancel) {
-            return None;
-        }
-        let z0 = cz as f32 * chunk_size;
-        let z1 = z0 + chunk_size;
         for cx in min_cx..=max_cx {
+            let x0 = cx as f32 * chunk_size;
+            let x1 = x0 + chunk_size;
+            let z0 = cz as f32 * chunk_size;
+            let z1 = z0 + chunk_size;
+            let dx = if eye.x < x0 { x0 - eye.x } else if eye.x > x1 { eye.x - x1 } else { 0.0 };
+            let dz = if eye.z < z0 { z0 - eye.z } else if eye.z > z1 { eye.z - z1 } else { 0.0 };
+            let dist = (dx * dx + dz * dz).sqrt();
+            if dist <= clamped_far {
+                chunks.push((dist, cz, cx));
+            }
+        }
+    }
+    chunks.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (dist, cz, cx) in chunks {
             if harvest_cancelled(cancel) {
                 return None;
             }
-            let x0 = cx as f32 * chunk_size;
-            let x1 = x0 + chunk_size;
-            // Shortest horizontal distance from eye to chunk AABB.
-            let dx = if eye.x < x0 {
-                x0 - eye.x
-            } else if eye.x > x1 {
-                eye.x - x1
-            } else {
-                0.0
-            };
-            let dz = if eye.z < z0 {
-                z0 - eye.z
-            } else if eye.z > z1 {
-                eye.z - z1
-            } else {
-                0.0
-            };
-            let dist = (dx * dx + dz * dz).sqrt();
-            if dist > clamped_far {
-                continue;
+            if remaining_budget < 128 {
+                break;
             }
+            let z0 = cz as f32 * chunk_size;
+            let x0 = cx as f32 * chunk_size;
             let _ = frustum;
             // Phase 2: Use power-of-two subdivisions aligned to the raster
             // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
@@ -1839,7 +1876,7 @@ fn push_terrain_frustum_cancellable(
             // within 0.1 world units on slopes and paths (no sharp wedges).
             let _ = fine_step;
             let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
-            let (lod_band, divs) = if dist <= 160.0 {
+            let (lod_band, mut divs) = if dist <= 160.0 {
                 (0usize, cells_per_chunk.min(128))
             } else if dist <= near_r.max(320.0) {
                 (0usize, (cells_per_chunk / 2).clamp(24, 64))
@@ -1850,6 +1887,22 @@ fn push_terrain_frustum_cancellable(
             } else {
                 (3usize, (cells_per_chunk / 16).clamp(4, 8))
             };
+            // A cell can emit at most eight triangles (the watertight
+            // centre/edge fan). Step down LOD until the whole chunk fits; if
+            // even the coarsest chunk cannot fit, all later chunks are farther.
+            while divs > 4
+                && (divs as usize).saturating_mul(divs as usize).saturating_mul(8)
+                    > remaining_budget
+            {
+                divs = (divs / 2).max(4);
+            }
+            let worst_case_chunk = (divs as usize)
+                .saturating_mul(divs as usize)
+                .saturating_mul(8);
+            if worst_case_chunk > remaining_budget {
+                break;
+            }
+            let chunk_start_triangles = triangles.len();
             let step = chunk_size / divs as f32;
             let side = (divs + 1) as usize;
             let mut heights = Vec::with_capacity(side * side);
@@ -2036,6 +2089,7 @@ fn push_terrain_frustum_cancellable(
                     }
                 }
             }
+            remaining_budget = remaining_budget.saturating_sub(triangles.len() - chunk_start_triangles);
         }
     }
     Some(lod_tris)
@@ -2717,6 +2771,63 @@ mod tests {
             ..config
         };
         assert!(harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 1, 42));
+    }
+
+    #[test]
+    fn terrain_cap_is_nearest_first_and_leaves_room_for_instance_proxies() {
+        const TEST_CAP: usize = 12_000;
+        let (terrain_budget, page_budget, proxy_reserve) =
+            harvest_triangle_budgets(TEST_CAP, 0, 9_000);
+        assert!(terrain_budget > 0);
+        assert!(page_budget > 0);
+        assert!(proxy_reserve > 0);
+        assert_eq!(terrain_budget + page_budget + proxy_reserve, TEST_CAP);
+
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let frustum = Frustum::from_view_projection(Mat4::IDENTITY);
+        let mut triangles = Vec::new();
+        let mut materials = Vec::new();
+        let flat_ground = |_x: f32, _z: f32| 0.0;
+        let terrain = push_terrain_frustum_cancellable(
+            &mut triangles,
+            &mut materials,
+            eye,
+            &frustum,
+            2048.0,
+            2.0,
+            HarvestConfig::default(),
+            &flat_ground,
+            terrain_budget,
+            None,
+        )
+        .expect("terrain harvest");
+        assert!(terrain.iter().sum::<usize>() > 0);
+        assert!(triangles.len() <= terrain_budget);
+
+        let instances: Vec<InstanceProxy> = (0..64)
+            .map(|i| InstanceProxy {
+                centre: Vec3::new((i % 8) as f32 * 8.0, 3.0, (i / 8) as f32 * 8.0),
+                half: Vec3::splat(2.0),
+                albedo: [0.4, 0.5, 0.3],
+                yaw: 0.0,
+            })
+            .collect();
+        let proxy_budget = TEST_CAP.saturating_sub(triangles.len());
+        let count = push_instances_chunked_cancellable(
+            &mut triangles,
+            &mut materials,
+            &instances,
+            eye,
+            &frustum,
+            2048.0,
+            HarvestConfig { max_instances: 128, ..HarvestConfig::default() },
+            None,
+            proxy_budget,
+        )
+        .expect("proxy harvest");
+        assert!(count > 0, "terrain must not consume all proxy capacity");
+        assert!(triangles.iter().any(|triangle| (triangle.kind() - KIND_PROXY).abs() < 0.25));
+        assert!(triangles.len() <= TEST_CAP);
     }
 
     #[test]
