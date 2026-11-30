@@ -170,7 +170,10 @@ def classify(
         # incompatible animation clip is rejected, then the next candidate is
         # tested; the outer operation keeps searching instead of losing a
         # loaded record. These are candidate probes, not dropped loader output.
-        if _rel == "src/modules/populator/mod.rs":
+        if (
+            _rel == "src/modules/populator/mod.rs"
+            and "continue;" in "\\n".join(context[:8])
+        ):
             return "probe"
         # `else { continue; }` only loses a value inside a loop that produces
         # one. Outside such a loop the next line decides nothing.
