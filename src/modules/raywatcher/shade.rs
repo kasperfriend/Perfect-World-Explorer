@@ -686,6 +686,10 @@ mod tests {
             lighting: LightingRecord::default(),
             bounces: 0,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [super::frame::LocalFogVolume::default(); super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         }
     }
 
