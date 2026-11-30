@@ -288,8 +288,8 @@ fn gdeflate_decompress_directstorage(input: &[u8], expected_size: usize) -> Opti
     if ok != 0 && written == expected_size {
         Some(output)
     } else {
-        crate::diagnostics::session(
-            "[WorldPageCache] DirectStorage CPU GDeflate decode failed; trying bundled CPU decoder",
+        eprintln!(
+            "[WorldPageCache] DirectStorage CPU GDeflate decode failed; trying bundled CPU decoder"
         );
         None
     }
@@ -328,14 +328,14 @@ pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<
         if ok != 0 {
             return Some(output);
         }
-        crate::diagnostics::session(
-            "[WorldPageCache] bundled CPU GDeflate decoder rejected a block; cache will be invalidated and rebuilt",
+        eprintln!(
+            "[WorldPageCache] bundled CPU GDeflate decoder rejected a block; cache will be invalidated and rebuilt"
         );
     }
 
     #[cfg(not(pwe_gdeflate_cpu))]
-    crate::diagnostics::session(
-        "[WorldPageCache] no CPU GDeflate decoder was built; cache will be invalidated and rebuilt",
+    eprintln!(
+        "[WorldPageCache] no CPU GDeflate decoder was built; cache will be invalidated and rebuilt"
     );
 
     None
