@@ -549,7 +549,9 @@ pub struct Harvester {
     /// alone does not stop its CPU work.
     pending_bg_cancel: Option<std::sync::Arc<AtomicBool>>,
     last_build_finished: Option<std::time::Instant>,
-    /// Start of the current coalescing window for streamed content changes.
+    /// Signature of the newest streamed-content snapshot being coalesced.
+    content_dirty_key: Option<(u64, u64, u32)>,
+    /// Start of the quiet window for that exact content snapshot.
     content_dirty_since: Option<std::time::Instant>,
     /// Why the last build was refused or clipped, for the tab.
     pub note: Option<String>,
@@ -660,6 +662,7 @@ impl Harvester {
         // however, are noisy while the world is still loading: coalesce them
         // into one rebuild using the newest snapshot after the quiet window.
         if self.last_build_config != Some(config) {
+            self.content_dirty_key = None;
             self.content_dirty_since = None;
             return true;
         }
@@ -667,11 +670,19 @@ impl Harvester {
             || self.last_build_content_hash != content_hash
             || self.last_build_far_bucket != far_bucket;
         if content_changed {
+            let dirty_key = (terrain_generation, content_hash, far_bucket);
+            // A new snapshot arriving while a previous build is still running
+            // restarts the quiet window, instead of inheriting an old timer.
+            if self.content_dirty_key != Some(dirty_key) {
+                self.content_dirty_key = Some(dirty_key);
+                self.content_dirty_since = Some(std::time::Instant::now());
+            }
             let dirty_since = self
                 .content_dirty_since
                 .get_or_insert_with(std::time::Instant::now);
             return dirty_since.elapsed() >= std::time::Duration::from_millis(1500);
         }
+        self.content_dirty_key = None;
         self.content_dirty_since = None;
         if let Some(t) = self.last_build_finished {
             if t.elapsed() < std::time::Duration::from_millis(1500) {
@@ -728,6 +739,12 @@ impl Harvester {
                 self.last_build_content_hash = result.content_hash;
                 self.last_build_config = Some(result.config);
                 self.last_build_finished = Some(std::time::Instant::now());
+                if self.content_dirty_key
+                    == Some((result.terrain_generation, result.content_hash, result.far_bucket))
+                {
+                    self.content_dirty_key = None;
+                    self.content_dirty_since = None;
+                }
                 self.cached = Some((result.sig, result.scene.clone()));
                 Some(result.scene)
             }
@@ -1218,6 +1235,8 @@ impl Harvester {
                 self.triangles,
             );
         }
+        self.content_dirty_key = None;
+        self.content_dirty_since = None;
         self.last_build_eye = Some(eye);
         self.last_build_far_bucket = (view_distance / 128.0).round() as u32;
         self.last_build_terrain_gen = terrain_generation;
@@ -1232,6 +1251,8 @@ impl Harvester {
         self.cached = None;
         self.last_build_eye = None;
         self.last_build_config = None;
+        self.content_dirty_key = None;
+        self.content_dirty_since = None;
         if let Some(cancel) = self.pending_bg_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -2952,7 +2973,14 @@ mod tests {
             );
         }
         assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 43));
-        assert_eq!(harvester.content_dirty_since, harvester.content_dirty_since);
+        let previous_since = harvester.content_dirty_since.unwrap();
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 44));
+        let changed_since = harvester.content_dirty_since.unwrap();
+        assert!(changed_since > previous_since);
+        assert_eq!(
+            harvester.content_dirty_key,
+            Some((5, 44, (1200.0_f32 / 128.0).round() as u32))
+        );
         // Once the quiet window expires, exactly the newest observed keys are
         // eligible for one rebuild; earlier intermediate generations are gone.
         harvester.content_dirty_since = Some(
