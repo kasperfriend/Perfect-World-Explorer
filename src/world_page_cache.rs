@@ -292,6 +292,11 @@ fn encode_blocks(path: &Path) -> std::io::Result<()> {
     crate::diagnostics::session(&format!(
         "[WorldPageCache] v2 blocks published: {compressed_blocks} GDeflate, {raw_blocks} raw fallback blocks"
     ));
+    if raw_blocks > 0 {
+        crate::diagnostics::session(
+            "[WorldPageCache] raw blocks were retained when GDeflate was unavailable, failed, or did not reduce block size",
+        );
+    }
     fs::remove_file(path)?;
     fs::rename(&tmp, path)?;
     Ok(())
