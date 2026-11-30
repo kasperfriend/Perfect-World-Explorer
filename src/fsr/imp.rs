@@ -1616,9 +1616,15 @@ impl FsrUpscaler {
             });
             let mut upscale = FfxCreateContextDescUpscale {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE),
-                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
-                    | FFX_UPSCALE_ENABLE_DEBUG_CHECKING
-                    | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
+                // Debug resource validation is useful in development, but
+            // must not burden release-frame dispatches on the user's GPU.
+            flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+                | (if cfg!(debug_assertions) {
+                    FFX_UPSCALE_ENABLE_DEBUG_CHECKING
+                } else {
+                    0
+                })
+                | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
                 max_render_size: FfxApiDimensions2D {
                     width: render_extent.0,
                     height: render_extent.1,
