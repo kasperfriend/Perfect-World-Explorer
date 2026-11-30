@@ -981,7 +981,20 @@ pub fn restore(
     let pages_path = root.join(&pages_name);
     let mut file = match File::open(&pages_path) {
         Ok(file) => file,
-        Err(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "[TerrainStore] cache index {} references missing page data {}; rebuilding from the client",
+                index.display(),
+                pages_path.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "opening terrain cache page data {}: {error}",
+                pages_path.display()
+            ));
+        }
     };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 65536];
@@ -989,7 +1002,12 @@ pub fn restore(
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "reading terrain cache page data {}: {error}",
+                    pages_path.display()
+                ));
+            }
         }
     }
     if hasher.finalize().as_slice() != pages_digest.as_slice() {
@@ -1006,6 +1024,12 @@ pub fn restore(
             .checked_add(record.size as u64)
             .is_none_or(|end| end > file_len)
     }) {
+        eprintln!(
+            "[TerrainStore] cache index {} references page data beyond {} bytes in {}; rebuilding from the client",
+            index.display(),
+            file_len,
+            pages_path.display()
+        );
         return Ok(None);
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
