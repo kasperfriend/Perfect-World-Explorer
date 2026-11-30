@@ -86,13 +86,6 @@ pub fn parse_sound_table(text: &str) -> HashMap<u16, String> {
                 }
             }
         } else {
-            if rest.is_empty() {
-                eprintln!(
-                    "[Walker] configs/sound.txt line {} has an empty unquoted path for event {id}",
-                    line_number + 1
-                );
-                continue;
-            }
             rest
         };
         // A quoted empty string is a real table value: the client uses it for
