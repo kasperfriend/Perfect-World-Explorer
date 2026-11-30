@@ -1773,7 +1773,8 @@ impl FarTrees {
             self.rt_species.len(),
             rows.len(),
             max_dist
-        ).expect("writing diagnostic text into String is infallible");
+        )
+        .expect("writing diagnostic text into String is infallible");
         // Aggregate leaf alpha-mask coverage across all nearby species to help
         // diagnose "patches" in reflections/shadows: sparse masks leave holes.
         let mut total_leaf_tris = 0usize;
@@ -1819,17 +1820,13 @@ impl FarTrees {
             let d0 = sp.lod_diags.first().copied();
             let warn = match d0 {
                 None => " [WARN: NO_LOD0_DIAGNOSTICS]",
-                Some(d0)
-                    if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 =>
-                {
+                Some(d0) if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 => {
                     " [WARN: NO_FOLIAGE_IN_LOD0]"
                 }
                 Some(_) if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 => {
                     " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
                 }
-                Some(d0)
-                    if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) =>
-                {
+                Some(d0) if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) => {
                     " [WARN: MANY_LEAVES_SKIPPED]"
                 }
                 Some(_) => "",
@@ -1841,8 +1838,7 @@ impl FarTrees {
             );
             let leaf_cov_warn = match d0 {
                 Some(d0) if has_skipped_leaves && has_leaf_tris => {
-                    let denom =
-                        (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
+                    let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
                     let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
                     if skip_pct > 30.0 {
                         format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
