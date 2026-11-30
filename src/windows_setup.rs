@@ -1399,13 +1399,24 @@ impl LoadingWindow {
                     DispatchMessageW(&msg);
                 }
                 let mut changed = false;
-                while let Ok(text) = status_rx.try_recv() {
-                    if let Some(mut guard) = lock_loading_state() {
-                        if let Some(state) = guard.as_mut() {
-                            state.status = text;
+                loop {
+                    match status_rx.try_recv() {
+                        Ok(text) => {
+                            if let Some(mut guard) = lock_loading_state() {
+                                if let Some(state) = guard.as_mut() {
+                                    state.status = text;
+                                }
+                            }
+                            changed = true;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[LoadingWindow] progress status channel disconnected before shutdown");
+                            }
+                            break;
                         }
                     }
-                    changed = true;
                 }
                 let now = std::time::Instant::now();
                 let stats = crate::pck::direct_storage::read_stats();
