@@ -1,9 +1,9 @@
+//! Decode client audio with the same rodio backend as the Windows player.
+//! Usage: audio-corpus-check <element directory>
 #[cfg(windows)]
 #[path = "../direct_storage.rs"]
 mod direct_storage;
 
-//! Decode client audio with the same rodio backend as the Windows player.
-//! Usage: audio-corpus-check <element directory>
 #[cfg(windows)]
 #[path = "../pck.rs"]
 mod pck;
