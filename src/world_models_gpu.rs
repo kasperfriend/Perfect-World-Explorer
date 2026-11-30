@@ -1325,11 +1325,12 @@ impl World {
                 let Some(mesh) = skin.data.meshes.get(posed_mesh.mesh) else {
                     continue;
                 };
-                let Some(material) = usize::try_from(mesh.material)
+                let material = match usize::try_from(mesh.material)
                     .ok()
                     .and_then(|index| skin.data.materials.get(index))
-                else {
-                    continue;
+                {
+                    Some(material) => material,
+                    None => continue,
                 };
                 let authored_color =
                     asset.mesh_color(posed_mesh.skin, posed_mesh.mesh, model_settings.original_color);
