@@ -960,7 +960,10 @@ impl Inner {
             match file.write_all(rendered.as_bytes()) {
                 Ok(()) => self.written[index] += rendered.len() as u64,
                 Err(error) => {
-                    eprintln!("[diagnostics] writing {} log failed: {error}", channel.key());
+                    eprintln!(
+                        "[diagnostics] writing {} log failed: {error}",
+                        channel.key()
+                    );
                     self.files[index] = None;
                 }
             }
@@ -980,7 +983,10 @@ impl Inner {
         if self.files[index].is_none() {
             let dir = self.dir.clone()?;
             if let Err(error) = std::fs::create_dir_all(&dir) {
-                eprintln!("[diagnostics] creating log folder {} failed: {error}", dir.display());
+                eprintln!(
+                    "[diagnostics] creating log folder {} failed: {error}",
+                    dir.display()
+                );
                 return None;
             }
             let path = dir.join(format!("{}.log", channel.key()));
@@ -988,18 +994,21 @@ impl Inner {
                 match std::fs::rename(&path, dir.join(format!("{}.log.1", channel.key()))) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => eprintln!("[diagnostics] rotating {} log failed: {error}", channel.key()),
+                    Err(error) => eprintln!(
+                        "[diagnostics] rotating {} log failed: {error}",
+                        channel.key()
+                    ),
                 }
                 self.written[index] = 0;
             }
-            let mut file = match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(file) => file,
                 Err(error) => {
-                    eprintln!("[diagnostics] opening {} log {} failed: {error}", channel.key(), path.display());
+                    eprintln!(
+                        "[diagnostics] opening {} log {} failed: {error}",
+                        channel.key(),
+                        path.display()
+                    );
                     return None;
                 }
             };
@@ -1010,7 +1019,10 @@ impl Inner {
                 channel.label()
             );
             if let Err(error) = file.write_all(header.as_bytes()) {
-                eprintln!("[diagnostics] writing {} log header failed: {error}", channel.key());
+                eprintln!(
+                    "[diagnostics] writing {} log header failed: {error}",
+                    channel.key()
+                );
                 return None;
             }
             self.written[index] += header.len() as u64;
@@ -1149,7 +1161,10 @@ pub fn session(text: impl AsRef<str>) {
         return;
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("[diagnostics] creating session log folder {} failed: {error}", dir.display());
+        eprintln!(
+            "[diagnostics] creating session log folder {} failed: {error}",
+            dir.display()
+        );
         return;
     }
     let stamp = {
@@ -1697,15 +1712,24 @@ pub fn clear() {
                                 match std::fs::remove_file(&path) {
                                     Ok(()) => {}
                                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                    Err(error) => eprintln!("[diagnostics] removing log {} failed: {error}", path.display()),
+                                    Err(error) => eprintln!(
+                                        "[diagnostics] removing log {} failed: {error}",
+                                        path.display()
+                                    ),
                                 }
                             }
                         }
-                        Err(error) => eprintln!("[diagnostics] enumerating log folder {} failed: {error}", dir.display()),
+                        Err(error) => eprintln!(
+                            "[diagnostics] enumerating log folder {} failed: {error}",
+                            dir.display()
+                        ),
                     }
                 }
             }
-            Err(error) => eprintln!("[diagnostics] reading log folder {} failed: {error}", dir.display()),
+            Err(error) => eprintln!(
+                "[diagnostics] reading log folder {} failed: {error}",
+                dir.display()
+            ),
         }
     }
     inner.files.iter_mut().for_each(|f| *f = None);
@@ -1958,7 +1982,10 @@ pub fn open_folder() {
         return;
     };
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("[Diagnostics] creating log folder {} failed: {error}", dir.display());
+        eprintln!(
+            "[Diagnostics] creating log folder {} failed: {error}",
+            dir.display()
+        );
         return;
     }
     #[cfg(windows)]
@@ -1969,12 +1996,18 @@ pub fn open_folder() {
     let result = std::process::Command::new("xdg-open").arg(&dir).spawn();
     #[cfg(not(any(windows, unix)))]
     {
-        eprintln!("[Diagnostics] opening folders is unsupported on this platform: {}", dir.display());
+        eprintln!(
+            "[Diagnostics] opening folders is unsupported on this platform: {}",
+            dir.display()
+        );
         return;
     }
     #[cfg(any(windows, unix))]
     if let Err(error) = result {
-        eprintln!("[Diagnostics] opening log folder {} failed: {error}", dir.display());
+        eprintln!(
+            "[Diagnostics] opening log folder {} failed: {error}",
+            dir.display()
+        );
     }
 }
 
