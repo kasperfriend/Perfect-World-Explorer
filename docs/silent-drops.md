@@ -200,12 +200,12 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_page_cache.rs` | 398 | `ok-question` | **probe** | `let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;` |
 | `src/world_page_cache.rs` | 400 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
 | `src/world_page_cache.rs` | 402 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
-
-
-
-
-
 | `src/world_page_cache.rs` | 406 | `ok-question` | **probe** | `let pages_file = BlockReader::open(File::open(dir.join("pages.bin")).ok()?).ok()?;` |
+
+
+
+
+
 | `src/world_page_cache.rs` | 423 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
 | `src/xess/fg.rs` | 416 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.destroy_context)(self.context) };` |
 | `src/xess/fg.rs` | 477 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.loader.destroy_context)(context) };` |
