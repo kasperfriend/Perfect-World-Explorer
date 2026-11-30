@@ -90,10 +90,25 @@ impl IconSheet {
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty());
-        let cell_width: u32 = lines.next()?.parse().ok()?;
-        let cell_height: u32 = lines.next()?.parse().ok()?;
-        let rows: u32 = lines.next()?.parse().ok()?;
-        let cols: u32 = lines.next()?.parse().ok()?;
+        let parse_dimension = |line: Option<&str>, label: &str| -> Option<u32> {
+            let Some(line) = line else {
+                eprintln!("[Librarian] icon sheet {stem} is missing {label}");
+                return None;
+            };
+            match line.parse::<u32>() {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    eprintln!(
+                        "[Librarian] icon sheet {stem} has invalid {label} {line:?}: {error}"
+                    );
+                    None
+                }
+            }
+        };
+        let cell_width = parse_dimension(lines.next(), "cell width")?;
+        let cell_height = parse_dimension(lines.next(), "cell height")?;
+        let rows = parse_dimension(lines.next(), "row count")?;
+        let cols = parse_dimension(lines.next(), "column count")?;
         if cell_width == 0
             || cell_height == 0
             || cols == 0

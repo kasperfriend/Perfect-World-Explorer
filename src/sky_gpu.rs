@@ -1523,6 +1523,7 @@ pub(crate) fn sky_images_from_config(text: &str) -> [String; 3] {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            eprintln!("[Sky] ignoring malformed [DefEnv] entry without '=': {line:?}");
             continue;
         };
         let (key, value) = (key.trim(), value.trim());

@@ -50,16 +50,28 @@ pub struct MovementSound {
 /// falling through to a guessed name.
 pub fn parse_sound_table(text: &str) -> HashMap<u16, String> {
     let mut table = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for (line_number, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
         let Some((id, rest)) = line.split_once(char::is_whitespace) else {
+            eprintln!(
+                "[Walker] configs/sound.txt line {} has no event id/path separator: {line:?}",
+                line_number + 1
+            );
             continue;
         };
-        let Ok(id) = id.trim().parse::<u16>() else {
-            continue;
+        let id = match id.trim().parse::<u16>() {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!(
+                    "[Walker] configs/sound.txt line {} has invalid event id {:?}: {error}",
+                    line_number + 1,
+                    id.trim()
+                );
+                continue;
+            }
         };
         let rest = rest.trim();
         let path = rest

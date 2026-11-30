@@ -74,14 +74,13 @@ use super::gpu::RayParams;
 
 /// Probe whether the active `wgpu::Device` supports real DXR Tier 1.1 hardware
 /// ray tracing on RT cores. Returns `(supported, optional_reason)`.
-pub fn probe_hardware_rt(device: &wgpu::Device) -> (bool, Option<String>) {
+pub fn probe_hardware_rt(_device: &wgpu::Device) -> (bool, Option<String>) {
     #[cfg(windows)]
     {
-        imp::probe_hardware_rt(device)
+        imp::probe_hardware_rt(_device)
     }
     #[cfg(not(windows))]
     {
-        let _ = device;
         (
             false,
             Some(

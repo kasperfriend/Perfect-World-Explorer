@@ -129,8 +129,22 @@ def enclosing_fn(lines, index):
     return ""
 
 
+def branch_contains_continue(lines, index):
+    """Whether the continue belongs to the else block, including nested blocks."""
+    depth = 1
+    for candidate in lines[index + 1 :]:
+        if re.search(r"\\bcontinue\\s*;", candidate) and depth > 0:
+            return True
+        # Comments do not contribute braces to Rust's block structure.
+        code = candidate.split("//", 1)[0]
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            return False
+    return False
+
+
 def classify(
-    path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None
+    path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None, source_lines=None
 ):
     """The category for one site: `named`, `probe`, `fix`, `unreachable` or None."""
     key = f"{os.path.relpath(path, ROOT)}:{lineno}"
@@ -168,22 +182,19 @@ def classify(
             return "fix"
         return None
     if kind == "else-continue":
-        # This pattern only matches a plain `else { ` branch, not Rust's
-        # `let PATTERN = value else { ... }` guard. Inspect the branch body,
-        # not preceding statements, before calling it a dropped loop item.
-        branch = "\\n".join(context[4:])
-        if "continue;" not in branch:
+        # Search only within the braces opened by this plain else. Looking at
+        # the next few lines alone confused fallback expressions with later
+        # sibling branches, which generated false "fix" entries.
+        if source_lines is None or not branch_contains_continue(source_lines, lineno - 1):
             return None
-        # Populator deliberately scans multiple donor clips. An incomplete or
-        # incompatible animation clip is rejected, then the next candidate is
-        # tested; the outer operation keeps searching instead of losing a
-        # loaded record.
-        if _rel == "src/modules/populator/mod.rs":
+        # These loops intentionally reject out-of-radius effect/grass candidates.
+        if _rel in ("src/gpu.rs", "src/grass_random.rs"):
             return "probe"
-        if (
-            _rel == "src/grass_random.rs"
-            and "find(|&cell|" in window
-        ):
+        # World-object visibility filtering increments a per-view counter before
+        # continuing, so the skipped placement is accounted for.
+        if re.search(r"counters\\.[A-Za-z_][A-Za-z0-9_]*\\s*\\+=", window):
+            return "named"
+        if _rel == "src/modules/populator/mod.rs":
             return "probe"
         return "named" if logs else "fix"
     if kind == "ok-question":
@@ -231,6 +242,7 @@ def main():
                     allowances,
                     enclosing_returns_option,
                     by_code,
+                    lines,
                 )
                 rel = os.path.relpath(path, ROOT)
                 if cat is None:
