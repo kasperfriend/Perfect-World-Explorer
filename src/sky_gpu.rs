@@ -1534,6 +1534,8 @@ pub(crate) fn sky_images_from_config(text: &str) -> [String; 3] {
         } else if key.eq_ignore_ascii_case("sky_image03") {
             2
         } else {
+            // [DefEnv] contains keys owned by other settings too. They are not
+            // sky-image candidates; keep scanning for sky_image01..03.
             continue;
         };
         if !value.is_empty() {
