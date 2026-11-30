@@ -530,10 +530,17 @@ impl PostGpu {
         // are serial, so one transient is reused by ping-ponging through scene.
         let intermediate = if plan.fog || plan.warp {
             Some(Self::ensure_target(
-                &self.intermediate, device, raw_format, w, h, "fog/warp shared transient",
+                &self.intermediate,
+                device,
+                raw_format,
+                w,
+                h,
+                "fog/warp shared transient",
             ))
         } else {
-            if let Ok(mut guard) = self.intermediate.lock() { *guard = None; }
+            if let Ok(mut guard) = self.intermediate.lock() {
+                *guard = None;
+            }
             None
         };
         let (downsample, blur) = if plan.glow {
@@ -598,9 +605,14 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: output,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
-                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -608,16 +620,25 @@ impl PostGpu {
             input = output;
         }
         if plan.warp {
-            let output = if plan.fog { &scene } else { intermediate.as_ref().unwrap() };
+            let output = if plan.fog {
+                &scene
+            } else {
+                intermediate.as_ref().unwrap()
+            };
             let group = bind(input, input);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("underwater distortion before glow"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: output,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
-                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
             });
             pass.set_pipeline(&self.warp_pipeline);
             pass.set_bind_group(0, &group, &[]);
