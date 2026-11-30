@@ -1625,7 +1625,9 @@ FogVolume integrate_volumetric_fog(
     float lighting_fingerprint = luma(in_scatter) / max(1.0 - luma(transmittance), 0.025);
     float4 filtered = fog_temporal_accumulate(
         raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
-    FogVolume result = { filtered.rgb, filtered.aaa };
+    // Temporal fallback history stores scalar opacity only; keep the actual
+    // per-channel transmittance so coloured absorption survives reconstruction.
+    FogVolume result = { filtered.rgb, saturate(transmittance) };
     return result;
 }
 
