@@ -7968,6 +7968,10 @@ mod phase_r1_tests {
             lighting,
             bounces: 0,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         let config = super::super::shade::TransportConfig::new(lighting, 1.0, 1.0, 0.4, 0.002);
         let packed = RayParams::pack(&frame, &plan, &config, [0, 0, 0], &[]);
@@ -8057,6 +8061,10 @@ mod phase_r1_tests {
             lighting,
             bounces: 1,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         let packed = RayParams::pack(
             &frame,
@@ -8121,6 +8129,10 @@ mod phase_r1_tests {
             lighting,
             bounces: 2,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         let config = super::super::shade::TransportConfig::default();
         let packed = RayParams::pack(&params, &plan, &config, [1, 1, 1], &lights);
@@ -8344,6 +8356,10 @@ mod phase_r1_tests {
             lighting,
             bounces: 1,
             samples: 1,
+            elapsed_seconds: 0.0,
+            delta_seconds: 0.0,
+            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volume_count: 0,
         };
         let lights = vec![
             super::super::frame::PointLight::point(
