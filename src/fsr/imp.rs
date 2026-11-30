@@ -1450,7 +1450,7 @@ impl FsrUpscaler {
                 ids.truncate((count as usize).min(ids.len()));
                 ids.retain(|&id| id != 0);
                 enumerated_ids = ids.clone();
-                chosen_version = choose_version_for_major(&ids, fsr_version_major);
+                chosen_version = super::choose_version_for_major(&ids, fsr_version_major);
                 provider_note = format!(
                     "providers {:?}, selected 0x{:x}",
                     ids.iter().map(|i| format!("0x{i:x}")).collect::<Vec<_>>(),
@@ -2011,20 +2011,6 @@ pub(crate) fn raw_dx12(
             .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
     };
     Ok((raw_device, raw_queue))
-}
-
-/// Pick the provider version id to force. An explicit major is strict:
-/// return `None` when that generation is not actually advertised. Major 0
-/// means automatic selection of the newest real provider.
-pub(crate) fn choose_version_for_major(ids: &[u64], wanted_major: u32) -> Option<u64> {
-    let major = |id: u64| ((id >> 22) & 0x3ff) as u32;
-    if wanted_major == 0 {
-        return ids.iter().copied().filter(|&id| id != 0).max();
-    }
-    ids.iter()
-        .copied()
-        .filter(|&id| id != 0 && major(id) == wanted_major)
-        .max()
 }
 
 impl FsrUpscaler {

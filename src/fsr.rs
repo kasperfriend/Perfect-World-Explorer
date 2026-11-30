@@ -93,6 +93,20 @@ impl CameraLens {
     }
 }
 
+/// Pick the provider version id to force. An explicit major is strict:
+/// return `None` when that generation is not actually advertised. Major 0
+/// means automatic selection of the newest real provider.
+pub(crate) fn choose_version_for_major(ids: &[u64], wanted_major: u32) -> Option<u64> {
+    let major = |id: u64| ((id >> 22) & 0x3ff) as u32;
+    if wanted_major == 0 {
+        return ids.iter().copied().filter(|&id| id != 0).max();
+    }
+    ids.iter()
+        .copied()
+        .filter(|&id| id != 0 && major(id) == wanted_major)
+        .max()
+}
+
 // The whole module is a stub off Windows: `FsrUpscaler::new` always fails
 // with "not supported on this platform", so Linux builds stay green and the
 // Windows build is the compile authority.
@@ -279,3 +293,39 @@ mod fg_stub {
 
 #[cfg(not(windows))]
 pub use fg_stub::FrameGeneration;
+
+#[cfg(test)]
+mod provider_selection_tests {
+    use super::choose_version_for_major;
+
+    const fn version(major: u64, minor: u64, patch: u64) -> u64 {
+        (major << 22) | (minor << 12) | patch
+    }
+
+    #[test]
+    fn explicit_fsr_generation_never_falls_through_to_another_major() {
+        let fsr_2 = version(2, 3, 0);
+        let fsr_3_1 = version(3, 1, 2);
+        let fsr_4 = version(4, 0, 1);
+        let providers = [fsr_2, fsr_3_1, fsr_4];
+
+        assert_eq!(choose_version_for_major(&providers, 3), Some(fsr_3_1));
+        assert_eq!(choose_version_for_major(&[fsr_2, fsr_4], 3), None);
+        assert_eq!(choose_version_for_major(&providers, 2), Some(fsr_2));
+    }
+
+    #[test]
+    fn automatic_selection_uses_the_newest_advertised_provider() {
+        let fsr_2 = version(2, 3, 0);
+        let fsr_3_1 = version(3, 1, 2);
+        let fsr_4 = version(4, 0, 1);
+        assert_eq!(choose_version_for_major(&[0, fsr_2, fsr_3_1, fsr_4], 0), Some(fsr_4));
+        assert_eq!(choose_version_for_major(&[0], 0), None);
+    }
+
+    #[test]
+    fn explicit_selection_rejects_zero_and_unrelated_provider_ids() {
+        assert_eq!(choose_version_for_major(&[0, 0x1_0000], 3), None);
+        assert_eq!(choose_version_for_major(&[], 3), None);
+    }
+}
