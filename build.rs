@@ -94,6 +94,7 @@ fn compile_portable_gdeflate_decoder(manifest_dir: &Path) {
     // the optional DirectStorage codec path; this keeps the fallback small.
     cc::Build::new()
         .file(lib.join("gdeflate_decompress.c"))
+        .file(lib.join("deflate_decompress.c"))
         .file(lib.join("utils.c"))
         .file(lib.join("x86/cpu_features.c"))
         .include(&vendor)
