@@ -113,7 +113,7 @@ pub(crate) struct Writer {
     key: [u8; 32],
     temp: PathBuf,
     final_dir: PathBuf,
-    pages_file: Option<BlockReader>,
+    pages_file: Option<File>,
     pages: usize,
     published: bool,
 }
@@ -349,7 +349,7 @@ impl Read for BlockReader {
 
 pub(crate) struct Reader {
     dir: PathBuf,
-    pages_file: Option<File>,
+    pages_file: Option<BlockReader>,
     pages: usize,
     next_page: usize,
     pub(crate) processed: usize,
