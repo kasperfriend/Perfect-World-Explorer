@@ -6748,6 +6748,24 @@ fn restore_old_window(window: &winit::window::Window) {
     window.focus_window();
 }
 
+/// A projection change invalidates temporal data even when the camera pose is unchanged.
+fn camera_projection_changed(
+    previous_extent: (u32, u32),
+    current_extent: (u32, u32),
+    previous_far: f32,
+    current_far: f32,
+    previous_scale: f32,
+    current_scale: f32,
+) -> bool {
+    previous_extent != current_extent
+        || !previous_far.is_finite()
+        || !current_far.is_finite()
+        || (previous_far - current_far).abs() > 1e-3
+        || !previous_scale.is_finite()
+        || !current_scale.is_finite()
+        || (previous_scale - current_scale).abs() > 1e-3
+}
+
 /// Distinguish a real camera cut from legal free-flight movement. The position
 /// allowance includes simultaneous X/Y/Z input and the current boost speed;
 /// large continuous steps therefore do not repeatedly invalidate temporal RT.
@@ -7511,6 +7529,11 @@ pub fn run(
     // The direction the previous frame was rendered with, for the discontinuity
     // test below. `direction()` is unit length by construction.
     let mut last_fsr_camera_dir = camera.direction();
+    let initial_projection_extent = window.inner_size();
+    let mut last_projection_extent =
+        (initial_projection_extent.width.max(1), initial_projection_extent.height.max(1));
+    let mut last_projection_far = camera.far;
+    let mut last_projection_scale = settings.resolution_scale;
     // Settings the sticky failure flags are keyed to (see below).
     let mut applied_upscaling = settings.upscaling;
     let mut applied_frame_gen = settings.frame_generation;
@@ -8488,7 +8511,18 @@ pub fn run(
                     last = Instant::now();
                     let movement_speed = settings.camera_speed
                         * if keys.contains(&KeyCode::ShiftLeft) { settings.boost } else { 1.0 };
-                    let camera_jumped = camera_cut_detected(
+                    let projection_extent = window.inner_size();
+                    let projection_extent =
+                        (projection_extent.width.max(1), projection_extent.height.max(1));
+                    let projection_changed = camera_projection_changed(
+                        last_projection_extent,
+                        projection_extent,
+                        last_projection_far,
+                        camera.far,
+                        last_projection_scale,
+                        settings.resolution_scale,
+                    );
+                    let camera_jumped = projection_changed || camera_cut_detected(
                         last_fsr_camera_pos,
                         camera.pos,
                         last_fsr_camera_dir,
@@ -8509,6 +8543,9 @@ pub fn run(
                     }
                     last_fsr_camera_pos = camera.pos;
                     last_fsr_camera_dir = camera.direction();
+                    last_projection_extent = projection_extent;
+                    last_projection_far = camera.far;
+                    last_projection_scale = settings.resolution_scale;
                     if settings != saved_settings && last_settings_save.elapsed().as_secs_f32() >= 1. {
                         if let Err(e)=settings.save(){eprintln!("Settings save: {e}");} else {saved_settings=settings.clone();}
                         last_settings_save=Instant::now();
