@@ -32,7 +32,7 @@ fn extend_fonts(ctx: &egui::Context, extend: impl FnOnce(&mut egui::FontDefiniti
     let id = egui::Id::new("module_shared_font_definitions");
     let mut definitions = ctx
         .data_mut(|data| data.get_temp::<egui::FontDefinitions>(id))
-        .unwrap_or_default();
+        .unwrap_or_else(egui::FontDefinitions::default);
     extend(&mut definitions);
     ctx.data_mut(|data| data.insert_temp(id, definitions.clone()));
     ctx.set_fonts(definitions);

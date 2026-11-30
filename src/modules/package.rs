@@ -125,9 +125,14 @@ impl Registry {
         }
         directories.sort_by_key(|path| {
             path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "[Modules] directory {} has no file name; using its full path for sorting",
+                        path.display()
+                    );
+                    path.as_os_str().to_string_lossy().to_lowercase()
+                })
         });
         let mut ids = HashSet::new();
         for directory in directories {
