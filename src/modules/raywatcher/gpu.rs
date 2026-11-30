@@ -7432,7 +7432,10 @@ mod reflection_sampling_regression_tests {
     fn full_resolution_raster_surface_aliases_the_later_output() {
         // Exclude the test modules themselves: the assertion's own search
         // string otherwise counts as a third production allocation/view.
-        let production_source = GPU_SOURCE.split("#[cfg(test)]").next().unwrap_or(GPU_SOURCE);
+        let production_source = GPU_SOURCE
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(GPU_SOURCE);
         assert_eq!(
             production_source
                 .matches("plane(device, \"raywatcher output / full-resolution raster\"")
@@ -7441,7 +7444,9 @@ mod reflection_sampling_regression_tests {
             "constructor and resize must each allocate only the shared surface"
         );
         assert_eq!(
-            production_source.matches("let screen_raster_view = output.create_view").count(),
+            production_source
+                .matches("let screen_raster_view = output.create_view")
+                .count(),
             2,
             "constructor and resize must sample the shared output allocation for the trace"
         );
