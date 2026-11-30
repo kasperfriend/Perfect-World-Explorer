@@ -391,7 +391,13 @@ impl SceneGeometry {
     /// terrain's cells are already spatially coherent — and it keeps the build
     /// fast enough to rerun when the resident set changes without a hitch.
     pub fn build(triangles: Vec<RayTriangle>, materials: Vec<RayMaterial>) -> Self {
-        Self::build_internal(triangles, materials, None).unwrap_or_default()
+        match Self::build_internal(triangles, materials, None) {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                eprintln!("[Raywatcher] BVH build failed; using empty geometry: {error}");
+                Self::default()
+            }
+        }
     }
 
     /// Build a BVH while allowing its background owner to cancel expensive work.
