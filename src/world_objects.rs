@@ -2275,7 +2275,10 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 end,
             });
         }
-        WorldDrawList { cmds: out, chunks }
+        let mut list = WorldDrawList::default();
+        list.cmds = out;
+        list.chunks = chunks;
+        list
     };
     [
         build(Pass::Main),
