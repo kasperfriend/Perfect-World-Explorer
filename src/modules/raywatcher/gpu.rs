@@ -7023,10 +7023,7 @@ impl RaywatcherGpu {
         }
 
         if !traced_hw {
-            if plan.volumetric_fog
-                && self.fog_froxel_enabled
-                && packed.fog_history_meta[3] > 0.5
-            {
+            if plan.volumetric_fog && self.fog_froxel_enabled && packed.fog_history_meta[3] > 0.5 {
                 let mut injection_params = packed;
                 injection_params.fog_history_meta[3] = 1.0;
                 queue.write_buffer(
@@ -9381,7 +9378,9 @@ mod raywatcher_froxel_optimization_tests {
             assert!(source.contains("fog_froxel_write"));
         }
         assert!(RAY_SHADER.contains("max(extinction.x, max(extinction.y, extinction.z)) <= 1e-7"));
-        assert!(DXR_SHADER_SOURCE.contains("max(extinction.r, max(extinction.g, extinction.b)) > 1e-7"));
+        assert!(
+            DXR_SHADER_SOURCE.contains("max(extinction.r, max(extinction.g, extinction.b)) > 1e-7")
+        );
     }
 
     #[test]
