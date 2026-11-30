@@ -500,7 +500,7 @@ impl XessFrameGeneration {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -509,7 +509,6 @@ impl XessFrameGeneration {
         ui_format: wgpu::TextureFormat,
         interpolated_frames: u32,
     ) -> Result<XessFrameGeneration, String> {
-        let _ = queue;
         let interpolated_frames = interpolated_frames.max(1);
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
