@@ -1677,21 +1677,32 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
             // so both are accepted.
             let stem = name.strip_suffix(".pck").unwrap_or(name);
             let prefixed = format!("{stem}\\version.sw");
-            info.pack_version = entries
-                .iter()
-                .find(|entry| {
-                    entry.name.eq_ignore_ascii_case(&prefixed)
-                        || entry.name.eq_ignore_ascii_case("version.sw")
-                })
-                .and_then(|entry| crate::pck::read_entry(&mut file, entry).ok())
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .trim()
-                        .replace(['\r', '\n'], " ")
-                        .trim()
-                        .to_string()
-                })
-                .filter(|text| !text.is_empty());
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry.name.eq_ignore_ascii_case(&prefixed)
+                    || entry.name.eq_ignore_ascii_case("version.sw")
+            }) {
+                match crate::pck::read_entry(&mut file, entry) {
+                    Ok(bytes) => {
+                        info.pack_version = Some(
+                            String::from_utf8_lossy(&bytes)
+                                .trim()
+                                .replace(['\r', '\n'], " ")
+                                .trim()
+                                .to_string(),
+                        )
+                        .filter(|text| !text.is_empty());
+                    }
+                    Err(error) => {
+                        let message = format!(
+                            "cannot read {} version marker from {}: {error}",
+                            entry.name,
+                            path.display()
+                        );
+                        eprintln!("[ClientDetect] {message}");
+                        info.problem = Some(message);
+                    }
+                }
+            }
         }
         Err(error) => info.problem = Some(error),
     }
