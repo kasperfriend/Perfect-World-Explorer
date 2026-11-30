@@ -328,19 +328,18 @@ pub(crate) fn create_gpu_destination_buffer(
     label: &str,
     size: u64,
 ) -> Result<GpuDestinationBuffer, String> {
-    use std::{ffi::c_void, mem};
-    use winapi::{
-        shared::{dxgiformat::DXGI_FORMAT_UNKNOWN, dxgitype::DXGI_SAMPLE_DESC},
-        um::d3d12 as d3d12_ty,
-        Interface,
+    use windows::{
+        core::Interface,
+        Win32::Graphics::{
+            Direct3D12 as d3d12_ty,
+            Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+        },
     };
 
     if size == 0 || size > device.limits().max_buffer_size {
         return Err(format!("DirectStorage destination buffer size {size} is invalid for this device"));
     }
 
-    // Use the same native device that owns wgpu's DX12 queue. DirectStorage
-    // validates this identity when the queue and destination are created.
     let (raw_device, _raw_queue) = crate::fsr::raw_dx12(device)?;
     let desc = d3d12_ty::D3D12_RESOURCE_DESC {
         Dimension: d3d12_ty::D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -350,10 +349,7 @@ pub(crate) fn create_gpu_destination_buffer(
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: d3d12_ty::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: d3d12_ty::D3D12_RESOURCE_FLAG_NONE,
     };
@@ -364,33 +360,25 @@ pub(crate) fn create_gpu_destination_buffer(
         CreationNodeMask: 1,
         VisibleNodeMask: 1,
     };
-    let mut resource_ptr: *mut d3d12_ty::ID3D12Resource = std::ptr::null_mut();
-    let hr = unsafe {
+    let mut resource = None;
+    unsafe {
         raw_device.CreateCommittedResource(
             &heap,
             d3d12_ty::D3D12_HEAP_FLAG_NONE,
             &desc,
             d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
-            std::ptr::null(),
-            &d3d12_ty::ID3D12Resource::uuidof(),
-            &mut resource_ptr as *mut *mut d3d12_ty::ID3D12Resource as *mut *mut c_void,
+            None,
+            &mut resource,
         )
-    };
-    if hr < 0 || resource_ptr.is_null() {
-        return Err(format!(
-            "DirectStorage destination CreateCommittedResource failed (HRESULT 0x{:08x})",
-            hr as u32
-        ));
     }
+    .map_err(|error| format!("DirectStorage destination CreateCommittedResource failed: {error}"))?;
+    let resource = resource.ok_or_else(|| "DirectStorage destination creation returned no resource".to_string())?;
 
-    // Adopt the reference returned by CreateCommittedResource. The HAL wrapper
-    // and the Rust owner each retain a COM reference to the same resource.
-    let resource: d3d12::Resource = unsafe { mem::transmute(resource_ptr) };
     let hal_buffer = unsafe {
         device
             .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|_hal_device| {
-                    wgpu_hal::dx12::Device::buffer_from_raw(resource.clone(), size)
+                maybe.map(|hal_device| {
+                    hal_device.buffer_from_raw(resource.clone(), size, None)
                 })
             })
             .ok_or_else(|| format!("wgpu device is not DX12 while importing {label}"))?
