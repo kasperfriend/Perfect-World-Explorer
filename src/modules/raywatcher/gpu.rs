@@ -9369,6 +9369,8 @@ mod raywatcher_froxel_optimization_tests {
             assert!(source.contains("base_density * 0.015"));
             assert!(source.contains("fog_froxel_write"));
         }
+        assert!(RAY_SHADER.contains("max(extinction.x, max(extinction.y, extinction.z)) <= 1e-7"));
+        assert!(DXR_SHADER_SOURCE.contains("max(extinction.r, max(extinction.g, extinction.b)) > 1e-7"));
     }
 
     #[test]
