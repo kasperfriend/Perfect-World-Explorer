@@ -1738,13 +1738,35 @@ static REFUSED_CLIENT_FOLDER: AtomicBool = AtomicBool::new(false);
 /// Remember `<explorer folder>/pwe-logs`. First call wins: the path cannot change
 /// while a session runs.
 pub fn set_default_dir(dir: impl Into<PathBuf>) {
-    let _ = DEFAULT_DIR.set(dir.into());
+    let candidate = dir.into();
+    if let Err(candidate) = DEFAULT_DIR.set(candidate) {
+        if let Some(existing) = DEFAULT_DIR.get() {
+            if existing != &candidate {
+                eprintln!(
+                    "[Diagnostics] default log folder was already fixed at {}; ignoring later request for {}",
+                    existing.display(),
+                    candidate.display()
+                );
+            }
+        }
+    }
 }
 
 /// Remember the client root. Must be called before [`default_log_dir`] builds
 /// the default, i.e. before [`set_default_dir`].
 pub fn set_client_root(root: impl Into<PathBuf>) {
-    let _ = CLIENT_ROOT.set(root.into());
+    let candidate = root.into();
+    if let Err(candidate) = CLIENT_ROOT.set(candidate) {
+        if let Some(existing) = CLIENT_ROOT.get() {
+            if existing != &candidate {
+                eprintln!(
+                    "[Diagnostics] client root was already fixed at {}; ignoring later request for {}",
+                    existing.display(),
+                    candidate.display()
+                );
+            }
+        }
+    }
 }
 
 /// Where the logs go when nobody has said otherwise: the explorer's own folder,
