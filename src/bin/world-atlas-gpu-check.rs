@@ -76,6 +76,7 @@ fn page(right: bool, shared: bool) -> Page {
         [37, 119, 201, 255].repeat(SIDE * 128)
     };
     Page {
+        gpu_upload: None,
         vertices,
         indices: vec![0, 1, 2],
         atlas,
