@@ -275,9 +275,7 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
     std::thread::scope(|scope| {
         let bc1_chunks = bc1.chunks_mut(row_bytes_bc1 * rows_per_worker);
         let bc3_chunks = bc3.chunks_mut(row_bytes_bc3 * rows_per_worker);
-        for (chunk_index, (bc1_chunk, bc3_chunk)) in
-            bc1_chunks.zip(bc3_chunks).enumerate()
-        {
+        for (chunk_index, (bc1_chunk, bc3_chunk)) in bc1_chunks.zip(bc3_chunks).enumerate() {
             let first_row = chunk_index * rows_per_worker;
             scope.spawn(move || {
                 for (local_row, (bc1_row, bc3_row)) in bc1_chunk
@@ -600,5 +598,4 @@ mod tests {
         assert_eq!(actual.0, reference_hash(AtlasFormat::Bc1));
         assert_eq!(actual.1, reference_hash(AtlasFormat::Bc3));
     }
-
 }
