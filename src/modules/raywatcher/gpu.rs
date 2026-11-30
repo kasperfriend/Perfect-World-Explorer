@@ -2374,6 +2374,11 @@ fn fog_froxel_integrate(
         if (segment_end > segment_start) {
             let medium = fog_froxel_depth_aware(froxel_xy, z, pixel, false);
             let extinction = max(fog_froxel_depth_aware(froxel_xy, z, pixel, true).xyz, vec3<f32>(0.0));
+            // Match the DXR path: an empty cell contributes neither source nor
+            // extinction. Avoid dividing a nonzero stale source by an epsilon.
+            if (max(extinction.x, max(extinction.y, extinction.z)) <= 1e-7) {
+                continue;
+            }
             let sigma_t = max(extinction, vec3<f32>(1e-7));
             let ds = segment_end - segment_start;
             let segment_transmittance = exp(-sigma_t * ds);
