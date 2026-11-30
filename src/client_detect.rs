@@ -1403,12 +1403,13 @@ fn scan_data_files(element: &Path) -> Vec<DataFileInfo> {
                 }
             };
             let path = entry.path();
-            let is_data_file = match entry.file_type() {
-                Ok(file_type) => file_type.is_file()
+            let is_data_file = match fs::metadata(&path) {
+                Ok(metadata) => metadata.is_file()
                     && path
                         .extension()
                         .and_then(OsStr::to_str)
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("data")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => {
                     eprintln!("[ClientDetect] checking {} failed: {error}", path.display());
                     false
