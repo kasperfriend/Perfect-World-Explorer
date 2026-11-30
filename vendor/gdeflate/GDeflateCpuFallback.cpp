@@ -64,7 +64,9 @@ extern "C" int pwe_gdeflate_reference_decompress(
         const auto* offsets = reinterpret_cast<const std::uint32_t*>(
             input + sizeof(GDeflate::TileStream));
         const size_t last_tile_size = offsets[0];
-        if (last_tile_size == 0 || last_tile_size > kTileBytes) {
+    // The leading offset stores the compressed size of the final tile, not
+    // an uncompressed tile length. A compressed tile can exceed 64 KiB.
+        if (last_tile_size == 0 || last_tile_size > payload_size) {
             return 0;
         }
 
