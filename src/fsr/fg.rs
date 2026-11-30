@@ -35,9 +35,9 @@
 
 use super::choose_version_for_major;
 use super::imp::{
-    raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader,
-    FfxApiResource, FfxCreateBackendDX12Desc, FfxLoader, FfxOverrideVersion,
-    FfxQueryDescGetVersions, NativeTexture2D, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
+    raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader, FfxApiResource,
+    FfxCreateBackendDX12Desc, FfxLoader, FfxOverrideVersion, FfxQueryDescGetVersions,
+    NativeTexture2D, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
     FFX_API_RESOURCE_STATE_RENDER_TARGET, FFX_API_SURFACE_FORMAT_R16G16_FLOAT,
     FFX_API_SURFACE_FORMAT_R32_FLOAT,
 };
@@ -299,17 +299,17 @@ impl Drop for FrameGeneration {
             // pending work; destroying both contexts afterwards releases the
             // proxy's internal swapchain.
             let mut config = self.configure_desc(false);
-            let configure_rc = unsafe {
-                (self.loader.configure)(&mut self.fg_context, &mut config.header)
-            };
+            let configure_rc =
+                unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) };
             if configure_rc != super::imp::FFX_API_RETURN_OK {
                 super::diag(&format!("[FSR FG] disabling frame generation during teardown failed (0x{configure_rc:x})"));
             }
-            let destroy_rc = unsafe {
-                (self.loader.destroy_context)(&mut self.fg_context, std::ptr::null())
-            };
+            let destroy_rc =
+                unsafe { (self.loader.destroy_context)(&mut self.fg_context, std::ptr::null()) };
             if destroy_rc != super::imp::FFX_API_RETURN_OK {
-                super::diag(&format!("[FSR FG] destroying frame-generation context failed (0x{destroy_rc:x})"));
+                super::diag(&format!(
+                    "[FSR FG] destroying frame-generation context failed (0x{destroy_rc:x})"
+                ));
             }
             self.fg_context = std::ptr::null_mut();
         }
@@ -318,7 +318,9 @@ impl Drop for FrameGeneration {
                 (self.loader.destroy_context)(&mut self.swapchain_context, std::ptr::null())
             };
             if rc != super::imp::FFX_API_RETURN_OK {
-                super::diag(&format!("[FSR FG] destroying swapchain context failed (0x{rc:x})"));
+                super::diag(&format!(
+                    "[FSR FG] destroying swapchain context failed (0x{rc:x})"
+                ));
             }
             self.swapchain_context = std::ptr::null_mut();
         }
@@ -591,8 +593,7 @@ impl FrameGeneration {
             if rc == super::imp::FFX_API_RETURN_OK && !fg_context.is_null() {
                 super::diag(&format!(
                     "[FSR FG] frame generation context created{}",
-                    candidate
-                        .map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
+                    candidate.map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
                 ));
                 fg_created = true;
                 created_override = *candidate;
