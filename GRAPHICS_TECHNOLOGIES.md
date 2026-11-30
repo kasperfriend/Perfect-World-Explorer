@@ -19,11 +19,20 @@ path is connected. The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
 
-The existing static scenery visibility path, Hi-Z pyramid and indirect draw
-path are unchanged. There is no compute-driven two-phase culling, SPD-style
-single-dispatch Hi-Z rebuild, meshlet generation or projected-error cluster LOD
-in this branch. Native-derived scenery class/pass distances and reflect/refract
-gates remain untouched.
+Whole-world baked BMD scenery now has a compute-driven per-command
+frustum-culling path. The shader tests conservative placement AABBs and writes
+the instance counts of indexed indirect records; original command and page
+order are retained. It uses multi-draw indirect only when the adapter exposes
+that feature and otherwise submits the same records individually. If the
+pipeline is unavailable or the command buffers exceed the adapter's storage
+binding limit, the existing CPU culling/draw path remains the fallback. This
+path is **Implemented, runtime-unverified**; it is frustum-only, not the
+requested two-phase previous-visible-set/Hi-Z occlusion pipeline.
+
+The existing reversed-Z Hi-Z pyramid is unchanged: there is no SPD-style
+single-dispatch rebuild, meshopt meshlet generation, simplified BMD LOD chain,
+or projected-error 1-pixel selection yet. Native-derived scenery class/pass
+distances and reflect/refract gates remain untouched.
 
 Raywatcher now stores an opt-in `enable_nrd_denoiser` setting in its own module
 section and exposes the requested checkbox. The NVIDIA NRD backend is **not
