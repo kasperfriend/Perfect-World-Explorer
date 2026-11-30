@@ -1363,6 +1363,8 @@ type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 /// submission list. Each command retains its original order and index range;
 /// the compute pass only changes its indirect instance count from one to zero.
 const GPU_CULL_MIN_COMMANDS: usize = 64;
+static GPU_CULL_LIMIT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
@@ -1483,14 +1485,15 @@ impl GpuCuller {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("whole-world per-command frustum culling"),
-            source: wgpu::ShaderSource::Wgsl(GPU_CULL_SHADER.into()),
-        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("whole-world GPU culling pipeline layout"),
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
+        });
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("whole-world per-command frustum culling"),
+            source: wgpu::ShaderSource::Wgsl(GPU_CULL_SHADER.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("whole-world per-command frustum culling"),
@@ -1498,6 +1501,10 @@ impl GpuCuller {
             module: &shader,
             entry_point: "main",
         });
+        device.poll(wgpu::Maintain::Wait);
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("GPU frustum-culling pipeline creation failed: {error}"));
+        }
         Ok(Self {
             pipeline,
             layout,
@@ -1566,13 +1573,20 @@ impl GpuCuller {
         }
         let workgroups = count.div_ceil(64);
         let limits = device.limits();
-        if workgroups > limits.max_compute_workgroups_per_dimension {
-            return None;
-        }
         let bounds_size = list.cmds.len() * std::mem::size_of::<GpuCullBounds>();
         let args_size = list.cmds.len() as u64 * crate::indirect_args::DRAW_ARGS;
-        let limit = u64::from(limits.max_storage_buffer_binding_size);
-        if bounds_size as u64 > limit || args_size > limit {
+        let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
+        if workgroups > limits.max_compute_workgroups_per_dimension
+            || bounds_size as u64 > storage_limit
+            || args_size > storage_limit
+            || bounds_size as u64 > limits.max_buffer_size
+            || args_size > limits.max_buffer_size
+        {
+            if !GPU_CULL_LIMIT_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::diagnostics::session(
+                    "[WorldCulling] GPU command buffers exceed adapter storage/workgroup limits; using CPU frustum culling",
+                );
+            }
             return None;
         }
         let params = GpuCullParams {
