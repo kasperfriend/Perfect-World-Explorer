@@ -1015,8 +1015,20 @@ impl Package {
                     name.push(index.to_string());
                 }
                 let next = path.with_file_name(name);
-                let Ok(file) = File::open(&next) else { break };
-                let len = file.metadata().map_err(|e| e.to_string())?.len();
+                let file = match File::open(&next) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => {
+                        return Err(format!(
+                            "opening split continuation {} failed: {error}",
+                            next.display()
+                        ));
+                    }
+                };
+                let len = file
+                    .metadata()
+                    .map_err(|error| format!("reading {} metadata failed: {error}", next.display()))?
+                    .len();
                 lengths.push(len);
                 continuations.push((file, len));
                 index += 1;
