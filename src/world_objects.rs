@@ -692,6 +692,7 @@ fn run(
             let mut valid = true;
             if reader.page_count() == 0 && !ornaments.is_empty() {
                 eprintln!("Whole-world cache rejected: 0 cached pages for non-empty map");
+                crate::diagnostics::session("[WorldPageCache] empty cache for a non-empty map; rebuilding from source");
                 reader.invalidate();
                 let _ = tx.send(Message::CacheInvalid);
                 valid = false;
@@ -701,6 +702,7 @@ fn run(
                     Ok(page) => {
                         if page.shared_atlas.is_some_and(|source| source >= index) {
                             eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+                            crate::diagnostics::session(&format!("[WorldPageCache] invalid forward/shared atlas reference at page {index}; rebuilding from source"));
                             reader.invalidate();
                             let _ = tx.send(Message::CacheInvalid);
                             valid = false;
@@ -716,6 +718,7 @@ fn run(
                     }
                     Err(error) => {
                         eprintln!("Whole-world cache rejected at page {index}: {error}");
+                        crate::diagnostics::session(&format!("[WorldPageCache] rejected page {index}: {error}; rebuilding from source"));
                         reader.invalidate();
                         let _ = tx.send(Message::CacheInvalid);
                         valid = false;
@@ -726,6 +729,7 @@ fn run(
             if valid {
                 if let Err(error) = reader.complete() {
                     eprintln!("Whole-world cache rejected after last page: {error}");
+                    crate::diagnostics::session(&format!("[WorldPageCache] trailing cache validation failed: {error}; rebuilding from source"));
                     reader.invalidate();
                     let _ = tx.send(Message::CacheInvalid);
                     valid = false;
