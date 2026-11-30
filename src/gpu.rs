@@ -7529,8 +7529,10 @@ pub fn run(
     // test below. `direction()` is unit length by construction.
     let mut last_fsr_camera_dir = camera.direction();
     let initial_projection_extent = window.inner_size();
-    let mut last_projection_extent =
-        (initial_projection_extent.width.max(1), initial_projection_extent.height.max(1));
+    let mut last_projection_extent = (
+        initial_projection_extent.width.max(1),
+        initial_projection_extent.height.max(1),
+    );
     let mut last_projection_far = camera.far;
     let mut last_projection_scale = settings.resolution_scale;
     let mut last_projection_upscaling = settings.upscaling;
@@ -11451,24 +11453,44 @@ mod raywatcher_camera_cut_tests {
     #[test]
     fn an_unchanged_projection_keeps_temporal_history() {
         assert!(!camera_projection_changed(
-            (1920, 1080), (1920, 1080), 16000.0, 16000.0, 100.0, 100.0,
+            (1920, 1080),
+            (1920, 1080),
+            16000.0,
+            16000.0,
+            100.0,
+            100.0,
         ));
     }
 
     #[test]
     fn a_viewport_resize_invalidates_temporal_history() {
         assert!(camera_projection_changed(
-            (1920, 1080), (3440, 1440), 16000.0, 16000.0, 100.0, 100.0,
+            (1920, 1080),
+            (3440, 1440),
+            16000.0,
+            16000.0,
+            100.0,
+            100.0,
         ));
     }
 
     #[test]
     fn render_scale_and_far_plane_changes_invalidate_temporal_history() {
         assert!(camera_projection_changed(
-            (1920, 1080), (1920, 1080), 16000.0, 16000.0, 100.0, 75.0,
+            (1920, 1080),
+            (1920, 1080),
+            16000.0,
+            16000.0,
+            100.0,
+            75.0,
         ));
         assert!(camera_projection_changed(
-            (1920, 1080), (1920, 1080), 16000.0, 12000.0, 100.0, 100.0,
+            (1920, 1080),
+            (1920, 1080),
+            16000.0,
+            12000.0,
+            100.0,
+            100.0,
         ));
     }
 }
