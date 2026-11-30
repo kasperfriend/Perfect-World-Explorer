@@ -15,7 +15,14 @@ are GDeflate-compressed when the codec is available and produces a smaller
 payload; otherwise they are stored uncompressed. Blocks are checksummed and
 stream-decoded with a bounded working set. This is CPU compression/decompression
 only: no device-backed DirectStorage GPU destination queue or GPU decompression
-path is connected. The new cache namespace deliberately leaves old v1 data
+path is connected. The current wgpu 0.19 public interop used by the
+Raywatcher exposes cloned DX12 device/queue handles, but does not expose the
+underlying DX12 resource from `wgpu::Buffer` (the HAL buffer's resource field
+is private, and `Buffer` has no `as_hal` accessor). Consequently the existing
+world-page buffers cannot yet be supplied as DirectStorage destinations or
+copied through a raw native path without adding a supported resource-import/
+export layer; a device/queue-only shim would not complete this requirement.
+The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
 
