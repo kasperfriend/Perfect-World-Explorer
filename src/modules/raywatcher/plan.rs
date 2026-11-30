@@ -323,6 +323,10 @@ impl Effects {
 pub struct Settings {
     pub mode: RayTracingMode,
     pub reconstruction: RayReconstruction,
+    /// Opt-in request for the optional NVIDIA NRD backend. The setting is
+    /// persisted by Raywatcher; until the native backend is available it is
+    /// deliberately inert and must not change the current denoiser output.
+    pub enable_nrd_denoiser: bool,
     pub effects: Effects,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
@@ -397,6 +401,7 @@ impl Default for Settings {
         Self {
             mode: RayTracingMode::Off,
             reconstruction: RayReconstruction::Off,
+            enable_nrd_denoiser: false,
             effects: Effects::default(),
             bounces: 2,
             samples: 1,
