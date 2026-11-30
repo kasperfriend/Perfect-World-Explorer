@@ -116,6 +116,9 @@ RWStructuredBuffer<uint> fog_history_a : register(u7);
 RWStructuredBuffer<uint> fog_history_b : register(u8);
 RWStructuredBuffer<float4> fog_froxels_a : register(u9);
 RWStructuredBuffer<float4> fog_froxels_b : register(u10);
+// One conservative BVH-leaf candidate list per 8x8 froxel tile/depth slice.
+groupshared uint fog_cluster_leaf_nodes[63];
+groupshared uint fog_cluster_leaf_count;
 
 static const float PI = 3.14159265;
 static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
@@ -827,9 +830,17 @@ FogLocalLightResult volume_local_light(
     // Two independent weighted reservoirs estimate the visible fraction of the
     // complete shadow-casting irradiance. Each sample is divided by its actual
     // selection probability; non-shadowing emissive radiance stays exact.
-    uint stack[16];
-    uint stack_len = 1u;
-    stack[0] = 0u;
+    uint stack[64];
+    uint stack_len = 0u;
+    if (params.fog_history_meta.w > 0.5) {
+        for (uint i = 0u; i < fog_cluster_leaf_count; ++i) {
+            stack[i] = fog_cluster_leaf_nodes[i];
+        }
+        stack_len = fog_cluster_leaf_count;
+    } else {
+        stack[0] = 0u;
+        stack_len = 1u;
+    }
     float shadow_total_score = 0.0;
     uint shadow_selected_index = 0xffffffffu;
     float shadow_selected_score = 0.0;
@@ -1013,6 +1024,73 @@ uint fog_hash3(int3 cell) {
     h = (h ^ (h >> 16u)) * 0x7feb352du;
     h = (h ^ (h >> 15u)) * 0x846ca68bu;
     return h ^ (h >> 16u);
+}
+
+void fog_build_cluster_light_list(uint3 group_id) {
+    fog_cluster_leaf_count = 0u;
+    uint node_count = min((uint)round(params.point_light_bvh_meta.x), 63u);
+    if (node_count == 0u) return;
+
+    uint fw = max((uint)params.fog_froxel_meta.x, 1u);
+    uint fh = max((uint)params.fog_froxel_meta.y, 1u);
+    uint slices = max((uint)params.fog_froxel_meta.z, 1u);
+    uint2 tile_min = group_id.xy * 8u;
+    uint2 tile_max = min(tile_min + 7u, uint2(fw - 1u, fh - 1u));
+    uint2 center_pixel = (tile_min + tile_max) / 2u;
+
+    float fog_start = max(params.fog.x * 0.18, 10.0);
+    float fog_end = 500.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) fog_end = params.fog.y;
+    float volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
+    float far_log = max(volume_end, fog_start + 1.0);
+    float log_ratio = log(far_log / fog_start);
+    float z0 = float(group_id.z) / float(slices);
+    float z1 = float(group_id.z + 1u) / float(slices);
+    float slice_near = fog_start * exp(log_ratio * z0);
+    float slice_far = fog_start * exp(log_ratio * z1);
+    float sample_distance = fog_start * exp(log_ratio * ((z0 + z1) * 0.5));
+    float3 center_position = params.eye.xyz
+        + ray_direction_for_pixel(center_pixel, uint2(fw, fh)) * sample_distance;
+
+    float cluster_radius = max((slice_far - slice_near) * 0.5, 0.5);
+    uint2 corners[4] = {
+        tile_min,
+        uint2(tile_max.x, tile_min.y),
+        uint2(tile_min.x, tile_max.y),
+        tile_max
+    };
+    [unroll]
+    for (uint corner = 0u; corner < 4u; ++corner) {
+        float3 corner_position = params.eye.xyz
+            + ray_direction_for_pixel(corners[corner], uint2(fw, fh)) * sample_distance;
+        cluster_radius = max(cluster_radius,
+            distance(center_position, corner_position) + (slice_far - slice_near) * 0.5);
+    }
+    cluster_radius += max(sample_distance * 0.015, 0.5);
+    float3 cluster_min = center_position - cluster_radius;
+    float3 cluster_max = center_position + cluster_radius;
+
+    uint stack[64];
+    uint stack_len = 1u;
+    stack[0] = 0u;
+    while (stack_len > 0u) {
+        uint node_index = stack[--stack_len];
+        float3 node_min = params.point_light_bvh_min[node_index].xyz;
+        float3 node_max = params.point_light_bvh_max[node_index].xyz;
+        if (any(node_max < cluster_min) || any(node_min > cluster_max)) continue;
+        if (params.point_light_bvh_min[node_index].w >= 0.0) {
+            if (fog_cluster_leaf_count < 63u) {
+                fog_cluster_leaf_nodes[fog_cluster_leaf_count++] = node_index;
+            }
+        } else {
+            uint left = node_index + 1u;
+            uint right = (uint)params.point_light_bvh_max[node_index].w;
+            if (stack_len + 2u <= 64u) {
+                stack[stack_len++] = right;
+                stack[stack_len++] = left;
+            }
+        }
+    }
 }
 
 float fog_hash_value(int3 cell) {
@@ -1964,8 +2042,14 @@ void restir_reuse_history(
 }
 
 [numthreads(8, 8, 1)] // Opt #13: square 8x8 tile for L1/wave64 coherence
-void trace_pass(uint3 id : SV_DispatchThreadID) {
+void trace_pass(
+    uint3 id : SV_DispatchThreadID,
+    uint3 group_id : SV_GroupID,
+    uint group_index : SV_GroupIndex
+) {
     if (params.fog_history_meta.w > 0.5) {
+        if (group_index == 0u) fog_build_cluster_light_list(group_id);
+        GroupMemoryBarrierWithGroupSync();
         fog_froxel_inject(id);
         return;
     }
