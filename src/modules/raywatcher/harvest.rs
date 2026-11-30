@@ -597,8 +597,8 @@ pub(crate) fn view_direction_sector(direction: Vec3) -> [u8; 2] {
 
 /// Partition the hard scene cap before expensive geometry generation. Ten
 /// percent remains available to instance proxies even when terrain is dense;
-/// page meshes receive at most one quarter of the cap, after resident tree
-/// triangles have been accounted for.
+/// page meshes receive at most one quarter of the cap, after all resident real-mesh
+/// triangles (including expanded trees) have been accounted for.
 fn harvest_triangle_budgets(
     scene_cap: usize,
     resident_mesh_triangles: usize,
@@ -1307,9 +1307,11 @@ impl Harvester {
                     });
                 }
                 let tree_harvest_ms = tree_started.elapsed().as_secs_f64() * 1000.0;
+                // Reserve every already-expanded real mesh, not only trees:
+                // the incoming resident mesh batch can contain substantial geometry too.
                 let (terrain_budget, page_mesh_budget, proxy_reserve) = harvest_triangle_budgets(
                     MAX_SCENE_TRIANGLES,
-                    tree_triangle_count,
+                    real_meshes.len(),
                     page_tri_budget,
                 );
                 let terrain_started = std::time::Instant::now();
@@ -4058,12 +4060,32 @@ mod tests {
             cpu_build_ms: 25.0,
             near_pass_ms: 7.0,
             gpu_upload_ms: 3.0,
-            shader_compile_ms: 2.0,
+            pipeline_prewarm_ms: 2.0,
             dxr_blas_tlas_ms: 4.0,
             dxr_pso_compile_ms: 5.0,
             dxr_resources_ms: 6.0,
             ..BuildTimings::default()
         };
         assert_eq!(aggregate_build_work_ms(&timings), 45.0);
+    }
+}
+
+#[cfg(test)]
+mod resident_mesh_budget_tests {
+    use super::*;
+
+    #[test]
+    fn terrain_budget_reserves_all_resident_meshes_before_generation() {
+        let (terrain, pages, proxies) = harvest_triangle_budgets(1_000, 300, 400);
+        assert_eq!(proxies, 100);
+        assert_eq!(pages, 250);
+        assert_eq!(terrain, 350);
+        assert_eq!(300 + pages + terrain + proxies, 1_000);
+    }
+
+    #[test]
+    fn resident_meshes_over_the_scene_cap_leave_no_terrain_or_page_budget() {
+        let (terrain, pages, proxies) = harvest_triangle_budgets(1_000, 1_200, 500);
+        assert_eq!((terrain, pages, proxies), (0, 0, 100));
     }
 }
