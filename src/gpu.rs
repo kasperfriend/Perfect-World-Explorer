@@ -1241,11 +1241,11 @@ impl FrameBudget {
             // for a view with no water in it.
             let mut scissors = String::new();
             if self.scissor_frames > 0 {
-                let _ = write!(
+                write!(
                     scissors,
                     ", water views scissored to {:.0}% of the screen",
                     self.scissor_cover / self.scissor_frames as f64 * 100.
-                );
+                ).expect("writing diagnostic text into String is infallible");
             }
             crate::diag!(
                 TimingFrame,
@@ -5067,7 +5067,7 @@ impl Renderer {
                 &self.local_pages[..]
             };
             let mut report = String::with_capacity(4096);
-            let _ = writeln!(
+            writeln!(
                 report,
                 "=== Raywatcher RT Diagnostics ===\ncamera=({:.1}, {:.1}, {:.1}) detail_radius={:.0} world_done={} static_model_lights={} cached_effect_lights={}",
                 camera.pos.x,
@@ -5077,7 +5077,7 @@ impl Renderer {
                 self.world_done,
                 self.model_lights.lights.len(),
                 self.raywatcher_eff_light_cache.len(),
-            );
+            ).expect("writing diagnostic text into String is infallible");
             let mut sum_pages = 0usize;
             let mut thumb_pages = 0usize;
             let mut sum_tris = 0usize;
@@ -5133,7 +5133,7 @@ impl Renderer {
             }
             suspect_pages.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             suspect_pages.truncate(64);
-            let _ = writeln!(
+            writeln!(
                 report,
                 "\n[BMD / World Objects] pages={} (thumb_atlas={}) tris={} opaque={} masked={} semi_unmasked={} dropped_alpha={} degenerate={} untextured={}",
                 sum_pages,
@@ -5145,18 +5145,18 @@ impl Renderer {
                 sum_drop,
                 sum_degen,
                 sum_untex,
-            );
+            ).expect("writing diagnostic text into String is infallible");
             if suspect_pages.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     report,
                     "  (no nearby foliage/suspect BMD pages within {detail_radius:.0}u)"
-                );
+                ).expect("writing diagnostic text into String is infallible");
             } else {
-                let _ = writeln!(
+                writeln!(
                     report,
                     "  nearest foliage/suspect pages within {detail_radius:.0}u (showing {}):",
                     suspect_pages.len()
-                );
+                ).expect("writing diagnostic text into String is infallible");
                 for (_, line) in suspect_pages {
                     writeln!(report, "{line}")
                         .expect("writing diagnostic text to String is infallible");
