@@ -13,20 +13,20 @@ The world-page cache now writes a version-2 GDeflate block stream under `cache/w
 On Windows builds with the optional DirectStorage 1.4 runtime and SDK, blocks
 are GDeflate-compressed when the codec is available and produces a smaller
 payload; otherwise they are stored uncompressed. Blocks are checksummed and
-stream-decoded with a bounded working set. This is CPU compression/decompression
-only: no device-backed DirectStorage GPU destination queue or GPU decompression
-path is connected. The current wgpu 0.19 public interop used by the
-A device-backed native bridge and a same-device D3D12 buffer import helper
-now exist in `src/directstorage_shim.cpp` and `src/direct_storage.rs`. The
-shim creates a DirectStorage queue against the destination buffer's D3D12
-device, checks the runtime's GDeflate GPU support flags, submits a file-to-buffer
-request, and reports the request HRESULT. The Rust helper creates a COMMON-state
-D3D12 buffer and imports it through wgpu 0.19's `Device::create_buffer_from_hal`.
-However, the cache reader still uses its CPU block stream and never invokes
-these helpers. There is no page-record GPU staging/copy path, no atlas texture
-copy, and no GPU-path runtime fallback integration yet. Treat the native bridge
-as preparatory code, not an active GPU decompression path; GPU decompression
-remains **not implemented**.
+stream-decoded with a bounded working set. This has both a checksummed CPU page stream and an optional
+per-page GDeflate GPU-upload sidecar. The sidecar records compressed block file
+offsets, raw destination offsets, checksums, vertex/index byte lengths and
+row-padded atlas mip regions. On Windows with the optional DirectStorage 1.4
+runtime, the renderer validates the sidecar, creates a COMMON-state D3D12 buffer
+on wgpu's own device, imports it through wgpu 0.19's
+`Device::create_buffer_from_hal`, and submits the page's compressed blocks to
+a DirectStorage queue after checking the runtime's GDeflate GPU support flags.
+After completion, wgpu copies the destination buffer into vertex/index buffers
+and atlas texture mips. Any sidecar, queue, destination-buffer or wgpu-copy
+failure falls back to the already-decoded CPU page upload; non-Windows and
+DirectStorage-absent builds retain that CPU path. This GPU sidecar/upload path
+is **Implemented, runtime-unverified**. The ordinary CPU page stream remains
+the authoritative integrity/fallback representation; no speedup is claimed.
 The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
