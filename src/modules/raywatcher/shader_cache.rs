@@ -130,19 +130,38 @@ pub(super) fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, 
     Ok(words)
 }
 
+fn remove_cache_file(path: &std::path::Path, operation: &str) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "[Raywatcher] {operation} {} failed: {error}",
+            path.display()
+        ),
+    }
+}
+
 fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
     let path = cache_path(key);
-    let metadata = fs::metadata(&path).ok()?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[Raywatcher] reading shader-cache metadata {} failed: {error}", path.display());
+            return None;
+        }
+    };
     if metadata.len() > (HEADER_BYTES + MAX_SPIRV_BYTES) as u64
         || metadata.len() < HEADER_BYTES as u64
     {
-        let _ = fs::remove_file(&path);
+        remove_cache_file(&path, "removing invalid shader cache");
         return None;
     }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            let _ = fs::remove_file(&path);
+        Err(error) => {
+            eprintln!("[Raywatcher] reading shader cache {} failed: {error}", path.display());
+            remove_cache_file(&path, "removing unreadable shader cache");
             return None;
         }
     };
@@ -154,12 +173,12 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
                     "[Raywatcher] cached SPIR-V failed validation for {}: {error}; rebuilding",
                     path.display()
                 );
-                let _ = fs::remove_file(path);
+                remove_cache_file(&path, "removing invalid shader cache");
                 None
             }
         },
         None => {
-            let _ = fs::remove_file(path);
+            remove_cache_file(&path, "removing invalid shader cache");
             None
         }
     }
@@ -200,14 +219,14 @@ fn store(key: &[u8; 32], words: &[u32]) {
         match fs::rename(&temp, &path) {
             Ok(()) => Ok(()),
             Err(_error) if path.is_file() => {
-                let _ = fs::remove_file(&temp);
+                remove_cache_file(&temp, "removing temporary shader cache");
                 Ok(())
             }
             Err(error) => Err(error),
         }
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
+        remove_cache_file(&temp, "removing temporary shader cache");
         eprintln!(
             "[Raywatcher] could not write shader cache {}: {error}",
             path.display()
