@@ -8779,8 +8779,9 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("step_index < volume_steps"));
         assert!(RAY_SHADER.contains("celestial_dir_len2 > 1e-8"));
         assert!(dxr.contains("celestial_dir_len2 > 1e-8"));
-        assert!(RAY_SHADER.contains("if (transmittance < 0.015) { break; }"));
-        assert!(dxr.contains("if (transmittance < 0.015) break;"));
+        // Coloured RGB attenuation exits when its remaining luminance is negligible.
+        assert!(RAY_SHADER.contains("if (luminance(transmittance) < 0.015) { break; }"));
+        assert!(dxr.contains("if (luma(transmittance) < 0.015) break;"));
         assert!(RAY_SHADER.contains("0.9 / reference_span"));
         assert!(dxr.contains("0.9 / reference_span"));
         assert!(RAY_SHADER.contains("var volume_steps = 8u;"));
