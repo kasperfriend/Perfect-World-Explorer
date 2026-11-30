@@ -27,19 +27,20 @@ and SIGMA shadow denoising. REBLUR diffuse is not enabled unless Raywatcher is
 changed to output a separate noisy diffuse-radiance signal.
 
 **License:** NVIDIA RTX SDKs License, supplied by upstream as
-`LICENSE.txt` (not MIT). Copyright remains with NVIDIA Corporation and its
+`LICENSE.txt` (not MIT). The exact license text is already present in this
+repository as `sdk/NVIDIA_DLSS-SDK-LICENSE.txt`; it is the same NVIDIA RTX
+SDKs License used by NRD. Copyright remains with NVIDIA Corporation and its
 licensors. The license grants use of the SDK and distribution of incorporated
 object-code materials subject to its distribution requirements; source-code
 modifications/derivatives must carry NVIDIA's required notice:
 "This software contains source code provided by NVIDIA Corporation."
 The license also contains restrictions on standalone redistribution,
 sublicensing, open-source relicensing, and downstream terms. Keep the
-upstream license text unmodified beside any SDK files, preserve all copyright
-notices, and do not describe NRD as MIT or relicense its files under GPL.
-The project must keep the NRD SDK as a separately identified third-party
-component and ensure any packaging/distribution route complies with the
-upstream terms; this notice is attribution, not a substitute for accepting or
-complying with the license.
+upstream license text unmodified beside any NRD SDK files, preserve all
+copyright notices, and do not describe NRD as MIT or relicense its files under
+GPL. Keep NRD separately identified as a third-party component and ensure any
+packaging/distribution route complies with the upstream terms; this notice is
+attribution, not a substitute for accepting or complying with the license.
 
 **Integration status:** the Raywatcher toggle and settings persistence are
 present, but the native DX12 NRD backend is not complete. No NRD SDK source,
