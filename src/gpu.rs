@@ -3543,6 +3543,7 @@ impl Renderer {
             self.world_culler.as_ref().and_then(|culler| {
                 culler.prepare(
                     &self.device,
+                    &self.queue,
                     e,
                     &self.world_draw_cmds[slot],
                     frustum,
@@ -5605,6 +5606,9 @@ impl Renderer {
         // against a view that no longer exists.
         reset_history: bool,
     ) {
+        if let Some(culler) = self.world_culler.as_ref() {
+            culler.begin_frame();
+        }
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
         let mut stage_ms = [0f64; STAGE_COUNT];
