@@ -56,16 +56,15 @@ and reports that limitation. No NRD shader bytecode, shared library, dispatch,
 reduced-resolution RT path or disocclusion history implementation is included.
 These UI/state changes are not a denoiser implementation.
 
-**Licensing blocker verified 2026-11-30:** the official NVIDIA-RTX/NRD upstream revision
-`5a28bc77a81d47915c87a6e883559926730733ab` carries `LICENSE.txt` titled
-"NVIDIA RTX SDKs LICENSE", not an MIT license. Its section 4(e) expressly
-prohibits use that would subject the SDK to an open-source license, and
-section 2(c) requires downstream terms at least as protective as that license.
-It therefore cannot be treated as MIT-licensed source or safely vendored into
-this GPL-2.0-or-later repository under the requested terms. No NRD source,
-binary or shader bytecode has been copied. Integration remains blocked pending
-a separately supplied NRD distribution with verifiable MIT terms or a licensing
-decision that explicitly authorizes the intended distribution.
+**NRD licensing and pin:** the upstream revision inspected for this work is
+`5a28bc77a81d47915c87a6e883559926730733ab`, and its license is the NVIDIA RTX
+SDKs License, not MIT. The exact upstream license and distribution conditions
+are recorded in [Third-party notices](THIRD_PARTY_NOTICES.md#nvidia-real-time-denoisers-nrd).
+The license grants use and certain object-code distribution subject to
+conditions; it does not grant blanket standalone redistribution or GPL
+relicensing of the SDK. No NRD source, binary or shader bytecode is included
+yet. The native DX12 integration remains unimplemented and the checkbox
+continues to retain the current denoiser.
 
 | Entry (Graphics tab) | Status | Gate |
 |---|---|---|
