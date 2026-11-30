@@ -339,7 +339,14 @@ pub(crate) fn create_gpu_destination_buffer(
         return Err(format!("DirectStorage destination buffer size {size} is invalid for this device"));
     }
 
-    let (raw_device, _raw_queue) = crate::fsr::raw_dx12(device)?;
+    let raw_device = unsafe {
+        device
+            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
+                maybe.map(|hal_device| hal_device.raw_device().clone())
+            })
+            .ok_or_else(|| "wgpu device is not a DX12 device".to_string())?
+            .ok_or_else(|| "wgpu device is not a DX12 device".to_string())?
+    };
     let desc = d3d12_ty::D3D12_RESOURCE_DESC {
         Dimension: d3d12_ty::D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -488,15 +495,8 @@ pub(crate) fn gpu_decompress_file_chunks(
             "DirectStorage GPU GDeflate page batch failed (support=0x{support:08x}, HRESULT=0x{:08x})",
             hr as u32
         );
-        crate::diagnostics::session(&format!(
-            "[WorldPageCache] {reason}; using the checksummed CPU page upload"
-        ));
         return Err(reason);
     }
-    crate::diagnostics::session(&format!(
-        "[WorldPageCache] DirectStorage GPU GDeflate completed {} page blocks (support=0x{support:08x})",
-        ranges.len()
-    ));
     Ok(support)
 }
 
