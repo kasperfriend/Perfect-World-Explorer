@@ -86,15 +86,17 @@ pub fn parse_sound_table(text: &str) -> HashMap<u16, String> {
                 }
             }
         } else {
+            if rest.is_empty() {
+                eprintln!(
+                    "[Walker] configs/sound.txt line {} has an empty unquoted path for event {id}",
+                    line_number + 1
+                );
+                continue;
+            }
             rest
         };
-        if path.is_empty() {
-            eprintln!(
-                "[Walker] configs/sound.txt line {} has an empty path for event {id}",
-                line_number + 1
-            );
-            continue;
-        }
+        // A quoted empty string is a real table value: the client uses it for
+        // classes/forms with no footstep. Preserve it instead of dropping the row.
         if table.insert(id, path.replace('\\', "/")).is_some() {
             eprintln!(
                 "[Walker] configs/sound.txt line {} duplicates event id {id}; keeping the last entry",
@@ -801,71 +803,71 @@ mod tests {
     /// one -- that is how this test came to name an id the client cannot
     /// produce for the class it asked about.
     const SHIPPED_ROWS: &str = "100	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-101	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-102	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-103	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-104	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-105	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-106	\"\"\r\n\\
-107	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-108	\"SFX\\Character\\FootStep\\LandWalkBeastA.wav\"\r\n\\
-109	\"\"\r\n\\
-110	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-111	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-112	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-113	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-114	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-115	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-116	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-117	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-118	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\\
-119	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\\
-130	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-131	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-132	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-133	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-134	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-135	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-136	\"\"\r\n\\
-137	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-138	\"SFX\\Character\\FootStep\\LandRunBeastA.wav\"\r\n\\
-139	\"\"\r\n\\
-140	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-141	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-142	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-143	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-144	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-145	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-146	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-147	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-148	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\\
-149	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\\
-160	\"SFX\\Character\\FootStep\\Swim.wav\"\r\n\\
-161	\"SFX\\Character\\FootStep\\Float.wav\"\r\n\\
-162	\"\"\r\n\\
-163	\"\"\r\n\\
-164	\"\"\r\n\\
-170	\"SFX\\Character\\FootStep\\LandWalkFoxA.wav\"\r\n\\
-171	\"SFX\\Character\\FootStep\\LandRunFoxA.wav\"\r\n\\
-172	\"SFX\\Character\\FootStep\\LandWalkTigerA.wav\"\r\n\\
-173	\"SFX\\Character\\FootStep\\LandRunTigerA.wav\"\r\n\\
-200	\"SFX\\Character\\FootStep\\LandWalkPetHorse.wav\"\r\n\\
-201	\"SFX\\Character\\FootStep\\LandRunPetHorse.wav\"\r\n\\
-202	\"SFX\\Character\\FootStep\\LandWalkPetBear.wav\"\r\n\\
-203	\"SFX\\Character\\FootStep\\LandRunPetBear.wav\"\r\n\\
-204	\"SFX\\Character\\FootStep\\LandWalkPetPuma.wav\"\r\n\\
-205	\"SFX\\Character\\FootStep\\LandRunPetPuma.wav\"\r\n\\
-206	\"SFX\\Character\\FootStep\\LandWalkPetDinasaur.wav\"\r\n\\
-207	\"SFX\\Character\\FootStep\\LandRunPetDinasaur.wav\"\r\n\\
-208	\"SFX\\Character\\FootStep\\LandWalkPetQilin.wav\"\r\n\\
-209	\"SFX\\Character\\FootStep\\LandRunPetQilin.wav\"\r\n\\
-210	\"SFX\\Character\\FootStep\\LandWalkPetAuto.wav\"\r\n\\
-211	\"SFX\\Character\\FootStep\\LandRunPetAuto.wav\"\r\n\\
-212	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\\
-213	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\\
-214	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\\
-215	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\\
-216	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n\\
+101	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+102	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+103	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+104	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+105	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+106	\"\"\r\n\
+107	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+108	\"SFX\\Character\\FootStep\\LandWalkBeastA.wav\"\r\n\
+109	\"\"\r\n\
+110	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+111	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+112	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+113	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+114	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+115	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+116	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+117	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\
+118	\"SFX\\Character\\FootStep\\LandWalkMaleA.wav\"\r\n\
+119	\"SFX\\Character\\FootStep\\LandWalkFemaleA.wav\"\r\n\r\n\
+130	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+131	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+132	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+133	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+134	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+135	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+136	\"\"\r\n\
+137	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+138	\"SFX\\Character\\FootStep\\LandRunBeastA.wav\"\r\n\
+139	\"\"\r\n\
+140	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+141	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+142	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+143	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+144	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+145	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+146	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+147	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\
+148	\"SFX\\Character\\FootStep\\LandRunMaleA.wav\"\r\n\
+149	\"SFX\\Character\\FootStep\\LandRunFemaleA.wav\"\r\n\r\n\
+160	\"SFX\\Character\\FootStep\\Swim.wav\"\r\n\
+161	\"SFX\\Character\\FootStep\\Float.wav\"\r\n\
+162	\"\"\r\n\
+163	\"\"\r\n\
+164	\"\"\r\n\
+170	\"SFX\\Character\\FootStep\\LandWalkFoxA.wav\"\r\n\
+171	\"SFX\\Character\\FootStep\\LandRunFoxA.wav\"\r\n\
+172	\"SFX\\Character\\FootStep\\LandWalkTigerA.wav\"\r\n\
+173	\"SFX\\Character\\FootStep\\LandRunTigerA.wav\"\r\n\r\n\
+200	\"SFX\\Character\\FootStep\\LandWalkPetHorse.wav\"\r\n\
+201	\"SFX\\Character\\FootStep\\LandRunPetHorse.wav\"\r\n\
+202	\"SFX\\Character\\FootStep\\LandWalkPetBear.wav\"\r\n\
+203	\"SFX\\Character\\FootStep\\LandRunPetBear.wav\"\r\n\
+204	\"SFX\\Character\\FootStep\\LandWalkPetPuma.wav\"\r\n\
+205	\"SFX\\Character\\FootStep\\LandRunPetPuma.wav\"\r\n\
+206	\"SFX\\Character\\FootStep\\LandWalkPetDinasaur.wav\"\r\n\
+207	\"SFX\\Character\\FootStep\\LandRunPetDinasaur.wav\"\r\n\
+208	\"SFX\\Character\\FootStep\\LandWalkPetQilin.wav\"\r\n\
+209	\"SFX\\Character\\FootStep\\LandRunPetQilin.wav\"\r\n\
+210	\"SFX\\Character\\FootStep\\LandWalkPetAuto.wav\"\r\n\
+211	\"SFX\\Character\\FootStep\\LandRunPetAuto.wav\"\r\n\
+212	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\
+213	\"SFX\\Character\\FootStep\\LandRunFrog.wav\"\r\n\
+214	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\
+215	\"SFX\\Character\\FootStep\\LandRunPenguin.wav\"\r\n\
+216	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n\
 217	\"SFX\\Character\\FootStep\\LandRunRhinoceros.wav\"\r\n";
 
     #[test]
