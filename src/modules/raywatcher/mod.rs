@@ -883,8 +883,12 @@ impl Raywatcher {
             let _ = writeln!(
                 out,
                 "volumetric_fog_volume_{index}={},{},{},{},{},{}",
-                volume.center.x, volume.center.y, volume.center.z,
-                volume.radius, volume.density, volume.edge_softness
+                volume.center.x,
+                volume.center.y,
+                volume.center.z,
+                volume.radius,
+                volume.density,
+                volume.edge_softness
             );
         }
         for (name, on) in [
@@ -1046,14 +1050,19 @@ impl Raywatcher {
         }
         s.volumetric_fog_volumes.clear();
         for index in 0..frame::MAX_LOCAL_FOG_VOLUMES {
-            let Some(encoded) = get(&format!("volumetric_fog_volume_{index}")) else { continue; };
-            let values: Option<Vec<f32>> = encoded.split(',')
+            let Some(encoded) = get(&format!("volumetric_fog_volume_{index}")) else {
+                continue;
+            };
+            let values: Option<Vec<f32>> = encoded
+                .split(',')
                 .map(|part| part.trim().parse::<f32>().ok())
                 .collect();
             if let Some(values) = values.filter(|values| values.len() == 6) {
                 s.volumetric_fog_volumes.push(frame::LocalFogVolume::new(
                     glam::Vec3::new(values[0], values[1], values[2]),
-                    values[3], values[4], values[5],
+                    values[3],
+                    values[4],
+                    values[5],
                 ));
             }
         }
