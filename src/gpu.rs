@@ -66,11 +66,8 @@ pub(crate) struct Uniform {
 /// time, ticks wind/glow/celestial/model playback and publishes scene lights
 /// exactly once; reflection, refraction, minimap and full-map views reuse this
 /// snapshot instead of advancing time or consuming a second publication.
-fn effect_emissive_rgb(material: [f32; 4], tint: [f32; 3]) -> glam::Vec3 {
-    let scaled = crate::model_material::scale_rgba(
-        material,
-        [tint[0], tint[1], tint[2], 1.0],
-    );
+fn effect_emissive_rgb(material: [f32; 4], tint: [f32; 4]) -> glam::Vec3 {
+    let scaled = crate::model_material::scale_rgba(material, tint);
     glam::Vec3::new(
         scaled[0].max(0.0),
         scaled[1].max(0.0),
@@ -5238,7 +5235,7 @@ impl Renderer {
                             }
                             let emission = effect_emissive_rgb(
                                 material.emissive,
-                                [q.color[0], q.color[1], q.color[2]],
+                                q.color,
                             );
                             let peak = emission.max_element();
                             if !peak.is_finite() || peak <= 1e-4 {
@@ -11426,10 +11423,12 @@ mod raywatcher_emissive_material_tests {
 
     #[test]
     fn effect_emission_uses_scaled_material_coefficients_not_sprite_brightness() {
-        let emission = effect_emissive_rgb([0.8, 0.4, 0.2, 1.0], [1.0, 0.5, 0.25]);
+        let emission = effect_emissive_rgb([0.8, 0.4, 0.2, 1.0], [1.0, 0.5, 0.25, 1.0]);
         let expected = glam::Vec3::new(0.8, 0.2, 0.05);
         assert!((emission - expected).length() < 1e-6);
-        assert_eq!(effect_emissive_rgb([0.0, 0.0, 0.0, 1.0], [10.0, 10.0, 10.0]), glam::Vec3::ZERO);
+        assert_eq!(effect_emissive_rgb([0.0, 0.0, 0.0, 1.0], [10.0, 10.0, 10.0, 1.0]), glam::Vec3::ZERO);
+        let alpha_independent = effect_emissive_rgb([0.8, 0.4, 0.2, 1.0], [1.0, 0.5, 0.25, 0.5]);
+        assert!((alpha_independent - glam::Vec3::new(0.8, 0.2, 0.05)).length() < 1e-6);
     }
 
     #[test]
