@@ -23,7 +23,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <memory>
 #include <thread>
+
+// PWE modification: declare the standard-library facilities used below explicitly.
 
 template<>
 struct std::default_delete<libdeflate_gdeflate_decompressor>
