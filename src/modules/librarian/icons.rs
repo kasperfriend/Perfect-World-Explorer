@@ -63,7 +63,7 @@ impl IconSheet {
                 return None;
             }
         };
-        match Self::from_parts(&txt_bytes, dds) {
+        match Self::from_parts(&txt_bytes, dds, stem) {
             Some(sheet) => Some(sheet),
             None => {
                 eprintln!("[Librarian] icon sheet {stem} has an invalid TXT/DDS header or dimensions");
@@ -72,7 +72,7 @@ impl IconSheet {
         }
     }
 
-    fn from_parts(txt_bytes: &[u8], dds: Vec<u8>) -> Option<Self> {
+    fn from_parts(txt_bytes: &[u8], dds: Vec<u8>, stem: &str) -> Option<Self> {
         if dds.len() < DDS_HEADER_BYTES || &dds[..4] != DDS_MAGIC {
             return None;
         }
@@ -423,7 +423,7 @@ mod tests {
         dds[136..144].copy_from_slice(&green_block);
 
         let txt = b"4\n4\n2\n2\nred.dds\ngreen.dds\n";
-        let sheet = IconSheet::from_parts(txt, dds).expect("valid synthetic sheet");
+        let sheet = IconSheet::from_parts(txt, dds, "test").expect("valid synthetic sheet");
         let (w, h, red_rgba) = sheet.decode_by_name("red.dds").expect("red cell");
         assert_eq!((w, h), (4, 4));
         assert_eq!(&red_rgba[..4], &[255, 0, 0, 255]);
