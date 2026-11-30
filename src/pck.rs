@@ -2,6 +2,10 @@
 //! Layout informed by GameForge's GPL-2.0-or-later Angelica importer.
 use flate2::Status;
 use flate2::{Decompress, FlushDecompress};
+
+#[cfg(windows)]
+#[path = "direct_storage.rs"]
+pub(crate) mod direct_storage;
 /// Platform-neutral view of the DirectStorage telemetry.
 ///
 /// DirectStorage is an optional platform bridge; the in-viewer loading overlay is
@@ -23,7 +27,7 @@ pub(crate) mod readout {
 
     #[cfg(windows)]
     pub(crate) fn stats() -> Stats {
-        let stats = crate::direct_storage::read_stats();
+        let stats = super::direct_storage::read_stats();
         Stats {
             attempts: stats.attempts,
             successes: stats.successes,
@@ -41,7 +45,7 @@ pub(crate) mod readout {
     /// One sentence describing what DirectStorage is doing right now.
     #[cfg(windows)]
     pub(crate) fn state_line(stats: Stats) -> String {
-        crate::direct_storage::state_line(crate::direct_storage::ReadStats {
+        super::direct_storage::state_line(super::direct_storage::ReadStats {
             attempts: stats.attempts,
             successes: stats.successes,
             fallbacks: stats.fallbacks,
@@ -88,7 +92,7 @@ fn at(f: &mut File, p: u64, n: usize) -> Result<Vec<u8>, String> {
     // queue when the user built against Microsoft's SDK and installed runtime.
     // Every request retains the original positional-read fallback.
     #[cfg(windows)]
-    if n >= 64 * 1024 && crate::direct_storage::read_range(f, p, &mut b) {
+    if n >= 64 * 1024 && super::direct_storage::read_range(f, p, &mut b) {
         return Ok(b);
     }
     f.seek(SeekFrom::Start(p))
@@ -1418,7 +1422,7 @@ pub fn read_entries_in(
             ranges.push((entry.offset as u64, bytes.as_mut_slice()));
             range_indices.push(index);
             if ranges.len() == BATCH_CAPACITY {
-                if crate::direct_storage::read_ranges(&first_and_rest[0].0, &mut ranges) {
+                if direct_storage::read_ranges(&first_and_rest[0].0, &mut ranges) {
                     for &index in &range_indices {
                         direct_storage_done[index] = true;
                     }
