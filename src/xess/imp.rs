@@ -185,7 +185,10 @@ impl Drop for XessLoader {
         if !self.context.is_null() {
             let rc = unsafe { (self.destroy_context)(self.context) };
             if rc != 0 {
-                crate::xess::diag(&format!("[XeSS] xessDestroyContext during loader teardown failed ({})", xess_result_name(rc)));
+                crate::xess::diag(&format!(
+                    "[XeSS] xessDestroyContext during loader teardown failed ({})",
+                    xess_result_name(rc)
+                ));
             }
             self.context = std::ptr::null_mut();
         }
@@ -346,7 +349,10 @@ impl XessUpscaler {
         let logging_rc =
             unsafe { (loader.set_logging)(context, XESS_LOGGING_LEVEL_INFO, xess_log_callback) };
         if logging_rc != 0 {
-            crate::xess::diag(&format!("[XeSS] xessSetLoggingCallback failed ({})", xess_result_name(logging_rc)));
+            crate::xess::diag(&format!(
+                "[XeSS] xessSetLoggingCallback failed ({})",
+                xess_result_name(logging_rc)
+            ));
         }
         let rc = unsafe { (loader.is_optimal_driver)(context) };
         if rc == 2 {
