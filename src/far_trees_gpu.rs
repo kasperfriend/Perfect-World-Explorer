@@ -1767,13 +1767,13 @@ impl FarTrees {
         }
         rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut out = String::new();
-        let _ = writeln!(
+        writeln!(
             out,
             "[SpeedTree RT Diagnostics] species_total={} nearby_species={} max_dist={:.0}",
             self.rt_species.len(),
             rows.len(),
             max_dist
-        );
+        ).expect("writing diagnostic text into String is infallible");
         // Aggregate leaf alpha-mask coverage across all nearby species to help
         // diagnose "patches" in reflections/shadows: sparse masks leave holes.
         let mut total_leaf_tris = 0usize;
@@ -1807,14 +1807,14 @@ impl FarTrees {
         } else {
             0.0
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "  [LEAF COVERAGE] total_leaf_tris={} zero_coverage_tris={} ({:.1}%) low_coverage_species={}",
             total_leaf_tris,
             total_zero_coverage,
             leaf_cov_pct,
             total_low_coverage,
-        );
+        ).expect("writing diagnostic text into String is infallible");
         for (nearest_d, near_cnt, np, sp) in rows {
             let d0 = sp.lod_diags.first().copied().unwrap_or_default();
             let warn = if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 {
@@ -1839,7 +1839,7 @@ impl FarTrees {
             } else {
                 "".to_string()
             };
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  species #{:03}: near_inst={} nearest={:.1}u at=({:.1},{:.1},{:.1}) h={:.1} comp={}x{} alpha=[{}..{}] lods={}{}{}",
                 sp.species_id,
@@ -1854,9 +1854,9 @@ impl FarTrees {
                 sp.lods.len(),
                 warn,
                 leaf_cov_warn,
-            );
+            ).expect("writing diagnostic text into String is infallible");
             for (li, ld) in sp.lod_diags.iter().enumerate() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "    LOD{}: branch={} frond={} frond_skip={} 3d_leaf={} bb_leaf={} leaf_skip={} masked={} unmasked_foliage={}",
                     li,
@@ -1868,7 +1868,7 @@ impl FarTrees {
                     ld.leaves_skipped,
                     ld.masked_tris,
                     ld.unmasked_foliage_tris,
-                );
+                ).expect("writing diagnostic text into String is infallible");
             }
         }
         out
