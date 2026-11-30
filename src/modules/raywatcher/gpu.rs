@@ -97,17 +97,23 @@ pub struct RayParams {
     pub fog_absorption_tint: [f32; 4],
     /// RGB self-emission colour and scalar emission strength.
     pub fog_emission: [f32; 4],
-    /// x=finite-source radius scale, y=local-light scattering strength.
+    /// x=finite-source radius scale, y=local-light strength, z=elapsed seconds, w=delta seconds.
     pub fog_light_controls: [f32; 4],
+    /// x=number of active, independently authored spherical fog volumes.
+    pub fog_volume_meta: [f32; 4],
+    /// xyz=center, w=radius for each local fog volume.
+    pub fog_volumes: [[f32; 4]; super::frame::MAX_LOCAL_FOG_VOLUMES],
+    /// x=density, y=edge softness; remaining components reserved.
+    pub fog_volume_density: [[f32; 4]; super::frame::MAX_LOCAL_FOG_VOLUMES],
 }
 
 /// Compact 6-word (24-byte) record per pixel: RGBA32F + packed depth/light + count/valid.
 pub const FOG_HISTORY_WORDS_PER_PIXEL: u64 = 6;
 pub const FOG_HISTORY_BYTES_PER_PIXEL: u64 = FOG_HISTORY_WORDS_PER_PIXEL * 4;
 pub const MAX_FOG_HISTORY_SAMPLES: u32 = 32;
-/// 3D camera-frustum fog volume: one froxel per 16x16 output pixels and 16 log-depth slices.
+/// 3D camera-frustum fog volume: one froxel per 16x16 output pixels and 32 log-depth slices.
 pub const FOG_FROXEL_DIVISOR: u32 = 16;
-pub const FOG_FROXEL_SLICES: u32 = 16;
+pub const FOG_FROXEL_SLICES: u32 = 32;
 /// Three float4 records per cell: source/scattering, RGB extinction/density confidence,
 /// and independent lighting variance/confidence.
 pub const FOG_FROXEL_BYTES_PER_CELL: u64 = 48;
@@ -452,9 +458,18 @@ impl RayParams {
             fog_light_controls: [
                 plan.volumetric_fog_light_radius_scale_milli as f32 / 1000.0,
                 plan.volumetric_fog_local_light_strength_milli as f32 / 1000.0,
-                0.0,
-                0.0,
+                params.elapsed_seconds.max(0.0),
+                params.delta_seconds.clamp(0.0, 0.25),
             ],
+            fog_volume_meta: [params.fog_volume_count.min(super::frame::MAX_LOCAL_FOG_VOLUMES as u32) as f32, 0.0, 0.0, 0.0],
+            fog_volumes: std::array::from_fn(|index| {
+                let volume = params.fog_volumes[index];
+                [volume.center.x, volume.center.y, volume.center.z, volume.radius]
+            }),
+            fog_volume_density: std::array::from_fn(|index| {
+                let volume = params.fog_volumes[index];
+                [volume.density, volume.edge_softness, 0.0, 0.0]
+            }),
         }
     }
 }
@@ -898,11 +913,20 @@ struct Params {
     fog_absorption_tint: vec4<f32>,
     fog_emission: vec4<f32>,
     fog_light_controls: vec4<f32>,
+    fog_volume_meta: vec4<f32>,
+    fog_volumes: array<vec4<f32>, 8>,
+    fog_volume_density: array<vec4<f32>, 8>,
 };
 
 struct FogVolume {
     scatter: vec3<f32>,
     transmittance: vec3<f32>,
+};
+
+struct FogFroxelHistory {
+    value: vec4<f32>,
+    extinction: vec4<f32>,
+    moments: vec4<f32>,
 };
 
 struct RestirReservoir {
@@ -1498,8 +1522,8 @@ fn fog_soft_point_visibility(
     let tangent = normalize(cross(axis, helper));
     let bitangent = cross(axis, tangent);
     var visible = 0.0;
-    for (var tap = 0u; tap < 2u; tap = tap + 1u) {
-        let angle = (f32(tap) + ign(vec2<u32>(seed, tap), seed)) * PI;
+    for (var tap = 0u; tap < 4u; tap = tap + 1u) {
+        let angle = (f32(tap) + ign(vec2<u32>(seed, tap), seed)) * 1.570796327;
         let radial = tangent * cos(angle) + bitangent * sin(angle);
         let direction = normalize(axis + radial * aperture);
         if (!occluded_point_light(
@@ -1513,7 +1537,7 @@ fn fog_soft_point_visibility(
             visible = visible + 1.0;
         }
     }
-    return visible * 0.5;
+    return visible * 0.25;
 }
 
 fn fog_soft_sun_visibility(
@@ -1527,8 +1551,8 @@ fn fog_soft_sun_visibility(
     let tangent = normalize(cross(axis, helper));
     let bitangent = cross(axis, tangent);
     var visible = 0.0;
-    for (var tap = 0u; tap < 3u; tap = tap + 1u) {
-        let angle = (f32(tap) + ign(vec2<u32>(seed, tap + 11u), seed ^ 0x68bc21ebu)) * 2.0943951;
+    for (var tap = 0u; tap < 4u; tap = tap + 1u) {
+        let angle = (f32(tap) + ign(vec2<u32>(seed, tap + 11u), seed ^ 0x68bc21ebu)) * 1.570796327;
         let radial = tangent * cos(angle) + bitangent * sin(angle);
         let direction = normalize(axis + radial * aperture);
         if (!occluded(
@@ -1541,7 +1565,7 @@ fn fog_soft_sun_visibility(
             visible = visible + 1.0;
         }
     }
-    return visible / 3.0;
+    return visible * 0.25;
 }
 
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
@@ -1600,21 +1624,45 @@ fn volume_local_light(
                 let effective_distance = max(light_distance - source_radius * 0.35, 0.0);
                 let falloff = point_light_falloff(effective_distance, light_pos_rad.w);
                 let ci = params.point_lights_col_int[light_index];
-                let direction = to_light / max(light_distance, 1e-4);
+                var direction = to_light / max(light_distance, 1e-4);
                 var shape_weight = 1.0;
-                if (shape == 1u) {
-                    let cone_cos = dot(normalize(axis_shape.xyz), -direction);
-                    shape_weight = smoothstep(source.z, max(source.y, source.z + 1e-3), cone_cos);
-                } else if (shape == 2u) {
-                    // One-sided area emitter; source radius later widens its penumbra.
-                    shape_weight = max(dot(normalize(axis_shape.xyz), -direction), 0.0);
+                var contribution = vec3<f32>(0.0);
+                var score = 0.0;
+                if (shape == 2u) {
+                    // Integrate a finite area emitter over four disk samples.
+                    let axis = normalize(axis_shape.xyz);
+                    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9);
+                    let tangent = normalize(cross(axis, helper));
+                    let bitangent = cross(axis, tangent);
+                    var area_radiance = vec3<f32>(0.0);
+                    var area_score = 0.0;
+                    for (var tap = 0u; tap < 4u; tap = tap + 1u) {
+                        let angle = (f32(tap) + ign(vec2<u32>(seed ^ light_index, tap), seed ^ 0x51ed270bu)) * 1.570796327;
+                        let radial = tangent * cos(angle) + bitangent * sin(angle);
+                        let emitter_position = light_pos_rad.xyz + radial * source_radius * 0.75;
+                        let sample_to_light = emitter_position - position;
+                        let sample_distance = length(sample_to_light);
+                        let sample_direction = sample_to_light / max(sample_distance, 1e-4);
+                        let one_sided = max(dot(axis, -sample_direction), 0.0);
+                        let sample_falloff = point_light_falloff(max(sample_distance - source_radius * 0.2, 0.0), light_pos_rad.w);
+                        let sample_phase = hg_phase(dot(sample_direction, ray_direction), clamp(params.fog_scattering.x, -0.2, 0.85)) * 12.5663706;
+                        area_radiance = area_radiance + ci.xyz * (ci.w * sample_falloff * one_sided * sample_phase * 0.18);
+                        area_score = area_score + luminance(ci.xyz) * ci.w * sample_falloff * one_sided;
+                    }
+                    contribution = area_radiance * 0.25;
+                    score = area_score * 0.25;
+                } else {
+                    if (shape == 1u) {
+                        let cone_cos = dot(normalize(axis_shape.xyz), -direction);
+                        shape_weight = smoothstep(source.z, max(source.y, source.z + 1e-3), cone_cos);
+                    }
+                    let phase = hg_phase(
+                        dot(direction, ray_direction),
+                        clamp(params.fog_scattering.x, -0.2, 0.85),
+                    ) * 12.5663706;
+                    contribution = ci.xyz * (ci.w * falloff * shape_weight * phase * 0.18);
+                    score = luminance(ci.xyz) * ci.w * falloff * shape_weight;
                 }
-                let phase = hg_phase(
-                    dot(direction, ray_direction),
-                    clamp(params.fog_scattering.x, -0.2, 0.85),
-                ) * 12.5663706;
-                let contribution = ci.xyz * (ci.w * falloff * shape_weight * phase * 0.18);
-                let score = luminance(ci.xyz) * ci.w * falloff * shape_weight;
                 if (falloff <= 0.0 || score <= 0.0) { continue; }
                 all_radiance = all_radiance + contribution;
 
@@ -1722,8 +1770,10 @@ fn fog_density(position: vec3<f32>) -> f32 {
     let elevated_layer = smoothstep(32.0, 65.0, altitude)
         * (1.0 - smoothstep(145.0, 230.0, altitude)) * 0.22;
     let high_haze = exp(-altitude * 0.0024) * 0.18;
-    let wind_time = params.frame.x * params.fog_controls.y * 0.012;
-    let wind = vec3<f32>(wind_time, 0.0, wind_time * 0.63);
+    // 0.72 world units/second preserves the old 60 Hz tuning without tying
+    // displacement to the number of rendered frames.
+    let wind_distance = params.fog_light_controls.z * params.fog_controls.y * 0.72;
+    let wind = vec3<f32>(wind_distance, 0.0, wind_distance * 0.63);
     let broad = fog_noise(position * 0.0032 + wind);
     let detail = fog_noise(position * 0.010 + wind * 1.8);
     var density = (ground_mist + valley_layer + elevated_layer + high_haze)
@@ -1735,7 +1785,19 @@ fn fog_density(position: vec3<f32>) -> f32 {
     if (params.fog_controls.z > 0.5) {
         density = density * mix(0.92, 1.42, fog_noise(position * 0.0018 + wind * 0.4));
     }
-    return clamp(density, 0.015, 2.5);
+    let volume_count = min(u32(params.fog_volume_meta.x), 8u);
+    for (var i = 0u; i < volume_count; i = i + 1u) {
+        let volume = params.fog_volumes[i];
+        let shape = params.fog_volume_density[i];
+        let radius = max(volume.w, 0.0);
+        let distance_to_center = distance(position, volume.xyz);
+        if (radius > 0.0 && distance_to_center < radius) {
+            let inner_radius = radius * (1.0 - clamp(shape.y, 0.02, 1.0));
+            let edge = 1.0 - smoothstep(inner_radius, radius, distance_to_center);
+            density = density + max(shape.x, 0.0) * edge;
+        }
+    }
+    return clamp(density, 0.015, 6.0);
 }
 
 
@@ -1863,6 +1925,30 @@ fn fog_froxel_read_moments(index: u32, previous: bool) -> vec4<f32> {
     return fog_froxels[selected_parity * fog_froxel_parity_stride() + index * 3u + 2u];
 }
 
+fn fog_froxel_history_lerp(a: FogFroxelHistory, b: FogFroxelHistory, t: f32) -> FogFroxelHistory {
+    return FogFroxelHistory(mix(a.value,b.value,t), mix(a.extinction,b.extinction,t), mix(a.moments,b.moments,t));
+}
+fn fog_froxel_history_at(x: u32, y: u32, z: u32) -> FogFroxelHistory {
+    let index = fog_froxel_cell_index(x,y,z);
+    return FogFroxelHistory(fog_froxel_read(index,true), fog_froxel_read_extinction(index,true), fog_froxel_read_moments(index,true));
+}
+fn fog_froxel_sample_previous_trilinear(position: vec3<f32>) -> FogFroxelHistory {
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let slices = max(u32(params.fog_froxel_meta.z), 1u);
+    let p = clamp(position, vec3<f32>(0.0), vec3<f32>(f32(fw-1u),f32(fh-1u),f32(slices-1u)));
+    let p0 = vec3<u32>(floor(p));
+    let p1 = min(p0 + vec3<u32>(1u), vec3<u32>(fw-1u,fh-1u,slices-1u));
+    let f = fract(p);
+    let z0 = fog_froxel_history_lerp(
+        fog_froxel_history_lerp(fog_froxel_history_at(p0.x,p0.y,p0.z),fog_froxel_history_at(p1.x,p0.y,p0.z),f.x),
+        fog_froxel_history_lerp(fog_froxel_history_at(p0.x,p1.y,p0.z),fog_froxel_history_at(p1.x,p1.y,p0.z),f.x),f.y);
+    let z1 = fog_froxel_history_lerp(
+        fog_froxel_history_lerp(fog_froxel_history_at(p0.x,p0.y,p1.z),fog_froxel_history_at(p1.x,p0.y,p1.z),f.x),
+        fog_froxel_history_lerp(fog_froxel_history_at(p0.x,p1.y,p1.z),fog_froxel_history_at(p1.x,p1.y,p1.z),f.x),f.y);
+    return fog_froxel_history_lerp(z0,z1,f.z);
+}
+
 fn fog_froxel_write(index: u32, value: vec4<f32>, extinction: vec4<f32>, moments: vec4<f32>) {
     let base = (u32(round(params.fog_history_meta.y)) & 1u) * fog_froxel_parity_stride() + index * 3u;
     fog_froxels[base] = value;
@@ -1949,7 +2035,8 @@ fn fog_froxel_inject(id: vec3<u32>) {
     var previous_moments = vec4<f32>(0.0);
     var history_projected = false;
     if (params.fog_history_meta.z > 0.5 && params.fog_froxel_meta.w > 0.5) {
-        let wind_step = vec3<f32>(params.fog_controls.y * 0.012, 0.0, params.fog_controls.y * 0.00756);
+        let wind_delta = params.fog_light_controls.w * params.fog_controls.y * 0.72;
+        let wind_step = vec3<f32>(wind_delta, 0.0, wind_delta * 0.63);
         let previous_position = position + wind_step;
         let clip = params.prev_vp * vec4<f32>(previous_position, 1.0);
         if (clip.w > 1e-4) {
@@ -1958,12 +2045,11 @@ fn fog_froxel_inject(id: vec3<u32>) {
             let previous_distance = length(previous_position - params.prev_eye.xyz);
             let slice_f = log(max(previous_distance, fog_start) / fog_start) / max(log_ratio, 1e-5) * f32(slices);
             if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && slice_f >= 0.0 && slice_f < f32(slices)) {
-                let old_xy = min(vec2<u32>(uv * vec2<f32>(f32(fw), f32(fh))), vec2<u32>(fw - 1u, fh - 1u));
-                let old_z = min(u32(floor(slice_f)), slices - 1u);
-                let old_index = fog_froxel_cell_index(old_xy.x, old_xy.y, old_z);
-                previous_value = fog_froxel_read(old_index, true);
-                previous_extinction = fog_froxel_read_extinction(old_index, true);
-                previous_moments = fog_froxel_read_moments(old_index, true);
+                let old_position = vec3<f32>(uv * vec2<f32>(f32(fw), f32(fh)) - vec2<f32>(0.5), slice_f - 0.5);
+                let previous_history = fog_froxel_sample_previous_trilinear(old_position);
+                previous_value = previous_history.value;
+                previous_extinction = previous_history.extinction;
+                previous_moments = previous_history.moments;
                 history_projected = previous_extinction.w > 0.0 || previous_moments.x > 0.0;
             }
         }
@@ -1995,40 +2081,41 @@ fn fog_froxel_inject(id: vec3<u32>) {
     fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, result_extinction, moments);
 }
 
-fn fog_froxel_bilinear(xy: vec2<f32>, z: u32) -> vec4<f32> {
+// Depth-aware XY reconstruction rejects froxel neighbours separated by a
+// receiver-depth discontinuity instead of spreading fog across walls.
+fn fog_froxel_depth_aware(xy: vec2<f32>, z: u32, pixel: vec2<u32>, read_extinction: bool) -> vec4<f32> {
     let fw = max(u32(params.fog_froxel_meta.x), 1u);
     let fh = max(u32(params.fog_froxel_meta.y), 1u);
-    let p = clamp(xy, vec2<f32>(0.0), vec2<f32>(f32(fw - 1u), f32(fh - 1u)));
+    let grid = max(vec2<u32>(u32(params.extents.x),u32(params.extents.y)),vec2<u32>(1u));
+    let p = clamp(xy,vec2<f32>(0.0),vec2<f32>(f32(fw-1u),f32(fh-1u)));
     let p0 = vec2<u32>(floor(p));
-    let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(fw - 1u, fh - 1u));
+    let p1 = min(p0+vec2<u32>(1u),vec2<u32>(fw-1u,fh-1u));
     let f = fract(p);
-    let a = mix(
-        fog_froxel_read(fog_froxel_cell_index(p0.x, p0.y, z), false),
-        fog_froxel_read(fog_froxel_cell_index(p1.x, p0.y, z), false),
-        f.x,
-    );
-    let b = mix(
-        fog_froxel_read(fog_froxel_cell_index(p0.x, p1.y, z), false),
-        fog_froxel_read(fog_froxel_cell_index(p1.x, p1.y, z), false),
-        f.x,
-    );
-    return mix(a, b, f.y);
-}
-
-fn fog_froxel_bilinear_extinction(xy: vec2<f32>, z: u32) -> vec4<f32> {
-    let fw = max(u32(params.fog_froxel_meta.x), 1u);
-    let fh = max(u32(params.fog_froxel_meta.y), 1u);
-    let p = clamp(xy, vec2<f32>(0.0), vec2<f32>(f32(fw - 1u), f32(fh - 1u)));
-    let p0 = vec2<u32>(floor(p));
-    let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(fw - 1u, fh - 1u));
-    let f = fract(p);
-    let a = mix(
-        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p0.y, z), false),
-        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p0.y, z), false), f.x);
-    let b = mix(
-        fog_froxel_read_extinction(fog_froxel_cell_index(p0.x, p1.y, z), false),
-        fog_froxel_read_extinction(fog_froxel_cell_index(p1.x, p1.y, z), false), f.x);
-    return mix(a, b, f.y);
+    let center_depth = textureLoad(src_gbuf_pos,vec2<i32>(pixel),0).w;
+    var total_weight = 0.0;
+    var sum = vec4<f32>(0.0);
+    for(var oy=0u;oy<2u;oy=oy+1u){
+        for(var ox=0u;ox<2u;ox=ox+1u){
+            let tap=vec2<u32>(select(p0.x,p1.x,ox==1u),select(p0.y,p1.y,oy==1u));
+            let base_weight=select(1.0-f.x,f.x,ox==1u)*select(1.0-f.y,f.y,oy==1u);
+            let tap_uv=(vec2<f32>(tap)+vec2<f32>(0.5))/vec2<f32>(f32(fw),f32(fh));
+            let tap_pixel=min(vec2<u32>(tap_uv*vec2<f32>(grid)),grid-vec2<u32>(1u));
+            let tap_depth=textureLoad(src_gbuf_pos,vec2<i32>(tap_pixel),0).w;
+            var depth_weight=0.0;
+            if(center_depth<=0.0 && tap_depth<=0.0){depth_weight=1.0;}
+            else if(center_depth>0.0 && tap_depth>0.0){
+                let delta=abs(center_depth-tap_depth);
+                if(delta<=max(8.0,center_depth*0.12)){depth_weight=exp(-delta/max(2.0,center_depth*0.035));}
+            }
+            let index=fog_froxel_cell_index(tap.x,tap.y,z);
+            let sample=select(fog_froxel_read(index,false),fog_froxel_read_extinction(index,false),read_extinction);
+            let weight=base_weight*depth_weight;
+            sum=sum+sample*weight;
+            total_weight=total_weight+weight;
+        }
+    }
+    if(total_weight<=1e-5){return vec4<f32>(0.0);}
+    return sum/total_weight;
 }
 
 fn fog_froxel_integrate(
@@ -2062,8 +2149,8 @@ fn fog_froxel_integrate(
         let segment_start = max(slice_near, fog_start);
         let segment_end = min(slice_far, integration_end);
         if (segment_end > segment_start) {
-            let medium = fog_froxel_bilinear(froxel_xy, z);
-            let extinction = max(fog_froxel_bilinear_extinction(froxel_xy, z).xyz, vec3<f32>(0.0));
+            let medium = fog_froxel_depth_aware(froxel_xy, z, pixel, false);
+            let extinction = max(fog_froxel_depth_aware(froxel_xy, z, pixel, true).xyz, vec3<f32>(0.0));
             let sigma_t = max(extinction, vec3<f32>(1e-7));
             let ds = segment_end - segment_start;
             let segment_transmittance = exp(-sigma_t * ds);
