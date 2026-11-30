@@ -17,6 +17,8 @@
 #![allow(dead_code)]
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../pck.rs"]
 mod pck;
 #[path = "../scenery_visibility.rs"]

@@ -9,16 +9,20 @@
 # borrow reborrow. None of them can make a map draw nothing, which is the
 # failure the audit exists to find. `let _ =` on a *content* read is not
 # allowed here: it would be a Fix.
-src/model_dds.rs:191 unreachable bytes past the declared mip chain are ignored on purpose; a short file is refused above, so nothing is lost
+
+src/model_dds.rs:192 unreachable bytes past the declared mip chain are ignored on purpose; a short file is refused above, so nothing is lost
 src/gfx_light.rs:366 unreachable the version gate was removed deliberately; `version` is kept only to document what used to gate the layout
 src/direct_storage.rs:195 unreachable the non-DirectStorage build's stub; there is no result to lose when the feature is compiled out
 src/latency.rs:309 unreachable an end-of-frame latency marker's return code is a driver status, not content; no loader category owns it
 src/objects.rs:273 unreachable OnceLock::set: a second logger would be a programming error, and the first is the one used
-src/gfx_file.rs:1395 unreachable `accurate_aabb` is intentionally unread: the flag describes a bound this build derives instead
+src/gfx_file.rs unreachable `accurate_aabb` is intentionally unread: the flag describes a bound this build derives instead code: let _ = accurate_aabb;
 src/gfx_player.rs:1748 unreachable `root_path` is intentionally unread at this call site; the path is carried by the element
 src/gfx_player.rs:3349 unreachable let-else on a control that is not a Fractal: this loop asks for the Fractal, so another kind is not a loss
 src/xess/imp.rs:323 unreachable `queue` is kept alive past the call; no result
 src/xess/fg.rs:506 unreachable `queue` is kept alive past the call; no result
+src/windows_setup.rs:1303 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
+src/windows_setup.rs:1434 unreachable recv_timeout on a ready signal is advisory: the timeout is the point
+src/windows_setup.rs:1450 unreachable thread.join on a worker whose result is read through the channel above
 src/world_audio.rs:220 unreachable mpsc send to the mixer: a closed receiver means audio is shutting down
 src/world_audio.rs:222 unreachable `request` is dropped after a failed send, which is the same as the receiver being gone
 src/world_audio.rs:290 unreachable mpsc status to the UI: a closed receiver means the window is gone
@@ -33,19 +37,18 @@ src/world_handoff.rs:236 unreachable child.wait after kill; the exit status of a
 src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
-src/world_objects.rs:653 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:678 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:687 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:702 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:718 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:712 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:966 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:847 unreachable mpsc error to the UI: a closed receiver means the window is gone
+src/world_objects.rs:923 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:877 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:913 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:886 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:933 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1302 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:539 unreachable an SDK destroy call's status: the context is being torn down
 src/fsr/fg.rs:333 unreachable an SDK destroy call's status: the context is being torn down
-src/fsr/imp.rs:1179 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:416 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:477 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:567 unreachable an SDK marker call's status: a marker is not content
@@ -53,24 +56,21 @@ src/xess/fg.rs:834 unreachable an SDK destroy call's status: the context is bein
 src/xess/imp.rs:186 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/xell.rs:197 unreachable an SDK latency-marker call's status: a marker is not content
 src/xess/xell.rs:204 unreachable an SDK destroy call's status: the context is being torn down
-src/gfx_file.rs:1564 unreachable an absent ShaderFile is the documented default for a pixel shader, not a lost value
-src/gfx_file.rs:1565 unreachable an absent ShaderTex is the documented default for a pixel shader, not a lost value
-src/gfx_file.rs:1615 unreachable an absent Name is the documented default; the element is still built and drawn
-src/gfx_file.rs:1620 unreachable an absent TexFile is the documented default; the caller names the fallback texture
-src/gfx_file.rs:1621 unreachable an absent BindEle is the documented default, i.e. unbound
-src/gfx_file.rs:1634 unreachable an absent DummyEle is the documented default, i.e. no dummy element
-src/gfx_file.rs:1871 unreachable an absent ModelPath is the documented default for a model element
-src/gfx_file.rs:1872 unreachable an absent ModelActName is the documented default, i.e. no action
-src/gfx_file.rs:1883 unreachable an absent Path is the documented default for a wave element
-src/gfx_file.rs:1476 unreachable peek past end of a token stream is end-of-input, not a lost value
+src/gfx_file.rs unreachable an absent Name is the documented default; the element is still built and drawn code: name: lookup.one("Name").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent TexFile is the documented default; the caller names the fallback texture code: texture: lookup.one("TexFile").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent BindEle is the documented default, i.e. unbound code: bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent DummyEle is the documented default, i.e. no dummy element code: dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent ModelPath is the documented default for a model element code: path: lookup.one("ModelPath").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent ModelActName is the documented default, i.e. no action code: action: lookup.one("ModelActName").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable an absent Path is the documented default for a wave element code: path: lookup.one("Path").unwrap_or_default().to_string(),
+src/gfx_file.rs unreachable peek past end of a token stream is end-of-input, not a lost value code: reader.peek().unwrap_or_default()
 src/weather_gpu.rs:68 unreachable an absent size_variation is the documented default of a uniform effect
 src/weather_gpu.rs:70 unreachable an absent size_variation is the documented default of a uniform effect
 src/weather_gpu.rs:74 unreachable an absent count is the documented default of a uniform effect
 src/weather_gpu.rs:76 unreachable an absent count is the documented default of a uniform effect
-src/weather_gpu.rs:313 unreachable an absent field is the documented default of a uniform
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
-src/dlss/imp.rs:912 unreachable an absent SDK frame-generation option is the documented default value
+src/world_page_cache.rs:147 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter
 src/fsr/fg.rs:568 unreachable an absent SDK option is the documented default value
 src/fsr/fg.rs:578 unreachable an absent SDK option is the documented default value
 src/model_asset.rs:362 unreachable an absent optional field is the documented default of the record
@@ -81,6 +81,8 @@ src/terrain_store.rs:676 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:689 unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O
 src/terrain_store.rs:859 unreachable a cleanup unlink of a temp file
 src/terrain_store.rs:861 unreachable a cleanup unlink of a temp file
+src/world_page_cache.rs:275 unreachable a cache eviction unlink; a failure is retried on the next write
+src/world_page_cache.rs:334 unreachable a cache eviction unlink; a failure is retried on the next write
 src/world_catalog.rs:90 unreachable an absent record set is the documented default: this instance simply has no list entry
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
 # `continuation_path` returns None when there is no such continuation, and that
@@ -88,8 +90,11 @@ src/grass_random.rs:144 unreachable else-continue over a hash seed selection; ev
 # check above has already proven `n` is in range. A stem-less path cannot occur
 # because a package rejected every path without a file stem when it opened.
 src/pck.rs unreachable caller already range-checked n; the stem exists because Package::open rejects a path without one; code: let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
+
+src/windows_setup.rs:1334 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
 src/world_handoff.rs:205 unreachable mpsc window-shown signal to the UI: a closed receiver means the window is gone
 src/loading_screen.rs:714 unreachable pre-epoch system clock falls back to zero duration for random seed
+src/windows_setup.rs:454 unreachable mpsc progress send to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:117 unreachable an absent optional field is the documented default of the handoff request
 src/world_handoff.rs:127 unreachable an unlink of a stale marker
 src/world_handoff.rs:128 unreachable an unlink of a stale marker
@@ -117,11 +122,4 @@ src/gpu.rs unreachable the harvest poll installs the completed scene in its cach
 src/gpu.rs unreachable refusing an identical initial day/night pairing leaves the seeded sky transition state valid; code: let _ = sky_transition.author(
 src/dlss/loader.rs unreachable OnceLock::set can fail only when another initialisation already won; CORE.get below uses the live core singleton; code: let _ = CORE.set(core);
 src/fsr/imp.rs unreachable this implementation keeps the same queue parameter as the shared FSR constructor but builds the native queue from the DX12 device; code: let _ = queue;
-src/model_draw_gpu.rs:721 unreachable the let-else guard returns when no alpha receiver or indexed mesh is available; there is no drawable alpha mesh in that case
-src/windows_setup.rs unreachable mpsc send to the UI: a closed receiver means the window is gone; code: let _ = tx.send(message);
-src/windows_setup.rs unreachable mpsc ready signal: a closed receiver means the caller stopped waiting; code: let _ = ready_tx.send(());
-src/windows_setup.rs unreachable recv_timeout is an advisory ready signal; the timeout is expected; code: let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
-src/windows_setup.rs unreachable the worker result is delivered through the channel; joining only waits for shutdown; code: let _ = thread.join();
-src/world_page_cache.rs unreachable a clock before the Unix epoch yields zero; the nonce also carries a counter; code: .unwrap_or_default()
-src/world_page_cache.rs unreachable removing an incomplete temporary cache is best-effort cleanup; code: let _ = fs::remove_dir_all(&self.temp);
-src/world_page_cache.rs unreachable removing an evicted cache directory is best-effort; a failed removal is retried on the next write; code: let _ = fs::remove_dir_all(&self.dir);
+src/model_draw_gpu.rs:727 unreachable the let-else guard returns when no alpha receiver or indexed mesh is available; there is no drawable alpha mesh in that case

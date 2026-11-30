@@ -87,46 +87,57 @@ impl Atlas {
         reserve: usize,
         allow_reduce: bool,
     ) -> Option<Slot> {
+        self.allocate_aligned(width, height, reserve, allow_reduce, UNIT)
+    }
+    /// Allocate on an explicit power-of-two grid. BC tiles use 512px alignment,
+    /// keeping all eight mip levels independently aligned to 4x4 BC blocks.
+    pub fn allocate_aligned(
+        &mut self,
+        width: usize,
+        height: usize,
+        reserve: usize,
+        allow_reduce: bool,
+        alignment: usize,
+    ) -> Option<Slot> {
+        if alignment < UNIT || alignment % UNIT != 0 || !alignment.is_power_of_two() {
+            return None;
+        }
+        let step = alignment / UNIT;
         let mut w = width.clamp(UNIT, SIDE).next_power_of_two() / UNIT;
         let mut h = height.clamp(UNIT, SIDE).next_power_of_two() / UNIT;
         loop {
-            if w * h <= self.free.saturating_sub(reserve) {
-                for y in 0..=GRID - h {
-                    // A set bit is free across every row of this rectangle.
-                    let mut starts = !self.used[y..y + h].iter().fold(0, |a, &b| a | b);
-                    // Widths are powers of two: each intersection doubles the
-                    // contiguous run length represented by each surviving bit.
-                    let mut run = 1;
-                    while run < w && starts != 0 {
-                        starts &= starts >> run;
-                        run *= 2;
+            if w <= GRID && h <= GRID && w * h <= self.free.saturating_sub(reserve) {
+                for y in (0..=GRID - h).step_by(step) {
+                    for x in (0..=GRID - w).step_by(step) {
+                        let mask = if w == GRID {
+                            u32::MAX
+                        } else {
+                            ((1u32 << w) - 1) << x
+                        };
+                        if self.used[y..y + h].iter().all(|row| row & mask == 0) {
+                            for row in &mut self.used[y..y + h] {
+                                *row |= mask;
+                            }
+                            self.free -= w * h;
+                            return Some(Slot {
+                                x: x * UNIT,
+                                y: y * UNIT,
+                                w: w * UNIT,
+                                h: h * UNIT,
+                            });
+                        }
                     }
-                    if starts == 0 {
-                        continue;
-                    }
-                    let x = starts.trailing_zeros() as usize;
-                    let mask = (u32::MAX >> (GRID - w)) << x;
-                    for row in &mut self.used[y..y + h] {
-                        *row |= mask;
-                    }
-                    self.free -= w * h;
-                    return Some(Slot {
-                        x: x * UNIT,
-                        y: y * UNIT,
-                        w: w * UNIT,
-                        h: h * UNIT,
-                    });
                 }
             }
             if !allow_reduce || (w == 1 && h == 1) {
                 return None;
             }
             if w >= h && w > 1 {
-                w /= 2
+                w /= 2;
             } else if h > 1 {
-                h /= 2
+                h /= 2;
             } else {
-                w /= 2
+                w /= 2;
             }
         }
     }

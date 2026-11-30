@@ -185,10 +185,12 @@ pub struct SkyGpu {
     pipeline: wgpu::RenderPipeline,
     normal: wgpu::BindGroup,
     reflected: wgpu::BindGroup,
-    normal_buf: wgpu::Buffer,
-    reflected_buf: wgpu::Buffer,
+    normal_buf: crate::mem_stats::TrackedGpuBuffer,
+    reflected_buf: crate::mem_stats::TrackedGpuBuffer,
     layout: wgpu::BindGroupLayout,
     skies_view: wgpu::TextureView,
+    _texture: crate::mem_stats::TrackedGpuTexture,
+    _depth_dummy: crate::mem_stats::TrackedGpuTexture,
     sampler: wgpu::Sampler,
     roof_sampler: wgpu::Sampler,
     depth_sampler: wgpu::Sampler,
@@ -984,20 +986,23 @@ impl SkyGpu {
         }
         let glow_center = glow_lookup_center(&frames[9], &frames[11]);
         let moon_halo_offset = moon_halo_uv_offset(&frames[10], &frames[12]);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("client sky images"),
-            size: wgpu::Extent3d {
-                width: 512,
-                height: 512,
-                depth_or_array_layers: 15,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("client sky images"),
+                size: wgpu::Extent3d {
+                    width: 512,
+                    height: 512,
+                    depth_or_array_layers: 15,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         for (i, img) in frames.iter().enumerate() {
             // Clamp to edge horizontally and vertically except along u, where
             // the client relies on the texture run ending exactly at the seam.
@@ -1052,52 +1057,58 @@ impl SkyGpu {
             ..Default::default()
         });
         let make_buf = || {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sky camera"),
-                contents: bytemuck::bytes_of(&Uniform {
-                    inv: Mat4::IDENTITY.to_cols_array_2d(),
-                    time: [12., 0., 0., 0.],
-                    celestial: [0.; 4],
-                    celestial2: [0.; 4],
-                    background: [0.18, 0.32, 0.48, 1.],
-                    tint: [1.; 4],
-                    // Committed set 0 with weight zero: the shader leaves the
-                    // hour blend untouched until `begin_frame` uploads a frame.
-                    sets: [0., 0., 0., 12.],
-                    glow_center,
-                    moon_glow: [
-                        moon_halo_offset[0],
-                        moon_halo_offset[1],
-                        if glow_layers[1] { 1. } else { 0. },
-                        0.,
-                    ],
-                    // No rotation until `begin_frame` uploads the first frame:
-                    // the sphere's angles start at zero in the client too
-                    // (`0x7995e0` clears +0x10..+0x18).
-                    sky: [0.; 4],
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("sky camera"),
+                    contents: bytemuck::bytes_of(&Uniform {
+                        inv: Mat4::IDENTITY.to_cols_array_2d(),
+                        time: [12., 0., 0., 0.],
+                        celestial: [0.; 4],
+                        celestial2: [0.; 4],
+                        background: [0.18, 0.32, 0.48, 1.],
+                        tint: [1.; 4],
+                        // Committed set 0 with weight zero: the shader leaves the
+                        // hour blend untouched until `begin_frame` uploads a frame.
+                        sets: [0., 0., 0., 12.],
+                        glow_center,
+                        moon_glow: [
+                            moon_halo_offset[0],
+                            moon_halo_offset[1],
+                            if glow_layers[1] { 1. } else { 0. },
+                            0.,
+                        ],
+                        // No rotation until `begin_frame` uploads the first frame:
+                        // the sphere's angles start at zero in the client too
+                        // (`0x7995e0` clears +0x10..+0x18).
+                        sky: [0.; 4],
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
+                crate::mem_stats::Category::Other,
+            )
         };
         let normal_buf = make_buf();
         let reflected_buf = make_buf();
         // Dummy 1×1 depth for init — no terrain depth yet. Real depth view is
         // rebound each frame via set_depth(); the shader samples it at 6 taps
         // around glow_center.zw (0x7855c0 54-pt mask → 0x786840 → ps/solarflare_14 6×0.4).
-        let depth_dummy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sky depth dummy"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let depth_dummy = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sky depth dummy"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let depth_dummy_view = depth_dummy.create_view(&Default::default());
         let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sky depth sampler"),
@@ -1241,6 +1252,8 @@ impl SkyGpu {
             reflected_buf,
             layout,
             skies_view: view,
+            _texture: texture,
+            _depth_dummy: depth_dummy,
             sampler,
             roof_sampler,
             depth_sampler,

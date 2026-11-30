@@ -871,6 +871,7 @@ impl FrameGeneration {
         queue: &wgpu::Queue,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
         frame_time_ms: f32,
         reset: bool,
@@ -921,6 +922,10 @@ impl FrameGeneration {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });

@@ -30,6 +30,8 @@ mod gpu {
         })
     }
 }
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../simple_water_gpu.rs"]
 mod simple_water_gpu;
 #[path = "../water_gpu.rs"]

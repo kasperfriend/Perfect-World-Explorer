@@ -7,6 +7,8 @@ mod color_chain;
 mod display_gamma;
 #[path = "../gamma_curve.rs"]
 mod gamma_curve;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../present_encode.rs"]
 mod present_encode;
 

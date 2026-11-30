@@ -435,6 +435,7 @@ pub(crate) fn hr_ok(hr: winapi::shared::winerror::HRESULT) -> bool {
 pub(crate) struct NativeTexture2D {
     pub(crate) resource: d3d12::Resource,
     pub(crate) texture: wgpu::Texture,
+    _allocation: crate::mem_stats::Allocation,
 }
 
 /// One heap/format combination to attempt when the requested creation
@@ -778,7 +779,16 @@ impl NativeTexture2D {
         let texture = unsafe {
             device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc)
         };
-        Ok(NativeTexture2D { resource, texture })
+        let allocation_bytes =
+            crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1);
+        Ok(NativeTexture2D {
+            resource,
+            texture,
+            _allocation: crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::RenderTarget,
+                allocation_bytes,
+            ),
+        })
     }
 }
 
@@ -807,7 +817,7 @@ pub(crate) struct FsrComposite {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// `(strength, 1/width, 1/height, 0)`, written per draw.
-    sharpen: wgpu::Buffer,
+    sharpen: crate::mem_stats::TrackedGpuBuffer,
 }
 
 impl FsrComposite {
@@ -904,12 +914,15 @@ impl FsrComposite {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let sharpen = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fsr composite sharpen"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sharpen = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fsr composite sharpen"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             pipeline,
             pipeline_decode,
@@ -1176,10 +1189,21 @@ impl NativeCommandRing {
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[index];
         if slot.retired != 0 && self.fence.get_value() < slot.retired {
-            let _ = self
+            let wait_hr = self
                 .fence
                 .set_event_on_completion(self.fence_event, slot.retired);
+            if wait_hr < 0 {
+                return Err(format!(
+                    "{tag}: ID3D12Fence::SetEventOnCompletion failed (HRESULT 0x{wait_hr:08x})"
+                ));
+            }
             self.fence_event.wait(5_000);
+            if self.fence.get_value() < slot.retired {
+                return Err(format!(
+                    "{tag}: timed out waiting for D3D12 fence value {}",
+                    slot.retired
+                ));
+            }
         }
         slot.allocator.reset();
         let hr = slot
@@ -1582,6 +1606,7 @@ impl FsrUpscaler {
         color: &wgpu::Texture,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
         lens: crate::fsr::CameraLens,
         sharpness: f32,
@@ -1661,6 +1686,10 @@ impl FsrUpscaler {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });

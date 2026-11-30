@@ -1,6 +1,7 @@
-//! Borrowed authored DDS block/mip data for model textures. Keep every authored
-//! level; silently regenerating a new mip chain changes alpha and light edges.
-//! This parser does not implement texture shaders, cube maps, DX10 or decoding.
+//! Borrowed authored DDS block/mip data for model textures. Preserve every
+//! authored level exactly; the GPU upload module is responsible for generating
+//! only missing tail mips. This parser does not implement texture shaders, cube
+//! maps, DX10 or decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Dxt1,

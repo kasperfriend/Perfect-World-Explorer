@@ -4,6 +4,8 @@
 mod app_paths;
 #[path = "../bmd.rs"]
 mod bmd;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 // The baked draw-state table is shared with the production scenery path.
 #[path = "../angelica_pck.rs"]
 #[allow(dead_code)]
@@ -18,6 +20,8 @@ mod objects;
 mod pck;
 #[path = "../scene.rs"]
 mod scene;
+#[path = "../scenery_bc.rs"]
+mod scenery_bc;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
 #[path = "../texture_atlas.rs"]
@@ -70,6 +74,7 @@ fn page(right: bool, shared: bool) -> Page {
         vertices,
         indices: vec![0, 1, 2],
         atlas,
+        compressed_atlas: None,
         shared_atlas: shared.then_some(0),
         processed: 1,
         used_height: 128,
@@ -90,6 +95,18 @@ fn page(right: bool, shared: bool) -> Page {
         }],
     }
     .finish()
+}
+fn fractional_alpha_page() -> Page {
+    let mut page = page(false, false);
+    // Exercise the production BC3 path for translucent scenery texels and
+    // ensure the page's independently stored mip payload is uploaded too.
+    page.atlas[3] = 128;
+    for mip in &mut page.mips {
+        if mip.len() >= 4 {
+            mip[3] = 128;
+        }
+    }
+    page
 }
 fn render(
     d: &wgpu::Device,
@@ -180,10 +197,11 @@ fn main() {
     let instance = wgpu::Instance::default();
     let adapter =
         pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
+    let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
     let (d, q) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: bc_features,
             required_limits: wgpu::Limits::default(),
         },
         None,
@@ -235,6 +253,8 @@ fn main() {
         mipmap_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    let mut shared_source = page(false, false);
+    shared_source.prepare_compressed_atlas().unwrap();
     let mut shared = vec![GpuPage::upload(
         &d,
         &q,
@@ -242,7 +262,7 @@ fn main() {
         &sampler,
         &normal,
         &reflected,
-        page(false, false),
+        shared_source,
     )];
     let second = GpuPage::upload_world(
         &d,
@@ -255,7 +275,41 @@ fn main() {
         page(true, true),
     );
     assert!(second.shares_atlas_with(&shared[0]));
+    assert_eq!(
+        shared[0].atlas_format(),
+        if bc_features.is_empty() {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::Bc1RgbaUnorm
+        },
+        "the source page should use the supported compact atlas format"
+    );
     shared.push(second);
+    let mut fractional_page = fractional_alpha_page();
+    fractional_page.prepare_compressed_atlas().unwrap();
+    let fractional_gpu = GpuPage::upload(
+        &d,
+        &q,
+        &layout,
+        &sampler,
+        &normal,
+        &reflected,
+        fractional_page,
+    );
+    assert_eq!(
+        fractional_gpu.atlas_format(),
+        if bc_features.is_empty() {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::Bc3RgbaUnorm
+        },
+        "fractional-alpha scenery must use BC3 when supported"
+    );
+    drop(fractional_gpu);
+    let mut reference_first = page(true, false);
+    reference_first.prepare_compressed_atlas().unwrap();
+    let mut reference_second = page(false, false);
+    reference_second.prepare_compressed_atlas().unwrap();
     let reference = vec![
         GpuPage::upload(
             &d,
@@ -264,7 +318,7 @@ fn main() {
             &sampler,
             &normal,
             &reflected,
-            page(true, false),
+            reference_first,
         ),
         GpuPage::upload(
             &d,
@@ -273,7 +327,7 @@ fn main() {
             &sampler,
             &normal,
             &reflected,
-            page(false, false),
+            reference_second,
         ),
     ];
     assert!(!reference[0].shares_atlas_with(&reference[1]));

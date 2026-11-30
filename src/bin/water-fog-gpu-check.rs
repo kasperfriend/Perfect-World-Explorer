@@ -10,6 +10,8 @@
 use wgpu::util::DeviceExt;
 #[path = "../fog_matrix.rs"]
 mod fog_matrix;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../water_gpu.rs"]
 mod water_gpu;
 /// Minimal stand-in: the water module only needs the vertex stride and layout.

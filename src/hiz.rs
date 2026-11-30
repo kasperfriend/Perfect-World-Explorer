@@ -131,14 +131,14 @@ pub struct Pyramid {
     source_extent: (u32, u32),
     downsample_depth: bool,
     levels: Vec<LevelInfo>,
-    texture: wgpu::Texture,
+    texture: crate::mem_stats::TrackedGpuTexture,
     view: wgpu::TextureView,
     level_views: Vec<wgpu::TextureView>,
-    _dummy_texture: wgpu::Texture,
+    _dummy_texture: crate::mem_stats::TrackedGpuTexture,
     dummy_view: wgpu::TextureView,
     pipeline: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
-    _params: Vec<wgpu::Buffer>,
+    _params: Vec<crate::mem_stats::TrackedGpuBuffer>,
     /// Bind groups are immutable until the scene-depth texture is resized.
     depth_bindings: Option<Vec<wgpu::BindGroup>>,
 }
@@ -218,22 +218,25 @@ impl Pyramid {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("reversed-Z minimum depth pyramid"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("reversed-Z minimum depth pyramid"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("Hi-Z full mip texture view"),
             format: Some(wgpu::TextureFormat::R32Float),
@@ -260,20 +263,23 @@ impl Pyramid {
             .collect();
         // Level zero's unused source binding must not alias its destination
         // storage view, even though mode=0 never loads it.
-        let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Hi-Z unused source mip fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let dummy_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Hi-Z unused source mip fallback"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let dummy_view = dummy_texture.create_view(&Default::default());
 
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -369,11 +375,14 @@ impl Pyramid {
                 mode,
                 pad: 0,
             };
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Hi-Z level parameters"),
-                contents: bytemuck::bytes_of(&data),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Hi-Z level parameters"),
+                    contents: bytemuck::bytes_of(&data),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             params.push(uniform);
         }
         Ok(Self {

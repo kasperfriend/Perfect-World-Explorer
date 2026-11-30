@@ -181,6 +181,7 @@ mod imp {
     use winapi::um::d3dcommon::ID3DBlob;
 
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
+    use crate::mem_stats::{dynamic_reallocated, Allocation, Category, DynamicBufferKind};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
         RayParams, RestirReservoir, COLOUR_FORMAT, GUIDE_FORMAT, SKY_ENV_HEIGHT, SKY_ENV_WIDTH,
@@ -264,6 +265,8 @@ mod imp {
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL: u32 = 0;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL: u32 = 1;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION: u32 = 0x2;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY: u32 = 0x10;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4;
     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD: u32 = 0x8;
@@ -323,6 +326,11 @@ mod imp {
     // Exact COM vtable indices verified against Microsoft DirectX-Headers `d3d12.h`.
     const DEVICE5_SLOT_GET_PREBUILD_INFO: usize = 63;
     const CMDLIST4_SLOT_BUILD_AS: usize = 72;
+    // ID3D12GraphicsCommandList4 appends EmitPostbuildInfo at slot 73 and
+    // CopyRaytracingAccelerationStructure at slot 74.
+    const CMDLIST4_SLOT_COPY_AS: usize = 74;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE: u32 = 0;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT: u32 = 1;
 
     #[repr(C)]
     #[derive(Default)]
@@ -395,6 +403,13 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct PostbuildInfoDesc {
+        dest_buffer: u64,
+        info_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct InstanceDesc {
         transform: [[f32; 4]; 3],
         instance_id_and_mask: u32,
@@ -415,6 +430,7 @@ mod imp {
         assert!(size_of::<RawSrvDesc>() == size_of::<d12::D3D12_SHADER_RESOURCE_VIEW_DESC>());
         assert!(size_of::<InstanceDesc>() == 64);
         assert!(size_of::<PrebuildInfo>() == 24);
+        assert!(size_of::<PostbuildInfoDesc>() == 16);
     };
 
     #[cfg(pwe_dxr_shader)]
@@ -466,6 +482,43 @@ mod imp {
         let f: unsafe extern "system" fn(*mut c_void, *const BuildAsDesc, UINT, *const c_void) =
             std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
         f(cmdlist4, desc as *const BuildAsDesc, 0, null());
+    }
+
+    /// Build an AS and ask DXR to write its compacted byte count immediately
+    /// after the build. Supplying postbuild info to the build itself avoids an
+    /// extra barrier between the AS build and its size query.
+    #[inline]
+    unsafe fn cmdlist4_build_as_with_postbuild(
+        cmdlist4: *mut c_void,
+        desc: &BuildAsDesc,
+        postbuild: &PostbuildInfoDesc,
+    ) {
+        let vtbl = *(cmdlist4 as *const *const usize);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const BuildAsDesc,
+            UINT,
+            *const PostbuildInfoDesc,
+        ) = std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_BUILD_AS));
+        f(
+            cmdlist4,
+            desc as *const BuildAsDesc,
+            1,
+            postbuild as *const PostbuildInfoDesc,
+        );
+    }
+
+    #[inline]
+    unsafe fn cmdlist4_copy_as(cmdlist4: *mut c_void, dest: u64, src: u64) {
+        let vtbl = *(cmdlist4 as *const *const usize);
+        let f: unsafe extern "system" fn(*mut c_void, u64, u64, u32) =
+            std::mem::transmute(*vtbl.add(CMDLIST4_SLOT_COPY_AS));
+        f(
+            cmdlist4,
+            dest,
+            src,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+        );
     }
 
     pub fn probe_hardware_rt(device: &wgpu::Device) -> (bool, Option<String>) {
@@ -527,6 +580,11 @@ mod imp {
         gpu_va: u64,
         size: u64,
         mapped: *mut u8,
+        category: Category,
+        /// True only for DXR AS-build scratch allocations, so fence retirement
+        /// can report the memory actually released without counting staging.
+        is_scratch: bool,
+        _allocation: Allocation,
     }
 
     impl Drop for RawBuffer {
@@ -547,6 +605,24 @@ mod imp {
             heap_type: d12::D3D12_HEAP_TYPE,
             flags: d12::D3D12_RESOURCE_FLAGS,
             initial_state: d12::D3D12_RESOURCE_STATES,
+        ) -> Result<Self, String> {
+            Self::create_with_category(
+                device,
+                size,
+                heap_type,
+                flags,
+                initial_state,
+                Category::Other,
+            )
+        }
+
+        unsafe fn create_with_category(
+            device: *mut d12::ID3D12Device,
+            size: u64,
+            heap_type: d12::D3D12_HEAP_TYPE,
+            flags: d12::D3D12_RESOURCE_FLAGS,
+            initial_state: d12::D3D12_RESOURCE_STATES,
+            category: Category,
         ) -> Result<Self, String> {
             let size = size.max(256);
             let heap = d12::D3D12_HEAP_PROPERTIES {
@@ -592,6 +668,9 @@ mod imp {
                 gpu_va,
                 size,
                 mapped: null_mut(),
+                category,
+                is_scratch: false,
+                _allocation: Allocation::new(category, size),
             })
         }
 
@@ -635,6 +714,22 @@ mod imp {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len());
             (*self.resource).Unmap(0, null());
             Ok(())
+        }
+
+        /// Read the compacted-size UINT64 from a completed D3D12 readback buffer.
+        unsafe fn readback_u64(&self) -> Result<u64, String> {
+            let read_range = d12::D3D12_RANGE { Begin: 0, End: 8 };
+            let mut mapped: *mut c_void = null_mut();
+            let hr = (*self.resource).Map(0, &read_range, &mut mapped);
+            if hr < 0 || mapped.is_null() {
+                return Err(format!(
+                    "DXR compacted-size readback Map failed (0x{hr:08x})"
+                ));
+            }
+            let value = std::ptr::read_unaligned(mapped as *const u64);
+            let no_writes = d12::D3D12_RANGE { Begin: 0, End: 0 };
+            (*self.resource).Unmap(0, &no_writes);
+            Ok(value)
         }
     }
 
@@ -948,7 +1043,7 @@ mod imp {
             let mut reusable_scratch: Option<(u64, RawBuffer)> = None;
             let mut reusable_instance_desc: Option<RawBuffer> = None;
             let scene_build_started = std::time::Instant::now();
-            let (dxr_scene, staging, build_fence) = Self::build_scene(
+            let (dxr_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 dev_ptr,
                 device5_guard.0,
                 &mut ring,
@@ -958,6 +1053,10 @@ mod imp {
                 &mut reusable_instance_desc,
             )?;
             let scene_build_ms = scene_build_started.elapsed().as_millis();
+            let mut retired_buffers = vec![(build_fence, staging)];
+            if let Some((copy_fence, source)) = compacted_source {
+                retired_buffers.push((copy_fence, vec![source]));
+            }
             let resources_started = std::time::Instant::now();
             let radiance_cache = unsafe {
                 RawBuffer::create(
@@ -980,12 +1079,13 @@ mod imp {
                 64
             };
             let restir_reservoirs = unsafe {
-                RawBuffer::create(
+                RawBuffer::create_with_category(
                     dev_ptr,
                     restir_buffer_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    Category::RenderTarget,
                 )?
             };
 
@@ -1001,7 +1101,7 @@ mod imp {
                 cbvs,
                 scene: dxr_scene,
                 retired_scenes: Vec::new(),
-                retired_buffers: vec![(build_fence, staging)],
+                retired_buffers,
                 radiance_cache,
                 restir_reservoirs,
                 restir_reservoirs_enabled,
@@ -1234,7 +1334,7 @@ mod imp {
             scene: &Arc<SceneGeometry>,
             reusable_scratch: &mut Option<(u64, RawBuffer)>,
             reusable_instance_desc: &mut Option<RawBuffer>,
-        ) -> Result<(DxrScene, Vec<RawBuffer>, u64), String> {
+        ) -> Result<(DxrScene, Vec<RawBuffer>, u64, Option<(u64, RawBuffer)>), String> {
             // Ensure at least 1 degenerate triangle so BLAS/TLAS build always
             // succeeds even on an empty scene.
             let dummy_tri = [RayTriangle {
@@ -1276,20 +1376,22 @@ mod imp {
 
             unsafe {
                 let verts_bytes = (raw_tris.len() * 3 * size_of::<[f32; 3]>()) as u64;
-                let vertices = RawBuffer::create(
+                let vertices = RawBuffer::create_with_category(
                     dev_ptr,
                     verts_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 let tris_bytes = (raw_tris.len() * size_of::<RayTriangle>()) as u64;
-                let tris_upload = RawBuffer::create(
+                let tris_upload = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 {
                     let read_range = d12::D3D12_RANGE { Begin: 0, End: 0 };
@@ -1331,29 +1433,32 @@ mod imp {
                     (*tris_upload.resource).Unmap(0, null());
                     (*vertices.resource).Unmap(0, null());
                 }
-                let tris = RawBuffer::create(
+                let tris = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
                 )?;
 
                 let mats_bytes = (mats_data.len() * size_of::<RayMaterial>()) as u64;
-                let mats_upload = RawBuffer::create(
+                let mats_upload = RawBuffer::create_with_category(
                     dev_ptr,
                     mats_bytes,
                     d12::D3D12_HEAP_TYPE_UPLOAD,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    Category::Blas,
                 )?;
                 mats_upload.write_upload(bytemuck::cast_slice(&mats_data))?;
-                let materials = RawBuffer::create(
+                let materials = RawBuffer::create_with_category(
                     dev_ptr,
                     mats_bytes,
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_NONE,
                     d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
                 )?;
 
                 let vert_stride = size_of::<[f32; 3]>() as u64;
@@ -1397,9 +1502,12 @@ mod imp {
                 }
                 let blas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    // This scene is created/rebuilt on demand. Prefer finishing
-                    // startup quickly; traversal still uses hardware DXR.
-                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                    // This world BLAS is rebuilt as a static snapshot. Retain
+                    // the compaction metadata so the post-build copy can strip
+                    // unused BVH allocation without changing traversal results.
+                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: geoms.len() as UINT,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -1413,46 +1521,33 @@ mod imp {
                             .into(),
                     );
                 }
-                let blas = RawBuffer::create(
+                let blas = RawBuffer::create_with_category(
                     dev_ptr,
                     align256(blas_info.result_data_max_size_in_bytes),
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Category::Blas,
                 )?;
 
-                let instance = InstanceDesc {
-                    transform: [
-                        [1.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                    ],
-                    instance_id_and_mask: 0xffu32 << 24,
-                    hit_group_and_flags: 0,
-                    acceleration_structure: blas.gpu_va,
-                };
                 // Opt #22: Reuse persistent mapped instance_desc upload buffer across rebuilds.
                 if reusable_instance_desc.is_none() {
-                    let mut buf = RawBuffer::create(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         (size_of::<InstanceDesc>() * 2) as u64,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        Category::Tlas,
                     )?;
                     buf.map_persistent()?;
                     *reusable_instance_desc = Some(buf);
                 }
                 let instance_desc_ref = reusable_instance_desc.as_ref().unwrap();
-                let inst_bytes = std::slice::from_raw_parts(
-                    &instance as *const InstanceDesc as *const u8,
-                    size_of::<InstanceDesc>(),
-                );
-                instance_desc_ref.write_upload(inst_bytes)?;
-
                 let tlas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -1466,13 +1561,36 @@ mod imp {
                             .into(),
                     );
                 }
-                let tlas = RawBuffer::create(
+                let tlas = RawBuffer::create_with_category(
                     dev_ptr,
                     align256(tlas_info.result_data_max_size_in_bytes),
                     d12::D3D12_HEAP_TYPE_DEFAULT,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Category::Tlas,
                 )?;
+
+                let compacted_size_buffer = RawBuffer::create_with_category(
+                    dev_ptr,
+                    8,
+                    d12::D3D12_HEAP_TYPE_DEFAULT,
+                    d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    Category::Blas,
+                )?;
+                let compacted_size_readback = RawBuffer::create_with_category(
+                    dev_ptr,
+                    8,
+                    d12::D3D12_HEAP_TYPE_READBACK,
+                    d12::D3D12_RESOURCE_FLAG_NONE,
+                    d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    Category::Blas,
+                )?;
+                let postbuild_info = PostbuildInfoDesc {
+                    dest_buffer: compacted_size_buffer.gpu_va,
+                    info_type:
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                };
 
                 let scratch_size = align256(
                     blas_info
@@ -1480,7 +1598,11 @@ mod imp {
                         .max(tlas_info.scratch_data_size_in_bytes),
                 );
                 let mut staging = vec![vertices, tris_upload, mats_upload];
-                // Opt #22: Reuse grow-only persistent scratch buffer across rebuilds (zero WDDM alloc).
+                // This scratch buffer is needed only through the static BLAS/TLAS
+                // submissions. It is retired with the other staging resources at
+                // build_fence below; dynamic character/NPC builds allocate lazily.
+                let scratch_before_bytes =
+                    reusable_scratch.as_ref().map(|(cap, _)| *cap).unwrap_or(0);
                 let need_new_scratch = reusable_scratch
                     .as_ref()
                     .is_none_or(|(cap, _)| *cap < scratch_size);
@@ -1488,32 +1610,48 @@ mod imp {
                     if let Some((_, old_scratch)) = reusable_scratch.take() {
                         staging.push(old_scratch);
                     }
-                    let new_cap = align256(scratch_size + (scratch_size / 4));
-                    let buf = RawBuffer::create(
+                    // scratch_size is already 256-byte aligned; avoid keeping
+                    // an unused growth cushion in this long-lived GPU allocation.
+                    let new_cap = scratch_size;
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         new_cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        Category::Dynamic,
                     )?;
+                    buf.is_scratch = true;
                     *reusable_scratch = Some((new_cap, buf));
                 }
+                let scratch_after_bytes = reusable_scratch.as_ref().unwrap().0;
+                eprintln!(
+                    "[MEM] DXR reusable_scratch static before={:.1} MiB after={:.1} MiB required={:.1} MiB",
+                    scratch_before_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_after_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_size as f64 / (1024.0 * 1024.0),
+                );
                 let scratch_gpu_va = reusable_scratch.as_ref().unwrap().1.gpu_va;
 
-                // Record and submit BLAS + TLAS build on ID3D12GraphicsCommandList4.
-                let slot_idx = ring.acquire("DXR-AS")?;
-                let list_ptr = ring.slot_mut(slot_idx).list.as_mut_ptr();
-                let list4 = com_query_interface(
-                    list_ptr as *mut c_void,
+                // First submit: upload scene buffers, build the BLAS, and emit
+                // the compacted-size UINT64 as part of that build. D3D12's
+                // integrated postbuild output needs no intervening AS barrier.
+                let size_slot = ring.acquire("DXR-BLAS-size")?;
+                let size_list_ptr = ring.slot_mut(size_slot).list.as_mut_ptr();
+                let size_list4 = com_query_interface(
+                    size_list_ptr as *mut c_void,
                     &IID_ID3D12_GRAPHICS_COMMAND_LIST4,
                 )
                 .map_err(|hr| format!("ID3D12GraphicsCommandList4 unavailable (0x{hr:08x})"))?;
 
-                // Opt #23: Enqueue DMA buffer copies BEFORE BLAS build so GPU copy/compute engines
-                // overlap vertex/material transfers with RT-core BVH construction, and merge all
-                // post-build UAV + Transition barriers into a single ResourceBarrier call.
-                (*list_ptr).CopyBufferRegion(tris.resource, 0, staging[1].resource, 0, tris_bytes);
-                (*list_ptr).CopyBufferRegion(
+                (*size_list_ptr).CopyBufferRegion(
+                    tris.resource,
+                    0,
+                    staging[1].resource,
+                    0,
+                    tris_bytes,
+                );
+                (*size_list_ptr).CopyBufferRegion(
                     materials.resource,
                     0,
                     staging[2].resource,
@@ -1527,12 +1665,130 @@ mod imp {
                     source_as_data: 0,
                     scratch_as_data: scratch_gpu_va,
                 };
-                cmdlist4_build_as(list4, &blas_desc);
+                cmdlist4_build_as_with_postbuild(size_list4, &blas_desc, &postbuild_info);
+
+                // The postbuild descriptor writes a UINT64 into an UAV. Move
+                // that result to COPY_SOURCE before copying it to readback.
+                let mut size_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
+                size_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                *size_barrier.u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: compacted_size_buffer.resource,
+                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                };
+                (*size_list_ptr).ResourceBarrier(1, &size_barrier);
+                (*size_list_ptr).CopyBufferRegion(
+                    compacted_size_readback.resource,
+                    0,
+                    compacted_size_buffer.resource,
+                    0,
+                    8,
+                );
+
+                com_release(size_list4);
+                ring.retire(size_slot, raw_queue, "DXR-BLAS-size")?;
+                let size_fence = ring.current_fence();
+                ring.wait_idle();
+                if ring.completed_fence() < size_fence {
+                    return Err(
+                        "DXR compacted-size query did not complete within the fence wait window"
+                            .into(),
+                    );
+                }
+                let compacted_size = compacted_size_readback.readback_u64()?;
+
+                let (blas_for_scene, compacted_from) = if compacted_size > 0
+                    && compacted_size < blas.size
+                {
+                    let compacted = RawBuffer::create_with_category(
+                        dev_ptr,
+                        align256(compacted_size),
+                        d12::D3D12_HEAP_TYPE_DEFAULT,
+                        d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Category::Blas,
+                    )?;
+                    eprintln!(
+                        "[Raywatcher] Static BLAS compaction: {} -> {} bytes ({:.1}% smaller)",
+                        blas.size,
+                        compacted.size,
+                        (1.0 - compacted.size as f64 / blas.size as f64) * 100.0,
+                    );
+                    (compacted, Some(blas))
+                } else {
+                    eprintln!(
+                        "[Raywatcher] Static BLAS compaction skipped (reported {} bytes for {}-byte source)",
+                        compacted_size,
+                        blas.size,
+                    );
+                    (blas, None)
+                };
+                drop(compacted_size_readback);
+                drop(compacted_size_buffer);
+
+                // Now that the final BLAS address is known, publish the single
+                // TLAS instance. The instance descriptor is persistent and its
+                // upload heap stays alive for the tracer lifetime.
+                let instance = InstanceDesc {
+                    transform: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    instance_id_and_mask: 0xffu32 << 24,
+                    hit_group_and_flags: 0,
+                    acceleration_structure: blas_for_scene.gpu_va,
+                };
+                let inst_bytes = std::slice::from_raw_parts(
+                    &instance as *const InstanceDesc as *const u8,
+                    size_of::<InstanceDesc>(),
+                );
+                instance_desc_ref.write_upload(inst_bytes)?;
+
+                // Submit the compact-copy separately so its source BLAS can be
+                // retired at the copy fence rather than waiting for the later TLAS fence.
+                let compact_copy_fence = if let Some(source) = compacted_from.as_ref() {
+                    let copy_slot = ring.acquire("DXR-BLAS-compact-copy")?;
+                    let copy_list_ptr = ring.slot_mut(copy_slot).list.as_mut_ptr();
+                    let copy_list4 = com_query_interface(
+                        copy_list_ptr as *mut c_void,
+                        &IID_ID3D12_GRAPHICS_COMMAND_LIST4,
+                    )
+                    .map_err(|hr| {
+                        format!("DXR compact-copy command list QueryInterface failed (0x{hr:08x})")
+                    })?;
+                    cmdlist4_copy_as(copy_list4, blas_for_scene.gpu_va, source.gpu_va);
+                    let mut copy_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
+                    copy_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    copy_barrier.u.UAV_mut().pResource = null_mut();
+                    (*copy_list_ptr).ResourceBarrier(1, &copy_barrier);
+                    com_release(copy_list4);
+                    ring.retire(copy_slot, raw_queue, "DXR-BLAS-compact-copy")?;
+                    let fence = ring.current_fence();
+                    eprintln!(
+                        "[MEM] compacted_source_blas_retire_queued={:.1} MiB copy_fence={fence}",
+                        source.size as f64 / (1024.0 * 1024.0)
+                    );
+                    Some(fence)
+                } else {
+                    None
+                };
+
+                // The queue preserves submission order: TLAS construction starts
+                // only after the prior compact-copy list has been submitted.
+                let slot_idx = ring.acquire("DXR-AS")?;
+                let list_ptr = ring.slot_mut(slot_idx).list.as_mut_ptr();
+                let list4 = com_query_interface(
+                    list_ptr as *mut c_void,
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST4,
+                )
+                .map_err(|hr| format!("ID3D12GraphicsCommandList4 unavailable (0x{hr:08x})"))?;
 
                 let mut uav_barrier: d12::D3D12_RESOURCE_BARRIER = zeroed();
                 uav_barrier.Type = d12::D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                // Null resource barriers both `blas` and the reused `scratch` UAV.
                 uav_barrier.u.UAV_mut().pResource = null_mut();
+                // Also order an uncompacted BLAS built in the preceding submit.
                 (*list_ptr).ResourceBarrier(1, &uav_barrier);
 
                 let tlas_desc = BuildAsDesc {
@@ -1563,12 +1819,29 @@ mod imp {
                 com_release(list4);
                 ring.retire(slot_idx, raw_queue, "DXR-AS")?;
                 let build_fence = ring.current_fence();
+                let compacted_source = match (compacted_from, compact_copy_fence) {
+                    (Some(source), Some(copy_fence)) => Some((copy_fence, source)),
+                    (None, None) => None,
+                    _ => unreachable!("compacted BLAS source and copy fence must agree"),
+                };
+
+                // Static BLAS and TLAS builds have both consumed this scratch
+                // allocation by build_fence. Retire it with staging rather than
+                // keeping it resident for the tracer lifetime. The dynamic path
+                // recreates a correctly-sized reusable buffer only when needed.
+                if let Some((static_scratch_bytes, static_scratch)) = reusable_scratch.take() {
+                    eprintln!(
+                        "[MEM] DXR static scratch queued for release bytes={} fence={build_fence}",
+                        static_scratch_bytes
+                    );
+                    staging.push(static_scratch);
+                }
 
                 Ok((
                     DxrScene {
                         tris,
                         materials,
-                        _blas: blas,
+                        _blas: blas_for_scene,
                         tlas,
                         tri_count,
                         opaque_tri_count,
@@ -1576,6 +1849,7 @@ mod imp {
                     },
                     staging,
                     build_fence,
+                    compacted_source,
                 ))
             }
         }
@@ -1839,14 +2113,44 @@ mod imp {
                 return;
             }
             let done = self.ring.completed_fence();
+            let freed_scratch = self
+                .retired_buffers
+                .iter()
+                .filter(|(fence, _)| *fence <= done)
+                .flat_map(|(_, buffers)| buffers.iter())
+                .filter(|buffer| buffer.is_scratch)
+                .map(|buffer| buffer.size)
+                .sum::<u64>();
+            let freed_compacted_blas = self
+                .retired_buffers
+                .iter()
+                .filter(|(fence, _)| *fence <= done)
+                .flat_map(|(_, buffers)| buffers.iter())
+                .filter(|buffer| buffer.category == Category::Blas)
+                .map(|buffer| buffer.size)
+                .sum::<u64>();
+            if freed_compacted_blas > 0 {
+                eprintln!(
+                    "[MEM] compacted_source_blas_freed={:.1} MiB fence={done}",
+                    freed_compacted_blas as f64 / (1024.0 * 1024.0)
+                );
+            }
+            // Drop completed-fence resources before reporting the released
+            // bytes; no scratch allocation is freed while the GPU may use it.
             self.retired_buffers.retain(|(f, _)| *f > done);
             self.retired_scenes.retain(|(f, _)| *f > done);
+            if freed_scratch > 0 {
+                eprintln!(
+                    "[MEM] scratch freed {:.1} MiB fence={done}",
+                    freed_scratch as f64 / (1024.0 * 1024.0)
+                );
+            }
         }
 
         pub fn set_scene(&mut self, scene: &Arc<SceneGeometry>) -> Result<(), String> {
             self.gc_retired();
             let prev_fence = self.ring.current_fence();
-            let (new_scene, staging, build_fence) = Self::build_scene(
+            let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 self.raw_device.as_mut_ptr(),
                 self.device5,
                 &mut self.ring,
@@ -1858,6 +2162,9 @@ mod imp {
             let old_scene = std::mem::replace(&mut self.scene, new_scene);
             self.retired_scenes.push((prev_fence, old_scene));
             self.retired_buffers.push((build_fence, staging));
+            if let Some((copy_fence, source)) = compacted_source {
+                self.retired_buffers.push((copy_fence, vec![source]));
+            }
             self.has_dyn_instance = false;
             self.dyn_active_tlas_va = None;
             self.dyn_last_hash = 0;
@@ -1905,12 +2212,13 @@ mod imp {
                 self.gc_retired();
                 let mut retired_now: Vec<RawBuffer> = Vec::new();
                 if self.dyn_inst_desc[s].is_none() {
-                    let mut buf = RawBuffer::create(
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         (size_of::<InstanceDesc>() * 2) as u64,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        Category::Tlas,
                     )?;
                     buf.map_persistent()?;
                     self.dyn_inst_desc[s] = Some(buf);
@@ -1922,15 +2230,20 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < vbytes)
                 {
                     if let Some((_, old)) = self.dyn_verts[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Vertex);
                         retired_now.push(old);
                     }
-                    let cap = align256((vbytes + vbytes / 4).max(32 * 1024));
-                    let mut buf = RawBuffer::create(
+                    // The character's vertex count is normally stable. Grow
+                    // exactly when it changes instead of reserving 25% slack in
+                    // each of the three upload buffers.
+                    let cap = align256(vbytes.max(32 * 1024));
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_UPLOAD,
                         d12::D3D12_RESOURCE_FLAG_NONE,
                         d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                        Category::Dynamic,
                     )?;
                     buf.map_persistent()?;
                     self.dyn_verts[s] = Some((cap, buf));
@@ -1960,7 +2273,8 @@ mod imp {
                 let mut blas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 1,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -1982,15 +2296,18 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < bsize)
                 {
                     if let Some((_, old)) = self.dyn_blas[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Blas);
                         retired_now.push(old);
                     }
-                    let cap = align256(bsize + bsize / 4);
-                    let buf = RawBuffer::create(
+                    // bsize is already aligned; avoid retaining unused growth slack.
+                    let cap = bsize;
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Category::Dynamic,
                     )?;
                     self.dyn_blas[s] = Some((cap, buf));
                 }
@@ -2035,7 +2352,8 @@ mod imp {
                 let mut tlas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
                     num_descs: 2,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
@@ -2051,6 +2369,11 @@ mod imp {
                         .scratch_data_size_in_bytes
                         .max(tlas_info.update_scratch_data_size_in_bytes),
                 ));
+                let scratch_before_bytes = self
+                    .reusable_scratch
+                    .as_ref()
+                    .map(|(cap, _)| *cap)
+                    .unwrap_or(0);
                 if self
                     .reusable_scratch
                     .as_ref()
@@ -2059,16 +2382,26 @@ mod imp {
                     if let Some((_, old)) = self.reusable_scratch.take() {
                         retired_now.push(old);
                     }
-                    let cap = align256(scratch_needed + scratch_needed / 4);
-                    let buf = RawBuffer::create(
+                    // scratch_needed is already aligned to the DXR requirement.
+                    let cap = scratch_needed;
+                    let mut buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        Category::Dynamic,
                     )?;
+                    buf.is_scratch = true;
                     self.reusable_scratch = Some((cap, buf));
                 }
+                let scratch_after_bytes = self.reusable_scratch.as_ref().unwrap().0;
+                eprintln!(
+                    "[MEM] DXR reusable_scratch dynamic before={:.1} MiB after={:.1} MiB required={:.1} MiB",
+                    scratch_before_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_after_bytes as f64 / (1024.0 * 1024.0),
+                    scratch_needed as f64 / (1024.0 * 1024.0),
+                );
                 let tsize = align256(tlas_info.result_data_max_size_in_bytes);
                 let update_tlas = update_blas
                     && self.dyn_tlas[s]
@@ -2080,15 +2413,18 @@ mod imp {
                     .is_none_or(|(cap, _)| *cap < tsize)
                 {
                     if let Some((_, old)) = self.dyn_tlas[s].take() {
+                        dynamic_reallocated(DynamicBufferKind::Tlas);
                         retired_now.push(old);
                     }
-                    let cap = align256(tsize + tsize / 4);
-                    let buf = RawBuffer::create(
+                    // tsize is already aligned; avoid retaining unused growth slack.
+                    let cap = tsize;
+                    let buf = RawBuffer::create_with_category(
                         dev_ptr,
                         cap,
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Category::Dynamic,
                     )?;
                     self.dyn_tlas[s] = Some((cap, buf));
                 }
@@ -2182,7 +2518,7 @@ mod imp {
                     .saturating_mul(size_of::<RestirReservoir>() as u64);
                 self.restir_reservoirs_enabled = reservoir_bytes <= device.limits().max_buffer_size;
                 self.restir_reservoirs = unsafe {
-                    RawBuffer::create(
+                    RawBuffer::create_with_category(
                         self.raw_device.as_mut_ptr(),
                         if self.restir_reservoirs_enabled {
                             reservoir_bytes.max(64)
@@ -2192,6 +2528,7 @@ mod imp {
                         d12::D3D12_HEAP_TYPE_DEFAULT,
                         d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        Category::RenderTarget,
                     )?
                 };
             }

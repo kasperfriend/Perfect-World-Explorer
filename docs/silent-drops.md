@@ -4,8 +4,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 8 |
-| unreachable | 123 |
+| named | 7 |
+| unreachable | 118 |
 | fix | 0 |
 | ? | 0 |
 
@@ -44,59 +44,54 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/fg.rs` | 305 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");` |
 | `src/dlss/imp.rs` | 415 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/dlss/imp.rs` | 539 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS");` |
-| `src/dlss/imp.rs` | 912 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
 | `src/dlss/loader.rs` | 298 | `let-underscore` | **unreachable** | `let _ = CORE.set(core);` |
 | `src/dlss/loader.rs` | 844 | `ok-question` | **unreachable** | `let name = std::ffi::CString::new(name).ok()?;` |
 | `src/dlss/loader.rs` | 1085 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
-| `src/effect_preview.rs` | 749 | `let-underscore` | **named** | `let _ = sender.send(result);` |
-| `src/far_trees_gpu.rs` | 1730 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/effect_preview.rs` | 764 | `let-underscore` | **named** | `let _ = sender.send(result);` |
 | `src/far_trees_gpu.rs` | 1770 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1779 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
-| `src/far_trees_gpu.rs` | 1802 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1819 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1810 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1819 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
+| `src/far_trees_gpu.rs` | 1842 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1859 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/fsr/imp.rs` | 1179 | `let-underscore` | **unreachable** | `let _ = self` |
-| `src/fsr/imp.rs` | 1316 | `let-underscore` | **unreachable** | `let _ = queue;` |
-| `src/fsr/imp.rs` | 1441 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/gfx_effect_gpu.rs` | 621 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
-| `src/gfx_effect_gpu.rs` | 819 | `else-continue` | **named** | `else {` |
-| `src/gfx_effect_gpu.rs` | 899 | `else-continue` | **named** | `else {` |
+| `src/fsr/imp.rs` | 1340 | `let-underscore` | **unreachable** | `let _ = queue;` |
+| `src/fsr/imp.rs` | 1465 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/gfx_effect_gpu.rs` | 629 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
+| `src/gfx_effect_gpu.rs` | 833 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 913 | `else-continue` | **named** | `else {` |
 | `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` |
 | `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` |
 | `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` |
-| `src/gfx_file.rs` | 1564 | `unwrap_or_default` | **unreachable** | `let path = lookup.one("ShaderFile").unwrap_or_default();` |
-| `src/gfx_file.rs` | 1565 | `unwrap_or_default` | **unreachable** | `let texture = lookup.one("ShaderTex").unwrap_or_default();` |
-| `src/gfx_file.rs` | 1615 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1620 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1621 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1634 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1871 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1872 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` |
-| `src/gfx_file.rs` | 1883 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1624 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1629 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1630 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1643 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1880 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1881 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1892 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` |
 | `src/gfx_light.rs` | 366 | `let-underscore` | **unreachable** | `let _ = version;` |
 | `src/gfx_player.rs` | 1748 | `let-underscore` | **unreachable** | `let _ = root_path;` |
 | `src/gfx_player.rs` | 3349 | `else-continue` | **unreachable** | `else {` |
 | `src/gpu.rs` | 636 | `let-underscore` | **unreachable** | `let _ = write!(` |
-| `src/gpu.rs` | 2802 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
-| `src/gpu.rs` | 4191 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
-| `src/gpu.rs` | 4374 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
-| `src/gpu.rs` | 4390 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4456 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4470 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4475 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4748 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
-| `src/gpu.rs` | 5768 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
-| `src/gpu.rs` | 7916 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 8009 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 8851 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
-| `src/gpu.rs` | 9769 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 9924 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
-| `src/gpu.rs` | 10215 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
-| `src/gpu.rs` | 10552 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
+| `src/gpu.rs` | 2851 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
+| `src/gpu.rs` | 4258 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
+| `src/gpu.rs` | 4441 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
+| `src/gpu.rs` | 4457 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4523 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4537 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4542 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4815 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
+| `src/gpu.rs` | 5854 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
+| `src/gpu.rs` | 8039 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 8132 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 9939 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 10094 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
+| `src/gpu.rs` | 10399 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
+| `src/gpu.rs` | 10745 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
 | `src/grass_random.rs` | 144 | `else-continue` | **unreachable** | `else {` |
 | `src/latency.rs` | 309 | `let-underscore` | **unreachable** | `let _ = end(1);` |
 | `src/launcher_ui.rs` | 222 | `ok-question` | **probe** | `decode(&fs::read(settings_file()?).ok()?)` |
@@ -105,18 +100,18 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/loading_screen.rs` | 397 | `ok-question` | **probe** | `let raw = std::env::var("PWE_LOADING_PICTURE").ok()?;` |
 | `src/loading_screen.rs` | 714 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
 | `src/model_asset.rs` | 362 | `unwrap_or_default` | **unreachable** | `(primary, beside.unwrap_or_default())` |
-| `src/model_dds.rs` | 191 | `let-underscore` | **unreachable** | `let _ = offset;` |
-| `src/model_draw_gpu.rs` | 721 | `else-continue` | **unreachable** | `else {` |
+| `src/model_dds.rs` | 192 | `let-underscore` | **unreachable** | `let _ = offset;` |
+| `src/model_draw_gpu.rs` | 727 | `else-continue` | **unreachable** | `else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 273 | `let-underscore` | **unreachable** | `let _ = MODEL_LOAD_LOGGER.set(logger);` |
 | `src/pck.rs` | 604 | `ok-question` | **probe** | `let len = fs::metadata(path).ok()?.len();` |
 | `src/pck.rs` | 611 | `ok-question` | **probe** | `let file = File::open(&pkx).ok()?;` |
 | `src/pck.rs` | 612 | `ok-question` | **probe** | `let len = file.metadata().ok()?.len();` |
 | `src/pck.rs` | 1033 | `unwrap_or_default` | **unreachable** | `let mut name = self.path.file_stem().unwrap_or_default().to_os_string();` |
-| `src/sky_gpu.rs` | 1585 | `ok-question` | **probe** | `let mut file = File::open(element.join("configs.pck")).ok()?;` |
-| `src/sky_gpu.rs` | 1586 | `ok-question` | **probe** | `let entries = crate::angelica_pck::directory(&mut file).ok()?;` |
-| `src/sky_gpu.rs` | 1593 | `ok-question` | **probe** | `let list_bytes = pck::read_entry(&mut file, list).ok()?;` |
-| `src/sky_gpu.rs` | 1594 | `ok-question` | **probe** | `let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;` |
+| `src/sky_gpu.rs` | 1598 | `ok-question` | **probe** | `let mut file = File::open(element.join("configs.pck")).ok()?;` |
+| `src/sky_gpu.rs` | 1599 | `ok-question` | **probe** | `let entries = crate::angelica_pck::directory(&mut file).ok()?;` |
+| `src/sky_gpu.rs` | 1606 | `ok-question` | **probe** | `let list_bytes = pck::read_entry(&mut file, list).ok()?;` |
+| `src/sky_gpu.rs` | 1607 | `ok-question` | **probe** | `let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;` |
 | `src/speedtree_version.rs` | 56 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 61 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
 | `src/terrain_store.rs` | 412 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
@@ -130,14 +125,13 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/terrain_store.rs` | 859 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&target);` |
 | `src/terrain_store.rs` | 861 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&temp);` |
 | `src/terrain_store.rs` | 895 | `else-continue` | **named** | `else {` |
-| `src/terrain_upload.rs` | 24 | `ok-question` | **probe** | `let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;` |
+| `src/terrain_upload.rs` | 26 | `ok-question` | **probe** | `let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
 | `src/weather_gpu.rs` | 68 | `unwrap_or_default` | **unreachable** | `rain.size_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 70 | `unwrap_or_default` | **unreachable** | `snow.size_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 74 | `unwrap_or_default` | **unreachable** | `rain.speed_variation.unwrap_or_default(),` |
 | `src/weather_gpu.rs` | 76 | `unwrap_or_default` | **unreachable** | `snow.speed_variation.unwrap_or_default(),` |
-| `src/weather_gpu.rs` | 313 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default();` |
 | `src/windows_setup.rs` | 123 | `ok-question` | **probe** | `.ok()?` |
 | `src/windows_setup.rs` | 454 | `let-underscore` | **unreachable** | `let _ = tx.send(message);` |
 | `src/windows_setup.rs` | 1303 | `let-underscore` | **unreachable** | `let _ = ready_tx.send(());` |
@@ -179,27 +173,27 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_handoff.rs` | 284 | `let-underscore` | **unreachable** | `let _ = fs::write(path, message.as_bytes());` |
 | `src/world_handoff.rs` | 292 | `let-underscore` | **unreachable** | `let _ = fs::write(path, format!("{FAILED_PREFIX}{reason}"));` |
 | `src/world_handoff.rs` | 308 | `let-underscore` | **unreachable** | `let _ = fs::write(path, b"ready");` |
-| `src/world_objects.rs` | 653 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
-| `src/world_objects.rs` | 678 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 687 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 702 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 712 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 718 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
-| `src/world_objects.rs` | 966 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
+| `src/world_objects.rs` | 847 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
+| `src/world_objects.rs` | 877 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 886 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 913 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 923 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 933 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
+| `src/world_objects.rs` | 1302 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
 | `src/world_page_cache.rs` | 53 | `ok-question` | **probe** | `let root = element.canonicalize().ok()?;` |
 | `src/world_page_cache.rs` | 62 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
-| `src/world_page_cache.rs` | 127 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/world_page_cache.rs` | 240 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
-| `src/world_page_cache.rs` | 258 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
-| `src/world_page_cache.rs` | 266 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
-| `src/world_page_cache.rs` | 269 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 273 | `ok-question` | **probe** | `let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 274 | `ok-question` | **probe** | `let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 276 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 278 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
-| `src/world_page_cache.rs` | 282 | `ok-question` | **probe** | `let pages_file = File::open(dir.join("pages.bin")).ok()?;` |
-| `src/world_page_cache.rs` | 299 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
+| `src/world_page_cache.rs` | 147 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
+| `src/world_page_cache.rs` | 275 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
+| `src/world_page_cache.rs` | 293 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
+| `src/world_page_cache.rs` | 301 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
+| `src/world_page_cache.rs` | 304 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 308 | `ok-question` | **probe** | `let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 309 | `ok-question` | **probe** | `let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 311 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 313 | `ok-question` | **probe** | `usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;` |
+| `src/world_page_cache.rs` | 317 | `ok-question` | **probe** | `let pages_file = File::open(dir.join("pages.bin")).ok()?;` |
+| `src/world_page_cache.rs` | 334 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.dir);` |
 | `src/xess/fg.rs` | 416 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.destroy_context)(self.context) };` |
 | `src/xess/fg.rs` | 477 | `let-underscore` | **unreachable** | `let _ = unsafe { (self.loader.destroy_context)(context) };` |
 | `src/xess/fg.rs` | 506 | `let-underscore` | **unreachable** | `let _ = queue;` |

@@ -1561,8 +1561,8 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
 /// root that carries them at a lower version is damage, not a layout to guess.
 fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, String> {
     let lookup = Lookup::new(fields);
-    let path = lookup.one("ShaderFile").unwrap_or_default();
-    let texture = lookup.one("ShaderTex").unwrap_or_default();
+    let path = lookup.one("ShaderFile");
+    let texture = lookup.one("ShaderTex");
     let declared = lookup
         .one("PSConstCount")
         .map(|value| integer("PSConstCount", value))
@@ -1577,7 +1577,10 @@ fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, S
             "PSConstCount is {declared} but {indices} PSConstIndex lines follow"
         ));
     }
-    if path.is_empty() && texture.is_empty() && declared == 0 {
+    if path.as_deref().is_none_or(str::is_empty)
+        && texture.as_deref().is_none_or(str::is_empty)
+        && declared == 0
+    {
         return Ok(None);
     }
     if version < 91 {
@@ -1585,6 +1588,12 @@ fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, S
             "GFX version {version} carries a pixel-shader block, which needs 91"
         ));
     }
+    let path = path
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "pixel-shader block is missing ShaderFile".to_string())?;
+    let texture = texture
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "pixel-shader block is missing ShaderTex".to_string())?;
     Ok(Some(PixelShader {
         path: path.to_string(),
         texture: texture.to_string(),

@@ -1544,6 +1544,7 @@ fn build(
                     // rebuilt these from scratch, so zero-filling all 64 MiB
                     // per page per rebuild was pure memory traffic.
                     atlas: Vec::new(),
+                    compressed_atlas: None,
                     processed: 0,
                     used_height: 0,
                     mips: Vec::new(),
@@ -2058,8 +2059,8 @@ struct Renderer {
     world_width: usize,
     world_height: usize,
     world_spacing: f32,
-    uniform: wgpu::Buffer,
-    reflected_uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    reflected_uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
     water: crate::water_gpu::WaterGpu,
@@ -2121,56 +2122,72 @@ struct Renderer {
     retained_regional_light: Option<crate::environment::RegionalLight>,
     glow_requested_fade: Option<f32>,
     grass_wind_state: crate::grass_wind::GrassWind,
-    atlas: wgpu::Texture,
+    atlas: crate::mem_stats::TrackedGpuTexture,
     /// Layout signature of the grass atlas currently uploaded to `atlas`.
     grass_atlas_key: u64,
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
     /// Bytes allocated in `vertex`/`index`. Updates write into the existing
     /// buffers and only grow them, instead of destroying and recreating the
     /// whole world's near geometry on every block-window update.
     vertex_capacity: u64,
     index_capacity: u64,
     count: u32,
-    depth: wgpu::Texture,
-    /// Object-motion attachment for the shared motion-vector pass: `rg` pixel
-    /// motion, `a` coverage, `b` spare, at render extent. Cleared every frame and
-    /// written only by the passes that know an object's own motion
-    /// (`weather_gpu`); see `src/fsr/mv.rs`. The view is cached because the six
-    /// consumer call sites need one per frame.
-    /// Kept alive for the view below; nothing reads the texture directly.
+    depth: crate::mem_stats::TrackedGpuTexture,
+    /// Signed pixel-space object motion, stored without a coverage channel.
     #[allow(dead_code)]
-    object_mv: wgpu::Texture,
+    object_mv: crate::mem_stats::TrackedGpuTexture,
     object_mv_view: wgpu::TextureView,
+    /// Independent binary ownership; R8Unorm is lossless for zero and one.
+    #[allow(dead_code)]
+    object_coverage: crate::mem_stats::TrackedGpuTexture,
+    object_coverage_view: wgpu::TextureView,
     center: (isize, isize),
 }
 
-/// The object-motion attachment: `Rgba16Float` at the render extent.
-///
-/// `xy` is a pixel-space motion vector (`current + mv = previous`), `z` a
-/// coverage flag. `Rgba16Float` rather than `Rg16Float` because the flag needs a
-/// channel of its own and zero is a legal vector — the consumer must be able to
-/// tell "no producer wrote this pixel" from "the producer says it did not move".
-fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("object motion vectors"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    (texture, view)
+/// RG16F stores signed pixel offsets; R8Unorm stores the independent binary mask.
+fn object_mv_target(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> (
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
+) {
+    let size = wgpu::Extent3d {
+        width: w.max(1),
+        height: h.max(1),
+        depth_or_array_layers: 1,
+    };
+    let make = |label: &'static str, format| {
+        crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        )
+    };
+    let motion = make(
+        "object motion vectors (RG16F)",
+        wgpu::TextureFormat::Rg16Float,
+    );
+    let coverage = make("object motion coverage (R8)", wgpu::TextureFormat::R8Unorm);
+    let motion_view = motion.create_view(&Default::default());
+    let coverage_view = coverage.create_view(&Default::default());
+    (motion, motion_view, coverage, coverage_view)
 }
+
 pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
@@ -2189,6 +2206,17 @@ pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
         view_formats: &[],
     })
 }
+pub(crate) fn tracked_depth(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> crate::mem_stats::TrackedGpuTexture {
+    crate::mem_stats::TrackedGpuTexture::estimated(
+        depth(device, w, h),
+        crate::mem_stats::Category::RenderTarget,
+    )
+}
+
 /// Build one placement per native `CECSceneBlock` class (0x424020). ECWLD's
 /// block arrays are mapped to the native class order: trees, water, ornaments,
 /// box areas, grass areas, effects, EC models, critters, bezier routes, sounds.
@@ -2274,10 +2302,13 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// passes. The swapchain, display-gamma ramp and UNORM present-encode
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
-    renderer.depth = depth(&renderer.device, w, h);
-    let (object_mv, object_mv_view) = object_mv_target(&renderer.device, w, h);
+    renderer.depth = tracked_depth(&renderer.device, w, h);
+    let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+        object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
     renderer.object_mv_view = object_mv_view;
+    renderer.object_coverage = object_coverage;
+    renderer.object_coverage_view = object_coverage_view;
     // Sky keeps its dummy depth — sampling the real depth in the same
     // pass that writes it is a feedback hazard.
     renderer.water.resize(&renderer.device, w, h);
@@ -2306,65 +2337,74 @@ impl Renderer {
         t: &mut Terrain,
         vegetation_authored_mips: bool,
     ) -> Result<Self, String> {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("camera"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                direction: [0., 0., -1., 0.],
-                clip: [0.; 4],
-                bounds: [0.; 4],
-                tree_bounds: [0.; 4],
-                sun: [-0.32, 0.82, 0.46, 0.],
-                light: [0.55, 0.45, 1., 1.],
-                region_ambient: [0.; 4],
-                region_diffuse: [0.; 4],
-                region_direction: [0.; 4],
-                grass_eye: [0.; 4],
-                grass_wind: [0.; 4],
-                grass_history: [[0.; 4]; 80],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                lod: [0., 1., 0., 0.],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let reflected_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("reflected camera"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                direction: [0., 0., -1., 0.],
-                clip: [0.; 4],
-                bounds: [0.; 4],
-                tree_bounds: [0.; 4],
-                sun: [-0.32, 0.82, 0.46, 0.],
-                light: [0.55, 0.45, 1., 1.],
-                region_ambient: [0.; 4],
-                region_diffuse: [0.; 4],
-                region_direction: [0.; 4],
-                grass_eye: [0.; 4],
-                grass_wind: [0.; 4],
-                grass_history: [[0.; 4]; 80],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                lod: [0., 1., 0., 0.],
+            crate::mem_stats::Category::Other,
+        );
+        let reflected_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reflected camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("world material atlas with grass mips"),
-            size: wgpu::Extent3d {
-                width: ATLAS as u32,
-                height: ATLAS as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 8,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // D3D8 samples/filter authored color bytes without automatic sRGB decode.
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+            crate::mem_stats::Category::Other,
+        );
+        let atlas = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("world material atlas with grass mips"),
+                size: wgpu::Extent3d {
+                    width: ATLAS as u32,
+                    height: ATLAS as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 8,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // D3D8 samples/filter authored color bytes without automatic sRGB decode.
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let view = atlas.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -2440,7 +2480,7 @@ impl Renderer {
                 },
             ],
         });
-        let depth_tex = depth(&device, w, h);
+        let depth_tex = tracked_depth(&device, w, h);
         let sky = crate::sky_gpu::SkyGpu::new(&device, &queue, format, &t.element)?;
         let weather =
             crate::weather_gpu::WeatherGpu::new(&device, &queue, &t.element, format, &t.water);
@@ -2695,22 +2735,28 @@ impl Renderer {
         // through `queue.write_buffer` and only reallocates when the mesh grows.
         let vertex_capacity =
             world_buffer_capacity(m.vertices.len(), std::mem::size_of::<Vertex>());
-        let vertex = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("near terrain vertices"),
-            size: vertex_capacity,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let vertex = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain vertices"),
+                size: vertex_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         if !m.vertices.is_empty() {
             queue.write_buffer(&vertex, 0, bytemuck::cast_slice(&m.vertices));
         }
         let index_capacity = world_buffer_capacity(m.indices.len(), std::mem::size_of::<u32>());
-        let index = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("near terrain indices"),
-            size: index_capacity,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let index = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain indices"),
+                size: index_capacity,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         if !m.indices.is_empty() {
             queue.write_buffer(&index, 0, bytemuck::cast_slice(&m.indices));
         }
@@ -2728,14 +2774,15 @@ impl Renderer {
             Some(&terrain_gpu.grass_light_layout),
         );
         let d = depth_tex;
-        let (object_mv, object_mv_view) = object_mv_target(&device, w, h);
+        let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+            object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
         let local_pages = m
             .local_pages
             .into_iter()
             .map(|page| {
-                crate::world_objects::GpuPage::upload(
+                let mut uploaded = crate::world_objects::GpuPage::upload(
                     &device,
                     &queue,
                     &layout,
@@ -2743,7 +2790,9 @@ impl Renderer {
                     &uniform,
                     &reflected_uniform,
                     page,
-                )
+                );
+                uploaded.release_cpu_sources();
+                uploaded
             })
             .collect();
         // The verified ordinary world queue is enabled by default. Unsupported
@@ -2895,6 +2944,8 @@ impl Renderer {
             depth: d,
             object_mv,
             object_mv_view,
+            object_coverage,
+            object_coverage_view,
             center: m.center,
             lod: m.lod,
             spans: m.spans,
@@ -3482,21 +3533,27 @@ impl Renderer {
         if self.vertex_capacity < vertex_bytes {
             self.vertex_capacity =
                 world_buffer_capacity(vertices.len(), std::mem::size_of::<Vertex>());
-            self.vertex = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("near terrain vertices"),
-                size: self.vertex_capacity,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.vertex = crate::mem_stats::TrackedGpuBuffer::new(
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("near terrain vertices"),
+                    size: self.vertex_capacity,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
         }
         if self.index_capacity < index_bytes {
             self.index_capacity = world_buffer_capacity(indices.len(), std::mem::size_of::<u32>());
-            self.index = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("near terrain indices"),
-                size: self.index_capacity,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.index = crate::mem_stats::TrackedGpuBuffer::new(
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("near terrain indices"),
+                    size: self.index_capacity,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
         }
         if !vertices.is_empty() {
             self.queue
@@ -3783,14 +3840,24 @@ impl Renderer {
             let size = self.object_mv.size();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world effect sheet motion"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 // Tested, never written: a sheet behind a wall claims nothing.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -5452,6 +5519,22 @@ impl Renderer {
                 16_384,
             );
         }
+        // Raywatcher consumes the same shared object-motion surfaces as the
+        // upscalers. Both precipitation and blended GFX sheets write them; do
+        // not skip the copy just because the weather override is clear.
+        let ray_weather = camera.weather_override.apply(camera.regional_light.map_or(
+            crate::client_weather::WeatherSelection::default(),
+            |light| light.weather_selection(),
+        ));
+        let effect_quad_count = self
+            .models
+            .as_ref()
+            .map_or(0, |models| models.effect_quad_count());
+        let has_object_motion = crate::client_weather::object_motion_sources_present(
+            ray_weather,
+            camera.underwater_depth > 0.0,
+            effect_quad_count,
+        );
         gpu.record(
             &self.device,
             &self.queue,
@@ -5462,11 +5545,12 @@ impl Renderer {
             &transport,
             &denoise,
             &self.object_mv,
+            &self.object_coverage,
             &self.depth,
             &active_water,
             &active_point_lights,
             unjittered_vp,
-            camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+            has_object_motion,
             walker_pos,
             &self.raywatcher_dyn_rt_verts,
         );
@@ -5503,6 +5587,7 @@ impl Renderer {
                     &sdk_dir,
                     &params,
                     &self.object_mv_view,
+                    &self.object_coverage_view,
                     reset_history,
                     layered,
                     unjittered_vp,
@@ -5516,8 +5601,9 @@ impl Renderer {
                         &params,
                         &denoise,
                         &self.object_mv,
+                        &self.object_coverage,
                         unjittered_vp,
-                        camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+                        has_object_motion,
                     );
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
@@ -5767,14 +5853,24 @@ impl Renderer {
         {
             let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -5867,6 +5963,7 @@ impl Renderer {
             // upscalers read, and this pass also records each particle's own
             // motion in the object-motion attachment.
             &self.object_mv_view,
+            &self.object_coverage_view,
             (w, h),
             unjittered_vp,
             matrix,
@@ -6202,6 +6299,7 @@ impl Renderer {
                     &refraction,
                     &reflect_depth,
                     &self.object_mv_view,
+                    &self.object_coverage_view,
                     (w, h),
                     unjittered_vp,
                     matrix,
@@ -6352,6 +6450,7 @@ impl Renderer {
                 &reflection,
                 &reflect_depth,
                 &self.object_mv_view,
+                &self.object_coverage_view,
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
@@ -7391,6 +7490,16 @@ pub fn run(
     }
     let (adapter, device, queue) = adapter_result?;
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    #[cfg(windows)]
+    let adapter_luid = crate::fsr::raw_dx12(&device)
+        .ok()
+        .map(|(raw_device, _)| unsafe {
+            let luid = (*raw_device.as_mut_ptr()).GetAdapterLuid();
+            (luid.LowPart, luid.HighPart)
+        });
+    #[cfg(not(windows))]
+    let adapter_luid = None;
+    let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(adapter_luid);
     window.set_title(&format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name
@@ -7449,6 +7558,9 @@ pub fn run(
     // Nothing is uploaded yet, so the first build always materialises the atlas.
     // The whole-world preload has not started either, so the local scenery is
     // part of this first mesh (`skip_local_scenery: false`).
+    crate::mem_stats::report("world-load-start");
+    memory_monitor.sample();
+    memory_monitor.log("world-load-start");
     let m = build(
         &mut t,
         camera.pos.x,
@@ -7469,6 +7581,9 @@ pub fn run(
         &mut t,
         vegetation_authored_mips,
     )?;
+    memory_monitor.sample();
+    crate::mem_stats::report("world-load-end");
+    memory_monitor.log("world-load-end");
     // Resolution scaling: the world renders into an offscreen target at a
     // scaled extent and is bilinearly blitted to the full-size composition
     // view each frame. `applied_extent` is tracked so a window resize or a
@@ -7773,27 +7888,30 @@ pub fn run(
         None,
     );
     let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, None, 1);
-    let map_texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("live minimap"),
-        size: wgpu::Extent3d {
-            width: 320,
-            height: 320,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+    let map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live minimap"),
+            size: wgpu::Extent3d {
+                width: 320,
+                height: 320,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     // The client's minimap tiles are 2 world units per texel (`original_minimap`
     // composites them at their native 256px). A 512-unit view - twice the default
     // half-width - is therefore 256 texels, so a 256px HUD shows the artwork one
     // texel per screen pixel instead of rescaling it.
     const MINIMAP_HUD: f32 = 256.;
     let map_view = map_texture.create_view(&Default::default());
-    let map_depth_tex = depth(&renderer.device, 320, 320);
+    let map_depth_tex = tracked_depth(&renderer.device, 320, 320);
     let map_depth = map_depth_tex.create_view(&Default::default());
     let map_id = egui_renderer.register_native_texture(
         &renderer.device,
@@ -7823,22 +7941,25 @@ pub fn run(
             1408u32,
         )
     };
-    let full_map_texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("selected-world overhead map"),
-        size: wgpu::Extent3d {
-            width: full_map_width,
-            height: full_map_height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+    let full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("selected-world overhead map"),
+            size: wgpu::Extent3d {
+                width: full_map_width,
+                height: full_map_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let full_map_view = full_map_texture.create_view(&Default::default());
-    let full_depth_tex = depth(&renderer.device, full_map_width, full_map_height);
+    let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
     let full_map_depth = full_depth_tex.create_view(&Default::default());
     let full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
@@ -7894,6 +8015,8 @@ pub fn run(
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
+    let mut last_mem_sample = Instant::now();
+    let mut last_mem_report = Instant::now();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
     event_loop
@@ -8722,6 +8845,9 @@ pub fn run(
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
                         world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;
                         if world_enabled {
+                         crate::mem_stats::report("world-load-start");
+                         memory_monitor.sample();
+                         memory_monitor.log("world-load-start");
                          let (tx, rx) = std::sync::mpsc::sync_channel(
                              if crate::objects::unbounded_textures() { 8 } else { 2 },
                          );
@@ -8818,20 +8944,59 @@ pub fn run(
                                     break;
                                 }
                                 renderer.world_draw_cmds = world_draw_cmds;
+                                let index_bytes_saved = renderer.world_pages.iter()
+                                    .map(crate::world_objects::GpuPage::index_bytes_saved)
+                                    .sum::<u64>();
+                                eprintln!("[MEM] world_index_bytes_saved={:.1} MiB",
+                                    index_bytes_saved as f64 / (1024.0 * 1024.0));
                                 for page in &mut renderer.world_pages {
                                     page.release_cpu_ranges();
+                                    page.release_cpu_sources();
                                 }
                                 renderer.local_pages.clear();
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
                                 renderer.world_done = true;
+                                memory_monitor.sample();
+                                crate::mem_stats::report("world-load-end");
+                                memory_monitor.log("world-load-end");
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
-                                let load_detail = if stats.cache_hit {
-                                    format!("warm page cache, {} MiB atlas data", stats.atlas_bytes >> 20)
+                                let bc_supported = renderer.device.features()
+                                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+                                let atlas_gpu_bytes = if bc_supported {
+                                    stats.atlas_compressed_bytes
+                                        .saturating_add(stats.atlas_fallback_bytes)
                                 } else {
-                                    format!("peak decoded-texture residency {} MiB / {} MiB, {} evictions",
+                                    stats.atlas_bytes
+                                };
+                                let atlas_saved_percent = if stats.atlas_bytes > 0 {
+                                    (1.0 - atlas_gpu_bytes as f64 / stats.atlas_bytes as f64) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let atlas_detail = if bc_supported {
+                                    format!(
+                                        "scenery atlas {} MiB BC1/BC3 + {} MiB RGBA fallback ({} MiB before; {:.1}% saved; {} BC1 / {} BC3 pages)",
+                                        stats.atlas_compressed_bytes >> 20,
+                                        stats.atlas_fallback_bytes >> 20,
+                                        stats.atlas_bytes >> 20,
+                                        atlas_saved_percent,
+                                        stats.atlas_bc1_pages,
+                                        stats.atlas_bc3_pages,
+                                    )
+                                } else {
+                                    format!(
+                                        "scenery atlas {} MiB RGBA (adapter has no BC support; {} MiB compressed candidate)",
+                                        stats.atlas_bytes >> 20,
+                                        stats.atlas_compressed_bytes >> 20,
+                                    )
+                                };
+                                let load_detail = if stats.cache_hit {
+                                    format!("warm page cache; {atlas_detail}")
+                                } else {
+                                    format!("{atlas_detail}; peak decoded-texture residency {} MiB / {} MiB, {} evictions",
                                         stats.residency.peak_resident_bytes >> 20,
                                         stats.residency.budget_bytes >> 20,
                                         stats.residency.evictions)
@@ -8846,9 +9011,11 @@ pub fn run(
                                     )
                                 };
                                 let counters_line = stats.status_line();
+                                let elapsed_text = elapsed
+                                    .map(|seconds| format!("{seconds:.1}s"))
+                                    .unwrap_or_else(|| "time unavailable".to_string());
                                 world_status = format!(
-                                    "Loaded {processed} objects in {:.1}s{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
-                                    elapsed.unwrap_or_default(),
+                                    "Loaded {processed} objects in {elapsed_text}{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
                                     if stats.cache_hit { " (warm page cache)" } else { "" },
                                     renderer.world_pages.len(),
                                     stats.pages,
@@ -9158,7 +9325,7 @@ pub fn run(
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
                             if let Some(fsr) = fsr_upscaler.as_mut() {
-                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
+                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
                                     Err(error) => {
                                         crate::fsr::diag(&format!("FSR failed, rendering at native resolution instead: {error}"));
@@ -9169,7 +9336,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(xess) = xess_upscaler.as_mut() {
-                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => xess.composite(&renderer.device, &renderer.queue, scene_view, settings.xess_sharpness),
                                     Err(error) => {
                                         crate::xess::diag(&format!("XeSS failed, rendering at native resolution instead: {error}"));
@@ -9180,7 +9347,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(dlss) = dlss_upscaler.as_mut() {
-                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => {
                                         // A frame that evaluated proves the feature
                                         // works, so the transient-failure budget is
@@ -9237,6 +9404,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     frame_time_ms,
                                     camera_jumped,
@@ -9268,6 +9436,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     camera_jumped,
                                     camera.lens(),
@@ -9298,6 +9467,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &view,
                                     &projection,
                                     &unjittered_vp,
@@ -10059,6 +10229,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
+                if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
+                    memory_monitor.sample();
+                    memory_monitor.log("sample");
+                    last_mem_sample = Instant::now();
+                }
+                if last_mem_report.elapsed() >= std::time::Duration::from_secs(5) {
+                    crate::mem_stats::report("play");
+                    memory_monitor.log("play");
+                    crate::mem_stats::report_dynamic_reallocations();
+                    last_mem_report = Instant::now();
+                }
                 // Handoff/recovery messages are polled outside egui, so the
                 // non-interactive loading overlay cannot swallow them.
                 if let Some(rx) = handoff_rx.take() {
@@ -10181,12 +10362,15 @@ fn read_target_pixels(
     height: u32,
 ) -> Result<Vec<u8>, String> {
     let row = width * 4;
-    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (row as u64) * (height as u64),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
@@ -10384,6 +10568,9 @@ pub fn preview(
                     stats,
                     world_draw_cmds,
                 } => {
+                    for page in &mut renderer.world_pages {
+                        page.release_cpu_sources();
+                    }
                     eprintln!(
                         "Preview world preload: {processed} objects, {skipped} fallback meshes, {} pages, peak residency {} MiB / {} MiB budget, {} evictions, {} unavailable scenery models{}",
                         stats.pages,
@@ -10412,24 +10599,27 @@ pub fn preview(
         }
     }
     let alternate_format = [fmt.remove_srgb_suffix()];
-    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("headless world image"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: if fmt.is_srgb() {
-            &alternate_format
-        } else {
-            &[]
-        },
-    });
+    let target = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless world image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: if fmt.is_srgb() {
+                &alternate_format
+            } else {
+                &[]
+            },
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     // An A/B of the world-effect pass, so "no effects" can be answered rather
     // than argued. The same camera and the same frame are rendered twice, the
     // only difference being the map's own effect roots, and the two images are
@@ -10508,7 +10698,7 @@ pub fn preview(
         false,
     );
     if std::env::var_os("PW_PREVIEW_MINIMAP").is_some() {
-        let d = depth(&renderer.device, width, height);
+        let d = tracked_depth(&renderer.device, width, height);
         renderer.render_minimap(
             &target.create_view(&Default::default()),
             &d.create_view(&Default::default()),
@@ -10518,12 +10708,15 @@ pub fn preview(
         );
     }
     let row = width * 4;
-    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("image readback"),
-        size: (row * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("image readback"),
+            size: (row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
@@ -10978,6 +11171,7 @@ mod world_stream_tests {
                 .collect(),
             indices: (0..indices as u32).collect(),
             atlas: vec![0; crate::world_objects::SIDE * used_height * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height,
             mips: Vec::new(),
