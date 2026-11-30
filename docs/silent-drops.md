@@ -51,11 +51,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
 | `src/effect_preview.rs` | 749 | `let-underscore` | **named** | `let _ = sender.send(result);` |
-| `src/far_trees_gpu.rs` | 1778 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1818 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1827 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
-| `src/far_trees_gpu.rs` | 1850 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1867 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1897 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1937 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1946 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
+| `src/far_trees_gpu.rs` | 1969 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1986 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
@@ -81,22 +81,22 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_player.rs` | 1748 | `let-underscore` | **unreachable** | `let _ = root_path;` |
 | `src/gfx_player.rs` | 3349 | `else-continue` | **unreachable** | `else {` |
 | `src/gpu.rs` | 643 | `let-underscore` | **unreachable** | `let _ = write!(` |
-| `src/gpu.rs` | 2809 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
-| `src/gpu.rs` | 4198 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
-| `src/gpu.rs` | 4408 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
-| `src/gpu.rs` | 4424 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4490 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4504 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4509 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/gpu.rs` | 4781 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
-| `src/gpu.rs` | 5736 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
-| `src/gpu.rs` | 7909 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 8002 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 8860 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
-| `src/gpu.rs` | 9778 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
-| `src/gpu.rs` | 9933 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
-| `src/gpu.rs` | 10224 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
-| `src/gpu.rs` | 10561 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
+| `src/gpu.rs` | 2811 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
+| `src/gpu.rs` | 4200 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
+| `src/gpu.rs` | 4410 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
+| `src/gpu.rs` | 4426 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4492 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4506 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4511 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/gpu.rs` | 4788 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
+| `src/gpu.rs` | 5743 | `let-underscore` | **unreachable** | `let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {` |
+| `src/gpu.rs` | 7916 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 8009 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 8867 | `unwrap_or_default` | **named** | `elapsed.unwrap_or_default(),` |
+| `src/gpu.rs` | 9785 | `let-underscore` | **unreachable** | `let _ = window.set_cursor_grab(CursorGrabMode::None);` |
+| `src/gpu.rs` | 9940 | `let-underscore` | **unreachable** | `let _ = &mut pass;` |
+| `src/gpu.rs` | 10231 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
+| `src/gpu.rs` | 10568 | `let-underscore` | **unreachable** | `let _ = tx.send(r);` |
 | `src/grass_random.rs` | 144 | `else-continue` | **unreachable** | `else {` |
 | `src/latency.rs` | 309 | `let-underscore` | **unreachable** | `let _ = end(1);` |
 | `src/launcher_ui.rs` | 222 | `ok-question` | **probe** | `decode(&fs::read(settings_file()?).ok()?)` |
