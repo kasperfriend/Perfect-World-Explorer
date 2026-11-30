@@ -46,23 +46,23 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
 | `src/modules/raywatcher/harvest.rs` | 392 | `let-underscore` | **fix** | `let _ = writeln!(` |
 | `src/modules/raywatcher/harvest.rs` | 400 | `unwrap_or_default` | **fix** | `let previous = std::fs::read_to_string(&path).unwrap_or_default();` |
-| `src/modules/raywatcher/mod.rs` | 854 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 859 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 864 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 869 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 874 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 879 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 884 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 889 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 894 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 899 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 904 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 913 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");` |
-| `src/modules/raywatcher/mod.rs` | 919 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");` |
-| `src/modules/raywatcher/mod.rs` | 921 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 926 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 931 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 937 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 855 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 860 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 865 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 870 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 875 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 880 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 885 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 890 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 895 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 900 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 905 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 914 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");` |
+| `src/modules/raywatcher/mod.rs` | 920 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");` |
+| `src/modules/raywatcher/mod.rs` | 922 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 927 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 932 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 938 | `let-underscore` | **fix** | `let _ = writeln!(` |
 | `src/modules/raywatcher/scene_cache.rs` | 109 | `ok-question` | **probe** | `let raw = u64::from_le_bytes(bytes.get(*offset..end)?.try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 155 | `ok-question` | **probe** | `let depth = u32::from_le_bytes(tail[..4].try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 156 | `ok-question` | **probe** | `let widest_leaf = u32::from_le_bytes(tail[4..8].try_into().ok()?);` |
