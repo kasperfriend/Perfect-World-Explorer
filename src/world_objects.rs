@@ -7,6 +7,8 @@ use crate::{
     scenery_visibility::{allows_with_context, Pass, RenderContext, Visibility},
 };
 use glam::Vec3;
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -1340,6 +1342,208 @@ fn extract_rt_triangles(
 /// scenery still extracts true textured RGB albedo and alpha cutouts for RT.
 type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 
+
+/// GPU-side per-command frustum culling for the frozen whole-world scenery
+/// submission list. Each command retains its original order and index range;
+/// the compute pass only changes its indirect instance count from one to zero.
+pub struct GpuCuller {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    multi_draw: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuCullBounds {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuCullParams {
+    planes: [[f32; 4]; 6],
+    count: [u32; 4],
+}
+
+const GPU_CULL_SHADER: &str = r#"
+struct Params { planes: array<vec4<f32>, 6>, count: vec4<u32> };
+struct Bounds { min: vec4<f32>, max: vec4<f32> };
+struct Args {
+    index_count: u32,
+    instance_count: atomic<u32>,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> bounds: array<Bounds>;
+@group(0) @binding(2) var<storage, read_write> args: array<Args>;
+
+fn finite3(v: vec3<f32>) -> bool {
+    return all(v >= vec3<f32>(-3.0e38)) && all(v <= vec3<f32>(3.0e38));
+}
+
+// Invalid bounds are kept visible: culling must never hide an object because
+// an asset supplied a non-finite or inverted box.
+fn visible(b: Bounds) -> bool {
+    if !finite3(b.min.xyz) || !finite3(b.max.xyz) || any(b.min.xyz > b.max.xyz) {
+        return true;
+    }
+    for (var i = 0u; i < 6u; i += 1u) {
+        let plane = p.planes[i];
+        if !finite3(plane.xyz) || !(plane.w >= -3.0e38 && plane.w <= 3.0e38) {
+            return true;
+        }
+        let support = select(b.min.xyz, b.max.xyz, plane.xyz >= vec3<f32>(0.0));
+        if dot(plane.xyz, support) + plane.w < 0.0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    if index >= p.count.x { return; }
+    atomicStore(&args[index].instance_count, select(0u, 1u, visible(bounds[index])));
+}
+"#;
+
+pub struct GpuCullBatch {
+    args: wgpu::Buffer,
+    count: u32,
+    multi_draw: bool,
+}
+
+impl GpuCuller {
+    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("whole-world GPU culling layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("whole-world per-command frustum culling"),
+            source: wgpu::ShaderSource::Wgsl(GPU_CULL_SHADER.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("whole-world GPU culling pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("whole-world per-command frustum culling"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "main",
+        });
+        Ok(Self {
+            pipeline,
+            layout,
+            multi_draw: crate::indirect_args::multi_draw(device),
+        })
+    }
+
+    /// Encode a culling dispatch and return the same ordered draw records for
+    /// the following render pass. Resource-limit or empty-list cases return
+    /// None so the caller can use the established CPU culling path unchanged.
+    pub fn prepare(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+    ) -> Option<GpuCullBatch> {
+        let count = u32::try_from(list.cmds.len()).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
+            min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
+            max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
+        }).collect();
+        let args: Vec<_> = list.cmds.iter()
+            .map(|cmd| crate::indirect_args::record(cmd.start..cmd.end, 0..1))
+            .collect();
+        let bounds_bytes = bytemuck::cast_slice(&bounds);
+        let args_bytes = bytemuck::cast_slice(&args);
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        if bounds_bytes.len() as u64 > limit || args_bytes.len() as u64 > limit {
+            return None;
+        }
+        let params = GpuCullParams {
+            planes: *frustum,
+            count: [count, 0, 0, 0],
+        };
+        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole-world culling frustum parameters"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bounds_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole-world culling bounds"),
+            contents: bounds_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let args_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole-world GPU-generated indexed draw arguments"),
+            contents: args_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("whole-world GPU culling bindings"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bounds_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: args_buffer.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("whole-world GPU frustum culling"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        }
+        Some(GpuCullBatch { args: args_buffer, count, multi_draw: self.multi_draw })
+    }
+}
+
 pub struct GpuPage {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
@@ -1696,6 +1900,58 @@ impl GpuPage {
             .map(WorldPageMeta::from_gpu)
             .collect::<Vec<_>>();
         world_culled_commands_from_meta(&metadata)
+    }
+
+
+    /// Draw the frozen whole-world command list using GPU-generated indirect
+    /// counts. Page and command order are preserved exactly; multi-draw is used
+    /// only when the adapter advertises that feature, otherwise each record is
+    /// submitted with draw_indexed_indirect.
+    pub fn draw_world_gpu_culled<'a>(
+        pages: &'a [Self],
+        list: &WorldDrawList,
+        prepared: &'a GpuCullBatch,
+        pass: &mut wgpu::RenderPass<'a>,
+        reflected: bool,
+        sdr_only: bool,
+    ) {
+        debug_assert_eq!(prepared.count as usize, list.cmds.len());
+        let mut bound = None;
+        let mut index = 0usize;
+        while index < list.cmds.len() {
+            if sdr_only && !list.cmds[index].has_sdr {
+                index += 1;
+                continue;
+            }
+            let page_index = list.cmds[index].page;
+            let first = index;
+            index += 1;
+            while index < list.cmds.len()
+                && list.cmds[index].page == page_index
+                && (!sdr_only || list.cmds[index].has_sdr)
+            {
+                index += 1;
+            }
+            let page = &pages[page_index];
+            if bound != Some(page_index) {
+                pass.set_bind_group(0, if reflected { &page.reflected } else { &page.normal }, &[]);
+                pass.set_vertex_buffer(0, page.vertex.slice(..));
+                pass.set_index_buffer(page.index.slice(..), wgpu::IndexFormat::Uint32);
+                bound = Some(page_index);
+            }
+            let record_count = (index - first) as u32;
+            let offset = first as u64 * crate::indirect_args::DRAW_ARGS;
+            if prepared.multi_draw && record_count > 1 {
+                pass.multi_draw_indexed_indirect(&prepared.args, offset, record_count);
+            } else {
+                for record in first..index {
+                    pass.draw_indexed_indirect(
+                        &prepared.args,
+                        record as u64 * crate::indirect_args::DRAW_ARGS,
+                    );
+                }
+            }
+        }
     }
 
     pub fn draw_world_culled<'a>(
