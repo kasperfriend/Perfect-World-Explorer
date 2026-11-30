@@ -345,7 +345,7 @@ impl Raywatcher {
     ///
     /// This is the only place a [`Plan`] is created, so the renderer, the
     /// pass and the tab cannot disagree about what is happening.
-    pub fn plan(&self, render_extent: (u32, u32), history_valid: bool) -> Plan {
+    pub fn plan(&self, render_extent: (u32, u32), _history_valid: bool) -> Plan {
         let mode = self.effective_mode();
         let mut effective = self.settings.clone();
         effective.mode = mode;
@@ -356,7 +356,6 @@ impl Raywatcher {
         // parameters (`history_valid`), not by changing what the plan asks for,
         // so switching a provider on or off never also moves the render
         // extent underneath the upscaler.
-        let _ = history_valid;
         Plan::decide(&effective, render_extent, self.hardware_rays, |provider| {
             availability.get(provider)
         })
@@ -797,45 +796,60 @@ impl Raywatcher {
     /// Persist the settings into a `settings.ini`-style section.
     pub fn encode(&self, out: &mut String) {
         use std::fmt::Write;
-        let _ = writeln!(out, "[{SECTION}]");
-        let _ = writeln!(out, "mode={}", self.settings.mode.token());
-        let _ = writeln!(
+        writeln!(out, "[{SECTION}]")
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "mode={}", self.settings.mode.token())
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "reconstruction={}",
             self.settings.reconstruction.token()
-        );
-        let _ = writeln!(out, "bounces={}", self.settings.bounces);
-        let _ = writeln!(out, "samples={}", self.settings.samples);
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "bounces={}", self.settings.bounces)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "samples={}", self.settings.samples)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "denoise_iterations={}",
             self.settings.denoise_iterations
-        );
-        let _ = writeln!(out, "sun_radius={}", self.settings.sun_radius_degrees);
-        let _ = writeln!(out, "ray_length={}", self.settings.ray_length);
-        let _ = writeln!(out, "ambient_strength={}", self.settings.ambient_strength);
-        let _ = writeln!(out, "bounce_strength={}", self.settings.bounce_strength);
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "sun_radius={}", self.settings.sun_radius_degrees)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "ray_length={}", self.settings.ray_length)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "ambient_strength={}", self.settings.ambient_strength)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "bounce_strength={}", self.settings.bounce_strength)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "reflection_roughness={}",
             self.settings.reflection_roughness_cutoff
-        );
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "show_denoiser_input={}",
             u8::from(self.settings.show_denoiser_input)
-        );
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "replace_raster={}",
             u8::from(self.settings.replace_raster)
-        );
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "point_light_shadows={}",
             u8::from(self.settings.point_light_shadows)
-        );
-        let _ = writeln!(out, "debug_view={}", self.settings.debug_view.token());
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "debug_view={}", self.settings.debug_view.token())
+            .expect("writing Raywatcher settings into String is infallible");
         let effects = self.settings.effects;
         let _ = writeln!(
             out,
@@ -941,26 +955,32 @@ impl Raywatcher {
             ("moonlit_night", effects.moonlit_night),
             ("twilight_sky", effects.twilight_sky),
         ] {
-            let _ = writeln!(out, "{name}={}", u8::from(on));
+            writeln!(out, "{name}={}", u8::from(on))
+                .expect("writing Raywatcher settings into String is infallible");
         }
-        let _ = writeln!(
+        writeln!(
             out,
             "camera_light_enabled={}",
             u8::from(self.settings.camera_light_enabled)
-        );
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "camera_light_intensity={}",
             self.settings.camera_light_intensity
-        );
-        let _ = writeln!(
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "camera_light_warmness={}",
             self.settings.camera_light_warmness
-        );
-        let _ = writeln!(out, "diagnostics_log={}", self.settings.diagnostics_log);
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "diagnostics_log={}", self.settings.diagnostics_log)
+            .expect("writing Raywatcher settings into String is infallible");
         if !self.settings.sdk_dir.is_empty() {
-            let _ = writeln!(out, "sdk_dir={}", self.settings.sdk_dir);
+            writeln!(out, "sdk_dir={}", self.settings.sdk_dir)
+                .expect("writing Raywatcher settings into String is infallible");
         }
     }
 

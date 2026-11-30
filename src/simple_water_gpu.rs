@@ -53,7 +53,8 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) 
 pub struct SimpleWaterGpu {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    _texture: crate::mem_stats::TrackedGpuTexture,
 }
 impl SimpleWaterGpu {
     pub fn new(
@@ -75,20 +76,23 @@ impl SimpleWaterGpu {
         let texture = if has_water {
             assert_eq!(frames.len(), 30);
             let (w, h) = frames[0][0].dimensions();
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("client alternate-water frames"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 30,
-                },
-                mip_level_count: frames[0].len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("client alternate-water frames"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 30,
+                    },
+                    mip_level_count: frames[0].len() as u32,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::Other,
+            );
             for (layer, levels) in frames.iter().enumerate() {
                 for (level, img) in levels.iter().enumerate() {
                     let (w, h) = img.dimensions();
@@ -119,20 +123,23 @@ impl SimpleWaterGpu {
             }
             texture
         } else {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("client alternate-water frames (dry map dummy)"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
+            crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("client alternate-water frames (dry map dummy)"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::Other,
+            )
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -146,16 +153,19 @@ impl SimpleWaterGpu {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("simple water constants"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                data: [0.; 4],
-                fog: [0.; 4],
-                fog_color: [0.; 4],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("simple water constants"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    data: [0.; 4],
+                    fog: [0.; 4],
+                    fog_color: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+            crate::mem_stats::Category::Other,
+        );
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -264,6 +274,7 @@ impl SimpleWaterGpu {
             pipeline,
             bind,
             uniform,
+            _texture: texture,
         }
     }
     pub fn update(

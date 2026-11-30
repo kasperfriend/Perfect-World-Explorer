@@ -369,11 +369,11 @@ pub fn denoise(
         let step = DenoiseConfig::step(iteration);
         let variance = variance_field(&moment1, &moment2, &length, config);
         colour = atrous(&colour, frame, &variance, step, config);
-        moment1 = atrous_scalar(&moment1, frame, &variance, step, config);
-        moment2 = atrous_scalar(&moment2, frame, &variance, step, config);
+        moment1 = atrous_scalar(&moment1, frame, step, config);
+        moment2 = atrous_scalar(&moment2, frame, step, config);
     }
     let variance = variance_field(&moment1, &moment2, &length, config);
-    let visibility = filter_scalar(&frame.visibility, frame, &variance, config);
+    let visibility = filter_scalar(&frame.visibility, frame, config);
     let reflection = atrous(
         &frame.reflection,
         frame,
@@ -381,7 +381,7 @@ pub fn denoise(
         1 << config.iterations,
         config,
     );
-    let hit_distance = filter_scalar(&frame.depth_hit, frame, &variance, config);
+    let hit_distance = filter_scalar(&frame.depth_hit, frame, config);
 
     // --- Write history --------------------------------------------------
     history.colour = colour.clone();
@@ -431,7 +431,7 @@ fn temporal(
                 }
                 None => (Vec3::ZERO, 0.),
             };
-            let (box_mean, box_variance) = local_moments(current, frame.depth.get(x, y), x, y);
+            let (box_mean, box_variance) = local_moments(current, &frame.depth, x, y);
             // Per-channel square root rather than `Vec3::sqrt`: that method is
             // gated behind glam's `libm` feature when `std` is off, and this
             // loop must build the same way in every profile.
@@ -516,7 +516,8 @@ fn reproject(frame: &Frame, history: &History, x: u32, y: u32) -> Option<(u32, u
 
 /// Mean and variance of the 3×3 neighbourhood of `current`, restricted to the
 /// pixels that belong to the same surface as the centre.
-fn local_moments(current: &ColourField, centre_depth: f32, x: u32, y: u32) -> (Vec3, Vec3) {
+fn local_moments(current: &ColourField, depth: &Field, x: u32, y: u32) -> (Vec3, Vec3) {
+    let centre_depth = depth.get(x, y);
     let mut sum = Vec3::ZERO;
     let mut sum_sq = Vec3::ZERO;
     let mut count = 0.;
@@ -527,8 +528,17 @@ fn local_moments(current: &ColourField, centre_depth: f32, x: u32, y: u32) -> (V
             if sx < 0 || sy < 0 || sx >= current.w as i32 || sy >= current.h as i32 {
                 continue;
             }
+            let sample_depth = depth.get(sx as u32, sy as u32);
+            let both_finite = centre_depth.is_finite() && sample_depth.is_finite();
+            if both_finite {
+                let relative = (centre_depth - sample_depth).abs() / centre_depth.max(1e-3);
+                if relative > 0.1 {
+                    continue;
+                }
+            } else if centre_depth.is_finite() != sample_depth.is_finite() {
+                continue;
+            }
             let c = current.get(sx as u32, sy as u32);
-            let _ = centre_depth;
             sum += c;
             sum_sq += c * c;
             count += 1.;
@@ -623,19 +633,12 @@ pub fn atrous(
 }
 
 /// One à-trous pass over a scalar field (the moments).
-pub fn atrous_scalar(
-    src: &Field,
-    frame: &Frame,
-    variance: &Field,
-    step: i32,
-    config: &DenoiseConfig,
-) -> Field {
+pub fn atrous_scalar(src: &Field, frame: &Frame, step: i32, config: &DenoiseConfig) -> Field {
     let (w, h) = (src.w, src.h);
     let mut out = src.clone();
     for y in 0..h {
         for x in 0..w {
             let guide = frame.guide(x, y);
-            let var = variance.get(x, y);
             let mut sum = 0.;
             let mut weight_sum = 0.;
             for dy in [-2i32 * step, -step, 0, step, 2 * step] {
@@ -656,7 +659,6 @@ pub fn atrous_scalar(
                     if w <= 0. || !w.is_finite() {
                         continue;
                     }
-                    let _ = var;
                     sum += src.get(sx, sy) * w;
                     weight_sum += w;
                 }
@@ -671,14 +673,9 @@ pub fn atrous_scalar(
 
 /// A small fixed-radius pass over a scalar field, used for the AO and hit-distance
 /// channels where a full wavelet chain is overkill.
-pub fn filter_scalar(
-    src: &Field,
-    frame: &Frame,
-    variance: &Field,
-    config: &DenoiseConfig,
-) -> Field {
-    let mut out = atrous_scalar(src, frame, variance, 1, config);
-    out = atrous_scalar(&out, frame, variance, 2, config);
+pub fn filter_scalar(src: &Field, frame: &Frame, config: &DenoiseConfig) -> Field {
+    let mut out = atrous_scalar(src, frame, 1, config);
+    out = atrous_scalar(&out, frame, 2, config);
     out
 }
 

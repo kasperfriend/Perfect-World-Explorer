@@ -549,24 +549,46 @@ struct LodState {
 }
 /// Stages a [`FrameBudget`] sample is split into, in the order the line prints
 /// them.
-const STAGE_COUNT: usize = 6;
+/// A scoped-thread spawn is useful only when both visibility walks have
+/// substantial work. On small instance maps the OS thread creation/join cost
+/// can exceed the culling itself, and this runs once for every rendered view.
+const PARALLEL_TERRAIN_CULL_MIN_SPANS: usize = 1024;
+
+fn parallelize_terrain_culling(near_spans: usize, far_spans: usize) -> bool {
+    near_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS && far_spans >= PARALLEL_TERRAIN_CULL_MIN_SPANS
+}
+
+const STAGE_COUNT: usize = 10;
 const STAGE_VISIBILITY: usize = 0;
-const STAGE_MAIN: usize = 1;
-const STAGE_EXTRA_VIEWS: usize = 2;
-const STAGE_POST: usize = 3;
-const STAGE_MINIMAP: usize = 4;
-const STAGE_REST: usize = 5;
+const STAGE_SETUP: usize = 1;
+const STAGE_OPAQUE: usize = 2;
+const STAGE_MODELS: usize = 3;
+const STAGE_ADDONS: usize = 4;
+const STAGE_ATMOSPHERE: usize = 5;
+const STAGE_EXTRA_VIEWS: usize = 6;
+const STAGE_POST: usize = 7;
+const STAGE_MINIMAP: usize = 8;
+const STAGE_REST: usize = 9;
 const STAGE_NAMES: [&str; STAGE_COUNT] = [
     "visibility",
-    "main scene",
+    "frame setup",
+    "opaque scene",
+    "models",
+    "add-ons",
+    "clouds/weather/water",
     "extra views",
     "post",
     "minimap",
     "rest",
 ];
 
-/// Fold elapsed time into one stage and move the cursor.
-fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Instant) {
+/// Fold elapsed time into one stage and move the cursor. `None` means the
+/// optional timing channel was off when this frame began, so no clock reads
+/// are taken at any of the stage boundaries.
+fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Option<Instant>) {
+    let Some(at) = at.as_mut() else {
+        return;
+    };
     let now = Instant::now();
     stage_ms[stage] += now.duration_since(*at).as_secs_f64() * 1000.;
     *at = now;
@@ -574,13 +596,11 @@ fn lap(stage: usize, stage_ms: &mut [f64; STAGE_COUNT], at: &mut Instant) {
 
 /// One second of frame CPU samples, split by the stage that spent them.
 ///
-/// A world that is fully resident should read a cheap frame, and when it does
-/// not this is the line that says which stage grew: a frame that spends its time
-/// in "extra views" is paying for the water's mirror and refraction, one that
-/// spends it in "main scene" is paying for the pages and the models, and one that
-/// reads a few milliseconds here while the frame rate stays low is bound on the
-/// GPU instead, which is a different fix. The numbers are CPU-side command
-/// recording; they are reported with the page count so two runs can be compared.
+/// A world that is fully resident should read a cheap frame. The breakdown
+/// separates visibility, opaque world draws, models, add-ons, atmosphere/water,
+/// extra water views, post, minimap and remaining renderer work. These are
+/// CPU-side timings around recording/submission calls, not GPU timestamp queries:
+/// a long stage can be command-recording cost or driver/queue back-pressure.
 #[derive(Default)]
 struct FrameBudget {
     stage_ms: [f64; STAGE_COUNT],
@@ -601,6 +621,590 @@ struct FrameBudget {
     scissor_frames: u64,
 }
 
+/// Parse the optional whole-world upload slice. The default is deliberately
+/// small because page uploads run on the redraw thread; users can raise it when
+/// faster preload matters more than frame pacing.
+fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.clamp(1, 250))
+        .unwrap_or(4)
+}
+
+/// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
+/// complete redraw transaction, including vendor upscalers, FG preparation,
+/// queue waits and the final present call. It deliberately does not claim to
+/// measure GPU execution; those timings require timestamp-query support.
+struct FramePacingBudget {
+    since: Option<Instant>,
+    last_redraw: Option<Instant>,
+    frames: u32,
+    valid_intervals: u32,
+    /// Interval, pacing wait, whole-world uploads, scene, raywatcher,
+    /// upscaler, FG prepare, surface acquire, present, and total redraw.
+    totals_ms: [f64; 10],
+    worst_total_ms: f64,
+    max_interval_ms: f64,
+    max_wait_ms: f64,
+    /// Maximum single-frame duration for each CPU-side phase (excluding interval).
+    phase_max_ms: [f64; 8],
+    interval_samples: Vec<f64>,
+    total_samples: Vec<f64>,
+}
+
+impl Default for FramePacingBudget {
+    fn default() -> Self {
+        Self {
+            since: None,
+            last_redraw: None,
+            frames: 0,
+            valid_intervals: 0,
+            totals_ms: [0.0; 10],
+            worst_total_ms: 0.0,
+            max_interval_ms: 0.0,
+            max_wait_ms: 0.0,
+            phase_max_ms: [0.0; 8],
+            interval_samples: Vec::with_capacity(256),
+            total_samples: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn frame_percentile(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((sorted.len() as f64) * percentile.clamp(0.0, 1.0)).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// CPU phase timings are opt-in. Avoid constructing an Instant when the
+/// TimingFrame channel is disabled; the rendered-frame clock used by temporal
+/// vendors is independent and is still sampled every frame.
+fn elapsed_ms(started: Option<Instant>) -> f64 {
+    started.map_or(0.0, |at| at.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Preserve the actual elapsed time for temporal vendor inputs. Camera
+/// motion intentionally uses a shorter capped delta after a hitch so a window
+/// drag or debugger pause cannot teleport the viewer, but temporal upscalers
+/// and frame generators need to know the real interval between rendered frames.
+fn vendor_frame_time_delta_ms(elapsed_seconds: f32) -> f32 {
+    if !elapsed_seconds.is_finite() {
+        return 0.1;
+    }
+    (elapsed_seconds.max(0.0) * 1000.0).clamp(0.1, 1000.0)
+}
+
+fn framegen_base_rate_warning(
+    method: crate::FrameGenMethod,
+    base_fps: f64,
+) -> Option<&'static str> {
+    match method {
+        crate::FrameGenMethod::Xess if base_fps < 40.0 => {
+            Some("XeSS-FG input is below Intel's 40 FPS minimum (60 FPS recommended)")
+        }
+        crate::FrameGenMethod::Xess if base_fps < 60.0 => {
+            Some("XeSS-FG input is below Intel's 60 FPS recommended target")
+        }
+        crate::FrameGenMethod::Fsr if base_fps < 30.0 => Some(
+            "FSR-FG input is below 30 FPS; AMD says sub-30 FPS should be absolutely avoided (60 FPS recommended)",
+        ),
+        crate::FrameGenMethod::Fsr if base_fps < 60.0 => {
+            Some("FSR-FG input is below AMD's 60 FPS recommended minimum")
+        }
+        crate::FrameGenMethod::Dlss if base_fps < 30.0 => Some(
+            "DLSS-FG input is below 30 FPS; interpolation cannot restore a stable base cadence",
+        ),
+        _ => None,
+    }
+}
+
+impl FramePacingBudget {
+    /// Record the start of a frame that has a valid render/present target.
+    /// Call only after surface acquisition succeeds (or an FG presenter owns
+    /// the window), so failed redraws do not advance the frame clock.
+    fn begin_frame(&mut self, now: Instant) -> f64 {
+        self.last_redraw
+            .replace(now)
+            .map(|last| now.duration_since(last).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    fn add(
+        &mut self,
+        interval_ms: f64,
+        wait_ms: f64,
+        world_upload_ms: f64,
+        scene_ms: f64,
+        raywatcher_ms: f64,
+        upscale_ms: f64,
+        fg_prepare_ms: f64,
+        surface_acquire_ms: f64,
+        present_ms: f64,
+        total_ms: f64,
+        collect_diagnostics: bool,
+    ) {
+        // The frame clock is also used for vendor temporal deltas, but all
+        // aggregation and sample-vector writes are diagnostic-only.
+        if !collect_diagnostics {
+            return;
+        }
+        let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
+        let values = [
+            if valid_interval { interval_ms } else { 0.0 },
+            wait_ms,
+            world_upload_ms,
+            scene_ms,
+            raywatcher_ms,
+            upscale_ms,
+            fg_prepare_ms,
+            surface_acquire_ms,
+            present_ms,
+            total_ms,
+        ];
+        for (total, value) in self.totals_ms.iter_mut().zip(values) {
+            *total += value;
+        }
+        for (maximum, value) in self
+            .phase_max_ms
+            .iter_mut()
+            .zip(values[1..9].iter().copied())
+        {
+            *maximum = maximum.max(value);
+        }
+        self.frames += 1;
+        self.worst_total_ms = self.worst_total_ms.max(total_ms);
+        if valid_interval {
+            self.valid_intervals += 1;
+            self.max_interval_ms = self.max_interval_ms.max(interval_ms);
+            self.interval_samples.push(interval_ms);
+        }
+        self.max_wait_ms = self.max_wait_ms.max(wait_ms);
+        self.total_samples.push(total_ms);
+    }
+
+    fn report(&mut self, frame_generation: crate::FrameGenMethod) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let elapsed = since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        if self.frames > 0 && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+        {
+            let n = self.frames as f64;
+            let base_fps = n / elapsed;
+            if let Some(warning) = framegen_base_rate_warning(frame_generation, base_fps) {
+                crate::diag!(
+                    TimingFrame,
+                    "Frame-generation input rate {:.1} FPS: {warning}",
+                    base_fps
+                );
+            }
+            self.interval_samples.sort_by(f64::total_cmp);
+            self.total_samples.sort_by(f64::total_cmp);
+            let interval_p95 = frame_percentile(&self.interval_samples, 0.95);
+            let interval_p99 = frame_percentile(&self.interval_samples, 0.99);
+            let total_p95 = frame_percentile(&self.total_samples, 0.95);
+            let total_p99 = frame_percentile(&self.total_samples, 0.99);
+            let other_cpu_ms = (self.totals_ms[9]
+                - self.totals_ms[1]
+                - self.totals_ms[2]
+                - self.totals_ms[3]
+                - self.totals_ms[4]
+                - self.totals_ms[5]
+                - self.totals_ms[6]
+                - self.totals_ms[7]
+                - self.totals_ms[8])
+                .max(0.0)
+                / n;
+            crate::diag!(
+                TimingFrame,
+                "End-to-end pacing: {:.1} application-rendered FPS; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms avg / {:.2} max; scene CPU {:.2} ms avg / {:.2} max; raywatcher CPU {:.2} ms avg / {:.2} max; upscaler CPU {:.2} ms avg / {:.2} max; FG prepare CPU {:.2} ms avg / {:.2} max; surface acquire CPU {:.2} ms avg / {:.2} max; FG finish/present CPU {:.2} ms avg / {:.2} max; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
+                base_fps,
+                self.totals_ms[0] / self.valid_intervals.max(1) as f64,
+                interval_p95,
+                interval_p99,
+                self.max_interval_ms,
+                self.totals_ms[1] / n,
+                self.max_wait_ms,
+                self.totals_ms[2] / n,
+                self.phase_max_ms[1],
+                self.totals_ms[3] / n,
+                self.phase_max_ms[2],
+                self.totals_ms[4] / n,
+                self.phase_max_ms[3],
+                self.totals_ms[5] / n,
+                self.phase_max_ms[4],
+                self.totals_ms[6] / n,
+                self.phase_max_ms[5],
+                self.totals_ms[7] / n,
+                self.phase_max_ms[6],
+                self.totals_ms[8] / n,
+                self.phase_max_ms[7],
+                other_cpu_ms,
+                self.totals_ms[9] / n,
+                total_p95,
+                total_p99,
+                self.worst_total_ms
+            );
+        }
+        self.totals_ms = [0.0; 10];
+        self.frames = 0;
+        self.valid_intervals = 0;
+        self.worst_total_ms = 0.0;
+        self.max_interval_ms = 0.0;
+        self.max_wait_ms = 0.0;
+        self.phase_max_ms = [0.0; 8];
+        self.interval_samples.clear();
+        self.total_samples.clear();
+        self.since = Some(Instant::now());
+    }
+}
+
+fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
+    let milliseconds = end.wrapping_sub(start) as f64 * period_ns / 1_000_000.0;
+    (milliseconds.is_finite() && milliseconds <= 10_000.0).then_some(milliseconds)
+}
+
+/// Sparse asynchronous GPU timestamps. The markers separate the main scene,
+/// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
+/// and the finishing/present path. Samples are deliberately sparse and never
+/// wait for the GPU on the render thread.
+const GPU_FRAME_QUERY_COUNT: u32 = 11;
+const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
+const GPU_QUERY_QUEUE_START: u32 = 0;
+const GPU_QUERY_SCENE_START: u32 = 1;
+const GPU_QUERY_SCENE_END: u32 = 2;
+const GPU_QUERY_RAYWATCHER_START: u32 = 3;
+const GPU_QUERY_RAYWATCHER_END: u32 = 4;
+const GPU_QUERY_UPSCALER_START: u32 = 5;
+const GPU_QUERY_UPSCALER_END: u32 = 6;
+const GPU_QUERY_FG_PREPARE_START: u32 = 7;
+const GPU_QUERY_FG_PREPARE_END: u32 = 8;
+const GPU_QUERY_UI_END: u32 = 9;
+const GPU_QUERY_FRAME_END: u32 = 10;
+
+#[derive(Clone, Copy, Debug)]
+struct GpuFrameDurations {
+    queue_span_ms: f64,
+    scene_ms: f64,
+    raywatcher_ms: f64,
+    upscaler_ms: f64,
+    fg_prepare_ms: f64,
+    ui_minimap_ms: f64,
+    fg_finish_ms: f64,
+}
+
+fn gpu_frame_durations(
+    timestamps: &[u64; GPU_FRAME_QUERY_COUNT as usize],
+    period_ns: f64,
+) -> Option<GpuFrameDurations> {
+    Some(GpuFrameDurations {
+        queue_span_ms: gpu_timestamp_delta_ms(timestamps[0], timestamps[10], period_ns)?,
+        scene_ms: gpu_timestamp_delta_ms(timestamps[1], timestamps[2], period_ns)?,
+        raywatcher_ms: gpu_timestamp_delta_ms(timestamps[3], timestamps[4], period_ns)?,
+        upscaler_ms: gpu_timestamp_delta_ms(timestamps[5], timestamps[6], period_ns)?,
+        fg_prepare_ms: gpu_timestamp_delta_ms(timestamps[7], timestamps[8], period_ns)?,
+        ui_minimap_ms: gpu_timestamp_delta_ms(timestamps[8], timestamps[9], period_ns)?,
+        fg_finish_ms: gpu_timestamp_delta_ms(timestamps[9], timestamps[10], period_ns)?,
+    })
+}
+
+struct GpuFrameTimestampSlot {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    busy: bool,
+}
+
+struct GpuFrameProfiler {
+    slots: Vec<GpuFrameTimestampSlot>,
+    next_slot: usize,
+    sample_counter: u64,
+    timestamp_period_ns: f64,
+    completed_rx: std::sync::mpsc::Receiver<(usize, bool)>,
+    completed_tx: std::sync::mpsc::Sender<(usize, bool)>,
+    queue_span_samples_ms: Vec<f64>,
+    scene_samples_ms: Vec<f64>,
+    raywatcher_samples_ms: Vec<f64>,
+    upscaler_samples_ms: Vec<f64>,
+    fg_prepare_samples_ms: Vec<f64>,
+    ui_minimap_samples_ms: Vec<f64>,
+    fg_finish_samples_ms: Vec<f64>,
+    skipped_samples: u32,
+    failed_samples: u32,
+    since: Instant,
+}
+
+impl GpuFrameProfiler {
+    const SLOT_COUNT: usize = 4;
+    const SAMPLE_EVERY: u64 = 4;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        let timestamp_period_ns = f64::from(queue.get_timestamp_period());
+        if !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+            return None;
+        }
+        let slots = (0..Self::SLOT_COUNT)
+            .map(|_| {
+                let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("frame pacing GPU timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: GPU_FRAME_QUERY_COUNT,
+                });
+                let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("frame pacing timestamp resolve"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("frame pacing timestamp readback"),
+                    size: GPU_FRAME_READBACK_SIZE,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                GpuFrameTimestampSlot {
+                    queries,
+                    resolve,
+                    readback,
+                    busy: false,
+                }
+            })
+            .collect();
+        Some(Self {
+            slots,
+            next_slot: 0,
+            sample_counter: 0,
+            timestamp_period_ns,
+            completed_rx,
+            completed_tx,
+            queue_span_samples_ms: Vec::with_capacity(64),
+            scene_samples_ms: Vec::with_capacity(64),
+            raywatcher_samples_ms: Vec::with_capacity(64),
+            upscaler_samples_ms: Vec::with_capacity(64),
+            fg_prepare_samples_ms: Vec::with_capacity(64),
+            ui_minimap_samples_ms: Vec::with_capacity(64),
+            fg_finish_samples_ms: Vec::with_capacity(64),
+            skipped_samples: 0,
+            failed_samples: 0,
+            since: Instant::now(),
+        })
+    }
+
+    /// Process completed asynchronous mappings without waiting for the GPU.
+    fn poll(&mut self, device: &wgpu::Device) {
+        device.poll(wgpu::Maintain::Poll);
+        while let Ok((index, success)) = self.completed_rx.try_recv() {
+            let Some(slot) = self.slots.get_mut(index) else {
+                continue;
+            };
+            if success {
+                let mapped = slot.readback.slice(..).get_mapped_range();
+                let timestamps = std::array::from_fn(|query| {
+                    let start = query * 8;
+                    u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
+                });
+                drop(mapped);
+                slot.readback.unmap();
+                if let Some(sample) = gpu_frame_durations(&timestamps, self.timestamp_period_ns) {
+                    self.queue_span_samples_ms.push(sample.queue_span_ms);
+                    self.scene_samples_ms.push(sample.scene_ms);
+                    self.raywatcher_samples_ms.push(sample.raywatcher_ms);
+                    self.upscaler_samples_ms.push(sample.upscaler_ms);
+                    self.fg_prepare_samples_ms.push(sample.fg_prepare_ms);
+                    self.ui_minimap_samples_ms.push(sample.ui_minimap_ms);
+                    self.fg_finish_samples_ms.push(sample.fg_finish_ms);
+                } else {
+                    self.failed_samples = self.failed_samples.saturating_add(1);
+                }
+            } else {
+                self.failed_samples = self.failed_samples.saturating_add(1);
+            }
+            slot.busy = false;
+        }
+    }
+
+    /// Submit the queue-start timestamp. The returned slot belongs to this
+    /// sample until finish_frame resolves it or the device reports failure.
+    fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<usize> {
+        // Do not even poll the device when diagnostics are off: the profiler is
+        // optional instrumentation and must not add per-frame driver work to
+        // ordinary viewing sessions.
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return None;
+        }
+        self.poll(device);
+        self.sample_counter = self.sample_counter.wrapping_add(1);
+        if self.sample_counter % Self::SAMPLE_EVERY != 0 {
+            return None;
+        }
+        let index = (0..self.slots.len())
+            .map(|offset| (self.next_slot + offset) % self.slots.len())
+            .find(|&index| !self.slots[index].busy);
+        let Some(index) = index else {
+            self.skipped_samples = self.skipped_samples.saturating_add(1);
+            return None;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame pacing GPU timestamp start"),
+        });
+        encoder.write_timestamp(&self.slots[index].queries, GPU_QUERY_QUEUE_START);
+        queue.submit(Some(encoder.finish()));
+        self.slots[index].busy = true;
+        self.next_slot = (index + 1) % self.slots.len();
+        Some(index)
+    }
+
+    /// Return the sample's query set so the primary scene encoder can bracket
+    /// its own work without another command-buffer submission.
+    fn query_set(&self, slot_index: Option<usize>) -> Option<&wgpu::QuerySet> {
+        slot_index.and_then(|index| self.slots.get(index).map(|slot| &slot.queries))
+    }
+
+    /// Submit one marker on the same queue used by the vendor D3D12 interop.
+    /// These extra command buffers are only emitted for one in four frames
+    /// while TimingFrame diagnostics are enabled.
+    fn mark(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_index: Option<usize>,
+        query_index: u32,
+        label: &'static str,
+    ) {
+        self.mark_many(device, queue, slot_index, &[query_index], label);
+    }
+
+    /// Emit adjacent markers in one submission when no GPU work separates them.
+    /// This keeps optional instrumentation from adding avoidable queue packets.
+    fn mark_many(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_index: Option<usize>,
+        query_indices: &[u32],
+        label: &'static str,
+    ) {
+        let Some(index) = slot_index else {
+            return;
+        };
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        for &query_index in query_indices {
+            encoder.write_timestamp(&slot.queries, query_index);
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// Queue the final marker after the present path, resolve the query set and
+    /// request an asynchronous readback. No render-thread GPU wait is performed.
+    fn finish_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_index: Option<usize>,
+    ) {
+        let Some(index) = slot_index else {
+            return;
+        };
+        let slot = &self.slots[index];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame pacing GPU timestamp resolve"),
+        });
+        encoder.write_timestamp(&slot.queries, GPU_QUERY_FRAME_END);
+        encoder.resolve_query_set(&slot.queries, 0..GPU_FRAME_QUERY_COUNT, &slot.resolve, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, GPU_FRAME_READBACK_SIZE);
+        queue.submit(Some(encoder.finish()));
+        let completed = self.completed_tx.clone();
+        slot.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if completed.send((index, result.is_ok())).is_err() {
+                    eprintln!(
+                        "[Timing] GPU timestamp receiver disconnected before readback completion"
+                    );
+                }
+            });
+    }
+
+    fn report(&mut self) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        if !self.queue_span_samples_ms.is_empty() && timing_enabled {
+            self.queue_span_samples_ms.sort_by(f64::total_cmp);
+            self.scene_samples_ms.sort_by(f64::total_cmp);
+            self.raywatcher_samples_ms.sort_by(f64::total_cmp);
+            self.upscaler_samples_ms.sort_by(f64::total_cmp);
+            self.fg_prepare_samples_ms.sort_by(f64::total_cmp);
+            self.ui_minimap_samples_ms.sort_by(f64::total_cmp);
+            self.fg_finish_samples_ms.sort_by(f64::total_cmp);
+            let average =
+                |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
+            crate::diag!(
+                TimingFrame,
+                "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max; skipped {}, failed {}",
+                self.queue_span_samples_ms.len(),
+                average(&self.queue_span_samples_ms),
+                frame_percentile(&self.queue_span_samples_ms, 0.95),
+                frame_percentile(&self.queue_span_samples_ms, 0.99),
+                self.queue_span_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.scene_samples_ms),
+                frame_percentile(&self.scene_samples_ms, 0.95),
+                self.scene_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.raywatcher_samples_ms),
+                frame_percentile(&self.raywatcher_samples_ms, 0.95),
+                self.raywatcher_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.upscaler_samples_ms),
+                frame_percentile(&self.upscaler_samples_ms, 0.95),
+                self.upscaler_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.fg_prepare_samples_ms),
+                frame_percentile(&self.fg_prepare_samples_ms, 0.95),
+                self.fg_prepare_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.ui_minimap_samples_ms),
+                frame_percentile(&self.ui_minimap_samples_ms, 0.95),
+                self.ui_minimap_samples_ms.last().copied().expect("sample vectors are populated together"),
+                average(&self.fg_finish_samples_ms),
+                frame_percentile(&self.fg_finish_samples_ms, 0.95),
+                self.fg_finish_samples_ms.last().copied().expect("sample vectors are populated together"),
+                self.skipped_samples,
+                self.failed_samples
+            );
+        } else if timing_enabled && (self.skipped_samples > 0 || self.failed_samples > 0) {
+            crate::diag!(
+                TimingFrame,
+                "GPU timestamps: no completed samples this interval; skipped {}, failed {}",
+                self.skipped_samples,
+                self.failed_samples
+            );
+        }
+        self.queue_span_samples_ms.clear();
+        self.scene_samples_ms.clear();
+        self.raywatcher_samples_ms.clear();
+        self.upscaler_samples_ms.clear();
+        self.fg_prepare_samples_ms.clear();
+        self.ui_minimap_samples_ms.clear();
+        self.fg_finish_samples_ms.clear();
+        self.skipped_samples = 0;
+        self.failed_samples = 0;
+        self.since = Instant::now();
+    }
+}
+
 impl FrameBudget {
     fn add(&mut self, stage_ms: [f64; STAGE_COUNT], passes: u32, scissored: u32, cover: f32) {
         for (total, ms) in self.stage_ms.iter_mut().zip(stage_ms) {
@@ -614,6 +1218,12 @@ impl FrameBudget {
             self.scissor_frames += 1;
         }
         self.worst_ms = self.worst_ms.max(stage_ms.iter().sum::<f64>());
+    }
+
+    /// Clear a disabled capture so re-enabling the channel starts with a
+    /// fresh interval rather than dividing new frames by time spent disabled.
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 
     /// Fold in a stage measured outside `render` (the minimap's own pass).
@@ -640,11 +1250,12 @@ impl FrameBudget {
             // for a view with no water in it.
             let mut scissors = String::new();
             if self.scissor_frames > 0 {
-                let _ = write!(
+                write!(
                     scissors,
                     ", water views scissored to {:.0}% of the screen",
                     self.scissor_cover / self.scissor_frames as f64 * 100.
-                );
+                )
+                .expect("writing diagnostic text into String is infallible");
             }
             crate::diag!(
                 TimingFrame,
@@ -1551,6 +2162,7 @@ fn build(
                     // rebuilt these from scratch, so zero-filling all 64 MiB
                     // per page per rebuild was pure memory traffic.
                     atlas: Vec::new(),
+                    compressed_atlas: None,
                     processed: 0,
                     used_height: 0,
                     mips: Vec::new(),
@@ -2065,8 +2677,8 @@ struct Renderer {
     world_width: usize,
     world_height: usize,
     world_spacing: f32,
-    uniform: wgpu::Buffer,
-    reflected_uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    reflected_uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
     water: crate::water_gpu::WaterGpu,
@@ -2128,56 +2740,72 @@ struct Renderer {
     retained_regional_light: Option<crate::environment::RegionalLight>,
     glow_requested_fade: Option<f32>,
     grass_wind_state: crate::grass_wind::GrassWind,
-    atlas: wgpu::Texture,
+    atlas: crate::mem_stats::TrackedGpuTexture,
     /// Layout signature of the grass atlas currently uploaded to `atlas`.
     grass_atlas_key: u64,
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
     /// Bytes allocated in `vertex`/`index`. Updates write into the existing
     /// buffers and only grow them, instead of destroying and recreating the
     /// whole world's near geometry on every block-window update.
     vertex_capacity: u64,
     index_capacity: u64,
     count: u32,
-    depth: wgpu::Texture,
-    /// Object-motion attachment for the shared motion-vector pass: `rg` pixel
-    /// motion, `a` coverage, `b` spare, at render extent. Cleared every frame and
-    /// written only by the passes that know an object's own motion
-    /// (`weather_gpu`); see `src/fsr/mv.rs`. The view is cached because the six
-    /// consumer call sites need one per frame.
-    /// Kept alive for the view below; nothing reads the texture directly.
+    depth: crate::mem_stats::TrackedGpuTexture,
+    /// Signed pixel-space object motion, stored without a coverage channel.
     #[allow(dead_code)]
-    object_mv: wgpu::Texture,
+    object_mv: crate::mem_stats::TrackedGpuTexture,
     object_mv_view: wgpu::TextureView,
+    /// Independent binary ownership; R8Unorm is lossless for zero and one.
+    #[allow(dead_code)]
+    object_coverage: crate::mem_stats::TrackedGpuTexture,
+    object_coverage_view: wgpu::TextureView,
     center: (isize, isize),
 }
 
-/// The object-motion attachment: `Rgba16Float` at the render extent.
-///
-/// `xy` is a pixel-space motion vector (`current + mv = previous`), `z` a
-/// coverage flag. `Rgba16Float` rather than `Rg16Float` because the flag needs a
-/// channel of its own and zero is a legal vector — the consumer must be able to
-/// tell "no producer wrote this pixel" from "the producer says it did not move".
-fn object_mv_target(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("object motion vectors"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    (texture, view)
+/// RG16F stores signed pixel offsets; R8Unorm stores the independent binary mask.
+fn object_mv_target(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> (
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
+    crate::mem_stats::TrackedGpuTexture,
+    wgpu::TextureView,
+) {
+    let size = wgpu::Extent3d {
+        width: w.max(1),
+        height: h.max(1),
+        depth_or_array_layers: 1,
+    };
+    let make = |label: &'static str, format| {
+        crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        )
+    };
+    let motion = make(
+        "object motion vectors (RG16F)",
+        wgpu::TextureFormat::Rg16Float,
+    );
+    let coverage = make("object motion coverage (R8)", wgpu::TextureFormat::R8Unorm);
+    let motion_view = motion.create_view(&Default::default());
+    let coverage_view = coverage.create_view(&Default::default());
+    (motion, motion_view, coverage, coverage_view)
 }
+
 pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
@@ -2196,6 +2824,17 @@ pub(crate) fn depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
         view_formats: &[],
     })
 }
+pub(crate) fn tracked_depth(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> crate::mem_stats::TrackedGpuTexture {
+    crate::mem_stats::TrackedGpuTexture::estimated(
+        depth(device, w, h),
+        crate::mem_stats::Category::RenderTarget,
+    )
+}
+
 /// Build one placement per native `CECSceneBlock` class (0x424020). ECWLD's
 /// block arrays are mapped to the native class order: trees, water, ornaments,
 /// box areas, grass areas, effects, EC models, critters, bezier routes, sounds.
@@ -2281,10 +2920,13 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// passes. The swapchain, display-gamma ramp and UNORM present-encode
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
-    renderer.depth = depth(&renderer.device, w, h);
-    let (object_mv, object_mv_view) = object_mv_target(&renderer.device, w, h);
+    renderer.depth = tracked_depth(&renderer.device, w, h);
+    let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+        object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
     renderer.object_mv_view = object_mv_view;
+    renderer.object_coverage = object_coverage;
+    renderer.object_coverage_view = object_coverage_view;
     // Sky keeps its dummy depth — sampling the real depth in the same
     // pass that writes it is a feedback hazard.
     renderer.water.resize(&renderer.device, w, h);
@@ -2313,65 +2955,74 @@ impl Renderer {
         t: &mut Terrain,
         vegetation_authored_mips: bool,
     ) -> Result<Self, String> {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("camera"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                direction: [0., 0., -1., 0.],
-                clip: [0.; 4],
-                bounds: [0.; 4],
-                tree_bounds: [0.; 4],
-                sun: [-0.32, 0.82, 0.46, 0.],
-                light: [0.55, 0.45, 1., 1.],
-                region_ambient: [0.; 4],
-                region_diffuse: [0.; 4],
-                region_direction: [0.; 4],
-                grass_eye: [0.; 4],
-                grass_wind: [0.; 4],
-                grass_history: [[0.; 4]; 80],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                lod: [0., 1., 0., 0.],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let reflected_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("reflected camera"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                direction: [0., 0., -1., 0.],
-                clip: [0.; 4],
-                bounds: [0.; 4],
-                tree_bounds: [0.; 4],
-                sun: [-0.32, 0.82, 0.46, 0.],
-                light: [0.55, 0.45, 1., 1.],
-                region_ambient: [0.; 4],
-                region_diffuse: [0.; 4],
-                region_direction: [0.; 4],
-                grass_eye: [0.; 4],
-                grass_wind: [0.; 4],
-                grass_history: [[0.; 4]; 80],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                lod: [0., 1., 0., 0.],
+            crate::mem_stats::Category::Other,
+        );
+        let reflected_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reflected camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("world material atlas with grass mips"),
-            size: wgpu::Extent3d {
-                width: ATLAS as u32,
-                height: ATLAS as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 8,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            // D3D8 samples/filter authored color bytes without automatic sRGB decode.
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+            crate::mem_stats::Category::Other,
+        );
+        let atlas = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("world material atlas with grass mips"),
+                size: wgpu::Extent3d {
+                    width: ATLAS as u32,
+                    height: ATLAS as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 8,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // D3D8 samples/filter authored color bytes without automatic sRGB decode.
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let view = atlas.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -2447,7 +3098,7 @@ impl Renderer {
                 },
             ],
         });
-        let depth_tex = depth(&device, w, h);
+        let depth_tex = tracked_depth(&device, w, h);
         let sky = crate::sky_gpu::SkyGpu::new(&device, &queue, format, &t.element)?;
         let weather =
             crate::weather_gpu::WeatherGpu::new(&device, &queue, &t.element, format, &t.water);
@@ -2704,22 +3355,28 @@ impl Renderer {
         // through `queue.write_buffer` and only reallocates when the mesh grows.
         let vertex_capacity =
             world_buffer_capacity(m.vertices.len(), std::mem::size_of::<Vertex>());
-        let vertex = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("near terrain vertices"),
-            size: vertex_capacity,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let vertex = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain vertices"),
+                size: vertex_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         if !m.vertices.is_empty() {
             queue.write_buffer(&vertex, 0, bytemuck::cast_slice(&m.vertices));
         }
         let index_capacity = world_buffer_capacity(m.indices.len(), std::mem::size_of::<u32>());
-        let index = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("near terrain indices"),
-            size: index_capacity,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let index = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain indices"),
+                size: index_capacity,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         if !m.indices.is_empty() {
             queue.write_buffer(&index, 0, bytemuck::cast_slice(&m.indices));
         }
@@ -2737,14 +3394,15 @@ impl Renderer {
             Some(&terrain_gpu.grass_light_layout),
         );
         let d = depth_tex;
-        let (object_mv, object_mv_view) = object_mv_target(&device, w, h);
+        let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+            object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
         let local_pages = m
             .local_pages
             .into_iter()
             .map(|page| {
-                crate::world_objects::GpuPage::upload(
+                let mut uploaded = crate::world_objects::GpuPage::upload(
                     &device,
                     &queue,
                     &layout,
@@ -2752,7 +3410,9 @@ impl Renderer {
                     &uniform,
                     &reflected_uniform,
                     page,
-                )
+                );
+                uploaded.release_cpu_sources();
+                uploaded
             })
             .collect();
         // The verified ordinary world queue is enabled by default. Unsupported
@@ -2808,10 +3468,11 @@ impl Renderer {
         let mut sky_transition = crate::sky_transition::Machine::new(
             crate::sky_transition::Triple(sky.day_set().min(2) as u8),
         );
-        let _ = sky_transition.author(
-            crate::sky_transition::Triple(sky.day_set().min(2) as u8),
-            crate::sky_transition::Triple(sky.night_set().min(2) as u8),
-        );
+        let day = crate::sky_transition::Triple(sky.day_set().min(2) as u8);
+        let night = crate::sky_transition::Triple(sky.night_set().min(2) as u8);
+        if !sky_transition.author(day, night) && day != night {
+            eprintln!("[Sky] could not install authored day/night pairing {day:?}/{night:?}; retaining the machine defaults");
+        }
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
@@ -2904,6 +3565,8 @@ impl Renderer {
             depth: d,
             object_mv,
             object_mv_view,
+            object_coverage,
+            object_coverage_view,
             center: m.center,
             lod: m.lod,
             spans: m.spans,
@@ -3491,21 +4154,27 @@ impl Renderer {
         if self.vertex_capacity < vertex_bytes {
             self.vertex_capacity =
                 world_buffer_capacity(vertices.len(), std::mem::size_of::<Vertex>());
-            self.vertex = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("near terrain vertices"),
-                size: self.vertex_capacity,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.vertex = crate::mem_stats::TrackedGpuBuffer::new(
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("near terrain vertices"),
+                    size: self.vertex_capacity,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
         }
         if self.index_capacity < index_bytes {
             self.index_capacity = world_buffer_capacity(indices.len(), std::mem::size_of::<u32>());
-            self.index = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("near terrain indices"),
-                size: self.index_capacity,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.index = crate::mem_stats::TrackedGpuBuffer::new(
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("near terrain indices"),
+                    size: self.index_capacity,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
         }
         if !vertices.is_empty() {
             self.queue
@@ -3792,14 +4461,24 @@ impl Renderer {
             let size = self.object_mv.size();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world effect sheet motion"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 // Tested, never written: a sheet behind a wall claims nothing.
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -3987,8 +4666,10 @@ impl Renderer {
         if !full_world {
             self.queue_main_runs();
         }
-        self.frame_budget.note(STAGE_MINIMAP, started);
-        self.frame_budget.passes += 1;
+        if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            self.frame_budget.note(STAGE_MINIMAP, started);
+            self.frame_budget.passes += 1;
+        }
     }
     /// Re-queues the main view's indirect terrain records for the next submit.
     /// Every pass drawn through the main matrix (`Main`, `Fog` and both
@@ -4197,7 +4878,9 @@ impl Renderer {
                 .name("pwe-raywatcher-dxr-probe".to_string())
                 .spawn(move || {
                     let result = crate::modules::raywatcher::dxr::probe_hardware_rt(&worker_device);
-                    let _ = tx.send(result);
+                    if tx.send(result).is_err() {
+                        eprintln!("[Raywatcher] result receiver disconnected before background work completed");
+                    }
                 }) {
                 Ok(_) => self.raywatcher_hw_probe_init = Some(rx),
                 Err(err) => {
@@ -4412,7 +5095,7 @@ impl Renderer {
         content_fingerprint.copy_from_slice(&content_digest);
         let t_rw_frame = std::time::Instant::now();
         // Poll any completed background BVH build without blocking the frame.
-        let _ = self.raywatcher_harvest.poll_background_build();
+        drop(self.raywatcher_harvest.poll_background_build());
         if !settings.diagnostics_log {
             self.raywatcher_diag_last_write = None;
         } else if self
@@ -4428,7 +5111,7 @@ impl Renderer {
                 &self.local_pages[..]
             };
             let mut report = String::with_capacity(4096);
-            let _ = writeln!(
+            writeln!(
                 report,
                 "=== Raywatcher RT Diagnostics ===\ncamera=({:.1}, {:.1}, {:.1}) detail_radius={:.0} world_done={} static_model_lights={} cached_effect_lights={}",
                 camera.pos.x,
@@ -4438,7 +5121,7 @@ impl Renderer {
                 self.world_done,
                 self.model_lights.lights.len(),
                 self.raywatcher_eff_light_cache.len(),
-            );
+            ).expect("writing diagnostic text into String is infallible");
             let mut sum_pages = 0usize;
             let mut thumb_pages = 0usize;
             let mut sum_tris = 0usize;
@@ -4494,7 +5177,7 @@ impl Renderer {
             }
             suspect_pages.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             suspect_pages.truncate(64);
-            let _ = writeln!(
+            writeln!(
                 report,
                 "\n[BMD / World Objects] pages={} (thumb_atlas={}) tris={} opaque={} masked={} semi_unmasked={} dropped_alpha={} degenerate={} untextured={}",
                 sum_pages,
@@ -4506,18 +5189,20 @@ impl Renderer {
                 sum_drop,
                 sum_degen,
                 sum_untex,
-            );
+            ).expect("writing diagnostic text into String is infallible");
             if suspect_pages.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     report,
                     "  (no nearby foliage/suspect BMD pages within {detail_radius:.0}u)"
-                );
+                )
+                .expect("writing diagnostic text into String is infallible");
             } else {
-                let _ = writeln!(
+                writeln!(
                     report,
                     "  nearest foliage/suspect pages within {detail_radius:.0}u (showing {}):",
                     suspect_pages.len()
-                );
+                )
+                .expect("writing diagnostic text into String is infallible");
                 for (_, line) in suspect_pages {
                     writeln!(report, "{line}")
                         .expect("writing diagnostic text to String is infallible");
@@ -4791,7 +5476,9 @@ impl Renderer {
                             worker_hardware,
                             result.is_ok()
                         );
-                        let _ = tx.send(result);
+                        if tx.send(result).is_err() {
+                            eprintln!("[Raywatcher] result receiver disconnected before background work completed");
+                        }
                     });
                 match spawn {
                     Ok(_) => {
@@ -5433,6 +6120,22 @@ impl Renderer {
                 16_384,
             );
         }
+        // Raywatcher consumes the same shared object-motion surfaces as the
+        // upscalers. Both precipitation and blended GFX sheets write them; do
+        // not skip the copy just because the weather override is clear.
+        let ray_weather = camera.weather_override.apply(camera.regional_light.map_or(
+            crate::client_weather::WeatherSelection::default(),
+            |light| light.weather_selection(),
+        ));
+        let effect_quad_count = self
+            .models
+            .as_ref()
+            .map_or(0, |models| models.effect_quad_count());
+        let has_object_motion = crate::client_weather::object_motion_sources_present(
+            ray_weather,
+            camera.underwater_depth > 0.0,
+            effect_quad_count,
+        );
         gpu.record(
             &self.device,
             &self.queue,
@@ -5443,11 +6146,12 @@ impl Renderer {
             &transport,
             &denoise,
             &self.object_mv,
+            &self.object_coverage,
             &self.depth,
             &active_water,
             &active_point_lights,
             unjittered_vp,
-            camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+            has_object_motion,
             walker_pos,
             &self.raywatcher_dyn_rt_verts,
         );
@@ -5484,6 +6188,7 @@ impl Renderer {
                     &sdk_dir,
                     &params,
                     &self.object_mv_view,
+                    &self.object_coverage_view,
                     reset_history,
                     layered,
                     unjittered_vp,
@@ -5497,8 +6202,9 @@ impl Renderer {
                         &params,
                         &denoise,
                         &self.object_mv,
+                        &self.object_coverage,
                         unjittered_vp,
-                        camera.weather_override != crate::client_weather::WeatherOverride::Clear,
+                        has_object_motion,
                     );
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
@@ -5536,12 +6242,14 @@ impl Renderer {
         // forget its history this frame, and the object-motion producers have to
         // obey the same cut or they hand the motion-vector pass a vector built
         // against a view that no longer exists.
+        gpu_timestamps: Option<&wgpu::QuerySet>,
         reset_history: bool,
     ) {
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
         let mut stage_ms = [0f64; STAGE_COUNT];
-        let mut lap_at = Instant::now();
+        let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+            .then(Instant::now);
         self.scene_passes = 1;
         self.water_scissored = 0;
         self.water_scissor_cover = 0.;
@@ -5552,10 +6260,21 @@ impl Renderer {
         let terrain_runs = &mut self.terrain_runs;
         let terrain_gpu = &self.terrain_gpu;
         let far_terrain_runs = &mut self.far_terrain_runs;
-        std::thread::scope(|s| {
-            s.spawn(|| crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs));
-            s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
-        });
+        let far_span_count = terrain_gpu.far_span_count();
+        if parallelize_terrain_culling(spans.len(), far_span_count) {
+            // Keep the two large culls parallel when both near and far meshes
+            // are substantial; otherwise the scoped OS-thread startup costs
+            // more than running these small linear walks sequentially.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs)
+                });
+                s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
+            });
+        } else {
+            crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs);
+            terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs);
+        }
         // Snapshot counts before releasing the disjoint field borrows; the
         // renderer's following &mut self calls must not overlap these borrows.
         let terrain_run_count = terrain_runs.len();
@@ -5732,6 +6451,9 @@ impl Renderer {
         // with the ones the reprojection pass writes.
         let unjittered_vp = camera.matrix(w, h, camera.far);
         let mut e = self.device.create_command_encoder(&Default::default());
+        if let Some(queries) = gpu_timestamps {
+            e.write_timestamp(queries, GPU_QUERY_SCENE_START);
+        }
         // Tree LOD is a compute pass whose indirect arguments are consumed by
         // the main scene draw below. Record it into this frame encoder rather
         // than submitting a separate command buffer before rendering.
@@ -5746,16 +6468,26 @@ impl Renderer {
         // write it, so a frame with no producer still hands the motion-vector
         // pass a zeroed surface instead of the previous frame's vectors.
         {
-            let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -5782,6 +6514,7 @@ impl Renderer {
         // reconstruction, which only the water surface reads (and only when it is
         // above the plane). No water plane on screen, no reader.
         let water_edge_reads_terrain_depth = has_visible_complex_water;
+        lap(STAGE_SETUP, &mut stage_ms, &mut lap_at);
         self.draw_opaque(
             &mut e,
             "main scene",
@@ -5801,6 +6534,7 @@ impl Renderer {
             &frustum,
             None,
         );
+        lap(STAGE_OPAQUE, &mut stage_ms, &mut lap_at);
         let model_target = self.water.scene_raw();
         self.draw_models(
             &mut e,
@@ -5813,6 +6547,7 @@ impl Renderer {
             &frustum,
             unjittered_vp,
         );
+        lap(STAGE_MODELS, &mut stage_ms, &mut lap_at);
         self.draw_addons(
             &mut e,
             &model_target,
@@ -5821,6 +6556,7 @@ impl Renderer {
             camera,
             Pass::Main,
         );
+        lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
         if let Some(cloud) = &self.cloud {
             cloud.draw(
                 &self.queue,
@@ -5848,6 +6584,7 @@ impl Renderer {
             // upscalers read, and this pass also records each particle's own
             // motion in the object-motion attachment.
             &self.object_mv_view,
+            &self.object_coverage_view,
             (w, h),
             unjittered_vp,
             matrix,
@@ -5880,8 +6617,11 @@ impl Renderer {
             self.water.copy_depth(&mut e, &self.depth);
         }
         self.water.blit(&mut e, scene_target);
+        if let Some(queries) = gpu_timestamps {
+            e.write_timestamp(queries, GPU_QUERY_SCENE_END);
+        }
         self.queue.submit(Some(e.finish()));
-        lap(STAGE_MAIN, &mut stage_ms, &mut lap_at);
+        lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
             if use_post {
@@ -6183,6 +6923,7 @@ impl Renderer {
                     &refraction,
                     &reflect_depth,
                     &self.object_mv_view,
+                    &self.object_coverage_view,
                     (w, h),
                     unjittered_vp,
                     matrix,
@@ -6333,6 +7074,7 @@ impl Renderer {
                 &reflection,
                 &reflect_depth,
                 &self.object_mv_view,
+                &self.object_coverage_view,
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
@@ -6425,7 +7167,17 @@ impl Renderer {
     /// Close one frame's stage samples: whatever the last stage did not claim is
     /// "rest" (the encoder finish, the present-side work and the branches this
     /// frame skipped), then the budget decides whether a second has passed.
-    fn end_frame(&mut self, mut stage_ms: [f64; STAGE_COUNT], lap_at: Instant) {
+    fn end_frame(&mut self, mut stage_ms: [f64; STAGE_COUNT], lap_at: Option<Instant>) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            self.frame_budget.reset();
+            return;
+        }
+        let Some(lap_at) = lap_at else {
+            // The channel was enabled after this renderer pass began; start a
+            // fresh window on the next frame rather than mixing partial timings.
+            self.frame_budget.reset();
+            return;
+        };
         stage_ms[STAGE_REST] += lap_at.elapsed().as_secs_f64() * 1000.;
         let pages = self.world_pages.len();
         let passes = self.scene_passes;
@@ -7316,7 +8068,8 @@ async fn adapter(
                 required_features: a.features()
                     & (wgpu::Features::TEXTURE_COMPRESSION_BC
                         | wgpu::Features::MULTI_DRAW_INDIRECT
-                        | wgpu::Features::INDIRECT_FIRST_INSTANCE),
+                        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                        | wgpu::Features::TIMESTAMP_QUERY),
                 required_limits,
             },
             None,
@@ -7389,6 +8142,16 @@ pub fn run(
     }
     let (adapter, device, queue) = adapter_result?;
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    #[cfg(windows)]
+    let adapter_luid = crate::fsr::raw_dx12(&device)
+        .ok()
+        .map(|(raw_device, _)| unsafe {
+            let luid = (*raw_device.as_mut_ptr()).GetAdapterLuid();
+            (luid.LowPart, luid.HighPart)
+        });
+    #[cfg(not(windows))]
+    let adapter_luid = None;
+    let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(adapter_luid);
     window.set_title(&format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name
@@ -7409,11 +8172,10 @@ pub fn run(
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))
         .ok_or("surface configuration unavailable")?;
     config.format = surface_format;
-    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-        config.present_mode = wgpu::PresentMode::Mailbox;
-    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-        config.present_mode = wgpu::PresentMode::Immediate;
-    }
+    // Every current latency strategy (VSync and XeLL) presents at sync
+    // interval 1. Start with FIFO rather than selecting Mailbox/Immediate here
+    // and reconfiguring the surface on the first redraw.
+    config.present_mode = wgpu::PresentMode::Fifo;
     if surface_format.is_srgb() {
         config
             .view_formats
@@ -7447,6 +8209,9 @@ pub fn run(
     // Nothing is uploaded yet, so the first build always materialises the atlas.
     // The whole-world preload has not started either, so the local scenery is
     // part of this first mesh (`skip_local_scenery: false`).
+    crate::mem_stats::report("world-load-start");
+    memory_monitor.sample();
+    memory_monitor.log("world-load-start");
     let m = build(
         &mut t,
         camera.pos.x,
@@ -7467,6 +8232,16 @@ pub fn run(
         &mut t,
         vegetation_authored_mips,
     )?;
+    let mut gpu_frame_profiler = GpuFrameProfiler::new(&renderer.device, &renderer.queue);
+    if gpu_frame_profiler.is_none() {
+        crate::diag!(
+            TimingFrame,
+            "GPU timestamp queries unavailable on this adapter; CPU frame timings remain active"
+        );
+    }
+    memory_monitor.sample();
+    crate::mem_stats::report("world-load-end");
+    memory_monitor.log("world-load-end");
     // Resolution scaling: the world renders into an offscreen target at a
     // scaled extent and is bilinearly blitted to the full-size composition
     // view each frame. `applied_extent` is tracked so a window resize or a
@@ -7557,16 +8332,12 @@ pub fn run(
     // decides; a failed creation is sticky for the session and leaves the
     // vsync'd present path untouched.
     let mut latency: Option<crate::latency::LatencySession> = None;
-    // Reflex is a CPU-side pacer (no SDK, no device object); it exists while
-    // Graphics -> Latency -> Reflex is selected.
-    let mut reflex: Option<crate::latency::ReflexPacer> = None;
     let mut latency_failed = false;
     let mut latency_fail_reason: Option<String> = None;
     let mut surface: Option<wgpu::Surface<'static>> = Some(surface);
-    let mut last_fsr_camera_pos = camera.pos;
-    // The direction the previous frame was rendered with, for the discontinuity
-    // test below. `direction()` is unit length by construction.
-    let mut last_fsr_camera_dir = camera.direction();
+    // Sample camera motion on simulation updates, but consume a cut only
+    // after a valid render target has been acquired.
+    let mut camera_cut_tracker = CameraCutTracker::new(camera.pos, camera.direction());
     let initial_projection_extent = window.inner_size();
     let mut last_projection_extent = (
         initial_projection_extent.width.max(1),
@@ -7581,6 +8352,7 @@ pub fn run(
     // The frame multiplier is part of a frame generator's construction, so a
     // change to it tears the active one down and builds it again.
     let mut applied_frame_multiplier = settings.frame_multiplier;
+    let mut applied_effective_multiplier = settings.frame_multiplier;
     let mut applied_latency = settings.latency;
     // Frame generation takes the window over from wgpu, which presupposes
     // that wgpu has presented on it at least once.
@@ -7714,11 +8486,9 @@ pub fn run(
     let mut world_status = String::from("Off");
     let mut world_last_log_at = std::time::Instant::now();
     let mut world_last_logged_pages = 0usize;
-    let world_upload_budget_ms = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.clamp(1, 250))
-        .unwrap_or(40);
+    let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();
+    let world_upload_budget_ms =
+        parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
     let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
@@ -7779,27 +8549,30 @@ pub fn run(
         None,
     );
     let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, None, 1);
-    let map_texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("live minimap"),
-        size: wgpu::Extent3d {
-            width: 320,
-            height: 320,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+    let map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("live minimap"),
+            size: wgpu::Extent3d {
+                width: 320,
+                height: 320,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     // The client's minimap tiles are 2 world units per texel (`original_minimap`
     // composites them at their native 256px). A 512-unit view - twice the default
     // half-width - is therefore 256 texels, so a 256px HUD shows the artwork one
     // texel per screen pixel instead of rescaling it.
     const MINIMAP_HUD: f32 = 256.;
     let map_view = map_texture.create_view(&Default::default());
-    let map_depth_tex = depth(&renderer.device, 320, 320);
+    let map_depth_tex = tracked_depth(&renderer.device, 320, 320);
     let map_depth = map_depth_tex.create_view(&Default::default());
     let map_id = egui_renderer.register_native_texture(
         &renderer.device,
@@ -7829,22 +8602,25 @@ pub fn run(
             1408u32,
         )
     };
-    let full_map_texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("selected-world overhead map"),
-        size: wgpu::Extent3d {
-            width: full_map_width,
-            height: full_map_height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+    let full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("selected-world overhead map"),
+            size: wgpu::Extent3d {
+                width: full_map_width,
+                height: full_map_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let full_map_view = full_map_texture.create_view(&Default::default());
-    let full_depth_tex = depth(&renderer.device, full_map_width, full_map_height);
+    let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
     let full_map_depth = full_depth_tex.create_view(&Default::default());
     let full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
@@ -7900,6 +8676,9 @@ pub fn run(
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
+    let mut frame_pacing = FramePacingBudget::default();
+    let mut last_mem_sample = Instant::now();
+    let mut last_mem_report = Instant::now();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
     event_loop
@@ -7919,7 +8698,9 @@ pub fn run(
                         menu_page = menu_page.right_click(captured);
                         keys.clear();
                         if captured {
-                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                                eprintln!("[Input] releasing mouse capture failed: {error}");
+                            }
                             window.set_cursor_visible(true);
                             captured = false;
                         }
@@ -8012,7 +8793,9 @@ pub fn run(
                     // application never sends us its KeyUp event.
                     keys.clear();
                     if !focused {
-                        let _ = window.set_cursor_grab(CursorGrabMode::None);
+                        if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                            eprintln!("[Input] releasing mouse capture failed: {error}");
+                        }
                         window.set_cursor_visible(true);
                         captured = false;
                     }
@@ -8032,10 +8815,24 @@ pub fn run(
                     if let Some(encode)=present_encode.as_mut() {encode.resize(&renderer.device,s.width,s.height);}
                 }
                 WindowEvent::RedrawRequested => {
-                    // Reflex pacing first: everything below belongs to the
-                    // frame the CPU is only allowed to start now.
-                    if let Some(pacer) = reflex.as_mut() {
-                        pacer.begin_frame();
+                    // Read the diagnostics mask once. All timing-only clocks
+                    // below are optional, so ordinary rendering avoids creating
+                    // and sampling Instants for values it will immediately drop.
+                    let timing_enabled =
+                        crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+                    let frame_started = timing_enabled.then(Instant::now);
+                    let pacing_wait_started = timing_enabled.then(Instant::now);
+                    // FSR Frame Generation exposes DXGI's frame-latency
+                    // waitable object. Wait before doing any CPU/GPU work for
+                    // this frame so the render thread cannot build an unbounded
+                    // queue behind the proxy swapchain's pacing thread.
+                    if let Some(fg) = framegen.as_ref() {
+                        fg.wait_for_frame_latency();
+                    }
+                    // DLSS-G owns the same DXGI waitable-object contract in its
+                    // direct NGX swapchain path; wait before simulation/render too.
+                    if let Some(fg) = dlss_framegen.as_ref() {
+                        fg.wait_for_frame_latency();
                     }
                     // XeSS Frame Generation: xellSleep must be called once per
                     // frame before any simulation or render work for it.
@@ -8047,6 +8844,7 @@ pub fn run(
                     if let Some(session) = latency.as_mut() {
                         session.begin_frame();
                     }
+                    let pacing_wait_ms = elapsed_ms(pacing_wait_started);
                     // Graphics -> Latency also answers "who paces presents".
                     // Both strategies ask for Fifo (XeLL requires sync interval
                     // 1), but the swapchain is reconfigured when it changes so
@@ -8244,6 +9042,9 @@ pub fn run(
                         dlss_fail_reason = None;
                     }
                     let multiplier_changed = settings.frame_multiplier != applied_frame_multiplier;
+                    let monitor_refresh_millihertz = window
+                        .current_monitor()
+                        .and_then(|monitor| monitor.refresh_rate_millihertz());
                     if settings.frame_generation != applied_frame_gen {
                         applied_frame_gen = settings.frame_generation;
                         fg_failed = false;
@@ -8261,23 +9062,20 @@ pub fn run(
                         latency_failed = false;
                         latency_fail_reason = None;
                     }
-                    // A persisted multiplier this GPU cannot serve (an RTX 40
-                    // card that once saw `x6`, or FSR with `x3`) degrades to
-                    // x2 here instead of failing the frame generator: the
-                    // combo greys those entries out, but a settings file can
-                    // still carry one.
-                    let effective_multiplier = if crate::multiplier_support(
+                    // Preserve valid requests and otherwise use the highest
+                    // preset this GPU/provider/refresh combination can serve.
+                    let effective_multiplier = crate::effective_frame_multiplier(
                         settings.frame_generation,
                         settings.frame_multiplier,
                         &gpu_facts,
                         &sdk_report,
-                    )
-                    .is_available()
-                    {
-                        settings.frame_multiplier
-                    } else {
-                        crate::FrameMultiplier::X2
-                    };
+                        monitor_refresh_millihertz,
+                    );
+                    let effective_multiplier_changed =
+                        effective_multiplier != applied_effective_multiplier;
+                    if effective_multiplier_changed {
+                        applied_effective_multiplier = effective_multiplier;
+                    }
                     // Frame generation transitions (enable / disable / extent
                     // change). Runs before any surface access this frame.
                     let want_fg = settings.frame_generation == crate::FrameGenMethod::Fsr
@@ -8291,6 +9089,7 @@ pub fn run(
                         )
                         .is_available();
                     let fg_extent_changed = multiplier_changed
+                        || effective_multiplier_changed
                         || framegen.as_ref().is_some_and(|fg| {
                             fg.size() != (config.width, config.height)
                                 || fg.render_extent() != world_extent
@@ -8318,6 +9117,7 @@ pub fn run(
                         )
                         .is_available();
                     let xess_fg_extent_changed = multiplier_changed
+                        || effective_multiplier_changed
                         || xess_framegen.as_ref().is_some_and(|fg| {
                             fg.size() != (config.width, config.height)
                                 || fg.render_extent() != world_extent
@@ -8389,6 +9189,7 @@ pub fn run(
                         )
                         .is_available();
                     let dlss_fg_extent_changed = multiplier_changed
+                        || effective_multiplier_changed
                         || dlss_framegen.as_ref().is_some_and(|fg| {
                             fg.size() != (config.width, config.height)
                                 || fg.render_extent() != world_extent
@@ -8462,6 +9263,9 @@ pub fn run(
                                 format,
                             ) {
                                 Ok(fg) => {
+                                    // Do not consume the initially-signalled
+                                    // waitable here. The first RedrawRequested
+                                    // waits exactly once, before its first render.
                                     crate::fsr::diag("FSR frame generation active (proxy swapchain on the HWND)");
                                     framegen = Some(fg);
                                 }
@@ -8493,8 +9297,9 @@ pub fn run(
                     // Latency transitions. The owner rule decides whether the
                     // viewer runs XeLL itself, leaves it to XeSS Frame
                     // Generation, or does not run it at all.
-                    // Only XeLL creates a context; Reflex is the viewer's own
-                    // pacer and never touches `libxell.dll`.
+                    // Only XeLL creates a context. XeSS Frame Generation owns
+                    // its required XeLL context, so a second sleep path is
+                    // never layered on top of its proxy presenter.
                     let want_latency = matches!(
                         crate::latency_owner(settings.latency, settings.frame_generation),
                         crate::LatencyOwner::Independent
@@ -8507,24 +9312,6 @@ pub fn run(
                             &sdk_report,
                         )
                         .is_available();
-                    // Graphics -> Latency -> Reflex: pure CPU pacing, so it is
-                    // created whenever the mode is selected and needs no
-                    // capability probe or failure path.
-                    if settings.latency == crate::LatencyMode::Reflex {
-                        if reflex.is_none() {
-                            // Seeded at 60 Hz and re-learned from the present
-                            // timestamps within a few frames, so this needs no
-                            // monitor query and has no failure path.
-                            let pacer = crate::latency::ReflexPacer::new(60.0);
-                            crate::latency::diag(&format!(
-                                "Reflex pacing active ({:.1} ms initial frame budget, re-learned from the present cadence); presents stay vsync'd with sync interval 1",
-                                pacer.budget_ms()
-                            ));
-                            reflex = Some(pacer);
-                        }
-                    } else {
-                        reflex = None;
-                    }
                     if !want_latency {
                         // Dropping the session destroys the XeLL context; the
                         // swapchain is untouched, so nothing else changes.
@@ -8544,47 +9331,15 @@ pub fn run(
                             }
                         }
                     }
-                    // Use the same clamped frame time as camera movement. A fixed
-                    // 64-unit cutoff falsely classified high-speed/boosted movement
-                    // as a teleport, clearing every temporal RT/upscaler history
-                    // while the camera was still moving normally.
-                    let dt = last.elapsed().as_secs_f32().min(0.1);
+                    // Camera movement and simulation intentionally cap large
+                    // deltas so window drags/debugger pauses cannot teleport the
+                    // viewer. Keep the raw interval separately for vendor temporal
+                    // inputs later in the frame.
+                    let simulation_elapsed_seconds = last.elapsed().as_secs_f32();
                     last = Instant::now();
+                    let dt = simulation_elapsed_seconds.clamp(0.0, 0.1);
                     let movement_speed = settings.camera_speed
                         * if keys.contains(&KeyCode::ShiftLeft) { settings.boost } else { 1.0 };
-                    let projection_extent = window.inner_size();
-                    let projection_extent =
-                        (projection_extent.width.max(1), projection_extent.height.max(1));
-                    let projection_changed = last_projection_upscaling != settings.upscaling
-                        || camera_projection_changed(
-                            last_projection_extent,
-                            projection_extent,
-                            last_projection_far,
-                            camera.far,
-                            last_projection_scale,
-                            settings.resolution_scale,
-                        );
-                    let camera_jumped = projection_changed || camera_cut_detected(
-                        last_fsr_camera_pos,
-                        camera.pos,
-                        last_fsr_camera_dir,
-                        camera.direction(),
-                        dt,
-                        movement_speed,
-                    );
-                    if camera_jumped {
-                        if let Some(fsr) = fsr_upscaler.as_mut() {
-                            fsr.reset_history();
-                        }
-                        if let Some(xess) = xess_upscaler.as_mut() {
-                            xess.reset_history();
-                        }
-                        if let Some(dlss) = dlss_upscaler.as_mut() {
-                            dlss.reset_history();
-                        }
-                    }
-                    last_fsr_camera_pos = camera.pos;
-                    last_fsr_camera_dir = camera.direction();
                     last_projection_extent = projection_extent;
                     last_projection_far = camera.far;
                     last_projection_scale = settings.resolution_scale;
@@ -8647,13 +9402,41 @@ pub fn run(
                     if active_keys.contains(&KeyCode::ArrowDown) {
                         camera.pitch = (camera.pitch - dt).max(-1.5)
                     }
+                    // Compare after movement/input updates. The tracker retains
+                    // a cut across failed surface acquisitions until a rendered
+                    // frame consumes the history reset.
+                    camera_cut_tracker.observe(camera.pos, camera.direction(), dt, movement_speed);
+                    let projection_size = window.inner_size();
+                    let projection_extent = (projection_size.width.max(1), projection_size.height.max(1));
+                    if last_projection_upscaling != settings.upscaling
+                        || camera_projection_changed(
+                            last_projection_extent,
+                            projection_extent,
+                            last_projection_far,
+                            camera.far,
+                            last_projection_scale,
+                            settings.resolution_scale,
+                        )
+                    {
+                        camera_cut_tracker.mark_pending();
+                    }
+                    last_projection_extent = projection_extent;
+                    last_projection_far = camera.far;
+                    last_projection_scale = settings.resolution_scale;
+                    last_projection_upscaling = settings.upscaling;
                     if streaming {
                         match result_rx.try_recv() {
                             Ok(Ok(mesh)) => {
+                                let upload_started = Instant::now();
                                 if let Err(e) = renderer.update_mesh(mesh) {
                                     eprintln!("Terrain residency upload failed: {e}");
                                     target.exit(); return;
                                 }
+                                crate::diag!(
+                                    TimingLoad,
+                                    "Terrain GPU residency upload took {:.2} ms",
+                                    upload_started.elapsed().as_secs_f64() * 1000.0
+                                );
                                 streaming = false;
                             }
                             Ok(Err(e)) => {
@@ -8744,6 +9527,9 @@ pub fn run(
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
                         world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;
                         if world_enabled {
+                         crate::mem_stats::report("world-load-start");
+                         memory_monitor.sample();
+                         memory_monitor.log("world-load-start");
                          let (tx, rx) = std::sync::mpsc::sync_channel(
                              if crate::objects::unbounded_textures() { 8 } else { 2 },
                          );
@@ -8753,12 +9539,13 @@ pub fn run(
                             world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
                         } else {world_started_at=None;world_status=String::from("Off");}
                     }
+                let world_upload_started = timing_enabled.then(Instant::now);
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
-                    // preload, but retain a frame-time ceiling so uploads cannot
-                    // monopolize the event loop indefinitely. Raise this via
-                    // PW_WORLD_UPLOAD_BUDGET_MS on machines willing to trade
-                    // frame pacing for faster scenery readiness.
+                    // preload, but keep the default upload slice to 4 ms so
+                    // streaming cannot consume multiple display intervals.
+                    // The first page is always allowed to make progress; raise
+                    // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(world_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
@@ -8780,6 +9567,14 @@ pub fn run(
                                     page,
                                 );
                                 let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
+                                if upload_ms >= 5.0 {
+                                    crate::diag!(
+                                        TimingFrame,
+                                        "[World] GPU page upload CPU {:.2} ms (page {})",
+                                        upload_ms,
+                                        renderer.world_pages.len() + 1
+                                    );
+                                }
                                 renderer.world_pages.push(uploaded);
                                 uploaded_this_frame += 1;
                                 world_status = format!(
@@ -8840,20 +9635,59 @@ pub fn run(
                                     break;
                                 }
                                 renderer.world_draw_cmds = world_draw_cmds;
+                                let index_bytes_saved = renderer.world_pages.iter()
+                                    .map(crate::world_objects::GpuPage::index_bytes_saved)
+                                    .sum::<u64>();
+                                eprintln!("[MEM] world_index_bytes_saved={:.1} MiB",
+                                    index_bytes_saved as f64 / (1024.0 * 1024.0));
                                 for page in &mut renderer.world_pages {
                                     page.release_cpu_ranges();
+                                    page.release_cpu_sources();
                                 }
                                 renderer.local_pages.clear();
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
                                 renderer.world_done = true;
+                                memory_monitor.sample();
+                                crate::mem_stats::report("world-load-end");
+                                memory_monitor.log("world-load-end");
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
-                                let load_detail = if stats.cache_hit {
-                                    format!("warm page cache, {} MiB atlas data", stats.atlas_bytes >> 20)
+                                let bc_supported = renderer.device.features()
+                                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+                                let atlas_gpu_bytes = if bc_supported {
+                                    stats.atlas_compressed_bytes
+                                        .saturating_add(stats.atlas_fallback_bytes)
                                 } else {
-                                    format!("peak decoded-texture residency {} MiB / {} MiB, {} evictions",
+                                    stats.atlas_bytes
+                                };
+                                let atlas_saved_percent = if stats.atlas_bytes > 0 {
+                                    (1.0 - atlas_gpu_bytes as f64 / stats.atlas_bytes as f64) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let atlas_detail = if bc_supported {
+                                    format!(
+                                        "scenery atlas {} MiB BC1/BC3 + {} MiB RGBA fallback ({} MiB before; {:.1}% saved; {} BC1 / {} BC3 pages)",
+                                        stats.atlas_compressed_bytes >> 20,
+                                        stats.atlas_fallback_bytes >> 20,
+                                        stats.atlas_bytes >> 20,
+                                        atlas_saved_percent,
+                                        stats.atlas_bc1_pages,
+                                        stats.atlas_bc3_pages,
+                                    )
+                                } else {
+                                    format!(
+                                        "scenery atlas {} MiB RGBA (adapter has no BC support; {} MiB compressed candidate)",
+                                        stats.atlas_bytes >> 20,
+                                        stats.atlas_compressed_bytes >> 20,
+                                    )
+                                };
+                                let load_detail = if stats.cache_hit {
+                                    format!("warm page cache; {atlas_detail}")
+                                } else {
+                                    format!("{atlas_detail}; peak decoded-texture residency {} MiB / {} MiB, {} evictions",
                                         stats.residency.peak_resident_bytes >> 20,
                                         stats.residency.budget_bytes >> 20,
                                         stats.residency.evictions)
@@ -8868,9 +9702,11 @@ pub fn run(
                                     )
                                 };
                                 let counters_line = stats.status_line();
+                                let elapsed_text = elapsed
+                                    .map(|seconds| format!("{seconds:.1}s"))
+                                    .unwrap_or_else(|| "time unavailable".to_string());
                                 world_status = format!(
-                                    "Loaded {processed} objects in {:.1}s{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
-                                    elapsed.unwrap_or_default(),
+                                    "Loaded {processed} objects in {elapsed_text}{}; {skipped} meshes use fallback texture; {} geometry chunks ({} pages); {counters_line}; {load_detail}{unavailable_detail}",
                                     if stats.cache_hit { " (warm page cache)" } else { "" },
                                     renderer.world_pages.len(),
                                     stats.pages,
@@ -8888,6 +9724,7 @@ pub fn run(
                         }
                     }
                 }
+                let world_upload_cpu_ms = elapsed_ms(world_upload_started);
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
                     // Time pass: the client's own clock, replayed on wall-clock
                     // time. `sky_time::advance` is 1/600 authored hour per real
@@ -8985,6 +9822,7 @@ pub fn run(
                     // Acquire the frame. Frame generation owns presentation:
                     // no wgpu swapchain exists in that mode, so there is
                     // nothing to acquire — the pipeline presents instead.
+                    let surface_acquire_started = timing_enabled.then(Instant::now);
                     let frame = if framegen.is_some()
                         || xess_framegen.is_some()
                         || dlss_framegen.is_some()
@@ -9010,7 +9848,30 @@ pub fn run(
                         eprintln!("surface: presentation unavailable (no swapchain)");
                         None
                     };
+                    let surface_acquire_cpu_ms = elapsed_ms(surface_acquire_started);
                     if framegen.is_some() || xess_framegen.is_some() || dlss_framegen.is_some() || frame.is_some() {
+                            // Begin both clocks only after a valid render target is
+                            // available. Failed redraws must not shorten the next
+                            // temporal-input delta or hide a missed output interval.
+                            let rendered_frame_started = Instant::now();
+                            let frame_interval_ms = frame_pacing.begin_frame(rendered_frame_started);
+                            let rendered_frame_elapsed_seconds =
+                                (frame_interval_ms / 1000.0) as f32;
+                            let camera_jumped = camera_cut_tracker.take_pending();
+                            if camera_jumped {
+                                if let Some(fsr) = fsr_upscaler.as_mut() {
+                                    fsr.reset_history();
+                                }
+                                if let Some(xess) = xess_upscaler.as_mut() {
+                                    xess.reset_history();
+                                }
+                                if let Some(dlss) = dlss_upscaler.as_mut() {
+                                    dlss.reset_history();
+                                }
+                            }
+                            let gpu_timestamp_slot = gpu_frame_profiler
+                                .as_mut()
+                                .and_then(|profiler| profiler.begin_frame(&renderer.device, &renderer.queue));
                             let surface_view = frame
                                 .as_ref()
                                 .map(|frame| frame.texture.create_view(&Default::default()));
@@ -9120,7 +9981,8 @@ pub fn run(
                             // how far content moves per frame
                             // (`NVSDK_NGX_Parameter_FrameTimeDeltaInMsec`), and FFX
                             // frame generation takes the same value.
-                            let frame_time_ms = (dt * 1000.0).clamp(0.1, 1000.0);
+                            let frame_time_ms =
+                                vendor_frame_time_delta_ms(rendered_frame_elapsed_seconds);
                             // The offset the world was actually rendered with this
                             // frame, from whichever upscaler is active. Every
                             // frame-generation prepare has to see this exact value:
@@ -9137,6 +9999,7 @@ pub fn run(
                             // Raywatcher decides before the world pass which
                             // original effects to leave off, so a replaced
                             // effect never draws twice (or at all).
+                            let raywatcher_plan_started = timing_enabled.then(Instant::now);
                             renderer
                                 .modules
                                 .raywatcher_mut()
@@ -9144,6 +10007,11 @@ pub fn run(
                             let ray_overrides = renderer
                                 .raywatcher_plan(world_extent, camera_jumped);
                             renderer.raywatcher_overrides = ray_overrides;
+                            let raywatcher_plan_cpu_ms = elapsed_ms(raywatcher_plan_started);
+                            let gpu_timestamp_queries = gpu_frame_profiler
+                                .as_ref()
+                                .and_then(|profiler| profiler.query_set(gpu_timestamp_slot));
+                            let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,
                                 &world_raw_view,
@@ -9151,8 +10019,20 @@ pub fn run(
                                 &camera,
                                 world_extent.0,
                                 world_extent.1,
+                                gpu_timestamp_queries,
                                 camera_jumped,
                             );
+                            let scene_cpu_ms = elapsed_ms(scene_cpu_started);
+                            let raywatcher_cpu_started = timing_enabled.then(Instant::now);
+                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
+                                profiler.mark(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                    GPU_QUERY_RAYWATCHER_START,
+                                    "raywatcher GPU timestamp start",
+                                );
+                            }
                             // Raywatcher: the plan was decided before the world
                             // pass (so the effects it replaces never drew), and
                             // the trace runs now because it consumes the motion
@@ -9179,8 +10059,20 @@ pub fn run(
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
+                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
+                                profiler.mark_many(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                    &[GPU_QUERY_RAYWATCHER_END, GPU_QUERY_UPSCALER_START],
+                                    "Raywatcher/upscaler GPU timestamp boundary",
+                                );
+                            }
+                            let raywatcher_cpu_ms =
+                                raywatcher_plan_cpu_ms + elapsed_ms(raywatcher_cpu_started);
+                            let upscaler_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(fsr) = fsr_upscaler.as_mut() {
-                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
+                                match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
                                     Err(error) => {
                                         crate::fsr::diag(&format!("FSR failed, rendering at native resolution instead: {error}"));
@@ -9191,7 +10083,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(xess) = xess_upscaler.as_mut() {
-                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match xess.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => xess.composite(&renderer.device, &renderer.queue, scene_view, settings.xess_sharpness),
                                     Err(error) => {
                                         crate::xess::diag(&format!("XeSS failed, rendering at native resolution instead: {error}"));
@@ -9202,7 +10094,7 @@ pub fn run(
                                     }
                                 }
                             } else if let Some(dlss) = dlss_upscaler.as_mut() {
-                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &unjittered_vp) {
+                                match dlss.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp) {
                                     Ok(()) => {
                                         // A frame that evaluated proves the feature
                                         // works, so the transient-failure budget is
@@ -9222,6 +10114,7 @@ pub fn run(
                             } else {
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness);
                             }
+                            let upscaler_cpu_ms = elapsed_ms(upscaler_cpu_started);
                             // When frame generation separates the UI from the scene,
                             // finish any gamma ramp / UNORM encode into `final_view`
                             // (`fg.compose_view()`) *before* `fg.prepare` copies it to
@@ -9247,9 +10140,21 @@ pub fn run(
                                     );
                                 }
                             }
+                            // The upscale phase ends exactly where FG preparation begins,
+                            // so both timestamps can share one lightweight queue submission.
+                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
+                                profiler.mark_many(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                    &[GPU_QUERY_UPSCALER_END, GPU_QUERY_FG_PREPARE_START],
+                                    "upscaler/frame-generation GPU timestamp boundary",
+                                );
+                            }
                             // Frame generation prepare: raw depth + motion
                             // vectors and the FG PrepareV2 dispatch, before the
                             // UI and the present encode write anything.
+                            let fg_prepare_started = timing_enabled.then(Instant::now);
                             if let Some(fg) = framegen.as_mut() {
                                 let d = camera.direction();
                                 let (yaw_s, yaw_c) = camera.yaw.sin_cos();
@@ -9259,6 +10164,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     frame_time_ms,
                                     camera_jumped,
@@ -9290,6 +10196,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &unjittered_vp,
                                     camera_jumped,
                                     camera.lens(),
@@ -9320,6 +10227,7 @@ pub fn run(
                                     &renderer.queue,
                                     &renderer.depth,
                                     &renderer.object_mv_view,
+                                    &renderer.object_coverage_view,
                                     &view,
                                     &projection,
                                     &unjittered_vp,
@@ -9339,6 +10247,16 @@ pub fn run(
                                         }
                                     }
                                 }
+                            }
+                            let fg_prepare_cpu_ms = elapsed_ms(fg_prepare_started);
+                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
+                                profiler.mark(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                    GPU_QUERY_FG_PREPARE_END,
+                                    "frame generation prepare GPU timestamp end",
+                                );
                             }
                             // Refresh the top-down view on every presented frame. The old
                             // 350ms timer capped minimap motion to fewer than 3 FPS.
@@ -9432,9 +10350,6 @@ pub fn run(
                                         session.version(),
                                         session.frames()
                                     )
-                                })
-                                .or_else(|| {
-                                    reflex.as_ref().map(|pacer| pacer.status())
                                 })
                                 .or_else(|| {
                                     // XeSS Frame Generation owns the context in this
@@ -9682,7 +10597,7 @@ pub fn run(
                                                 let defaults=ViewSettings::default();
                                                 ui.label(egui::RichText::new("Gold tick and label show the default value").small().weak());
                                                 match settings_tab {
-                                                    0=>{ui.heading("Graphics");let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;marked_slider(ui,egui::Slider::new(&mut settings.resolution_scale,10.0..=200.0).integer().suffix("%"),"Resolution scale",defaults.resolution_scale,10.,200.,false,upscaling_off);ui.label(egui::RichText::new("3D render resolution (10%–200% of the window). Applies only when Upscaling is Off; UI stays at native resolution.").small().weak());egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscaling==method,method.label()));if available && response.clicked() {settings.upscaling=method;}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscale_quality==quality,quality.label_for(settings.upscaling)));if available && response.clicked() {settings.upscale_quality=quality;}if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_generation==method,method.label()));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_multiplier==multiplier,multiplier.label()));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame: x2 is classic frame generation (one interpolated frame per present), x3/x4/x6 need a generator that can interpolate several. DLSS Multi Frame Generation does that on RTX 50-series (Blackwell) GPUs through NGX DLSSG.MultiFrameCount; on Ada the runtime reports a maximum of one generated frame, so the higher multipliers are disabled there instead of being unlocked. XeSS Frame Generation asks libxess_fg for the count (xefgSwapChainSetNumInterpolatedFrames) and the SDK clamps it to the device maximum it reports. FSR frame generation interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator, and the generated frames are paced onto consecutive vsync intervals.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let available=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.latency==mode,mode.label()));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Xell] {if let Some(note)=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).note() {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("VSync paces presents on the display refresh and is the default. Reflex paces the CPU instead of the presentation: NVIDIA's algorithm without Streamline, it keeps one frame in flight and holds the CPU until just before the next vblank, so presents stay vsync'd (Fifo, sync interval 1) and only the input-to-photon latency changes. XeLL (Intel Xe Low Latency, libxell.dll) keeps the same vsync'd present (sync interval 1, as Intel requires) but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. It is independent of the upscaler and works with Upscaling Off; XeSS Frame Generation needs its own XeLL context, so in that combination the frame generator performs the latency reduction. XeLL is selectable on every vendor; on a non-Intel GPU Intel only applies the latency reduction while XeSS Frame Generation is active, so expect the markers to run without a measurable gain there. Windows + DX12 only; runtime-unverified here.").small().weak());
+                                                    0=>{ui.heading("Graphics");let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;marked_slider(ui,egui::Slider::new(&mut settings.resolution_scale,10.0..=200.0).integer().suffix("%"),"Resolution scale",defaults.resolution_scale,10.,200.,false,upscaling_off);ui.label(egui::RichText::new("3D render resolution (10%–200% of the window). Applies only when Upscaling is Off; UI stays at native resolution.").small().weak());egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscaling==method,method.label()));if available && response.clicked() {settings.upscaling=method;}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscale_quality==quality,quality.label_for(settings.upscaling)));if available && response.clicked() {settings.upscale_quality=quality;}if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_generation==method,method.label()));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support_for_refresh(settings.frame_generation,multiplier,&gpu_facts,&sdk_report,window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz())).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_multiplier==multiplier,multiplier.label()));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame. DLSS Multi Frame Generation uses NGX MultiFrameCount and presents each real/generated frame at sync interval 1; its high multipliers can queue refresh intervals and increase latency. NVIDIA documents x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; because this UI has no x5 option, x6 is enabled only above 75 Hz (unknown refresh is treated conservatively as 60 Hz). XeSS 3 supports x2 on compatible non-Intel GPUs and Intel-only Multi Frame Generation up to x4; the SDK confirms its device maximum. FSR interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let available=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.latency==mode,mode.label()));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Xell] {if let Some(note)=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).note() {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("VSync is the default and lets the active swapchain pace presentation. The former experimental Reflex option was removed: it was not NVIDIA Reflex/Streamline; it added a guessed 60 Hz CPU sleep after a VSync-paced present and could miss refreshes or conflict with frame-generation pacing. Old settings using the “reflex” token now migrate to VSync. XeLL (Intel Xe Low Latency, libxell.dll) keeps sync interval 1, as Intel requires, but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. Standalone XeLL is available on Intel Arc when Frame Generation is Off. Non-Intel devices use XeLL only through a supported XeSS Frame Generation context, which owns the mandatory low-latency instance. XeLL is deliberately disabled with FSR or DLSS Frame Generation because Intel requires other wait-based limiters to be disabled while XeLL is active. Windows + DX12 only; runtime-unverified here.").small().weak());
 if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=crate::FrameGenMethod::Off {ui.label(egui::RichText::new("FSR 1 is in-tree spatial EASU + RCAS (AMD, NVIDIA and Intel GPUs; no SDK). FSR 2/3.1/4.1 render through the FFX upscaler from the vendored AMD SDK (Windows+DX12; camera-motion only; runtime-unverified). XeSS renders through the XeSS SDK (libxess.dll, SM 6.4) the same way. DLSS renders through the NGX DLLs from the vendored NVIDIA SDK (nvngx_dlss.dll; Windows+DX12, RTX GPU). FSR, XeSS and DLSS frame generation are synthesised natively on Windows+DX12 through each vendor's frame-generation interface and work with any upscaler or Off (XeSS FG with XeSS or Off only; DLSS FG with Upscaling Off or any upscaler on an RTX 40 series or later GPU).").small().weak());}ui.checkbox(&mut settings.all_to_vram,"All to VRAM (maximum speed, uses more memory)").on_hover_text("Keep the whole world resident instead of paging it. Restores the pre-optimisation residency as an option: the complete terrain height/normal grid stays decoded in memory (no disk paging, no per-block decode), the decoded scenery/model texture caches stop evicting, and the whole-world, tree and model preloads keep every page they build. Load time, block-window rebuilds and revisiting areas are much faster; steady-state memory is much higher (the recovered whole-world texture corpus is about 5.4 GiB of sources before geometry, terrain and models). The terrain half is applied when the world loads, so a change takes effect after Load World; the in-viewer caches follow the checkbox live. Leave it off to keep the bounded paged caches, which is the default.");ui.checkbox(&mut settings.fullscreen,"Fullscreen (borderless)");ui.checkbox(&mut settings.bloom,"Bloom");ui.checkbox(&mut settings.sharpen,"Client fullscreen sharpen");marked_slider(ui,egui::Slider::new(&mut settings.bloom_strength,0.0..=4.0),"Bloom strength",defaults.bloom_strength,0.,4.,false,settings.bloom);egui::ComboBox::from_label("Bloom mode").selected_text(match settings.bloom_mode {4=>"Client special 4 (mono)",5=>"Client special 5 (low glow)",_=>"Automatic"}).show_ui(ui,|ui| {ui.selectable_value(&mut settings.bloom_mode,0,"Automatic");ui.selectable_value(&mut settings.bloom_mode,4,"Client special 4 (mono)");ui.selectable_value(&mut settings.bloom_mode,5,"Client special 5 (low glow)");});ui.label("Client glow caller tint / opacity (preview)");let mut tint=[((settings.bloom_tint>>16)&255)as f32/255.,((settings.bloom_tint>>8)&255)as f32/255.,(settings.bloom_tint&255)as f32/255.,(settings.bloom_tint>>24)as f32/255.];if ui.color_edit_button_rgba_unmultiplied(&mut tint).changed() {let c=tint.map(|v|(v.clamp(0.,1.)*255.).round()as u32);settings.bloom_tint=(c[3]<<24)|(c[0]<<16)|(c[1]<<8)|c[2];}marked_slider(ui,egui::Slider::new(&mut settings.bloom_brightness_fade,0.0..=1.0),"Glow fade target (1s transition)",0.,0.,1.,false,settings.bloom);marked_slider(ui,egui::Slider::new(&mut settings.bloom_opacity_fade,0.0..=1.0),"Glow opacity fade (preview)",0.,0.,1.,false,settings.bloom);ui.checkbox(&mut settings.client_gamma,"Client gamma (fullscreen only)");marked_slider(ui,egui::Slider::new(&mut settings.gamma_setting,0.0..=100.0),"Gamma",defaults.gamma_setting,0.,100.,false,settings.client_gamma);}
                                                     1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) and the sun also draws the client's whole flare chain: the fifteen quads `0x4b6270` pre-builds from `textures/nature/flares.bmp` (a 4x4 atlas, six vertices each, `add ebx,0xc0` per sprite and `cmp ebp,0x3c`), with the builder's own size, offset and UV tables. Sprite i sits `offset[i]` pixels from the sun along the line from the sun through the screen centre - the direction `0x450b30` computes - and its half extent is `metric * size[i]`, where the metric is the viewport height: `0x4360a0` hands `0x4b6270` a host block, the builder copies six dwords of it from `+0x14` and reads the fifth (`+0x24`) as an integer (`fild qword [esp+0x5c]`), which is the height of the viewport rectangle that block carries. The sprite colour is the disc's, so the chain shares the disc's half colour and the region light tint. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
                                                     2=>{ui.heading("Sound");ui.checkbox(&mut settings.music_enabled,"Play music from current zone");marked_slider(ui,egui::Slider::new(&mut settings.music_volume,0.0..=1.0),"Music volume",defaults.music_volume,0.,1.,false,true);ui.label(music.status());let audio_diagnostic=music.diagnostic();if !audio_diagnostic.is_empty(){ui.label(audio_diagnostic);}ui.checkbox(&mut settings.ambience_enabled,"Play zone ambience (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.sound_volume,0.0..=1.0),"Ambience volume",defaults.sound_volume,0.,1.,false,true);ui.label(ambience.status());ui.checkbox(&mut settings.effects_enabled,"Play world effect sounds (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.effects_volume,0.0..=1.0),"Effects volume",defaults.effects_volume,0.,1.,false,true);ui.label(world_audio.status());if let Some(error)=world_audio.diagnostic(){ui.label(error);}ui.label("Zone selection, world sound timing and spatialization are approximations. Gameplay, combat and weather effects are not implemented.");}
@@ -9788,7 +10703,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                             menu_page = MenuPage::Closed;
                                                             keys.clear();
                                                             if captured {
-                                                                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                                                                if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                                                                    eprintln!("[Input] releasing mouse capture failed: {error}");
+                                                                }
                                                                 window.set_cursor_visible(true);
                                                                 captured = false;
                                                             }
@@ -9943,7 +10860,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             timestamp_writes: None,
                                             occlusion_query_set: None,
                                         });
-                                        let _ = &mut pass;
+                                        drop(pass);
                                     }
                                     renderer.queue.submit(Some(encoder.finish()));
                                     ui_visible = true;
@@ -9983,6 +10900,16 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             }
                             // XeLL: present phase opens immediately before the
                             // present and closes immediately after it.
+                            if let Some(profiler) = gpu_frame_profiler.as_ref() {
+                                profiler.mark(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                    GPU_QUERY_UI_END,
+                                    "UI and minimap GPU timestamp end",
+                                );
+                            }
+                            let present_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(session) = latency.as_mut() {
                                 session.present_start();
                             }
@@ -10059,10 +10986,43 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
                             }
-                            // Reflex: the present instant is the cadence the
-                            // pacer learns its budget from.
-                            if let Some(pacer) = reflex.as_mut() {
-                                pacer.present();
+                            // The end marker follows the active present path, so
+                            // the GPU queue span also includes frame-generation
+                            // interpolation submissions. It may include idle time
+                            // while a sync-interval Present waits for a refresh.
+                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                profiler.finish_frame(
+                                    &renderer.device,
+                                    &renderer.queue,
+                                    gpu_timestamp_slot,
+                                );
+                            }
+                            let present_cpu_ms = elapsed_ms(present_cpu_started);
+                            frame_pacing.add(
+                                frame_interval_ms,
+                                pacing_wait_ms,
+                                world_upload_cpu_ms,
+                                scene_cpu_ms,
+                                raywatcher_cpu_ms,
+                                upscaler_cpu_ms,
+                                fg_prepare_cpu_ms,
+                                surface_acquire_cpu_ms,
+                                present_cpu_ms,
+                                elapsed_ms(frame_started),
+                                timing_enabled,
+                            );
+                            let active_frame_generation = if framegen.is_some() {
+                                crate::FrameGenMethod::Fsr
+                            } else if xess_framegen.is_some() {
+                                crate::FrameGenMethod::Xess
+                            } else if dlss_framegen.is_some() {
+                                crate::FrameGenMethod::Dlss
+                            } else {
+                                crate::FrameGenMethod::Off
+                            };
+                            frame_pacing.report(active_frame_generation);
+                            if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                profiler.report();
                             }
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
@@ -10081,6 +11041,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
+                if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
+                    memory_monitor.sample();
+                    memory_monitor.log("sample");
+                    last_mem_sample = Instant::now();
+                }
+                if last_mem_report.elapsed() >= std::time::Duration::from_secs(5) {
+                    crate::mem_stats::report("play");
+                    memory_monitor.log("play");
+                    crate::mem_stats::report_dynamic_reallocations();
+                    last_mem_report = Instant::now();
+                }
                 // Handoff/recovery messages are polled outside egui, so the
                 // non-interactive loading overlay cannot swallow them.
                 if let Some(rx) = handoff_rx.take() {
@@ -10203,12 +11174,15 @@ fn read_target_pixels(
     height: u32,
 ) -> Result<Vec<u8>, String> {
     let row = width * 4;
-    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: (row as u64) * (height as u64),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
@@ -10234,7 +11208,9 @@ fn read_target_pixels(
     renderer.queue.submit(Some(e.finish()));
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if tx.send(r).is_err() {
+            eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+        }
     });
     renderer.device.poll(wgpu::Maintain::Wait);
     rx.recv()
@@ -10406,6 +11382,9 @@ pub fn preview(
                     stats,
                     world_draw_cmds,
                 } => {
+                    for page in &mut renderer.world_pages {
+                        page.release_cpu_sources();
+                    }
                     eprintln!(
                         "Preview world preload: {processed} objects, {skipped} fallback meshes, {} pages, peak residency {} MiB / {} MiB budget, {} evictions, {} unavailable scenery models{}",
                         stats.pages,
@@ -10434,24 +11413,27 @@ pub fn preview(
         }
     }
     let alternate_format = [fmt.remove_srgb_suffix()];
-    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("headless world image"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: if fmt.is_srgb() {
-            &alternate_format
-        } else {
-            &[]
-        },
-    });
+    let target = crate::mem_stats::TrackedGpuTexture::estimated(
+        renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless world image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: if fmt.is_srgb() {
+                &alternate_format
+            } else {
+                &[]
+            },
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     // An A/B of the world-effect pass, so "no effects" can be answered rather
     // than argued. The same camera and the same frame are rendered twice, the
     // only difference being the map's own effect roots, and the two images are
@@ -10477,6 +11459,7 @@ pub fn preview(
                 cam,
                 width,
                 height,
+                None,
                 false,
             );
         };
@@ -10527,10 +11510,11 @@ pub fn preview(
         &cam,
         width,
         height,
+        None,
         false,
     );
     if std::env::var_os("PW_PREVIEW_MINIMAP").is_some() {
-        let d = depth(&renderer.device, width, height);
+        let d = tracked_depth(&renderer.device, width, height);
         renderer.render_minimap(
             &target.create_view(&Default::default()),
             &d.create_view(&Default::default()),
@@ -10540,12 +11524,15 @@ pub fn preview(
         );
     }
     let row = width * 4;
-    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("image readback"),
-        size: (row * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("image readback"),
+            size: (row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
         wgpu::ImageCopyTexture {
@@ -10571,7 +11558,9 @@ pub fn preview(
     renderer.queue.submit(Some(e.finish()));
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if tx.send(r).is_err() {
+            eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+        }
     });
     renderer.device.poll(wgpu::Maintain::Wait);
     rx.recv()
@@ -11000,6 +11989,7 @@ mod world_stream_tests {
                 .collect(),
             indices: (0..indices as u32).collect(),
             atlas: vec![0; crate::world_objects::SIDE * used_height * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height,
             mips: Vec::new(),
@@ -11081,7 +12071,7 @@ mod frame_budget_tests {
     fn sample(visibility: f64, main: f64) -> [f64; STAGE_COUNT] {
         let mut sample = [0.; STAGE_COUNT];
         sample[STAGE_VISIBILITY] = visibility;
-        sample[STAGE_MAIN] = main;
+        sample[STAGE_OPAQUE] = main;
         sample
     }
 
@@ -11129,11 +12119,25 @@ mod frame_budget_tests {
     }
 
     #[test]
+    fn a_disabled_timing_capture_resets_the_previous_sampling_window() {
+        let mut budget = FrameBudget::default();
+        budget.add(sample(2.0, 5.0), 3, 1, 0.5);
+        budget.reset();
+        assert_eq!(budget.stage_ms, [0.0; STAGE_COUNT]);
+        assert_eq!(budget.frames, 0);
+        assert_eq!(budget.passes, 0);
+        assert_eq!(budget.scissored, 0);
+        assert_eq!(budget.scissor_cover, 0.0);
+        assert_eq!(budget.scissor_frames, 0);
+        assert!(budget.since.is_none());
+    }
+
+    #[test]
     fn a_stage_measured_outside_render_lands_in_its_own_column() {
         let mut budget = FrameBudget::default();
         budget.note(STAGE_MINIMAP, Instant::now() - Duration::from_millis(4));
         assert!(budget.stage_ms[STAGE_MINIMAP] >= 4.);
-        assert_eq!(budget.stage_ms[STAGE_MAIN], 0.);
+        assert_eq!(budget.stage_ms[STAGE_OPAQUE], 0.);
         assert_eq!(budget.frames, 0, "the minimap is a stage, not a frame");
     }
 }
@@ -11535,6 +12539,338 @@ mod raywatcher_camera_cut_tests {
 }
 
 #[cfg(test)]
+mod framegen_base_rate_warning_tests {
+    use super::*;
+
+    #[test]
+    fn xess_warns_below_the_minimum_and_recommended_input_rates() {
+        assert!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 39.9)
+                .unwrap()
+                .contains("40 FPS minimum")
+        );
+        assert!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 59.9)
+                .unwrap()
+                .contains("60 FPS recommended")
+        );
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Xess, 60.0),
+            None
+        );
+    }
+
+    #[test]
+    fn fsr_warns_below_the_recommended_60_fps_and_marks_sub_30_as_critical() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 59.9)
+            .unwrap()
+            .contains("60 FPS recommended"));
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 29.9)
+            .unwrap()
+            .contains("absolutely avoided"));
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Fsr, 60.0),
+            None
+        );
+    }
+
+    #[test]
+    fn dlss_warning_is_independent_of_amd_and_intel_guidance() {
+        assert!(framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 29.9).is_some());
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Dlss, 30.0),
+            None
+        );
+        assert_eq!(
+            framegen_base_rate_warning(crate::FrameGenMethod::Off, 1.0),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn first_redraw_has_no_sampled_interval() {
+        let mut budget = FramePacingBudget::default();
+        let first_frame = Instant::now();
+        assert_eq!(budget.begin_frame(first_frame), 0.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, true);
+        assert_eq!(
+            budget.frames, 1,
+            "the first rendered frame still counts for FPS"
+        );
+        assert_eq!(budget.valid_intervals, 0);
+        assert!(budget.interval_samples.is_empty());
+        assert_eq!(budget.totals_ms[0], 0.0);
+
+        let second_frame = first_frame + Duration::from_millis(16);
+        assert!((budget.begin_frame(second_frame) - 16.0).abs() < 0.01);
+        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, true);
+        assert_eq!(budget.frames, 2);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.interval_samples, vec![16.0]);
+        assert_eq!(budget.totals_ms[0] / budget.valid_intervals as f64, 16.0);
+    }
+
+    #[test]
+    fn optional_timing_instants_are_zero_cost_when_disabled() {
+        assert_eq!(elapsed_ms(None), 0.0);
+        assert!(elapsed_ms(Some(Instant::now())) >= 0.0);
+    }
+
+    #[test]
+    fn diagnostics_disabled_skips_statistics_without_stopping_the_render_clock() {
+        let mut budget = FramePacingBudget::default();
+        let first_frame = Instant::now();
+        assert_eq!(budget.begin_frame(first_frame), 0.0);
+        budget.add(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 36.0, false);
+        assert_eq!(budget.frames, 0);
+        assert_eq!(budget.totals_ms, [0.0; 10]);
+
+        let next_frame = first_frame + Duration::from_millis(16);
+        let interval = budget.begin_frame(next_frame);
+        assert!((interval - 16.0).abs() < 0.01);
+        budget.add(interval, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 52.0, true);
+        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.totals_ms[0], 16.0);
+    }
+
+    #[test]
+    fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
+        assert_eq!(parse_world_upload_budget_ms(None), 4);
+        assert_eq!(parse_world_upload_budget_ms(Some("8")), 8);
+        assert_eq!(parse_world_upload_budget_ms(Some("0")), 1);
+        assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
+        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
+    }
+
+    #[test]
+    fn redraw_intervals_and_pipeline_phases_are_kept_separate() {
+        let mut budget = FramePacingBudget::default();
+        let start = Instant::now();
+        assert_eq!(budget.begin_frame(start), 0.0);
+        budget.add(0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25, true);
+
+        // A redraw that could not acquire a surface is not committed. The next
+        // successful render therefore sees the full interval from the first.
+        let skipped_redraw = start + Duration::from_millis(16);
+        let second_frame = start + Duration::from_millis(32);
+        assert!(skipped_redraw < second_frame);
+        // No begin_frame call is made for the failed redraw.
+        let interval = budget.begin_frame(second_frame);
+        assert!((interval - 32.0).abs() < 0.01);
+        budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25, true);
+        assert_eq!(budget.frames, 2);
+        assert_eq!(budget.valid_intervals, 1);
+        assert_eq!(budget.interval_samples, vec![32.0]);
+        assert_eq!(
+            budget.totals_ms,
+            [32.0, 4.0, 1.0, 8.0, 1.0, 6.0, 2.0, 0.5, 10.0, 48.5]
+        );
+        assert_eq!(budget.worst_total_ms, 32.25);
+        assert_eq!(budget.max_interval_ms, 32.0);
+        assert_eq!(budget.max_wait_ms, 2.0);
+        assert_eq!(
+            budget.phase_max_ms,
+            [2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]
+        );
+    }
+
+    #[test]
+    fn redraw_interval_is_not_confused_with_frame_execution_time() {
+        let mut budget = FramePacingBudget::default();
+        let start = Instant::now();
+        let first_frame = start;
+        assert_eq!(budget.begin_frame(first_frame), 0.0);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true);
+        let next_frame = start + Duration::from_millis(33);
+        let interval = budget.begin_frame(next_frame);
+        budget.add(
+            interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0, true,
+        );
+        assert_eq!(budget.totals_ms[0], 33.0);
+        assert_eq!(budget.totals_ms[1], 20.0);
+        assert_eq!(budget.totals_ms[2], 3.0);
+        assert_eq!(budget.totals_ms[9], 36.0);
+    }
+}
+
+/// Tracks camera discontinuities across simulation updates and rendered frames.
+/// Surface acquisition can fail after simulation has moved the camera; in that
+/// case a cut must remain pending until the next frame that can reset temporal
+/// upscaler and frame-generation history.
+#[derive(Clone, Copy, Debug)]
+struct CameraCutTracker {
+    previous_position: Vec3,
+    previous_direction: Vec3,
+    pending: bool,
+}
+
+impl CameraCutTracker {
+    fn new(position: Vec3, direction: Vec3) -> Self {
+        Self {
+            previous_position: position,
+            previous_direction: direction,
+            pending: false,
+        }
+    }
+
+    fn observe(&mut self, position: Vec3, direction: Vec3, frame_dt: f32, movement_speed: f32) {
+        self.pending |= camera_cut_detected(
+            self.previous_position,
+            position,
+            self.previous_direction,
+            direction,
+            frame_dt,
+            movement_speed,
+        );
+        self.previous_position = position;
+        self.previous_direction = direction;
+    }
+
+    fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    fn take_pending(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod camera_cut_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_survives_skipped_surface_acquisitions_until_a_render_consumes_it() {
+        let mut tracker = CameraCutTracker::new(Vec3::ZERO, Vec3::NEG_Z);
+
+        // A teleport is observed during simulation, but imagine the next
+        // surface acquisition failed: no call to take_pending() happens.
+        tracker.observe(Vec3::new(100.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(tracker.pending);
+
+        // Later simulation updates must not clear the reset request.
+        tracker.observe(Vec3::new(101.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(tracker.take_pending());
+        assert!(!tracker.take_pending());
+    }
+
+    #[test]
+    fn ordinary_motion_does_not_request_a_temporal_history_reset() {
+        let mut tracker = CameraCutTracker::new(Vec3::ZERO, Vec3::NEG_Z);
+        tracker.observe(Vec3::new(1.0, 0.0, 0.0), Vec3::NEG_Z, 1.0 / 60.0, 100.0);
+        assert!(!tracker.take_pending());
+    }
+}
+
+#[cfg(test)]
+mod frame_percentile_tests {
+    use super::*;
+
+    #[test]
+    fn frame_percentiles_use_nearest_rank_and_handle_empty_samples() {
+        assert_eq!(frame_percentile(&[], 0.95), 0.0);
+        let samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(frame_percentile(&samples, 0.50), 5.0);
+        assert_eq!(frame_percentile(&samples, 0.95), 10.0);
+        assert_eq!(frame_percentile(&samples, 0.99), 10.0);
+    }
+}
+
+#[cfg(test)]
+mod terrain_culling_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn small_or_one_sided_culls_do_not_spawn_per_frame_threads() {
+        assert!(!parallelize_terrain_culling(0, 0));
+        assert!(!parallelize_terrain_culling(512, 0));
+        assert!(!parallelize_terrain_culling(0, 4096));
+        assert!(!parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS - 1,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS
+        ));
+    }
+
+    #[test]
+    fn large_near_and_far_culls_keep_the_parallel_path() {
+        assert!(parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS
+        ));
+        assert!(parallelize_terrain_culling(
+            PARALLEL_TERRAIN_CULL_MIN_SPANS * 4,
+            PARALLEL_TERRAIN_CULL_MIN_SPANS * 2
+        ));
+    }
+}
+
+#[cfg(test)]
+mod gpu_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn stage_timestamps_decode_in_queue_order() {
+        let timestamps = [10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250];
+        let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
+        assert_eq!(sample.queue_span_ms, 0.00024);
+        assert_eq!(sample.scene_ms, 0.00002);
+        assert_eq!(sample.raywatcher_ms, 0.00003);
+        assert_eq!(sample.upscaler_ms, 0.00003);
+        assert_eq!(sample.fg_prepare_ms, 0.00004);
+        assert_eq!(sample.ui_minimap_ms, 0.00003);
+        assert_eq!(sample.fg_finish_ms, 0.00004);
+    }
+
+    #[test]
+    fn invalid_stage_timestamp_invalidates_the_sample() {
+        let mut timestamps = [10; GPU_FRAME_QUERY_COUNT as usize];
+        timestamps[8] = 20_000_000_000;
+        assert!(gpu_frame_durations(&timestamps, 1_000.0).is_none());
+    }
+
+    #[test]
+    fn timestamp_delta_converts_ticks_and_handles_counter_wrap() {
+        assert_eq!(gpu_timestamp_delta_ms(1_000, 4_000, 1.0), Some(0.003));
+        assert_eq!(
+            gpu_timestamp_delta_ms(u64::MAX - 1, 1, 1_000.0),
+            Some(0.003)
+        );
+        assert_eq!(gpu_timestamp_delta_ms(1, 2, 0.0), None);
+        assert_eq!(gpu_timestamp_delta_ms(1, 2, f64::NAN), None);
+        assert_eq!(gpu_timestamp_delta_ms(0, 20_000_000_000, 1_000.0), None);
+    }
+}
+
+#[cfg(test)]
+mod vendor_frame_time_delta_tests {
+    use super::*;
+
+    #[test]
+    fn vendor_delta_preserves_real_elapsed_time_beyond_simulation_cap() {
+        assert!((vendor_frame_time_delta_ms(1.0 / 60.0) - 1000.0 / 60.0).abs() < 0.001);
+        assert_eq!(vendor_frame_time_delta_ms(0.1), 100.0);
+        assert_eq!(vendor_frame_time_delta_ms(0.25), 250.0);
+        assert_eq!(vendor_frame_time_delta_ms(2.0), 1000.0);
+    }
+
+    #[test]
+    fn vendor_delta_is_bounded_and_handles_invalid_values() {
+        assert_eq!(vendor_frame_time_delta_ms(0.0), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(-1.0), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(f32::NAN), 0.1);
+        assert_eq!(vendor_frame_time_delta_ms(f32::INFINITY), 0.1);
+    }
+}
+
+
+#[cfg(test)]
 mod raywatcher_emissive_material_tests {
     use super::*;
 
@@ -11570,5 +12906,19 @@ mod raywatcher_emissive_material_tests {
         assert!(!collector.contains("vertex_colors"));
         assert!(!collector.contains("alpha.max"));
         assert!(!collector.contains("night_boost"));
+    }
+}
+
+
+#[cfg(test)]
+mod camera_projection_change_tests {
+    use super::*;
+
+    #[test]
+    fn projection_changes_invalidate_temporal_history() {
+        assert!(camera_projection_changed((1920, 1080), (3440, 1440), 12000.0, 12000.0, 1.0, 1.0));
+        assert!(camera_projection_changed((1920, 1080), (1920, 1080), 12000.0, 8000.0, 1.0, 1.0));
+        assert!(camera_projection_changed((1920, 1080), (1920, 1080), 12000.0, 12000.0, 1.0, 0.75));
+        assert!(!camera_projection_changed((1920, 1080), (1920, 1080), 12000.0, 12000.0, 1.0, 1.0));
     }
 }

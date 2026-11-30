@@ -10,6 +10,8 @@ mod environment {
         pub color: [f32; 3],
     }
 }
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../post_gpu.rs"]
 mod post_gpu;
 #[path = "../post_reference.rs"]

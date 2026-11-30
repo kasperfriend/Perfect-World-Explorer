@@ -162,7 +162,7 @@ impl Database {
                     search_name: name.to_lowercase(),
                     name,
                     icon: path(record, icon),
-                    model: model.map(|offset| path(record, offset)).unwrap_or_default(),
+                    model: model.map_or_else(String::new, |offset| path(record, offset)),
                     attack_interval: None,
                     record: record.to_vec(),
                 };
@@ -231,8 +231,7 @@ impl Database {
                 let level = params
                     .get(1)
                     .filter(|&&level| level > 0)
-                    .map(|level| format!(" Lv. {level}"))
-                    .unwrap_or_default();
+                    .map_or_else(String::new, |level| format!(" Lv. {level}"));
                 return format!(
                     "Skill: {}{level} (add-on {addon_id})",
                     super::descriptions::plain_text(name)
@@ -241,8 +240,7 @@ impl Database {
         }
         format!(
             "Add-on {addon_id}{}: {:?} (raw)",
-            kind.map(|value| format!(" · type {value}"))
-                .unwrap_or_default(),
+            kind.map_or_else(String::new, |value| format!(" · type {value}")),
             params
         )
     }

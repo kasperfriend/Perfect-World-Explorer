@@ -1003,6 +1003,12 @@ impl Harvester {
                 self.pending_bg_config = None;
                 self.pending_bg_eye = None;
                 self.cached_final = false;
+                self.note =
+                    Some("Background BVH worker disconnected before returning its scene".into());
+                eprintln!(
+                    "[Raywatcher] background BVH worker disconnected before returning a result"
+                );
+                None
                 None
             }
         }
@@ -1029,7 +1035,7 @@ impl Harvester {
         page_tri_budget: usize,
         mut real_meshes: Vec<MeshTriangle>,
         instances: Vec<InstanceProxy>,
-        water: Vec<WaterSurface>,
+        _water: Vec<WaterSurface>,
         tree_species: std::sync::Arc<[crate::far_trees_gpu::RtTreeSpecies]>,
         tree_harvest: TreeHarvestConfig,
         skip_cpu_bvh: bool,
@@ -1057,7 +1063,6 @@ impl Harvester {
         // entirely on the background worker thread so moving the camera never
         // stalls the main render thread.
         let t_start = std::time::Instant::now();
-        let _ = &water;
         let water_quads = 0usize;
 
         let build_id = NEXT_BUILD_ID.fetch_add(1, Ordering::Relaxed);
@@ -1467,19 +1472,26 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let _ = tx.send(BgBuildResult {
-                    sig,
-                    eye,
-                    far_bucket,
-                    terrain_generation,
-                    content_hash,
-                    config,
-                    scene,
-                    triangles: total_tris,
-                    final_pass: true,
-                    instances: instance_count,
-                    note,
-                });
+                if tx
+                    .send(BgBuildResult {
+                        sig,
+                        eye,
+                        far_bucket,
+                        terrain_generation,
+                        content_hash,
+                        config,
+                        scene,
+                        triangles: total_tris,
+                        final_pass: true,
+                        instances: instance_count,
+                        note,
+                    })
+                    .is_err()
+                {
+                    eprintln!(
+                        "[Raywatcher] background BVH result receiver disconnected; completed scene was not consumed"
+                    );
+                }
             });
         if spawn.is_ok() {
             self.pending_bg = Some(rx);
@@ -1567,7 +1579,6 @@ impl Harvester {
 
         // 3. Phase 1: Water sheets are excluded from the occluder BVH so they
         //    never cast phantom shadows/AO or wedges on dry ground.
-        let _ = water;
         let water_quads = 0usize;
 
         // 4. Chunked multi-LOD terrain across the entire visible frustum out to
@@ -1968,7 +1979,10 @@ fn push_real_meshes(
     materials: &mut Vec<RayMaterial>,
     meshes: &[MeshTriangle],
 ) {
-    let _ = push_real_meshes_cancellable(triangles, materials, meshes, None);
+    assert!(
+        push_real_meshes_cancellable(triangles, materials, meshes, None),
+        "uncancellable real-mesh harvest unexpectedly reported cancellation"
+    );
 }
 
 fn push_real_meshes_cancellable(
@@ -2078,7 +2092,7 @@ fn push_water(
     materials: &mut Vec<RayMaterial>,
     water: &[WaterSurface],
     eye: Vec3,
-    frustum: &Frustum,
+    _frustum: &Frustum,
     far: f32,
     ground: Option<&dyn Fn(f32, f32) -> f32>,
 ) {
@@ -2092,8 +2106,6 @@ fn push_water(
         if x1 <= x0 || z1 <= z0 {
             continue;
         }
-        let min = Vec3::new(x0, w.height - 1.0, z0);
-        let max = Vec3::new(x1, w.height + 1.0, z1);
         let cx = (x0 + x1) * 0.5;
         let cz = (z0 + z1) * 0.5;
         let dx = (eye.x - cx).abs().saturating_sub_f32((x1 - x0) * 0.5);
@@ -2101,7 +2113,6 @@ fn push_water(
         if dx * dx + dz * dz > far_sq {
             continue;
         }
-        let _ = (frustum, min, max);
         let Some(ground_fn) = ground else {
             let mat_id = *water_mat.get_or_insert_with(|| {
                 let id = materials.len() as u32;
@@ -2250,7 +2261,7 @@ fn push_instances_chunked_cancellable(
     materials: &mut Vec<RayMaterial>,
     instances: &[InstanceProxy],
     eye: Vec3,
-    frustum: &Frustum,
+    _frustum: &Frustum,
     far: f32,
     config: HarvestConfig,
     cancel: Option<&AtomicBool>,
@@ -2269,7 +2280,6 @@ fn push_instances_chunked_cancellable(
     }
     let chunk = config.chunk_size.max(32.0);
     let far_sq = far * far;
-    let near_ring_sq = config.radius.max(32.0).powi(2);
     let mut chunks: std::collections::HashMap<(i32, i32), Vec<(f32, usize)>> =
         std::collections::HashMap::new();
     for (index, inst) in instances.iter().enumerate() {
@@ -2285,7 +2295,6 @@ fn push_instances_chunked_cancellable(
         if dist_sq > far_sq {
             continue;
         }
-        let _ = (near_ring_sq, frustum);
         let cx = (inst.centre.x / chunk).floor() as i32;
         let cz = (inst.centre.z / chunk).floor() as i32;
         chunks
@@ -2392,7 +2401,7 @@ fn push_terrain_frustum_cancellable(
     triangles: &mut Vec<RayTriangle>,
     materials: &mut Vec<RayMaterial>,
     eye: Vec3,
-    frustum: &Frustum,
+    _frustum: &Frustum,
     far: f32,
     base_cell: f32,
     config: HarvestConfig,
@@ -2412,7 +2421,6 @@ fn push_terrain_frustum_cancellable(
     let near_r = config.radius.max(64.0);
     let mid_r = near_r * 3.0;
     let far_r = near_r * 6.0;
-    let fine_step = (base_cell * config.stride.max(1) as f32).max(2.0);
 
     let material = materials.len() as u32;
     materials.push(RayMaterial {
@@ -2453,80 +2461,21 @@ fn push_terrain_frustum_cancellable(
             if dist <= clamped_far {
                 chunks.push((dist, cz, cx));
             }
-        }
-    }
-    chunks.sort_unstable_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    for (dist, cz, cx) in chunks {
-        if harvest_cancelled(cancel) {
-            return None;
-        }
-        if remaining_budget < 128 {
-            break;
-        }
-        let z0 = cz as f32 * chunk_size;
-        let x0 = cx as f32 * chunk_size;
-        let _ = frustum;
-        // Phase 2: Use power-of-two subdivisions aligned to the raster
-        // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
-        // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
-        // and `MapSpace::ground`). Cells immediately around the camera use
-        // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
-        // within 0.1 world units on slopes and paths (no sharp wedges).
-        let _ = fine_step;
-        let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
-        let (lod_band, mut divs) = if dist <= 160.0 {
-            (0usize, cells_per_chunk.min(128))
-        } else if dist <= near_r.max(320.0) {
-            (0usize, (cells_per_chunk / 2).clamp(24, 64))
-        } else if dist <= mid_r.max(640.0) {
-            (1usize, (cells_per_chunk / 4).clamp(16, 32))
-        } else if dist <= far_r {
-            (2usize, (cells_per_chunk / 8).clamp(8, 16))
-        } else {
-            (3usize, (cells_per_chunk / 16).clamp(4, 8))
-        };
-        // A cell can emit at most eight triangles (the watertight
-        // centre/edge fan). Step down LOD until the whole chunk fits; if
-        // even the coarsest chunk cannot fit, all later chunks are farther.
-        while divs > 4
-            && (divs as usize)
-                .saturating_mul(divs as usize)
-                .saturating_mul(8)
-                > remaining_budget
-        {
-            divs = (divs / 2).max(4);
-        }
-        let worst_case_chunk = (divs as usize)
-            .saturating_mul(divs as usize)
-            .saturating_mul(8);
-        if worst_case_chunk > remaining_budget {
-            break;
-        }
-        let chunk_start_triangles = triangles.len();
-        let step = chunk_size / divs as f32;
-        let side = (divs + 1) as usize;
-        let mut heights = Vec::with_capacity(side * side);
-        for iz in 0..side {
-            if harvest_cancelled(cancel) {
-                return None;
-            }
-            let wz = z0 + iz as f32 * step;
-            for ix in 0..side {
-                let wx = x0 + ix as f32 * step;
-                heights.push(ground(wx, wz));
-            }
-        }
-        // Phase R2: Emit terrain triangles with CCW upward-facing (+Y)
-        // winding so geometric normal `(b - a).cross(c - a)` matches the
-        // stored normal on every subdivision (2-tri quads and 4-tri fans).
-        let tri_normal = |a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
-            let n = (b - a).cross(c - a).normalize_or_zero();
-            if n.length_squared() > 0.5 {
-                n
+            // Phase 2: Use power-of-two subdivisions aligned to the raster
+            // terrain grid (`base_cell`, e.g. 2.0u) with the exact same
+            // diagonal (`(p0, p2)` == `(c, d)` in `terrain_lod::block_surface`
+            // and `MapSpace::ground`). Cells immediately around the camera use
+            // 1:1 `base_cell` spacing so RT terrain matches the raster terrain
+            // within 0.1 world units on slopes and paths (no sharp wedges).
+            let cells_per_chunk = (chunk_size / base_cell.max(0.5)).round().max(8.0) as u32;
+            let (lod_band, divs) = if dist <= 160.0 {
+                (0usize, cells_per_chunk.min(128))
+            } else if dist <= near_r.max(320.0) {
+                (0usize, (cells_per_chunk / 2).clamp(24, 64))
+            } else if dist <= mid_r.max(640.0) {
+                (1usize, (cells_per_chunk / 4).clamp(16, 32))
+            } else if dist <= far_r {
+                (2usize, (cells_per_chunk / 8).clamp(8, 16))
             } else {
                 Vec3::Y
             }

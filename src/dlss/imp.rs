@@ -302,8 +302,12 @@ impl Drop for DlssUpscaler {
     fn drop(&mut self) {
         self.ring.wait_idle();
         if !self.handle.is_null() {
-            unsafe {
-                (self.api.release_feature)(self.handle);
+            let result = unsafe { (self.api.release_feature)(self.handle) };
+            if !crate::dlss::succeeded(result) {
+                crate::dlss::diag(&format!(
+                    "[DLSS] releasing super-resolution feature failed ({})",
+                    crate::dlss::result_name(result)
+                ));
             }
             self.handle = std::ptr::null_mut();
         }
@@ -405,14 +409,13 @@ fn write_evaluate_parameters(
 impl DlssUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         requested_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         quality: crate::UpscaleQuality,
     ) -> Result<Self, String> {
-        let _ = queue;
         // The mode comes from the shared matrix (`crate::modes`), so the value
         // written to `PerfQualityValue` is the one the table advertises and a
         // mode DLSS does not have is refused here instead of being folded into
@@ -536,7 +539,19 @@ impl DlssUpscaler {
                 crate::dlss::result_name(result)
             ));
         }
-        let _ = ring.retire(slot_index, &raw_queue, "DLSS");
+        if let Err(error) = ring.retire(slot_index, &raw_queue, "DLSS") {
+            // NGX has returned a live feature, but its initialization commands
+            // could not be fenced. Release the feature before returning so the
+            // failed constructor does not leave an orphan NGX handle.
+            let release_result = unsafe { (api.release_feature)(handle) };
+            if !crate::dlss::succeeded(release_result) {
+                crate::dlss::diag(&format!(
+                    "[DLSS] releasing feature after command-ring failure also failed ({})",
+                    crate::dlss::result_name(release_result)
+                ));
+            }
+            return Err(error);
+        }
         match params.get_u32(P_FEATURE_INIT_RESULT) {
             Some(result) => crate::dlss::diag(&format!(
                 "[DLSS] feature init result: {}",
@@ -643,6 +658,7 @@ impl DlssUpscaler {
         color: &wgpu::Texture,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
     ) -> Result<(), String> {
         let now = std::time::Instant::now();
@@ -715,6 +731,10 @@ impl DlssUpscaler {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
@@ -884,6 +904,7 @@ impl DlssUpscaler {
                     .expect("a map for every attempt after the first"),
             };
             write_evaluate_parameters(params, slot, &evaluate, resources);
+            let evaluate_started = std::time::Instant::now();
             result = unsafe {
                 (self.api.evaluate_feature)(
                     list.as_mut_ptr() as *mut c_void,
@@ -892,6 +913,15 @@ impl DlssUpscaler {
                     std::ptr::null(),
                 )
             };
+            let evaluate_ms = evaluate_started.elapsed().as_secs_f64() * 1000.0;
+            if evaluate_ms >= 5.0 {
+                crate::diag!(
+                    TimingFrame,
+                    "[DLSS] EvaluateFeature attempt {} CPU {:.2} ms",
+                    attempt + 1,
+                    evaluate_ms
+                );
+            }
             if crate::dlss::succeeded(result) {
                 if attempt > 0 {
                     crate::dlss::diag(&format!(
@@ -907,9 +937,10 @@ impl DlssUpscaler {
             // and the key is the experiment's result: the four were written
             // through one slot, so a complaint about one of them means that slot
             // is not the overload the feature reads through.
+            // The NGX log may not have been written yet; in that case omit
+            // the optional context rather than inventing a missing-parameter reason.
             let complaint = crate::dlss::loader::last_missing_parameter()
-                .map(|line| format!("; its log says: {line}"))
-                .unwrap_or_default();
+                .map_or_else(String::new, |line| format!("; its log says: {line}"));
             let described = params.describe_pointer_gets(P_COLOR);
             crate::dlss::diag(&format!(
                 "[DLSS] evaluate rejected Set slot {slot} ({}){complaint}; Color reads back as \

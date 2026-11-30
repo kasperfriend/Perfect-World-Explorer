@@ -65,15 +65,15 @@ fn profile_lanes(
     (
         [
             rain.size,
-            rain.size_variation.unwrap_or_default(),
+            rain.size_variation.unwrap_or(0.0),
             snow.size,
-            snow.size_variation.unwrap_or_default(),
+            snow.size_variation.unwrap_or(0.0),
         ],
         [
             rain.speed,
-            rain.speed_variation.unwrap_or_default(),
+            rain.speed_variation.unwrap_or(0.0),
             snow.speed * snow_speed_scale,
-            snow.speed_variation.unwrap_or_default(),
+            snow.speed_variation.unwrap_or(0.0),
         ],
     )
 }
@@ -273,14 +273,23 @@ fn fogged(color: vec3<f32>, depth: f32) -> vec3<f32> {
 // is the same effective alpha the colour pass blends (0.52 for rain, 0.82 for
 // snow). The vector is the complete motion -- camera and fall together -- because
 // the depth-based pass cannot see a particle at all.
-@fragment fn cover(i: Out) -> @location(0) vec4<f32> {
+struct MotionCoverageOut {
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@fragment fn cover(i: Out) -> MotionCoverageOut {
     if abs(p.clip.y) > 0.5 && (i.world_y - p.clip.x) * p.clip.y < 0.0 { discard; }
     let tex = textureSample(images, smp, i.uv, i32(i.kind));
     if tex.a * select(0.52, 0.82, i.kind == 1u) < 0.5 { discard; }
     // A discontinuous camera frame publishes no vector: the depth is still owed
     // (the fragment keeps its depth write), but the vector would describe a view
     // the motion-vector pass has just been told to forget.
-    if p.timing.w > 0.5 { return vec4<f32>(0.0); }
+    if p.timing.w > 0.5 {
+        var result: MotionCoverageOut;
+        result.motion = vec2<f32>(0.0);
+        result.coverage = 0.0;
+        return result;
+    }
     // Object motion, in render pixels with y down: `current + mv = previous`.
     // Same convention the motion-vector pass writes, so the two are
     // interchangeable per pixel.
@@ -289,7 +298,10 @@ fn fogged(color: vec3<f32>, depth: f32) -> vec3<f32> {
     let cur = i.cur_clip.xy / cur_w;
     let prev = i.prev_clip.xy / prev_w;
     let mv = vec2<f32>(prev.x - cur.x, cur.y - prev.y) * 0.5 * p.timing.yz;
-    return vec4<f32>(mv, 1.0, 0.0);
+    var result: MotionCoverageOut;
+    result.motion = mv;
+    result.coverage = 1.0;
+    return result;
 }
 "#;
 
@@ -306,11 +318,24 @@ fn snow_luminance_mask(mut pixels: image::RgbaImage) -> image::RgbaImage {
 
 fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
     const SIZE: u32 = 64;
-    let mut file = File::open(element.join("textures.pck")).ok();
-    let entries = file
-        .as_mut()
-        .and_then(|file| crate::pck::directory(file).ok())
-        .unwrap_or_default();
+    let (mut file, entries) = match File::open(element.join("textures.pck")) {
+        Ok(mut file) => {
+            let entries = match crate::pck::directory(&mut file) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!(
+                        "Native weather textures.pck is unreadable; using fallback masks: {error}"
+                    );
+                    Vec::new()
+                }
+            };
+            (Some(file), entries)
+        }
+        Err(error) => {
+            eprintln!("Native weather textures.pck is unavailable; using fallback masks: {error}");
+            (None, Vec::new())
+        }
+    };
     let load = |name: &str, kind: usize, file: &mut Option<File>| {
         let bytes = entries
             .iter()
@@ -367,11 +392,11 @@ pub struct WeatherGpu {
     /// colour, and never writing depth.
     motion_pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
-    _texture: wgpu::Texture,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
-    _water_areas: wgpu::Buffer,
-    _water_mask: wgpu::Buffer,
+    _water_areas: crate::mem_stats::TrackedGpuBuffer,
+    _water_mask: crate::mem_stats::TrackedGpuBuffer,
     water_area_count: u32,
     clock: WeatherClock,
     ticks: u32,
@@ -396,20 +421,23 @@ impl WeatherGpu {
         for image in images {
             pixels.extend_from_slice(image.as_raw());
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("client rain and snow textures"),
-            size: wgpu::Extent3d {
-                width: 64,
-                height: 64,
-                depth_or_array_layers: 2,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("client rain and snow textures"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &texture,
@@ -493,23 +521,32 @@ impl WeatherGpu {
                 },
             ],
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("world weather parameters"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("world weather parameters"),
+                size: std::mem::size_of::<Params>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let (water_area_data, water_mask_data) = pack_water_masks(water_areas);
-        let water_areas_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native precipitation water-area bounds"),
-            contents: bytemuck::cast_slice(&water_area_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let water_mask_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native precipitation water masks"),
-            contents: bytemuck::cast_slice(&water_mask_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let water_areas_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("native precipitation water-area bounds"),
+                contents: bytemuck::cast_slice(&water_area_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let water_mask_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("native precipitation water masks"),
+                contents: bytemuck::cast_slice(&water_mask_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world weather particle bindings"),
             layout: &layout,
@@ -599,13 +636,18 @@ impl WeatherGpu {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: "cover",
-                targets: &[Some(wgpu::ColorTargetState {
-                    // The coverage pass renders into the object-motion attachment,
-                    // not into the scene: `rg` the vector, `a` the coverage flag.
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rg16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -665,6 +707,7 @@ impl WeatherGpu {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         render_size: (u32, u32),
         unjittered_vp: Mat4,
         matrix: Mat4,
@@ -774,14 +817,24 @@ impl WeatherGpu {
         // just blended, and writes each particle's own previous position.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world precipitation motion"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: object_mv,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: object_mv,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: object_coverage,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
@@ -824,10 +877,13 @@ mod tests {
         // The coverage pass is also the object-motion producer: `rg` the vector,
         // `a` the coverage flag the motion-vector pass tests.
         assert_eq!(
-            SHADER.matches("return vec4<f32>(mv, 1.0, 0.0);").count(),
+            SHADER.matches("result.coverage = 1.0;").count(),
             1,
             "coverage must publish the particle's own motion"
         );
+        assert!(SHADER.contains("struct MotionCoverageOut"));
+        assert!(SHADER.contains("@location(0) motion: vec2<f32>"));
+        assert!(SHADER.contains("@location(1) coverage: f32"));
         let unjittered = "p.mv_matrix * vec4<f32>(world, 1.0)";
         assert_eq!(
             SHADER.matches(unjittered).count(),

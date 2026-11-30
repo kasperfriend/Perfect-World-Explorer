@@ -20,12 +20,58 @@ pub(crate) const SIDE: usize = 4096;
 const DEFAULT_MAX_VERTICES: usize = 2_000_000;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
 
+fn log_page_bc_summary(bc1_pages: usize, bc3_pages: usize) {
+    eprintln!(
+        "[MEM] world_page_bc bc1_pages={} bc3_pages={} would_be_bc1_if_fractional_alpha_thresholded={}",
+        bc1_pages,
+        bc3_pages,
+        bc1_pages.saturating_add(bc3_pages),
+    );
+}
+
 fn page_vertex_limit() -> usize {
     std::env::var("PW_WORLD_PAGE_VERTICES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .map(|value| value.clamp(1_000_000, MAX_PAGE_VERTICES))
         .unwrap_or(DEFAULT_MAX_VERTICES)
+}
+
+/// Stable-enough, opt-in census signature for exact local mesh vertex/index
+/// payload reuse. This does not change rendering or merge geometry; it measures
+/// the byte-identical inputs an instance-buffer implementation could share.
+fn mesh_geometry_signature(mesh: &crate::bmd::Mesh) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(mesh.vertices.len() as u64);
+    hasher.write_u64(mesh.indices.len() as u64);
+    for vertex in &mesh.vertices {
+        for value in vertex
+            .position
+            .iter()
+            .chain(vertex.uv.iter())
+            .chain(vertex.normal.iter())
+        {
+            hasher.write_u32(value.to_bits());
+        }
+        hasher.write_u32(vertex.diffuse);
+        hasher.write_u32(vertex.day_diffuse);
+        hasher.write_u32(vertex.night_diffuse);
+    }
+    for &index in &mesh.indices {
+        hasher.write_u32(index);
+    }
+    hasher.finish()
+}
+
+fn model_geometry_signature(meshes: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(meshes.len() as u64);
+    for &mesh in meshes {
+        hasher.write_u64(mesh);
+    }
+    hasher.finish()
 }
 
 /// One ornament's index range inside a page. The two EC-BSD flags decide
@@ -209,6 +255,8 @@ pub struct Page {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub atlas: Vec<u8>,
+    /// Optional BC1/BC3 copy for the GPU; RGBA remains for exact RT extraction.
+    pub compressed_atlas: Option<crate::scenery_bc::CompressedAtlas>,
     /// Earlier emitted page whose immutable atlas this geometry reuses.
     pub shared_atlas: Option<usize>,
     pub processed: usize,
@@ -222,6 +270,33 @@ pub struct Page {
     pub page_has_sdr: bool,
 }
 impl Page {
+    /// Encode all atlas levels off the render thread. RGBA remains owned until
+    /// CPU ray-tracing albedo extraction has consumed the original pixels.
+    pub fn prepare_compressed_atlas(&mut self) -> Result<(), String> {
+        if self.compressed_atlas.is_some() {
+            return Ok(());
+        }
+        if self.shared_atlas.is_some() || self.atlas.is_empty() {
+            self.compressed_atlas = None;
+            return Ok(());
+        }
+        if self.mips.len() != 7 {
+            return Err(format!(
+                "scenery page has {} lower mips, expected 7",
+                self.mips.len()
+            ));
+        }
+        let mut levels = Vec::with_capacity(8);
+        levels.push((SIDE as u32, self.used_height as u32, self.atlas.as_slice()));
+        let (mut width, mut height) = (SIDE as u32, self.used_height as u32);
+        for mip in &self.mips {
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+            levels.push((width, height, mip.as_slice()));
+        }
+        self.compressed_atlas = Some(crate::scenery_bc::encode_levels(&levels)?);
+        Ok(())
+    }
     pub fn finish(mut self) -> Self {
         // Save unused rows in the last page. Keep all seven mip reductions valid.
         let height = self.used_height.max(crate::texture_atlas::UNIT).min(SIDE);
@@ -454,6 +529,12 @@ pub struct DoneStats {
     pub pages: usize,
     pub atlas_pages: usize,
     pub atlas_bytes: usize,
+    /// Sum of BC payload bytes for unique scenery atlas pages.
+    pub atlas_compressed_bytes: usize,
+    /// Uncompressed payload for pages whose BC encode failed.
+    pub atlas_fallback_bytes: usize,
+    pub atlas_bc1_pages: usize,
+    pub atlas_bc3_pages: usize,
     /// Indicates this build restored completed pages from disk.
     pub cache_hit: bool,
     /// Named counters for placements, selection, draws, unresolved names,
@@ -498,6 +579,10 @@ struct Builder {
     atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
+    encoded_tiles:
+        HashMap<(usize, usize, [u8; 32], [u8; 32], [u8; 32]), crate::texture_atlas::Slot>,
+    deduplicated_tiles: usize,
+    deduplicated_tile_bytes: usize,
     packing: crate::texture_atlas::Atlas,
     used_height: usize,
     placements: Vec<PlacementRange>,
@@ -511,6 +596,9 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: None,
             slots: HashMap::new(),
+            encoded_tiles: HashMap::new(),
+            deduplicated_tiles: 0,
+            deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
             used_height: 0,
             placements: Vec::new(),
@@ -523,6 +611,9 @@ impl Builder {
             atlas: Vec::new(),
             shared_atlas: Some(source),
             slots: HashMap::new(),
+            encoded_tiles: HashMap::new(),
+            deduplicated_tiles: 0,
+            deduplicated_tile_bytes: 0,
             packing: crate::texture_atlas::Atlas::new(),
             used_height: height,
             placements: Vec::new(),
@@ -533,6 +624,7 @@ impl Builder {
             vertices: self.vertices,
             indices: self.indices,
             atlas: self.atlas,
+            compressed_atlas: None,
             shared_atlas: self.shared_atlas,
             processed,
             used_height: self.used_height,
@@ -568,6 +660,25 @@ fn remember_atlas(page: &Builder, source: usize, slots: &mut HashMap<TextureKey,
         );
     }
 }
+#[derive(Default)]
+struct AtlasTileDedupStats {
+    duplicate_tiles: usize,
+    rgba_mip_bytes_saved: usize,
+}
+
+fn log_atlas_tile_dedup(stats: &AtlasTileDedupStats, cache_hit: bool) {
+    eprintln!(
+        "[MEM] scenery atlas tile dedup: duplicate_tiles={} rgba_mip_bytes_saved={} cache_hit={}",
+        stats.duplicate_tiles, stats.rgba_mip_bytes_saved, cache_hit
+    );
+}
+
+fn atlas_tile_mip_bytes(width: usize, height: usize) -> usize {
+    (0..8)
+        .map(|level| (width >> level).max(1) * (height >> level).max(1) * 4)
+        .sum()
+}
+
 fn atlas_mip_bytes(height: usize) -> usize {
     let height = height.clamp(crate::texture_atlas::UNIT, SIDE);
     (0..8)
@@ -585,47 +696,130 @@ fn allocate_slot(
     key: TextureKey,
     tex: &crate::objects::Texture,
 ) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
-    if let Some(&s) = page.slots.get(&key) {
-        return Ok((s, None));
+    allocate_slot_impl(page, key, tex, None)
+}
+
+fn allocate_slot_impl(
+    page: &mut Builder,
+    key: TextureKey,
+    tex: &crate::objects::Texture,
+    mut dedup_stats: Option<&mut AtlasTileDedupStats>,
+) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
+    if let Some(&slot) = page.slots.get(&key) {
+        if let Some(stats) = dedup_stats.as_deref_mut() {
+            stats.duplicate_tiles += 1;
+            stats.rgba_mip_bytes_saved = stats
+                .rgba_mip_bytes_saved
+                .saturating_add(atlas_tile_mip_bytes(slot.w, slot.h));
+        }
+        return Ok((slot, None));
     }
-    let mut slot = page.packing.allocate(tex.width, tex.height, 0, false);
+    // Below 512px a later mip's BC block could straddle the slot edge. Large
+    // tiles use an aligned grid so the whole compressed mip chain can be shared.
+    let hashes = if tex.width >= 512
+        && tex.height >= 512
+        && tex.width <= SIDE
+        && tex.height <= SIDE
+        && tex.width.is_power_of_two()
+        && tex.height.is_power_of_two()
+        && tex.rgba.len() == tex.width * tex.height * 4
+    {
+        Some(crate::scenery_bc::encoded_tile_hashes(
+            &tex.rgba,
+            tex.width as u32,
+            tex.height as u32,
+        )?)
+    } else {
+        None
+    };
+    if let Some((source, bc1, bc3)) = hashes {
+        let encoded_key = (tex.width, tex.height, source, bc1, bc3);
+        if let Some(&slot) = page.encoded_tiles.get(&encoded_key) {
+            page.slots.insert(key, slot);
+            page.deduplicated_tiles += 1;
+            page.deduplicated_tile_bytes = page
+                .deduplicated_tile_bytes
+                .saturating_add(slot.w * slot.h * 4);
+            if let Some(stats) = dedup_stats.as_deref_mut() {
+                stats.duplicate_tiles += 1;
+                stats.rgba_mip_bytes_saved = stats
+                    .rgba_mip_bytes_saved
+                    .saturating_add(atlas_tile_mip_bytes(slot.w, slot.h));
+            }
+            return Ok((slot, None));
+        }
+    }
+    let mut allocate = |target: &mut Builder| {
+        if hashes.is_some() {
+            target
+                .packing
+                .allocate_aligned(tex.width, tex.height, 0, false, 512)
+                .or_else(|| target.packing.allocate(tex.width, tex.height, 0, false))
+        } else {
+            target.packing.allocate(tex.width, tex.height, 0, false)
+        }
+    };
+    let mut slot = allocate(page);
     let mut turned = None;
     if slot.is_none() && !page.indices.is_empty() {
         turned = Some(std::mem::replace(page, Builder::new()));
-        slot = page.packing.allocate(tex.width, tex.height, 0, false);
+        slot = allocate(page);
     }
-    let s = slot.ok_or("scenery texture exceeds atlas capacity")?;
-    let required = (s.y + s.h) * SIDE * 4;
+    let slot = slot.ok_or("scenery texture exceeds atlas capacity")?;
+    if let Some((source, bc1, bc3)) = hashes {
+        if slot.x % 512 == 0 && slot.y % 512 == 0 && slot.w % 512 == 0 && slot.h % 512 == 0 {
+            page.encoded_tiles
+                .insert((tex.width, tex.height, source, bc1, bc3), slot);
+        }
+    }
+    let required = (slot.y + slot.h) * SIDE * 4;
     if page.atlas.len() < required {
         page.atlas.resize(required, 0);
     }
-    if tex.width == s.w && tex.height == s.h {
-        for py in 0..s.h {
+    if tex.width == slot.w && tex.height == slot.h {
+        for py in 0..slot.h {
             let src = py * tex.width * 4;
-            let dst = ((s.y + py) * SIDE + s.x) * 4;
-            page.atlas[dst..dst + s.w * 4].copy_from_slice(&tex.rgba[src..src + s.w * 4]);
+            let dst = ((slot.y + py) * SIDE + slot.x) * 4;
+            page.atlas[dst..dst + slot.w * 4].copy_from_slice(&tex.rgba[src..src + slot.w * 4]);
         }
     } else {
-        for py in 0..s.h {
-            let sy = (((2 * py + 1) * tex.height) / (2 * s.h)).min(tex.height - 1);
-            for px in 0..s.w {
-                let sx = (((2 * px + 1) * tex.width) / (2 * s.w)).min(tex.width - 1);
+        for py in 0..slot.h {
+            let sy = (((2 * py + 1) * tex.height) / (2 * slot.h)).min(tex.height - 1);
+            for px in 0..slot.w {
+                let sx = (((2 * px + 1) * tex.width) / (2 * slot.w)).min(tex.width - 1);
                 let src = (sy * tex.width + sx) * 4;
-                let dst = ((s.y + py) * SIDE + s.x + px) * 4;
+                let dst = ((slot.y + py) * SIDE + slot.x + px) * 4;
                 page.atlas[dst..dst + 4].copy_from_slice(&tex.rgba[src..src + 4]);
             }
         }
     }
-    page.used_height = page.used_height.max(s.y + s.h);
-    page.slots.insert(key, s);
-    Ok((s, turned))
+    page.used_height = page.used_height.max(slot.y + slot.h);
+    page.slots.insert(key, slot);
+    Ok((slot, turned))
 }
+
 fn emit_page(
     tx: &SyncSender<Message>,
     cache: &mut Option<crate::world_page_cache::Writer>,
     metadata: &mut Vec<WorldPageMeta>,
+    atlas_compressed_bytes: &mut usize,
+    atlas_fallback_bytes: &mut usize,
+    atlas_bc1_pages: &mut usize,
+    atlas_bc3_pages: &mut usize,
     mut page: Page,
 ) -> bool {
+    if let Err(error) = page.prepare_compressed_atlas() {
+        eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+    }
+    if let Some(compressed) = &page.compressed_atlas {
+        *atlas_compressed_bytes += compressed.total_bytes;
+        match compressed.format {
+            crate::scenery_bc::AtlasFormat::Bc1 => *atlas_bc1_pages += 1,
+            crate::scenery_bc::AtlasFormat::Bc3 => *atlas_bc3_pages += 1,
+        }
+    } else if !page.atlas.is_empty() {
+        *atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+    }
     let write_error = cache
         .as_mut()
         .and_then(|writer| writer.write_page(&page).err());
@@ -639,7 +833,21 @@ fn emit_page(
     // second copy of every placement and bound until the Done message arrives.
     page.placements = Vec::new();
     page.bounds = Vec::new();
-    tx.send(Message::Page(page)).is_ok()
+    if tx.send(Message::Page(page)).is_err() {
+        eprintln!("[WorldObjects] page receiver disconnected; cancelling world build");
+        false
+    } else {
+        true
+    }
+}
+
+fn send_message(tx: &SyncSender<Message>, message: Message, context: &str) -> bool {
+    if tx.send(message).is_err() {
+        eprintln!("[WorldObjects] {context} receiver disconnected; cancelling world build");
+        false
+    } else {
+        true
+    }
 }
 
 pub fn build<O: Into<Arc<[Ornament]>>>(
@@ -649,8 +857,10 @@ pub fn build<O: Into<Arc<[Ornament]>>>(
     cancel: Arc<AtomicBool>,
 ) {
     let result = run(element, ornaments.into(), &tx, &cancel);
-    if let Err(e) = result {
-        let _ = tx.send(Message::Error(e));
+    if let Err(error) = result {
+        if tx.send(Message::Error(error)).is_err() {
+            eprintln!("[WorldObjects] error receiver disconnected; worker is shutting down");
+        }
     }
 }
 fn run(
@@ -668,6 +878,11 @@ fn run(
     }
     let vertex_limit = page_vertex_limit();
     let cache_key = crate::world_page_cache::identity(&element, &ornaments, &order, vertex_limit);
+    // Shared counters serve both warm-cache and freshly built pages.
+    let mut atlas_compressed_bytes = 0usize;
+    let mut atlas_fallback_bytes = 0usize;
+    let mut atlas_bc1_pages = 0usize;
+    let mut atlas_bc3_pages = 0usize;
     if let Some(key) = cache_key {
         if let Some(mut reader) = crate::world_page_cache::Reader::open(&key) {
             let mut metadata = Vec::with_capacity(reader.page_count());
@@ -675,7 +890,9 @@ fn run(
             if reader.page_count() == 0 && !ornaments.is_empty() {
                 eprintln!("Whole-world cache rejected: 0 cached pages for non-empty map");
                 reader.invalidate();
-                let _ = tx.send(Message::CacheInvalid);
+                if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                    return Ok(());
+                }
                 valid = false;
             }
             for index in 0..reader.page_count() {
@@ -684,22 +901,38 @@ fn run(
                         if page.shared_atlas.is_some_and(|source| source >= index) {
                             eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
                             reader.invalidate();
-                            let _ = tx.send(Message::CacheInvalid);
+                            if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                                return Ok(());
+                            }
                             valid = false;
                             break;
                         }
                         metadata.push(WorldPageMeta::from_page(&page));
                         let mut page = page;
+                        if let Err(error) = page.prepare_compressed_atlas() {
+                            eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                        }
+                        if let Some(compressed) = &page.compressed_atlas {
+                            atlas_compressed_bytes += compressed.total_bytes;
+                            match compressed.format {
+                                crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                                crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                            }
+                        } else if !page.atlas.is_empty() {
+                            atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                        }
                         page.placements = Vec::new();
                         page.bounds = Vec::new();
-                        if tx.send(Message::Page(page)).is_err() {
+                        if !send_message(tx, Message::Page(page), "cached page upload") {
                             return Ok(());
                         }
                     }
                     Err(error) => {
                         eprintln!("Whole-world cache rejected at page {index}: {error}");
                         reader.invalidate();
-                        let _ = tx.send(Message::CacheInvalid);
+                        if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                            return Ok(());
+                        }
                         valid = false;
                         break;
                     }
@@ -709,34 +942,50 @@ fn run(
                 if let Err(error) = reader.complete() {
                     eprintln!("Whole-world cache rejected after last page: {error}");
                     reader.invalidate();
-                    let _ = tx.send(Message::CacheInvalid);
+                    if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                        return Ok(());
+                    }
                     valid = false;
                 }
             }
             if valid {
+                // A cache hit reuses an already-packed result; no new packer
+                // deduplication pass ran during this particular world load.
+                log_atlas_tile_dedup(&AtlasTileDedupStats::default(), true);
+                log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
                 let world_draw_cmds = world_culled_commands_from_meta(&metadata);
-                let _ = tx.send(Message::Done {
-                    processed: reader.processed,
-                    skipped: reader.skipped,
-                    stats: DoneStats {
-                        residency: Default::default(),
-                        resolver: Default::default(),
-                        unresolved_rows: 0,
-                        unavailable_models: Vec::new(),
-                        unavailable_examples: Vec::new(),
-                        pages: reader.page_count(),
-                        atlas_pages: reader.atlas_pages,
-                        atlas_bytes: reader.atlas_bytes,
-                        cache_hit: true,
-                        counters: PlacementCounters {
-                            placements_in_map: ornaments.len(),
-                            selected: reader.processed,
-                            drawn: reader.processed,
-                            ..Default::default()
+                if !send_message(
+                    tx,
+                    Message::Done {
+                        processed: reader.processed,
+                        skipped: reader.skipped,
+                        stats: DoneStats {
+                            residency: Default::default(),
+                            resolver: Default::default(),
+                            unresolved_rows: 0,
+                            unavailable_models: Vec::new(),
+                            unavailable_examples: Vec::new(),
+                            pages: reader.page_count(),
+                            atlas_pages: reader.atlas_pages,
+                            atlas_bytes: reader.atlas_bytes,
+                            atlas_compressed_bytes,
+                            atlas_fallback_bytes,
+                            atlas_bc1_pages,
+                            atlas_bc3_pages,
+                            cache_hit: true,
+                            counters: PlacementCounters {
+                                placements_in_map: ornaments.len(),
+                                selected: reader.processed,
+                                drawn: reader.processed,
+                                ..Default::default()
+                            },
                         },
+                        world_draw_cmds,
                     },
-                    world_draw_cmds,
-                });
+                    "completion",
+                ) {
+                    return Ok(());
+                }
                 return Ok(());
             }
         }
@@ -762,6 +1011,7 @@ fn run(
     let max_vertices = vertex_limit;
     let mut page = Builder::new();
     let mut world_metadata = Vec::new();
+    let mut tile_dedup_stats = AtlasTileDedupStats::default();
     let mut shared_slots: HashMap<TextureKey, SharedSlot> = HashMap::new();
     let mut shared_geometry = HashMap::<usize, Builder>::new();
     let mut skipped = 0usize;
@@ -769,6 +1019,11 @@ fn run(
     let mut drawn_placements = 0usize;
     let mut lossy_gbk_names = 0usize;
     let mut refused_mesh_messages: Vec<String> = Vec::new();
+    // Hashing full BMD vertex/index payloads is intentionally opt-in: enable
+    // PW_WORLD_GEOMETRY_SURVEY=1 for a one-run, data-backed instancing estimate.
+    let geometry_survey = std::env::var_os("PW_WORLD_GEOMETRY_SURVEY").is_some();
+    let mut mesh_reuse: HashMap<u64, (usize, usize, usize)> = HashMap::new();
+    let mut model_reuse: HashMap<u64, usize> = HashMap::new();
     let mut pages = 0usize;
     let mut atlas_pages = 0usize;
     let mut atlas_bytes = 0usize;
@@ -802,6 +1057,7 @@ fn run(
             // Keep the flags with every index range so a hidden placement is
             // never submitted just because its page is resident.
             let visibility = Visibility::from_extra(objects.ornaments[id].extra);
+            let mut model_mesh_signatures = Vec::new();
             let z = basis(model.direction);
             let y = basis(model.up);
             let x = y.cross(z).normalize_or_zero();
@@ -834,6 +1090,16 @@ fn run(
                     }
                 };
                 model_emitted_mesh = true;
+                if geometry_survey {
+                    let signature = mesh_geometry_signature(mesh);
+                    let entry = mesh_reuse.entry(signature).or_insert((
+                        0,
+                        mesh.vertices.len(),
+                        mesh.indices.len(),
+                    ));
+                    entry.0 += 1;
+                    model_mesh_signatures.push(signature);
+                }
                 if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
                     .is_some_and(|a| a.tc_scroll[1] < 0.0)
                 {
@@ -860,11 +1126,26 @@ fn run(
                     atlas_bytes += atlas_mip_bytes(finished.used_height);
                     remember_atlas(&finished, pages, &mut shared_slots);
                     pages += 1;
-                    if !emit_page(tx, &mut cache, &mut world_metadata, finished.page(id)) {
+                    if !emit_page(
+                        tx,
+                        &mut cache,
+                        &mut world_metadata,
+                        &mut atlas_compressed_bytes,
+                        &mut atlas_fallback_bytes,
+                        &mut atlas_bc1_pages,
+                        &mut atlas_bc3_pages,
+                        finished.page(id),
+                    ) {
                         return Ok(());
                     }
                 }
                 let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
+                    // The atlas pixels already live on the earlier source page;
+                    // this placement adds geometry but no second atlas tile.
+                    tile_dedup_stats.duplicate_tiles += 1;
+                    tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
+                        .rgba_mip_bytes_saved
+                        .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
                     let target = shared_geometry
                         .entry(shared.source)
                         .or_insert_with(|| Builder::shared(shared.source, shared.height));
@@ -876,19 +1157,38 @@ fn run(
                             Builder::shared(shared.source, shared.height),
                         );
                         pages += 1;
-                        if !emit_page(tx, &mut cache, &mut world_metadata, ready.page(id)) {
+                        if !emit_page(
+                            tx,
+                            &mut cache,
+                            &mut world_metadata,
+                            &mut atlas_compressed_bytes,
+                            &mut atlas_fallback_bytes,
+                            &mut atlas_bc1_pages,
+                            &mut atlas_bc3_pages,
+                            ready.page(id),
+                        ) {
                             return Ok(());
                         }
                     }
                     (target, shared.slot)
                 } else {
-                    let (slot, turned) = allocate_slot(&mut page, key, tex)?;
+                    let (slot, turned) =
+                        allocate_slot_impl(&mut page, key, tex, Some(&mut tile_dedup_stats))?;
                     if let Some(finished) = turned {
                         atlas_pages += 1;
                         atlas_bytes += atlas_mip_bytes(finished.used_height);
                         remember_atlas(&finished, pages, &mut shared_slots);
                         pages += 1;
-                        if !emit_page(tx, &mut cache, &mut world_metadata, finished.page(id)) {
+                        if !emit_page(
+                            tx,
+                            &mut cache,
+                            &mut world_metadata,
+                            &mut atlas_compressed_bytes,
+                            &mut atlas_fallback_bytes,
+                            &mut atlas_bc1_pages,
+                            &mut atlas_bc3_pages,
+                            finished.page(id),
+                        ) {
                             return Ok(());
                         }
                     }
@@ -932,6 +1232,11 @@ fn run(
             }
             if model_emitted_mesh {
                 drawn_placements += 1;
+                if geometry_survey {
+                    *model_reuse
+                        .entry(model_geometry_signature(&model_mesh_signatures))
+                        .or_insert(0) += 1;
+                }
             }
         }
         // A batch holds at most 32 placements' reused-atlas geometry; unlike
@@ -941,7 +1246,16 @@ fn run(
         for (_, builder) in ready {
             if !builder.indices.is_empty() {
                 pages += 1;
-                if !emit_page(tx, &mut cache, &mut world_metadata, builder.page(end)) {
+                if !emit_page(
+                    tx,
+                    &mut cache,
+                    &mut world_metadata,
+                    &mut atlas_compressed_bytes,
+                    &mut atlas_fallback_bytes,
+                    &mut atlas_bc1_pages,
+                    &mut atlas_bc3_pages,
+                    builder.page(end),
+                ) {
                     return Ok(());
                 }
             }
@@ -951,9 +1265,61 @@ fn run(
         atlas_pages += 1;
         atlas_bytes += atlas_mip_bytes(page.used_height);
         pages += 1;
-        if !emit_page(tx, &mut cache, &mut world_metadata, page.page(limit)) {
+        if !emit_page(
+            tx,
+            &mut cache,
+            &mut world_metadata,
+            &mut atlas_compressed_bytes,
+            &mut atlas_fallback_bytes,
+            &mut atlas_bc1_pages,
+            &mut atlas_bc3_pages,
+            page.page(limit),
+        ) {
             return Ok(());
         }
+    }
+    log_atlas_tile_dedup(&tile_dedup_stats, false);
+    log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
+    if geometry_survey {
+        let mesh_uses: usize = mesh_reuse.values().map(|entry| entry.0).sum();
+        let repeated_meshes = mesh_reuse.values().filter(|entry| entry.0 > 1).count();
+        let mesh_reuses: usize = mesh_reuse
+            .values()
+            .map(|entry| entry.0.saturating_sub(1))
+            .sum();
+        let duplicate_vertex_bytes: usize = mesh_reuse
+            .values()
+            .map(|entry| {
+                entry
+                    .0
+                    .saturating_sub(1)
+                    .saturating_mul(entry.1)
+                    .saturating_mul(std::mem::size_of::<Vertex>())
+            })
+            .sum();
+        let duplicate_index_bytes: usize = mesh_reuse
+            .values()
+            .map(|entry| {
+                entry
+                    .0
+                    .saturating_sub(1)
+                    .saturating_mul(entry.2)
+                    .saturating_mul(4)
+            })
+            .sum();
+        let model_uses: usize = model_reuse.values().sum();
+        let repeated_models = model_reuse.values().filter(|&&count| count > 1).count();
+        let model_reuses: usize = model_reuse
+            .values()
+            .map(|count| count.saturating_sub(1))
+            .sum();
+        eprintln!(
+            "[MEM] whole-world geometry survey: meshes={mesh_uses}, unique mesh payloads={}, repeated payloads={repeated_meshes}, reusable mesh instances={mesh_reuses}, duplicate vertex bytes={:.2} MiB, duplicate index bytes={:.2} MiB; models={model_uses}, unique model signatures={}, repeated model signatures={repeated_models}, reusable model placements={model_reuses}",
+            mesh_reuse.len(),
+            duplicate_vertex_bytes as f64 / (1024.0 * 1024.0),
+            duplicate_index_bytes as f64 / (1024.0 * 1024.0),
+            model_reuse.len(),
+        );
     }
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
     if pages > 0 {
@@ -963,36 +1329,46 @@ fn run(
             }
         }
     }
-    let _ = tx.send(Message::Done {
-        processed: limit,
-        skipped,
-        stats: DoneStats {
-            residency: objects.residency(),
-            resolver: objects.resolver_stats(),
-            unresolved_rows: objects.unresolved().len(),
-            unavailable_models: objects.unavailable_models(),
-            unavailable_examples: objects.unavailable_examples().to_vec(),
-            pages,
-            atlas_pages,
-            atlas_bytes,
-            cache_hit: false,
-            counters: PlacementCounters {
-                placements_in_map: objects.ornaments.len(),
-                selected: limit.saturating_sub(first),
-                drawn: drawn_placements,
-                names_not_resolved,
-                versions_refused: {
-                    let mut all_msgs = objects.unavailable_examples().to_vec();
-                    all_msgs.extend(refused_mesh_messages);
-                    extract_refused_versions(&all_msgs)
+    if !send_message(
+        tx,
+        Message::Done {
+            processed: limit,
+            skipped,
+            stats: DoneStats {
+                residency: objects.residency(),
+                resolver: objects.resolver_stats(),
+                unresolved_rows: objects.unresolved().len(),
+                unavailable_models: objects.unavailable_models(),
+                unavailable_examples: objects.unavailable_examples().to_vec(),
+                pages,
+                atlas_pages,
+                atlas_bytes,
+                atlas_compressed_bytes,
+                atlas_fallback_bytes,
+                atlas_bc1_pages,
+                atlas_bc3_pages,
+                cache_hit: false,
+                counters: PlacementCounters {
+                    placements_in_map: objects.ornaments.len(),
+                    selected: limit.saturating_sub(first),
+                    drawn: drawn_placements,
+                    names_not_resolved,
+                    versions_refused: {
+                        let mut all_msgs = objects.unavailable_examples().to_vec();
+                        all_msgs.extend(refused_mesh_messages);
+                        extract_refused_versions(&all_msgs)
+                    },
+                    archives_not_indexed: objects.unindexed_archives(),
+                    lossy_gbk_names,
+                    ..Default::default()
                 },
-                archives_not_indexed: objects.unindexed_archives(),
-                lossy_gbk_names,
-                ..Default::default()
             },
+            world_draw_cmds,
         },
-        world_draw_cmds,
-    });
+        "completion",
+    ) {
+        return Ok(());
+    }
     Ok(())
 }
 /// Compact world-space triangle extracted from a `Page` for Raywatcher's
@@ -1369,13 +1745,28 @@ fn fingerprint_rt_page(
     hash.finalize().into()
 }
 
+
+fn page_index_format(vertex_count: usize) -> wgpu::IndexFormat {
+    if vertex_count <= u16::MAX as usize + 1 {
+        wgpu::IndexFormat::Uint16
+    } else {
+        wgpu::IndexFormat::Uint32
+    }
+}
+
 pub struct GpuPage {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
+    index_format: wgpu::IndexFormat,
+    index_bytes_saved: u64,
     count: u32,
     normal: Arc<wgpu::BindGroup>,
     reflected: Arc<wgpu::BindGroup>,
     atlas_thumb: AtlasThumb,
+    atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
+    _vertex_allocation: crate::mem_stats::Allocation,
+    _index_allocation: crate::mem_stats::Allocation,
+    atlas_format: wgpu::TextureFormat,
     placements: Vec<PlacementRange>,
     bounds: Vec<PlacementBounds>,
     page_min: [f32; 3],
@@ -1424,6 +1815,23 @@ impl GpuPage {
         self.bounds.shrink_to_fit();
     }
 
+    /// Call after all pages using this shared atlas completed RT extraction.
+    /// The thumbnail is shared with Arc, so the final owner releases the pixels.
+    pub fn release_cpu_sources(&mut self) {
+        let bytes = if Arc::strong_count(&self.atlas_thumb) == 1 {
+            self.atlas_thumb.2.capacity()
+        } else {
+            0
+        };
+        self.atlas_thumb = Arc::new((0, 0, Vec::new()));
+        if bytes > 0 {
+            eprintln!(
+                "[MEM] scenery RT atlas thumbnail released {:.2} MiB",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+
     pub fn upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1437,53 +1845,100 @@ impl GpuPage {
             page.shared_atlas.is_none(),
             "shared atlas requires upload_world"
         );
+        let compressed = page.compressed_atlas.as_ref().filter(|_| {
+            device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        });
+        let atlas_format = match compressed.map(|atlas| atlas.format) {
+            Some(crate::scenery_bc::AtlasFormat::Bc1) => wgpu::TextureFormat::Bc1RgbaUnorm,
+            Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
+            None => wgpu::TextureFormat::Rgba8Unorm,
+        };
         let image = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("whole-world object atlas"),
+            label: Some(if compressed.is_some() {
+                "whole-world object atlas (native BC)"
+            } else {
+                "whole-world object atlas (RGBA fallback)"
+            }),
             size: wgpu::Extent3d {
                 width: SIDE as u32,
                 height: page.used_height as u32,
                 depth_or_array_layers: 1,
             },
-            // Tiles start on 128-pixel boundaries; seven reductions preserve
-            // those boundaries and avoid cross-material mip contamination.
             mip_level_count: 8,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            // Match the D3D8 encoded-color sampling used by the local atlas.
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: atlas_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut width = SIDE;
-        let mut height = page.used_height;
-        for mip in 0..8u32 {
-            let level = if mip == 0 {
-                &page.atlas
-            } else {
-                &page.mips[(mip - 1) as usize]
-            };
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &image,
-                    mip_level: mip,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                level,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some((width * 4) as u32),
-                    rows_per_image: Some(height as u32),
-                },
-                wgpu::Extent3d {
-                    width: width as u32,
-                    height: height as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            width /= 2;
-            height /= 2;
+        if let Some(compressed) = compressed {
+            let block_bytes = compressed.format.bytes_per_block() as u32;
+            for (mip_level, level) in compressed.levels.iter().enumerate() {
+                let width = (SIDE as u32 >> mip_level).max(1);
+                let height = (page.used_height as u32 >> mip_level).max(1);
+                let blocks_x = width.div_ceil(4);
+                let blocks_y = height.div_ceil(4);
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &image,
+                        mip_level: mip_level as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    level,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(blocks_x * block_bytes),
+                        rows_per_image: Some(blocks_y),
+                    },
+                    wgpu::Extent3d {
+                        width: blocks_x * 4,
+                        height: blocks_y * 4,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        } else {
+            let mut width = SIDE;
+            let mut height = page.used_height;
+            for mip in 0..8u32 {
+                let level = if mip == 0 {
+                    &page.atlas
+                } else {
+                    &page.mips[(mip - 1) as usize]
+                };
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &image,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    level,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some((width * 4) as u32),
+                        rows_per_image: Some(height as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: width as u32,
+                        height: height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                width /= 2;
+                height /= 2;
+            }
         }
+        let atlas_bytes = compressed
+            .map(|atlas| atlas.total_bytes)
+            .unwrap_or_else(|| page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>());
+        let atlas_allocation = std::sync::Arc::new(crate::mem_stats::Allocation::new(
+            crate::mem_stats::Category::ScenerAtlas,
+            atlas_bytes as u64,
+        ));
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1512,15 +1967,30 @@ impl GpuPage {
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
         // instead of smearing transparent leaf margins into solid quads at mip 4.
         let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get(1) {
+            let saved = page.atlas.len().saturating_sub(mip2.len());
+            eprintln!(
+                "[MEM] thumb saved {:.1} MiB (mip-2 atlas thumbnail)",
+                saved as f64 / (1024.0 * 1024.0)
+            );
             Arc::new((
                 (SIDE / 4).max(1),
                 (page.used_height / 4).max(1),
                 mip2.clone(),
             ))
         } else {
-            Arc::new((SIDE, page.used_height, page.atlas.clone()))
+            // The RT cutout extractor still needs the authored atlas. Move it only
+            // after extraction instead of duplicating the full RGBA allocation.
+            Arc::new((SIDE, page.used_height, Vec::new()))
         };
-        Self::geometry(device, page, normal, reflected, atlas_thumb)
+        Self::geometry(
+            device,
+            page,
+            normal,
+            reflected,
+            atlas_thumb,
+            atlas_format,
+            atlas_allocation,
+        )
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
     /// original texture/view alive; no second allocation or texture upload.
@@ -1544,10 +2014,15 @@ impl GpuPage {
                 Arc::clone(&source.normal),
                 Arc::clone(&source.reflected),
                 Arc::clone(&source.atlas_thumb),
+                source.atlas_format,
+                Arc::clone(&source.atlas_allocation),
             )
         } else {
             Self::upload(device, queue, layout, sampler, normal, reflected, page)
         }
+    }
+    pub fn atlas_format(&self) -> wgpu::TextureFormat {
+        self.atlas_format
     }
     pub fn rt_triangles(&self) -> &[RtMeshTriangle] {
         &self.rt_triangles
@@ -1573,10 +2048,12 @@ impl GpuPage {
 
     fn geometry(
         device: &wgpu::Device,
-        page: Page,
+        mut page: Page,
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
-        atlas_thumb: AtlasThumb,
+        mut atlas_thumb: AtlasThumb,
+        atlas_format: wgpu::TextureFormat,
+        atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
@@ -1601,23 +2078,91 @@ impl GpuPage {
         };
         let rt_fingerprint = fingerprint_rt_page(&rt_vec, page.page_min, page.page_max);
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
+        if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
+            let saved = page.atlas.len();
+            atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
+            eprintln!(
+                "[MEM] thumb saved {:.1} MiB (moved fallback atlas after RT extraction)",
+                saved as f64 / (1024.0 * 1024.0)
+            );
+        }
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("whole-world object vertices"),
             contents: bytemuck::cast_slice(&page.vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world object indices"),
-            contents: bytemuck::cast_slice(&page.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let index_format = page_index_format(page.vertices.len());
+        let (index, index_bytes_saved) = match index_format {
+            wgpu::IndexFormat::Uint16 => {
+                // The page vertex count proves every source index fits u16.
+                // Keep CPU indices u32 for RT extraction and world metadata.
+                let narrow: Vec<u16> = page.indices.iter().map(|&index| index as u16).collect();
+                (
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("whole-world object indices (u16)"),
+                        contents: bytemuck::cast_slice(&narrow),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                    (narrow.len() * std::mem::size_of::<u16>()) as u64,
+                )
+            }
+            wgpu::IndexFormat::Uint32 => (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("whole-world object indices (u32)"),
+                    contents: bytemuck::cast_slice(&page.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+                0,
+            ),
+        };
+        if index_bytes_saved > 0 {
+            eprintln!(
+                "[MEM] scenery page indices u16 saved={:.2} MiB vertices={} indices={}",
+                index_bytes_saved as f64 / (1024.0 * 1024.0),
+                page.vertices.len(),
+                page.indices.len()
+            );
+        }
+        // RT extraction at the top of geometry() and GPU buffer creation are
+        // finished. Keep draw metadata and the compact RT triangles, not the
+        // source arrays needed only for upload.
+        let count = page.indices.len() as u32;
+        let vertex_bytes = page.vertices.capacity() * std::mem::size_of::<Vertex>();
+        let index_bytes = page.indices.capacity() * std::mem::size_of::<u32>();
+        let atlas_bytes = page.atlas.capacity()
+            + page.mips.iter().map(Vec::capacity).sum::<usize>()
+            + page.compressed_atlas.as_ref().map_or(0, |atlas| {
+                atlas.levels.iter().map(Vec::capacity).sum::<usize>()
+            });
+        drop(page.vertices);
+        drop(page.indices);
+        drop(page.atlas);
+        drop(page.mips);
+        drop(page.compressed_atlas);
+        let released = vertex_bytes + index_bytes + atlas_bytes;
+        if released >= 1024 * 1024 {
+            eprintln!(
+                "[MEM] scenery CPU upload sources released {:.2} MiB",
+                released as f64 / (1024.0 * 1024.0)
+            );
+        }
+        let vertex_allocation =
+            crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
+        let index_allocation =
+            crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
         Self {
             vertex,
             index,
-            count: page.indices.len() as u32,
+            index_format,
+            index_bytes_saved,
+            count,
             normal,
             reflected,
             atlas_thumb,
+            atlas_allocation,
+            _vertex_allocation: vertex_allocation,
+            _index_allocation: index_allocation,
+            atlas_format,
             placements: page.placements,
             bounds: page.bounds,
             page_min: page.page_min,
@@ -1628,6 +2173,10 @@ impl GpuPage {
             rt_fingerprint,
         }
     }
+    pub fn index_bytes_saved(&self) -> u64 {
+        self.index_bytes_saved
+    }
+
     /// Submits only the placements the recovered EC-BSD flags admit in this
     /// view. A page built without per-placement ranges is a diagnostic page:
     /// draw it in full, but say so instead of silently dropping it.
@@ -1647,7 +2196,7 @@ impl GpuPage {
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
-        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(self.index.slice(..), self.index_format);
         if self.placements.is_empty() {
             eprintln!("scenery page has no placement visibility ranges; drawing all indices");
             pass.draw_indexed(0..self.count, 0, 0..1);
@@ -1719,7 +2268,7 @@ impl GpuPage {
             if bound != Some(cmd.page) {
                 pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);
             }
             pass.draw_indexed(cmd.start..cmd.end, 0, 0..1);
@@ -1774,7 +2323,7 @@ impl GpuPage {
                             &[],
                         );
                         pass.set_vertex_buffer(0, p.vertex.slice(..));
-                        pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(p.index.slice(..), p.index_format);
                         bound = Some(cur_page);
                     }
                     pass.draw_indexed(cur_start..cur_end, 0, 0..1);
@@ -1787,7 +2336,7 @@ impl GpuPage {
                 let p = &pages[cur_page];
                 pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(p.index.slice(..), p.index_format);
             }
             pass.draw_indexed(cur_start..cur_end, 0, 0..1);
         }
@@ -1820,7 +2369,7 @@ impl GpuPage {
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
-        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(self.index.slice(..), self.index_format);
         if self.placements.is_empty() {
             pass.draw_indexed(0..self.count, 0, 0..1);
             return;
@@ -1994,6 +2543,18 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn index_format_is_selected_per_page_vertex_count() {
+        assert_eq!(page_index_format(0), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_535), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_536), wgpu::IndexFormat::Uint16);
+        assert_eq!(page_index_format(65_537), wgpu::IndexFormat::Uint32);
+        assert_eq!(
+            page_index_format(MAX_PAGE_VERTICES),
+            wgpu::IndexFormat::Uint32
+        );
+    }
     fn solid(fill: u8, side: usize) -> crate::objects::Texture {
         crate::objects::Texture {
             width: side,
@@ -2120,6 +2681,7 @@ mod page_tests {
             vertices: vec![vertex],
             indices: vec![0],
             atlas: vec![255; SIDE * 256 * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height: 256,
             mips: Vec::new(),
@@ -2148,6 +2710,7 @@ mod page_tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             atlas: vec![17; SIDE * rows * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height: rows,
             mips: Vec::new(),
@@ -2179,6 +2742,7 @@ mod page_tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             atlas: vec![3; SIDE * 128 * 4],
+            compressed_atlas: None,
             processed: 0,
             used_height: rows,
             mips: Vec::new(),
@@ -2420,5 +2984,112 @@ mod raywatcher_extract_tests {
             "unbaked opaque building should use neutral midtone albedo, got {:?}",
             tris[1].albedo
         );
+    }
+
+    #[test]
+    fn bc1_equivalent_but_bc3_distinct_tiles_do_not_alias() {
+        // Both alpha values remain opaque to BC1's punch-through mode, so its
+        // colour blocks match. BC3 preserves the fractional alpha and must differ.
+        let texture = |alpha: u8| crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: [80, 120, 180, alpha].repeat(512 * 512),
+        };
+        let opaque = texture(255);
+        let fractional = texture(200);
+        let (_, opaque_bc1, opaque_bc3) =
+            crate::scenery_bc::encoded_tile_hashes(&opaque.rgba, 512, 512).unwrap();
+        let (_, fractional_bc1, fractional_bc3) =
+            crate::scenery_bc::encoded_tile_hashes(&fractional.rgba, 512, 512).unwrap();
+        assert_eq!(opaque_bc1, fractional_bc1);
+        assert_ne!(opaque_bc3, fractional_bc3);
+
+        let mut builder = Builder::new();
+        let (opaque_slot, first_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(3), &opaque).unwrap();
+        assert!(first_turn.is_none());
+        let (fractional_slot, second_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(4), &fractional).unwrap();
+        assert!(second_turn.is_none());
+        assert_ne!(
+            (opaque_slot.x, opaque_slot.y, opaque_slot.w, opaque_slot.h),
+            (
+                fractional_slot.x,
+                fractional_slot.y,
+                fractional_slot.w,
+                fractional_slot.h
+            ),
+            "a matching BC1 hash alone must not merge tiles whose BC3 alpha differs"
+        );
+        assert_eq!(builder.deduplicated_tiles, 0);
+        assert_eq!(builder.deduplicated_tile_bytes, 0);
+    }
+
+    #[test]
+    fn bc_encoded_equivalent_but_source_distinct_tiles_keep_separate_slots() {
+        let texture = |rgba: [u8; 4]| crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: rgba.repeat(512 * 512),
+        };
+        let first = texture([80, 120, 180, 255]);
+        let second = texture([81, 121, 181, 255]);
+        assert_ne!(first.rgba, second.rgba);
+        let first_hashes = crate::scenery_bc::encoded_tile_hashes(&first.rgba, 512, 512).unwrap();
+        let second_hashes = crate::scenery_bc::encoded_tile_hashes(&second.rgba, 512, 512).unwrap();
+        assert_ne!(first_hashes.0, second_hashes.0);
+        assert_eq!(first_hashes.1, second_hashes.1);
+        assert_eq!(first_hashes.2, second_hashes.2);
+        let mut builder = Builder::new();
+        let (first_slot, first_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(1), &first).unwrap();
+        assert!(first_turn.is_none());
+        let allocated_bytes = builder.atlas.len();
+        let (second_slot, second_turn) =
+            allocate_slot(&mut builder, TextureKey::Content(2), &second).unwrap();
+        assert!(second_turn.is_none());
+        assert_ne!(
+            (first_slot.x, first_slot.y, first_slot.w, first_slot.h),
+            (second_slot.x, second_slot.y, second_slot.w, second_slot.h)
+        );
+        assert_eq!(builder.deduplicated_tiles, 0);
+        assert_eq!(builder.deduplicated_tile_bytes, 0);
+        assert_eq!(builder.atlas.len(), allocated_bytes);
+    }
+
+    #[test]
+    fn identical_source_tiles_reuse_slot_and_count_all_mips() {
+        let texture = crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: [80, 120, 180, 255].repeat(512 * 512),
+        };
+        let duplicate = crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: texture.rgba.clone(),
+        };
+        let mut builder = Builder::new();
+        let mut stats = AtlasTileDedupStats::default();
+        let (first, _) = allocate_slot_impl(
+            &mut builder,
+            TextureKey::Content(41),
+            &texture,
+            Some(&mut stats),
+        )
+        .unwrap();
+        let (second, _) = allocate_slot_impl(
+            &mut builder,
+            TextureKey::Content(42),
+            &duplicate,
+            Some(&mut stats),
+        )
+        .unwrap();
+        assert_eq!(
+            (first.x, first.y, first.w, first.h),
+            (second.x, second.y, second.w, second.h)
+        );
+        assert_eq!(stats.duplicate_tiles, 1);
+        assert_eq!(stats.rgba_mip_bytes_saved, atlas_tile_mip_bytes(512, 512));
     }
 }

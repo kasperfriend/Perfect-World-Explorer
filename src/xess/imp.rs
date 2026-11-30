@@ -183,7 +183,13 @@ impl XessLoader {
 impl Drop for XessLoader {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            let _ = unsafe { (self.destroy_context)(self.context) };
+            let rc = unsafe { (self.destroy_context)(self.context) };
+            if rc != 0 {
+                crate::xess::diag(&format!(
+                    "[XeSS] xessDestroyContext during loader teardown failed ({})",
+                    xess_result_name(rc)
+                ));
+            }
             self.context = std::ptr::null_mut();
         }
         unsafe { free_sdk_dll(self.handle) };
@@ -313,14 +319,13 @@ impl Drop for XessUpscaler {
 impl XessUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         quality: crate::UpscaleQuality,
     ) -> Result<Self, String> {
-        let _ = queue;
         // One row of the shared matrix per mode (see `crate::modes`): Native AA
         // is `XESS_QUALITY_SETTING_AA` (1.0x), Ultra Quality is
         // `XESS_QUALITY_SETTING_ULTRA_QUALITY` (1.3x), and a mode XeSS does not
@@ -341,8 +346,14 @@ impl XessUpscaler {
             ));
         }
         loader.context = context;
-        let _ =
+        let logging_rc =
             unsafe { (loader.set_logging)(context, XESS_LOGGING_LEVEL_INFO, xess_log_callback) };
+        if logging_rc != 0 {
+            crate::xess::diag(&format!(
+                "[XeSS] xessSetLoggingCallback failed ({})",
+                xess_result_name(logging_rc)
+            ));
+        }
         let rc = unsafe { (loader.is_optimal_driver)(context) };
         if rc == 2 {
             crate::xess::diag("[XeSS] warning: the installed driver may degrade XeSS quality or performance; a newer driver is recommended");
@@ -467,6 +478,7 @@ impl XessUpscaler {
         color: &wgpu::Texture,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
     ) -> Result<(), String> {
         let (rw, rh) = self.render_extent;
@@ -536,6 +548,10 @@ impl XessUpscaler {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
@@ -631,9 +647,18 @@ impl XessUpscaler {
             descriptor_heap: std::ptr::null_mut(),
             descriptor_heap_offset: 0,
         };
+        let execute_started = std::time::Instant::now();
         let rc = unsafe {
             (self.loader.execute)(self.loader.context, list.as_mut_ptr() as *mut c_void, &exec)
         };
+        let execute_ms = execute_started.elapsed().as_secs_f64() * 1000.0;
+        if execute_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS] upscale execute CPU {:.2} ms",
+                execute_ms
+            );
+        }
 
         let restore = [
             barrier(

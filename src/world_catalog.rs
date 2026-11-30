@@ -87,7 +87,12 @@ impl WorldMap {
             .unwrap_or(dir)
             .to_path_buf();
         let key = id.to_ascii_lowercase();
-        let records = records.get(&key).cloned().unwrap_or_default();
+        // Older clients and ordinary maps may not have an instance.txt row.
+        // In that case the folder-derived fallback ID below remains authoritative.
+        let records = match records.get(&key) {
+            Some(records) => records.clone(),
+            None => Vec::new(),
+        };
         let client_name = records
             .first()
             .map(|r| r.name.clone())
@@ -220,12 +225,18 @@ fn map_id_from_path(raw: &str) -> Option<String> {
     Some(id.to_string())
 }
 fn parse_pair(s: &str) -> Option<(u32, u32)> {
-    let values = s
+    let values = match s
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|p| !p.is_empty())
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("[WorldCatalog] invalid map row/column pair {s:?}: {error}");
+            return None;
+        }
+    };
     match values.as_slice() {
         [rows, cols, ..] => Some((*rows, *cols)),
         _ => None,
@@ -350,23 +361,87 @@ fn instance_records(element: &Path) -> Result<HashMap<String, Vec<InstanceRecord
 /// folders disagree on casing from time to time.
 pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
+    match fs::metadata(&exact) {
+        Ok(metadata) if metadata.is_file() => return Some(exact),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => eprintln!(
+            "[WorldCatalog] inspecting {} failed: {error}",
+            exact.display()
+        ),
     }
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None;
+        }
+        Err(error) => {
+            eprintln!(
+                "[WorldCatalog] enumerating {} failed: {error}",
+                dir.display()
+            );
+            return None;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!(
+                    "[WorldCatalog] reading an entry in {} failed: {error}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 /// The folder name of a readable map directory, whether or not it is safe to
 /// use as a persisted ID or replacement-process argument. Discovery and direct
 /// CLI paths use this; process arguments use [`direct_map_id`] instead.
 pub fn readable_map_id(dir: &Path) -> Option<String> {
     let id = dir.file_name().and_then(OsStr::to_str)?.to_string();
-    let readable = ["trn2", "ecwld", "ecbsd"]
-        .iter()
-        .all(|ext| File::open(data_file(dir, ext)).is_ok());
+    let mut readable = true;
+    for ext in ["trn2", "ecwld", "ecbsd"] {
+        let path = data_file(dir, ext);
+        match File::open(&path) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                readable = false;
+                break;
+            }
+            Err(error) => {
+                eprintln!(
+                    "[WorldCatalog] opening map data {} failed: {error}",
+                    path.display()
+                );
+                readable = false;
+                break;
+            }
+        }
+    }
     readable.then_some(id)
 }
 
@@ -424,7 +499,20 @@ pub fn element_from_map_dir(dir: &Path) -> PathBuf {
 
 fn first_zone_name(dir: &Path) -> Option<String> {
     let path = dir.join("precinct.clt");
-    let bytes = fs::read(&path).ok()?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            crate::load_status::dropped(
+                crate::load_status::Category::ZoneNames,
+                format!(
+                    "{}: cannot read precinct zone names: {error}",
+                    path.display()
+                ),
+            );
+            return None;
+        }
+    };
     let text = match decode_client_text(&bytes) {
         Ok(text) => text,
         Err(error) => {

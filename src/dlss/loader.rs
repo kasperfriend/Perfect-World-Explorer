@@ -295,7 +295,14 @@ fn core(
     // feature DLL was still loading — into "DLSS can never work in this
     // process", which the three-second retry ladder in `src/gpu.rs` then
     // re-reported for the rest of the session.
-    let _ = CORE.set(core);
+    match CORE.set(core) {
+        Ok(()) => {}
+        Err(_candidate) => {
+            super::diag(
+                "[NGX] another thread initialised the shared core first; using that instance",
+            );
+        }
+    }
     CORE.get()
         .ok_or_else(|| "NGX Core initialised but could not be stored".to_string())
 }
@@ -841,7 +848,15 @@ impl NgxCore {
             return;
         }
         let read = |name: &str| {
-            let name = std::ffi::CString::new(name).ok()?;
+            let name = match std::ffi::CString::new(name) {
+                Ok(name) => name,
+                Err(error) => {
+                    super::diag(&format!(
+                        "[NGX] invalid static capability parameter name {name:?}: {error}"
+                    ));
+                    return None;
+                }
+            };
             let mut value: u32 = 0;
             let result = unsafe { get_u32(parameters, name.as_ptr(), &mut value) };
             super::succeeded(result).then_some(value)
@@ -1140,8 +1155,16 @@ fn exported_names(path: &Path) -> Vec<String> {
         Some(names)
     }
 
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            super::diag(&format!(
+                "[NGX] reading PE module {} failed: {error}",
+                path.display()
+            ));
+            return Vec::new();
+        }
     };
     let Some(parsed) = parse(&bytes) else {
         super::diag(&format!(
@@ -1302,24 +1325,54 @@ fn ngx_core_candidates(sdk_dir: &str) -> Vec<PathBuf> {
             .join("System32")
             .join("DriverStore")
             .join("FileRepository");
-        if let Ok(entries) = std::fs::read_dir(&repository) {
+        let entries = match std::fs::read_dir(&repository) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] enumerating driver store {} failed: {error}",
+                    repository.display()
+                ));
+                None
+            }
+        };
+        if let Some(entries) = entries {
             let mut packages: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        super::diag(&format!(
+                            "[NGX] reading a driver-store entry in {} failed: {error}",
+                            repository.display()
+                        ));
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 let is_nvidia = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.to_ascii_lowercase().starts_with("nv"));
-                if !is_nvidia || !path.is_dir() {
+                if !is_nvidia || !is_directory(&path, "driver-store package") {
                     continue;
                 }
-                if !names.iter().any(|name| path.join(name).is_file()) {
+                if !names
+                    .iter()
+                    .any(|name| is_file(&path.join(name), "driver NGX core candidate"))
+                {
                     continue;
                 }
-                let modified = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+                    Ok(modified) => modified,
+                    Err(error) => {
+                        super::diag(&format!(
+                            "[NGX] reading driver package timestamp for {} failed: {error}; sorting it last",
+                            path.display()
+                        ));
+                        std::time::SystemTime::UNIX_EPOCH
+                    }
+                };
                 packages.push((modified, path));
             }
             packages.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1342,10 +1395,40 @@ fn ngx_core_candidates(sdk_dir: &str) -> Vec<PathBuf> {
     candidates
 }
 
+/// Inspect an optional file candidate without suppressing access and I/O errors.
+fn is_file(path: &Path, purpose: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            super::diag(&format!(
+                "[NGX] inspecting {purpose} {} failed: {error}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
+/// Inspect an optional directory candidate without suppressing access errors.
+fn is_directory(path: &Path, purpose: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            super::diag(&format!(
+                "[NGX] inspecting {purpose} {} failed: {error}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
 /// Add `path` unless it is missing or already present (Windows paths are
 /// case-insensitive).
 fn push_candidate(candidates: &mut Vec<PathBuf>, path: PathBuf) {
-    if !path.is_file() {
+    if !is_file(&path, "NGX core candidate") {
         return;
     }
     let text = path.to_string_lossy().to_ascii_lowercase();
@@ -1401,16 +1484,20 @@ fn sdk_module_path(sdk_dir: &str, dll_name: &str) -> Option<PathBuf> {
         }
     }
     dirs.push(PathBuf::from("sdk"));
-    dirs.into_iter()
-        .map(|dir| dir.join(dll_name))
-        .find(|path| path.is_file())
+    for dir in dirs {
+        let path = dir.join(dll_name);
+        if is_file(&path, "NGX feature module") {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Folders NGX Core searches for feature DLLs, most specific first.
 fn feature_search_paths(sdk_dir: &str) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     let mut push = |candidate: PathBuf| {
-        if !candidate.is_dir() {
+        if !is_directory(&candidate, "NGX feature search directory") {
             return;
         }
         let text = candidate.to_string_lossy().into_owned();
@@ -1455,10 +1542,28 @@ fn feature_search_paths(sdk_dir: &str) -> Vec<String> {
 /// reason. Missing, empty or unreadable files are simply no lines.
 pub(crate) fn dump_ngx_log_files() {
     let dir = PathBuf::from(ngx_app_dir());
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            super::diag(&format!(
+                "[NGX] enumerating log directory {} failed: {error}",
+                dir.display()
+            ));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] reading an entry in log directory {} failed: {error}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
         let path = entry.path();
         let is_log = path
             .extension()
@@ -1466,8 +1571,16 @@ pub(crate) fn dump_ngx_log_files() {
         if !is_log {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] reading NGX log {} failed: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         let tail: Vec<&str> = text.lines().rev().take(40).collect();
         if tail.is_empty() {
@@ -1500,9 +1613,29 @@ pub(crate) fn dump_ngx_log_files() {
 /// (`docs/blockers.md` B-27).
 pub(crate) fn last_missing_parameter() -> Option<String> {
     let dir = PathBuf::from(ngx_app_dir());
-    let entries = std::fs::read_dir(&dir).ok()?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            super::diag(&format!(
+                "[NGX] reading log directory {} failed: {error}",
+                dir.display()
+            ));
+            return None;
+        }
+    };
     let mut newest: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] reading an entry in {} failed: {error}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
         let path = entry.path();
         if !path
             .extension()
@@ -1510,15 +1643,28 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
+        let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+            Ok(modified) => modified,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] reading modification time for {} failed: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
         if newest.as_ref().is_some_and(|(stamp, _)| *stamp > modified) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                super::diag(&format!(
+                    "[NGX] reading diagnostic log {} failed: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         let hits: Vec<&str> = text
             .lines()

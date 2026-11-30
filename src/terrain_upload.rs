@@ -1,5 +1,6 @@
-//! Lossless authored terrain DDS uploads. No encoder or image resampler is
-//! involved: the original BC blocks, including the tiny tail mips, reach wgpu.
+//! Lossless authored terrain DDS uploads. DXT3's unused alpha plane is
+//! removed for terrain (the terrain shader reads RGB only), while preserving
+//! every decoded RGB value in its four-colour block palette.
 
 /// Viewer colour layers tile without mirrored 2x2 motifs. Masks/lightmaps
 /// deliberately use a separate clamped sampler; authored mips stay intact.
@@ -16,24 +17,118 @@ pub fn color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 }
 
 /// Native array groups: BC1 256/512/1024, then BC2 256/512/1024.
-/// Incomplete chains and non-square/other formats use the decoded fallback.
+/// DXT3 sources are converted losslessly to BC1 because terrain samples only
+/// RGB. Incomplete chains and non-square/other formats use the decoded fallback.
 pub fn native_group(source: &[u8], enabled: bool) -> Option<usize> {
     if !enabled {
         return None;
     }
-    let info = crate::terrain_sampling::parse_terrain_dds(source).ok()?;
+    let info = match crate::terrain_sampling::parse_terrain_dds(source) {
+        Ok(info) => info,
+        Err(error) => {
+            // TGA and other loose image formats intentionally take the decoded
+            // path. A file that advertises itself as DDS but cannot be parsed is
+            // different: name the rejected native-upload fast path before the
+            // caller falls back to the decoded image.
+            if source.starts_with(b"DDS ") {
+                eprintln!("[TerrainUpload] invalid terrain DDS; using decoded fallback: {error}");
+            }
+            return None;
+        }
+    };
     if info.width != info.height
         || ![256, 512, 1024].contains(&info.width)
         || info.authored_mips != info.width.ilog2() + 1
     {
         return None;
     }
-    let format = match info.format {
-        crate::terrain_sampling::DxtFormat::Dxt1 => 0,
-        crate::terrain_sampling::DxtFormat::Dxt3 => 1,
-        _ => return None,
-    };
-    Some(format * 3 + info.width.ilog2() as usize - 8)
+    match info.format {
+        crate::terrain_sampling::DxtFormat::Dxt1 | crate::terrain_sampling::DxtFormat::Dxt3 => {
+            // DXT3's explicit alpha nibbles are unused by terrain_gpu.wgsl.
+            // Its colour block is BC1's four-colour block with the same palette.
+            Some(info.width.ilog2() as usize - 8)
+        }
+        _ => None,
+    }
+}
+
+/// Convert one DXT3 colour block to a BC1 four-colour block without changing
+/// the decoded RGB palette. DXT3 always decodes its colour block in four-colour
+/// mode; BC1 requires c0 > c1 for the same mode.
+fn dxt3_color_to_bc1(block: &[u8]) -> [u8; 8] {
+    debug_assert_eq!(block.len(), 8);
+    let mut c0 = u16::from_le_bytes([block[0], block[1]]);
+    let mut c1 = u16::from_le_bytes([block[2], block[3]]);
+    let mut selectors = u32::from_le_bytes(block[4..8].try_into().unwrap());
+
+    if c0 == c1 {
+        // All four DXT3 palette entries decode to this one endpoint colour.
+        // Make a valid BC1 four-colour pair with the original value at one
+        // endpoint, then select that endpoint for all 16 texels.
+        if c0 == 0 {
+            c0 = 1;
+            c1 = 0;
+            selectors = 0x5555_5555; // selector 1 -> c1 == original zero
+        } else {
+            c1 = c0 - 1;
+            selectors = 0; // selector 0 -> c0 == original endpoint
+        }
+    } else if c0 < c1 {
+        // Swapping endpoints reverses both interpolants: old selector 2 is
+        // new selector 3 and vice versa. Endpoints 0/1 swap as well.
+        std::mem::swap(&mut c0, &mut c1);
+        let mut remapped = 0u32;
+        for pixel in 0..16 {
+            let old = (selectors >> (pixel * 2)) & 3;
+            let new = match old {
+                0 => 1,
+                1 => 0,
+                2 => 3,
+                _ => 2,
+            };
+            remapped |= new << (pixel * 2);
+        }
+        selectors = remapped;
+    }
+
+    let mut output = [0u8; 8];
+    output[..2].copy_from_slice(&c0.to_le_bytes());
+    output[2..4].copy_from_slice(&c1.to_le_bytes());
+    output[4..].copy_from_slice(&selectors.to_le_bytes());
+    output
+}
+
+/// Convert the colour portion of every DXT3 block in every authored mip.
+/// The eight explicit-alpha bytes per block are deliberately discarded.
+pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
+    let info = crate::terrain_sampling::parse_terrain_dds(source)?;
+    if info.format != crate::terrain_sampling::DxtFormat::Dxt3 {
+        return Err("terrain DXT3-to-BC1 conversion requires a DXT3 source".into());
+    }
+
+    let mut src_offset = 128usize;
+    let mut output = Vec::new();
+    for mip in 0..info.authored_mips {
+        let width = (info.width >> mip).max(1) as usize;
+        let height = (info.height >> mip).max(1) as usize;
+        let blocks = width.div_ceil(4) * height.div_ceil(4);
+        let src_len = blocks
+            .checked_mul(16)
+            .ok_or("terrain DXT3 mip size overflow")?;
+        let src_end = src_offset
+            .checked_add(src_len)
+            .ok_or("terrain DXT3 payload size overflow")?;
+        let mip_bytes = source
+            .get(src_offset..src_end)
+            .ok_or_else(|| format!("truncated terrain DXT3 mip level {mip}"))?;
+
+        output.reserve(blocks * 8);
+        for block in mip_bytes.chunks_exact(16) {
+            output.extend_from_slice(&dxt3_color_to_bc1(&block[8..16]));
+        }
+        src_offset = src_end;
+    }
+    Ok(output)
 }
 
 pub fn upload(
@@ -43,14 +138,30 @@ pub fn upload(
     index: u32,
 ) -> Result<(), String> {
     let info = crate::terrain_sampling::parse_terrain_dds(source)?;
-    let mut offset = 128;
+    let converted;
+    let (payload, block_bytes, mut offset) =
+        if info.format == crate::terrain_sampling::DxtFormat::Dxt3 {
+            converted = convert_dxt3_payload(source)?;
+            (converted.as_slice(), 8usize, 0usize)
+        } else {
+            (source, info.format.block_bytes(), 128usize)
+        };
+
     for mip in 0..info.authored_mips {
         let width = (info.width >> mip).max(1);
         let height = (info.height >> mip).max(1);
         let blocks_x = width.div_ceil(4);
         let blocks_y = height.div_ceil(4);
-        let row = blocks_x * info.format.block_bytes() as u32;
-        let len = (row * blocks_y) as usize;
+        let row = blocks_x as usize * block_bytes;
+        let len = row
+            .checked_mul(blocks_y as usize)
+            .ok_or("terrain upload mip size overflow")?;
+        let end = offset
+            .checked_add(len)
+            .ok_or("terrain upload offset overflow")?;
+        let mip_bytes = payload
+            .get(offset..end)
+            .ok_or_else(|| format!("truncated terrain upload mip level {mip}"))?;
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture,
@@ -62,20 +173,20 @@ pub fn upload(
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &source[offset..offset + len],
+            mip_bytes,
             wgpu::ImageDataLayout {
                 offset: 0,
-                bytes_per_row: Some(row),
+                bytes_per_row: Some(row as u32),
                 rows_per_image: Some(blocks_y),
             },
             wgpu::Extent3d {
                 // BC copies use physical block extents even for 2x2/1x1 mips.
-                width: width.div_ceil(4) * 4,
-                height: height.div_ceil(4) * 4,
+                width: blocks_x * 4,
+                height: blocks_y * 4,
                 depth_or_array_layers: 1,
             },
         );
-        offset += len;
+        offset = end;
     }
     Ok(())
 }
@@ -83,10 +194,11 @@ pub fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn source(side: u32, mips: u32, format: &[u8; 4]) -> Vec<u8> {
-        let mut b = vec![0u8; 128];
-        b[..4].copy_from_slice(b"DDS ");
-        for (o, v) in [
+        let mut bytes = vec![0u8; 128];
+        bytes[..4].copy_from_slice(b"DDS ");
+        for (offset, value) in [
             (4, 124u32),
             (12, side),
             (16, side),
@@ -94,27 +206,160 @@ mod tests {
             (76, 32),
             (80, 4),
         ] {
-            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
-        b[84..88].copy_from_slice(format);
-        let block = if format == b"DXT1" { 8 } else { 16 };
+        bytes[84..88].copy_from_slice(format);
+        let block_bytes = if format == b"DXT1" { 8 } else { 16 };
         for mip in 0..mips {
             let blocks = (side >> mip).max(1).div_ceil(4) as usize;
-            b.resize(b.len() + blocks * blocks * block, 0);
+            bytes.resize(bytes.len() + blocks * blocks * block_bytes, 0);
         }
-        b
+        bytes
     }
+
+    fn decode_565(value: u16) -> [u8; 3] {
+        let r = u32::from((value >> 11) & 31);
+        let g = u32::from((value >> 5) & 63);
+        let b = u32::from(value & 31);
+        [
+            ((r * 255 + 15) / 31) as u8,
+            ((g * 255 + 31) / 63) as u8,
+            ((b * 255 + 15) / 31) as u8,
+        ]
+    }
+
+    /// DXT3 colour decoding always uses the four-colour palette, even when
+    /// its stored endpoints are in ascending order.
+    fn decode_four_colour(block: &[u8; 8]) -> [[u8; 3]; 16] {
+        let c0 = u16::from_le_bytes([block[0], block[1]]);
+        let c1 = u16::from_le_bytes([block[2], block[3]]);
+        let a = decode_565(c0);
+        let b = decode_565(c1);
+        let mut palette = [a, b, [0; 3], [0; 3]];
+        for channel in 0..3 {
+            palette[2][channel] = ((2 * u16::from(a[channel]) + u16::from(b[channel])) / 3) as u8;
+            palette[3][channel] = ((u16::from(a[channel]) + 2 * u16::from(b[channel])) / 3) as u8;
+        }
+        let selectors = u32::from_le_bytes(block[4..8].try_into().unwrap());
+        std::array::from_fn(|pixel| palette[((selectors >> (pixel * 2)) & 3) as usize])
+    }
+
+    fn decode_bc1_four_colour(block: &[u8; 8]) -> [[u8; 3]; 16] {
+        let c0 = u16::from_le_bytes([block[0], block[1]]);
+        let c1 = u16::from_le_bytes([block[2], block[3]]);
+        assert!(c0 > c1, "converted BC1 block must stay in four-colour mode");
+        decode_four_colour(block)
+    }
+
+    fn deterministic_bytes(seed: &mut u32) -> u8 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        (*seed >> 11) as u8
+    }
+
     #[test]
-    fn groups_preserve_native_resolution_format_and_complete_mips() {
-        for (size, side) in [256u32, 512, 1024].into_iter().enumerate() {
-            for (format, name) in [b"DXT1", b"DXT3"].into_iter().enumerate() {
-                let b = source(side, side.ilog2() + 1, name);
-                assert_eq!(native_group(&b, true), Some(format * 3 + size));
-                assert_eq!(native_group(&b, false), None);
-            }
+    fn groups_convert_dxt3_to_bc1_and_preserve_native_dimensions_and_mips() {
+        for (size_index, side) in [256u32, 512, 1024].into_iter().enumerate() {
+            let full_mips = side.ilog2() + 1;
+            assert_eq!(
+                native_group(&source(side, full_mips, b"DXT1"), true),
+                Some(size_index)
+            );
+            assert_eq!(
+                native_group(&source(side, full_mips, b"DXT3"), true),
+                Some(size_index)
+            );
         }
         assert_eq!(native_group(&source(256, 1, b"DXT1"), true), None);
         assert_eq!(native_group(&source(256, 9, b"DXT5"), true), None);
+        assert_eq!(native_group(&source(256, 8, b"DXT3"), true), None);
+        assert_eq!(native_group(&source(256, 9, b"DXT3"), false), None);
         assert_eq!(native_group(&[], true), None);
+    }
+
+    #[test]
+    fn conversion_preserves_every_rgb_selector_for_both_endpoint_orders() {
+        let mut seed = 0x5eed_142u32;
+        for _ in 0..4096 {
+            let mut original = [0u8; 8];
+            for value in &mut original {
+                *value = deterministic_bytes(&mut seed);
+            }
+            // Force coverage of equal, ascending, and descending endpoint pairs.
+            let mode = seed % 3;
+            let mut c0 = u16::from_le_bytes([original[0], original[1]]);
+            let mut c1 = u16::from_le_bytes([original[2], original[3]]);
+            if mode == 0 {
+                c1 = c0;
+            } else if mode == 1 && c0 > c1 {
+                std::mem::swap(&mut c0, &mut c1);
+            } else if mode == 2 && c0 < c1 {
+                std::mem::swap(&mut c0, &mut c1);
+            }
+            original[..2].copy_from_slice(&c0.to_le_bytes());
+            original[2..4].copy_from_slice(&c1.to_le_bytes());
+
+            let converted = dxt3_color_to_bc1(&original);
+            assert_eq!(
+                decode_four_colour(&original),
+                decode_bc1_four_colour(&converted)
+            );
+        }
+    }
+
+    #[test]
+    fn equal_endpoint_extremes_remain_exact_in_bc1_four_colour_mode() {
+        for endpoint in [0u16, 1, 0x1234, u16::MAX] {
+            let mut original = [0u8; 8];
+            original[..2].copy_from_slice(&endpoint.to_le_bytes());
+            original[2..4].copy_from_slice(&endpoint.to_le_bytes());
+            original[4..].copy_from_slice(&0xe4e4_e4e4u32.to_le_bytes());
+            let converted = dxt3_color_to_bc1(&original);
+            assert_eq!(
+                decode_four_colour(&original),
+                decode_bc1_four_colour(&converted)
+            );
+        }
+    }
+
+    #[test]
+    fn full_dxt3_mip_chain_discards_only_alpha_blocks() {
+        let side = 256u32;
+        let mip_count = side.ilog2() + 1;
+        let mut dds = source(side, mip_count, b"DXT3");
+        let mut seed = 0x1420_26u32;
+        let mut src_offset = 128usize;
+        // Populate every authored mip before converting the chain.
+        for mip in 0..mip_count {
+            let width = (side >> mip).max(1) as usize;
+            let blocks = width.div_ceil(4) * width.div_ceil(4);
+            for _ in 0..blocks {
+                for byte in &mut dds[src_offset..src_offset + 16] {
+                    *byte = deterministic_bytes(&mut seed);
+                }
+                src_offset += 16;
+            }
+        }
+        let converted = convert_dxt3_payload(&dds).unwrap();
+        src_offset = 128;
+        let mut dst_offset = 0usize;
+        for mip in 0..mip_count {
+            let width = (side >> mip).max(1) as usize;
+            let blocks = width.div_ceil(4) * width.div_ceil(4);
+            for _ in 0..blocks {
+                let before: [u8; 8] = dds[src_offset + 8..src_offset + 16].try_into().unwrap();
+                let after: [u8; 8] = converted[dst_offset..dst_offset + 8].try_into().unwrap();
+                assert_eq!(decode_four_colour(&before), decode_bc1_four_colour(&after));
+                src_offset += 16;
+                dst_offset += 8;
+            }
+        }
+        assert_eq!(dst_offset, converted.len());
+    }
+
+    #[test]
+    fn non_dxt3_payloads_are_not_accepted_by_the_converter() {
+        assert!(convert_dxt3_payload(&source(256, 1, b"DXT1")).is_err());
     }
 }

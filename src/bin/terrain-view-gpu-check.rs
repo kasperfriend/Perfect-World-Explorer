@@ -57,6 +57,15 @@ struct Layer {
     _pad2: [f32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaskInfo {
+    offset: u32,
+    row_stride: u32,
+    bits: u32,
+    palette_offset: u32,
+}
+
 struct Target {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -104,12 +113,13 @@ fn main() {
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
 
-    // Bindings 0..=16, matching the production layout one-for-one.
+    // Bindings 0..=18, matching the production layout one-for-one (including
+    // the packed terrain-mask descriptors and palette).
     let binding = |b: u32| wgpu::BindGroupLayoutEntry {
         binding: b,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
         ty: match b {
-            6 | 7 => wgpu::BindingType::Buffer {
+            6 | 7 | 17 | 18 => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: None,
@@ -153,6 +163,8 @@ fn main() {
             binding(14),
             binding(15),
             binding(16),
+            binding(17),
+            binding(18),
         ],
     });
 
@@ -182,6 +194,24 @@ fn main() {
         contents: bytemuck::cast_slice(&layer_records()),
         usage: storage_usage,
     });
+    // The one active test layer references mask 0, represented as a one-pixel
+    // R8 mask with the same descriptor shape as the production packed stream.
+    let mask_info = [MaskInfo {
+        offset: 0,
+        row_stride: 1,
+        bits: 8,
+        palette_offset: 0,
+    }];
+    let mask_info_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("packed mask descriptors"),
+        contents: bytemuck::cast_slice(&mask_info),
+        usage: storage_usage,
+    });
+    let mask_palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("packed mask palettes"),
+        contents: bytemuck::cast_slice(&[0u32]),
+        usage: storage_usage,
+    });
 
     // One color layer and one masked layer from the same array.
     let color_array = array(&device, &queue, 64, 1);
@@ -190,10 +220,8 @@ fn main() {
         ..Default::default()
     });
     eprintln!("terrain-view: uploading mask page");
-    // A 512px mask page holding the two 256px slots this check uses. The shader
-    // divides by the MASK_PAGE constant (4096) in `fs`, so only slot 0 is
-    // addressed here; the point of the check is that all views read the same
-    // slot, not the atlas geometry.
+    // A 512x512 R8 byte page; the descriptor addresses its first byte. The
+    // check exercises production textureLoad/unpack sampling for every view.
     let mask_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("terrain mask page"),
         size: wgpu::Extent3d {
@@ -204,15 +232,12 @@ fn main() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    // One 256px slot at weight 220, so the composite is deterministic.
-    let mut mask_px = vec![0u8; 512 * 512 * 4];
-    for px in mask_px.chunks_mut(4) {
-        px.copy_from_slice(&[220, 220, 220, 255]);
-    }
+    // One active byte at weight 220, so the composite is deterministic.
+    let mask_px = vec![220u8; 512 * 512];
     queue.write_texture(
         wgpu::ImageCopyTexture {
             texture: &mask_tex,
@@ -223,7 +248,7 @@ fn main() {
         &mask_px,
         wgpu::ImageDataLayout {
             offset: 0,
-            bytes_per_row: Some(512 * 4),
+            bytes_per_row: Some(512),
             rows_per_image: Some(512),
         },
         wgpu::Extent3d {
@@ -312,6 +337,14 @@ fn main() {
             wgpu::BindGroupEntry {
                 binding: 16,
                 resource: wgpu::BindingResource::TextureView(&color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: mask_info_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 18,
+                resource: mask_palette_buf.as_entire_binding(),
             },
         ],
     });
@@ -430,7 +463,7 @@ fn main() {
                 buffer: &target.read,
                 layout: wgpu::ImageDataLayout {
                     offset: 0,
-                    bytes_per_row: Some(target.size * PADDED_ROW),
+                    bytes_per_row: Some(PADDED_ROW),
                     rows_per_image: Some(target.size),
                 },
             },
@@ -765,7 +798,9 @@ fn new_target(device: &wgpu::Device, label: &str) -> Target {
     // 128 bytes, so read back through a padded row.
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (size * size * PADDED_ROW) as u64,
+        // One 256-byte-aligned row per image row (32 * 4 = 128 bytes of
+        // pixel data, padded to 256).
+        size: (size * PADDED_ROW) as u64,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -841,9 +876,9 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         println!("::notice::native terrain BC upload unavailable on this adapter; decoded shader path still tested");
         return;
     }
-    for (fourcc, format, block) in [
-        (b"DXT1", wgpu::TextureFormat::Bc1RgbaUnorm, 8usize),
-        (b"DXT3", wgpu::TextureFormat::Bc2RgbaUnorm, 16usize),
+    for (fourcc, format, source_block, upload_block) in [
+        (b"DXT1", wgpu::TextureFormat::Bc1RgbaUnorm, 8usize, 8usize),
+        (b"DXT3", wgpu::TextureFormat::Bc1RgbaUnorm, 16usize, 8usize),
     ] {
         let mut source = vec![0u8; 128];
         source[..4].copy_from_slice(b"DDS ");
@@ -860,7 +895,25 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         source[84..88].copy_from_slice(fourcc);
         for mip in 0..9 {
             let blocks = (256u32 >> mip).max(1).div_ceil(4) as usize;
-            source.resize(source.len() + blocks * blocks * block, (mip + 1) as u8);
+            let mip_start = source.len();
+            for _ in 0..blocks * blocks {
+                if fourcc == b"DXT3" {
+                    source.extend_from_slice(&[0xa5; 8]); // discarded explicit alpha
+                }
+                // c0 > c1 keeps this in BC1 four-colour mode, so the exact
+                // stored BC2 colour block is also the exact BC1 output block.
+                source.extend_from_slice(&[
+                    0xff,
+                    0xff,
+                    0,
+                    0,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                    (mip + 1) as u8,
+                ]);
+            }
+            assert_eq!(source.len() - mip_start, blocks * blocks * source_block);
         }
         assert!(terrain_upload::native_group(&source, true).is_some());
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -916,12 +969,16 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         rx.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range();
         for (i, value) in [7u8, 8, 9].into_iter().enumerate() {
-            assert_eq!(&bytes[i * 256..i * 256 + block], vec![value; block]);
+            let expected = [0xff, 0xff, 0, 0, value, value, value, value];
+            assert_eq!(
+                &bytes[i * 256..i * 256 + upload_block],
+                &expected[..upload_block]
+            );
         }
         drop(bytes);
         buffer.unmap();
     }
-    println!("::notice::production terrain BC1/BC2 uploads preserve authored tiny mip blocks byte-for-byte");
+    println!("::notice::production terrain BC1 uploads preserve authored tiny mip blocks; DXT3 alpha removal keeps RGB blocks byte-for-byte");
 }
 
 /// Asymmetric source pixels expose mirrored repetition in either UV axis,

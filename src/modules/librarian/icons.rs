@@ -47,16 +47,34 @@ struct IconSheet {
 
 impl IconSheet {
     fn load(assets: &mut LibrarianAssets, stem: &str) -> Option<Self> {
-        let txt_bytes = assets
-            .read_surface(&format!("surfaces/iconset/{stem}.txt"))
-            .ok()?;
-        let dds = assets
-            .read_surface(&format!("surfaces/iconset/{stem}.dds"))
-            .ok()?;
-        Self::from_parts(&txt_bytes, dds)
+        let txt_path = format!("surfaces/iconset/{stem}.txt");
+        let txt_bytes = match assets.read_surface(&txt_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("[Librarian] reading {txt_path} failed: {error}");
+                return None;
+            }
+        };
+        let dds_path = format!("surfaces/iconset/{stem}.dds");
+        let dds = match assets.read_surface(&dds_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("[Librarian] reading {dds_path} failed: {error}");
+                return None;
+            }
+        };
+        match Self::from_parts(&txt_bytes, dds, stem) {
+            Some(sheet) => Some(sheet),
+            None => {
+                eprintln!(
+                    "[Librarian] icon sheet {stem} has an invalid TXT/DDS header or dimensions"
+                );
+                None
+            }
+        }
     }
 
-    fn from_parts(txt_bytes: &[u8], dds: Vec<u8>) -> Option<Self> {
+    fn from_parts(txt_bytes: &[u8], dds: Vec<u8>, stem: &str) -> Option<Self> {
         if dds.len() < DDS_HEADER_BYTES || &dds[..4] != DDS_MAGIC {
             return None;
         }
@@ -74,10 +92,25 @@ impl IconSheet {
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty());
-        let cell_width: u32 = lines.next()?.parse().ok()?;
-        let cell_height: u32 = lines.next()?.parse().ok()?;
-        let rows: u32 = lines.next()?.parse().ok()?;
-        let cols: u32 = lines.next()?.parse().ok()?;
+        let parse_dimension = |line: Option<&str>, label: &str| -> Option<u32> {
+            let Some(line) = line else {
+                eprintln!("[Librarian] icon sheet {stem} is missing {label}");
+                return None;
+            };
+            match line.parse::<u32>() {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    eprintln!(
+                        "[Librarian] icon sheet {stem} has invalid {label} {line:?}: {error}"
+                    );
+                    None
+                }
+            }
+        };
+        let cell_width = parse_dimension(lines.next(), "cell width")?;
+        let cell_height = parse_dimension(lines.next(), "cell height")?;
+        let rows = parse_dimension(lines.next(), "row count")?;
+        let cols = parse_dimension(lines.next(), "column count")?;
         if cell_width == 0
             || cell_height == 0
             || cols == 0
@@ -392,7 +425,7 @@ mod tests {
         dds[136..144].copy_from_slice(&green_block);
 
         let txt = b"4\n4\n2\n2\nred.dds\ngreen.dds\n";
-        let sheet = IconSheet::from_parts(txt, dds).expect("valid synthetic sheet");
+        let sheet = IconSheet::from_parts(txt, dds, "test").expect("valid synthetic sheet");
         let (w, h, red_rgba) = sheet.decode_by_name("red.dds").expect("red cell");
         assert_eq!((w, h), (4, 4));
         assert_eq!(&red_rgba[..4], &[255, 0, 0, 255]);

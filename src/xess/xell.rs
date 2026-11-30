@@ -128,8 +128,14 @@ impl Xell {
                 xell_result_name(rc)
             ));
         }
-        let _ =
+        let logging_rc =
             unsafe { set_logging_callback(context, XELL_LOGGING_LEVEL_WARNING, xell_log_callback) };
+        if logging_rc != XELL_RESULT_SUCCESS {
+            crate::xess::diag(&format!(
+                "[XeLL] set logging callback failed ({})",
+                xell_result_name(logging_rc)
+            ));
+        }
         // Latency reduction is always enabled while XeLL lives. The frame
         // limiter is not used (0 = no cap), matching the engine's own pace.
         let params = XellSleepParams {
@@ -194,14 +200,23 @@ impl Xell {
 
     /// Deliver one phase marker for `frame_id`.
     pub(crate) fn marker(&mut self, frame_id: u32, marker: i32) {
-        let _ = unsafe { (self.marker_fn)(self.context, frame_id, marker) };
+        let rc = unsafe { (self.marker_fn)(self.context, frame_id, marker) };
+        if rc != XELL_RESULT_SUCCESS {
+            self.report("xellAddMarkerData", rc);
+        }
     }
 }
 
 impl Drop for Xell {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            let _ = unsafe { (self.destroy_context)(self.context) };
+            let rc = unsafe { (self.destroy_context)(self.context) };
+            if rc != XELL_RESULT_SUCCESS {
+                crate::xess::diag(&format!(
+                    "[XeLL] destroy context failed ({})",
+                    xell_result_name(rc)
+                ));
+            }
             self.context = std::ptr::null_mut();
         }
         unsafe { free_sdk_dll(self.handle) };

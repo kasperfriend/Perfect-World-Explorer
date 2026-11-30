@@ -197,6 +197,7 @@ pub struct DlssRrInputs<'a> {
     /// keeping dark stone/wood dark instead of boosting every dark pixel to 0.75 grey.
     pub scene_albedo_gain: f32,
     pub motion: &'a wgpu::TextureView,
+    pub motion_coverage: &'a wgpu::TextureView,
     /// Pre-multiplied `prev_unjittered_vp * current_unjittered_vp.inverse()` for
     /// exact full-screen camera motion vectors in DLSS RR.
     pub prev_vp_inv_vp: [[f32; 4]; 4],
@@ -222,6 +223,7 @@ struct PrepUniform {
 };
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
 @group(0) @binding(8) var src_object_mv: texture_2d<f32>;
+@group(0) @binding(9) var src_object_coverage: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -268,7 +270,8 @@ fn fs(i: VOut) -> FOut {
     // smears buildings during camera motion / upscaler jitter.
     var mv_px = vec2<f32>(0.0);
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    if (obj_mv.z > 0.5) {
+    let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
+    if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy;
     } else if (prep_u.flags.z > 0.5) {
         let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
@@ -438,7 +441,7 @@ mod dlss_rr {
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
         sampler: wgpu::Sampler,
-        flags_buf: wgpu::Buffer,
+        flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
 
     impl PrepPipeline {
@@ -493,6 +496,7 @@ mod dlss_rr {
                         count: None,
                     },
                     tex(8),
+                    tex(9),
                 ],
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -539,12 +543,15 @@ mod dlss_rr {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            let flags_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("raywatcher dlss-rr prep uniform"),
-                size: 80,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("raywatcher dlss-rr prep uniform"),
+                    size: 80,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
             Self {
                 layout,
                 pipeline,
@@ -694,8 +701,12 @@ mod dlss_rr {
         fn drop(&mut self) {
             self.ring.wait_idle();
             if !self.handle.is_null() {
-                unsafe {
-                    (self.api.release_feature)(self.handle);
+                let result = unsafe { (self.api.release_feature)(self.handle) };
+                if !crate::dlss::succeeded(result) {
+                    crate::dlss::diag(&format!(
+                        "[Raywatcher] releasing DLSS Ray Reconstruction feature failed ({})",
+                        crate::dlss::result_name(result)
+                    ));
                 }
             }
         }
@@ -855,6 +866,10 @@ mod dlss_rr {
                         wgpu::BindGroupEntry {
                             binding: 8,
                             resource: wgpu::BindingResource::TextureView(inputs.motion),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(inputs.motion_coverage),
                         },
                     ],
                 })

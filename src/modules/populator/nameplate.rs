@@ -181,14 +181,36 @@ impl NameFont {
 
 /// Read `Configs\fonts.txt` out of the client and parse it.
 fn read_font_table(element: &Path) -> Option<(String, f32)> {
-    let mut archive = Archive::open(&element.join("configs.pck")).ok()?;
-    let bytes = archive.read("configs/fonts.txt").ok()?;
+    let path = element.join("configs.pck");
+    if !path.is_file() {
+        return None;
+    }
+    let mut archive = match Archive::open(&path) {
+        Ok(archive) => archive,
+        Err(error) => {
+            eprintln!(
+                "[Populator] opening font archive {} failed: {error:?}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let bytes = match archive.read("configs/fonts.txt") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "[Populator] reading configs/fonts.txt from {} failed: {error:?}",
+                path.display()
+            );
+            return None;
+        }
+    };
     parse_font_table(&decode_utf16(&bytes))
 }
 
 /// Parse the first non-comment row of the client's font table.
 fn parse_font_table(text: &str) -> Option<(String, f32)> {
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with("//") {
             continue;
@@ -198,9 +220,29 @@ fn parse_font_table(text: &str) -> Option<(String, f32)> {
         let family = parts.next()?.trim().to_owned();
         let rest = parts.next()?;
         let mut tokens = rest.split_whitespace();
-        let size: f32 = tokens.next()?.parse().ok()?;
-        if family.is_empty() || size <= 0. {
-            continue;
+        let Some(raw_size) = tokens.next() else {
+            eprintln!(
+                "[Populator] configs/fonts.txt line {} has no font size",
+                index + 1
+            );
+            return None;
+        };
+        let size = match raw_size.parse::<f32>() {
+            Ok(size) => size,
+            Err(error) => {
+                eprintln!(
+                    "[Populator] configs/fonts.txt line {} has invalid font size {raw_size:?}: {error}",
+                    index + 1
+                );
+                return None;
+            }
+        };
+        if family.is_empty() || !size.is_finite() || size <= 0. {
+            eprintln!(
+                "[Populator] configs/fonts.txt line {} has invalid font family/size ({family:?}, {size})",
+                index + 1
+            );
+            return None;
         }
         return Some((family, size));
     }

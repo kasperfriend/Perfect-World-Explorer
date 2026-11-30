@@ -413,7 +413,13 @@ impl XefgLoader {
 impl Drop for XefgLoader {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            let _ = unsafe { (self.destroy_context)(self.context) };
+            let rc = unsafe { (self.destroy_context)(self.context) };
+            if rc != 0 {
+                crate::xess::diag(&format!(
+                    "[XeSS FG] destroying loader context failed ({})",
+                    xefg_result_name(rc)
+                ));
+            }
             self.context = std::ptr::null_mut();
         }
         unsafe { free_sdk_dll(self.handle) };
@@ -474,7 +480,13 @@ impl Drop for XessFrameGeneration {
         if !self.loader.context.is_null() {
             let context = self.loader.context;
             self.loader.context = std::ptr::null_mut();
-            let _ = unsafe { (self.loader.destroy_context)(context) };
+            let rc = unsafe { (self.loader.destroy_context)(context) };
+            if rc != 0 {
+                crate::xess::diag(&format!(
+                    "[XeSS FG] destroying frame-generation context failed ({})",
+                    xefg_result_name(rc)
+                ));
+            }
         }
         // XeSS-FG is gone; only now destroy XeLL.
         drop(self.xell.take());
@@ -494,7 +506,7 @@ impl XessFrameGeneration {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -503,7 +515,6 @@ impl XessFrameGeneration {
         ui_format: wgpu::TextureFormat,
         interpolated_frames: u32,
     ) -> Result<XessFrameGeneration, String> {
-        let _ = queue;
         let interpolated_frames = interpolated_frames.max(1);
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -533,6 +544,7 @@ impl XessFrameGeneration {
             display_extent.0,
             display_extent.1,
             backbuffer_format,
+            3,
         )?;
         let mut desc1 = prepared.desc;
         let mut fullscreen = prepared.fullscreen;
@@ -564,7 +576,7 @@ impl XessFrameGeneration {
             ));
         }
         loader.context = context;
-        let _ = unsafe {
+        let logging_rc = unsafe {
             (loader.set_logging)(
                 context,
                 XEFG_LOGGING_LEVEL_INFO,
@@ -572,6 +584,12 @@ impl XessFrameGeneration {
                 std::ptr::null_mut(),
             )
         };
+        if logging_rc != 0 {
+            crate::xess::diag(&format!(
+                "[XeSS FG] xefgSwapChainSetLoggingCallback failed ({})",
+                xefg_result_name(logging_rc)
+            ));
+        }
         let init_flags = XEFG_INIT_FLAG_INVERTED_DEPTH;
         // UI handling. `BACKBUFFER_HUDLESS` is the mode that keeps the HUD out
         // of the interpolated image without a second UI surface: the proxy is
@@ -831,7 +849,13 @@ impl XessFrameGeneration {
             if !loader.context.is_null() {
                 let context = loader.context;
                 loader.context = std::ptr::null_mut();
-                let _ = unsafe { (loader.destroy_context)(context) };
+                let rc = unsafe { (loader.destroy_context)(context) };
+                if rc != 0 {
+                    crate::xess::diag(&format!(
+                        "[XeSS FG] destroying context during unwind failed ({})",
+                        xefg_result_name(rc)
+                    ));
+                }
             }
         };
         let (compose, ui, depth, mv) = match resources {
@@ -1007,6 +1031,7 @@ impl XessFrameGeneration {
         queue: &wgpu::Queue,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         view: &Mat4,
         projection: &Mat4,
         unjittered_vp: &Mat4,
@@ -1069,6 +1094,10 @@ impl XessFrameGeneration {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
@@ -1220,6 +1249,7 @@ impl XessFrameGeneration {
     /// on the default path, where [`Self::ui_in_composition`] tells the caller
     /// to draw the UI into [`Self::compose_view`] instead.
     pub fn finish(&mut self, ui_visible: bool) -> Result<(), String> {
+        let finish_started = std::time::Instant::now();
         let id = self.current_frame_id();
         // Read once: these are `&self` calls, and the command-list borrows below
         // are exclusive of the whole struct.
@@ -1357,6 +1387,14 @@ impl XessFrameGeneration {
             list.resource_barrier(&restore);
         }
         self.ring.retire(slot_index, &self.queue, "XeSS FG")?;
+        let prepare_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
+        if prepare_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS FG] proxy resource tagging / command preparation CPU {:.2} ms",
+                prepare_ms
+            );
+        }
 
         // --- Present id and markers.
         let rc = unsafe { (self.loader.set_present_id)(self.loader.context, id) };

@@ -1,5 +1,7 @@
 //! GPU regression for depth ordering of overlapping water planes.
 #![allow(dead_code)]
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../water_gpu.rs"]
 mod water_gpu;
 mod gpu {

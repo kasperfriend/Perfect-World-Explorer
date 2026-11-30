@@ -14,8 +14,22 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
-const FORMAT: u64 = 10;
+const FORMAT: u64 = 12;
 const MAX_CACHED_PAGES: usize = 100_000;
+
+fn cache_io<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "[WorldPageCache] {operation} {} failed: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
 const MAX_CACHED_PLACEMENTS: usize = 10_000_000;
@@ -50,7 +64,7 @@ pub(crate) fn identity(
     {
         return None;
     }
-    let root = element.canonicalize().ok()?;
+    let root = cache_io("canonicalizing world root", element, element.canonicalize())?;
     let mut hash = Sha256::new();
     hash.update(b"PWWORLD-FINAL-PAGES-V1");
     hash.update(FORMAT.to_le_bytes());
@@ -59,10 +73,30 @@ pub(crate) fn identity(
     hash.update(root.to_string_lossy().as_bytes());
     hash.update((vertex_limit as u64).to_le_bytes());
     for name in ["litmodels.pck", "building.pck"] {
-        let metadata = fs::metadata(root.join(name)).ok()?;
+        let path = root.join(name);
+        let metadata = cache_io("reading source metadata", &path, fs::metadata(&path))?;
         hash.update(name.as_bytes());
         hash.update(metadata.len().to_le_bytes());
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!(
+                    "[WorldPageCache] reading modification time for {} failed: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let modified = match modified.duration_since(UNIX_EPOCH) {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!(
+                    "[WorldPageCache] modification time for {} predates UNIX_EPOCH: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
         hash.update(modified.as_secs().to_le_bytes());
         hash.update(modified.subsec_nanos().to_le_bytes());
     }
@@ -109,6 +143,26 @@ fn write_f32(file: &mut File, hash: &mut Sha256, value: f32) -> std::io::Result<
     write_u32(file, hash, value.to_bits())
 }
 
+/// Cache sections are independently framed. If Zstandard is not smaller than
+/// the source, retain the original bytes instead of growing incompressible BC
+/// payloads. The raw length is already carried by each page's metadata.
+fn write_compressed_section(
+    file: &mut File,
+    hash: &mut Sha256,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let compressed = zstd::stream::encode_all(std::io::Cursor::new(bytes), 3)?;
+    if compressed.len() < bytes.len() {
+        write_hashed(file, hash, &[1])?;
+        write_u64(file, hash, compressed.len() as u64)?;
+        write_hashed(file, hash, &compressed)
+    } else {
+        write_hashed(file, hash, &[0])?;
+        write_u64(file, hash, bytes.len() as u64)?;
+        write_hashed(file, hash, bytes)
+    }
+}
+
 pub(crate) struct Writer {
     key: [u8; 32],
     temp: PathBuf,
@@ -122,10 +176,13 @@ impl Writer {
         let parent = cache_root();
         fs::create_dir_all(&parent)?;
         let final_dir = final_dir(&key);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = match std::time::SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[WorldPageCache] system clock is before UNIX_EPOCH; using process id and cache key only: {error}");
+                0
+            }
+        };
         let temp = parent.join(format!(
             "{}.{}.{}.tmp",
             hex(&key),
@@ -167,12 +224,27 @@ impl Writer {
         for value in page.page_min.into_iter().chain(page.page_max) {
             write_f32(file, &mut hash, value)?;
         }
-        write_hashed(file, &mut hash, bytemuck::cast_slice(&page.vertices))?;
-        write_hashed(file, &mut hash, bytemuck::cast_slice(&page.indices))?;
-        write_hashed(file, &mut hash, &page.atlas)?;
+        write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.vertices))?;
+        write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.indices))?;
+        write_compressed_section(file, &mut hash, &page.atlas)?;
         for mip in &page.mips {
             write_u64(file, &mut hash, mip.len() as u64)?;
-            write_hashed(file, &mut hash, mip)?;
+            write_compressed_section(file, &mut hash, mip)?;
+        }
+        let compressed_tag = match page.compressed_atlas.as_ref().map(|c| c.format) {
+            None => 0,
+            Some(crate::scenery_bc::AtlasFormat::Bc1) => 1,
+            Some(crate::scenery_bc::AtlasFormat::Bc3) => 2,
+        };
+        write_hashed(file, &mut hash, &[compressed_tag])?;
+        if let Some(compressed) = &page.compressed_atlas {
+            write_u64(file, &mut hash, compressed.levels.len() as u64)?;
+            for level in &compressed.levels {
+                write_u64(file, &mut hash, level.len() as u64)?;
+                write_compressed_section(file, &mut hash, level)?;
+            }
+        } else {
+            write_u64(file, &mut hash, 0)?;
         }
         for placement in &page.placements {
             write_u32(file, &mut hash, placement.start)?;
@@ -237,7 +309,14 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if !self.published {
-            let _ = fs::remove_dir_all(&self.temp);
+            match fs::remove_dir_all(&self.temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "[WorldPageCache] removing temporary cache directory {} failed: {error}",
+                    self.temp.display()
+                ),
+            }
         }
     }
 }
@@ -255,31 +334,71 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn open(key: &[u8; 32]) -> Option<Self> {
         let dir = final_dir(key);
-        let bytes = fs::read(dir.join("manifest.bin")).ok()?;
-        if bytes.len() != 8 + 32 + 8 * 6 + 32 || &bytes[..8] != CACHE_MAGIC {
-            return None;
+        let manifest = dir.join("manifest.bin");
+        let bytes = cache_io("reading cache manifest", &manifest, fs::read(&manifest))?;
+        let reject = |reason: &str| {
+            eprintln!(
+                "[WorldPageCache] rejecting cache {}: {reason}",
+                dir.display()
+            );
+            None
+        };
+        if bytes.len() != 8 + 32 + 8 * 6 + 32 {
+            return reject("manifest has an invalid length");
+        }
+        if &bytes[..8] != CACHE_MAGIC {
+            return reject("manifest magic does not match");
         }
         let split = bytes.len() - 32;
         if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
-            return None;
+            return reject("manifest checksum does not match");
         }
-        if &bytes[8..40] != key || u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {
-            return None;
+        if &bytes[8..40] != key {
+            return reject("manifest belongs to a different world");
         }
-        let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;
+        let read_u64 = |offset: usize| {
+            u64::from_le_bytes(
+                bytes[offset..offset + 8]
+                    .try_into()
+                    .expect("fixed manifest length was validated above"),
+            )
+        };
+        if read_u64(40) != FORMAT {
+            return reject("manifest format version is unsupported");
+        }
+        let read_usize = |offset: usize| usize::try_from(read_u64(offset));
+        let pages = match read_usize(48) {
+            Ok(value) => value,
+            Err(_) => return reject("cached page count does not fit this build"),
+        };
         if pages > MAX_CACHED_PAGES {
-            return None;
+            return reject("cached page count exceeds the safety limit");
         }
-        let processed = usize::try_from(u64::from_le_bytes(bytes[56..64].try_into().ok()?)).ok()?;
-        let skipped = usize::try_from(u64::from_le_bytes(bytes[64..72].try_into().ok()?)).ok()?;
-        let atlas_pages =
-            usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;
-        let atlas_bytes =
-            usize::try_from(u64::from_le_bytes(bytes[80..88].try_into().ok()?)).ok()?;
+        let processed = match read_usize(56) {
+            Ok(value) => value,
+            Err(_) => return reject("processed-page count does not fit this build"),
+        };
+        let skipped = match read_usize(64) {
+            Ok(value) => value,
+            Err(_) => return reject("skipped-page count does not fit this build"),
+        };
+        let atlas_pages = match read_usize(72) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas-page count does not fit this build"),
+        };
+        let atlas_bytes = match read_usize(80) {
+            Ok(value) => value,
+            Err(_) => return reject("atlas byte count does not fit this build"),
+        };
         if atlas_pages > pages {
-            return None;
+            return reject("atlas-page count exceeds the total page count");
         }
-        let pages_file = File::open(dir.join("pages.bin")).ok()?;
+        let pages_path = dir.join("pages.bin");
+        let pages_file = cache_io(
+            "opening cached page data",
+            &pages_path,
+            File::open(&pages_path),
+        )?;
         Some(Self {
             dir,
             pages_file: Some(pages_file),
@@ -296,7 +415,14 @@ impl Reader {
     }
     pub(crate) fn invalidate(&mut self) {
         self.pages_file = None;
-        let _ = fs::remove_dir_all(&self.dir);
+        match fs::remove_dir_all(&self.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[WorldPageCache] removing invalid cache directory {} failed: {error}",
+                self.dir.display()
+            ),
+        }
     }
     pub(crate) fn complete(&mut self) -> Result<(), String> {
         if self.next_page != self.pages {
@@ -359,7 +485,7 @@ impl Reader {
         if indices.iter().any(|&index| index as usize >= vertex_count) {
             return Err("cached page contains an out-of-range vertex index".into());
         }
-        let atlas = read_byte_vec(file, &mut hash, atlas_len)?;
+        let atlas = read_compressed_section(file, &mut hash, atlas_len)?;
         let mut mips = Vec::with_capacity(mip_count);
         for level in 1..=mip_count {
             let expected = (crate::world_objects::SIDE >> level) * (used_height >> level) * 4;
@@ -367,8 +493,44 @@ impl Reader {
             if len != expected {
                 return Err("invalid cached mip size".into());
             }
-            mips.push(read_byte_vec(file, &mut hash, len)?);
+            mips.push(read_compressed_section(file, &mut hash, len)?);
         }
+        let mut compressed_tag = [0u8; 1];
+        read_hashed(file, &mut hash, &mut compressed_tag)?;
+        let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
+        let compressed_atlas = match compressed_tag[0] {
+            0 if compressed_count == 0 => None,
+            1 | 2 if compressed_count == 8 => {
+                let format = if compressed_tag[0] == 1 {
+                    crate::scenery_bc::AtlasFormat::Bc1
+                } else {
+                    crate::scenery_bc::AtlasFormat::Bc3
+                };
+                let block_bytes = format.bytes_per_block();
+                let mut levels = Vec::with_capacity(8);
+                let mut total_bytes = 0usize;
+                for level in 0..8u32 {
+                    let width = (crate::world_objects::SIDE as u32 >> level).max(1);
+                    let height = (used_height as u32 >> level).max(1);
+                    let expected =
+                        width.div_ceil(4) as usize * height.div_ceil(4) as usize * block_bytes;
+                    let len = checked_count(read_u64(file, &mut hash)?, expected)?;
+                    if len != expected {
+                        return Err("invalid cached compressed atlas mip size".into());
+                    }
+                    total_bytes = total_bytes
+                        .checked_add(len)
+                        .ok_or("cached compressed atlas size overflow")?;
+                    levels.push(read_compressed_section(file, &mut hash, len)?);
+                }
+                Some(crate::scenery_bc::CompressedAtlas {
+                    format,
+                    levels,
+                    total_bytes,
+                })
+            }
+            _ => return Err("invalid cached compressed atlas marker/level count".into()),
+        };
         let mut placements = Vec::with_capacity(placement_count);
         for _ in 0..placement_count {
             let start = read_u32(file, &mut hash)?;
@@ -427,6 +589,7 @@ impl Reader {
             vertices,
             indices,
             atlas,
+            compressed_atlas,
             shared_atlas,
             processed,
             used_height,
@@ -454,6 +617,39 @@ fn read_hashed(file: &mut File, hash: &mut Sha256, bytes: &mut [u8]) -> Result<(
     hash.update(bytes);
     Ok(())
 }
+fn read_compressed_section(
+    file: &mut File,
+    hash: &mut Sha256,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    let mut tag = [0u8; 1];
+    read_hashed(file, hash, &mut tag)?;
+    // The writer only chooses Zstandard when it is smaller than the original.
+    // This bounds allocations for corrupt or untrusted cache records.
+    let stored_len = checked_count(read_u64(file, hash)?, expected_len)?;
+    let stored = read_byte_vec(file, hash, stored_len)?;
+    match tag[0] {
+        0 if stored_len == expected_len => Ok(stored),
+        1 => {
+            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(stored))
+                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
+            // Do not let a corrupt compressed section expand beyond its
+            // metadata-declared size plus one sentinel byte.
+            let mut limited = decoder.take(expected_len.saturating_add(1) as u64);
+            let mut decoded = Vec::with_capacity(expected_len);
+            limited
+                .read_to_end(&mut decoded)
+                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
+            if decoded.len() != expected_len {
+                return Err("Zstandard page-cache section expanded to an unexpected size".into());
+            }
+            Ok(decoded)
+        }
+        0 => Err("raw page-cache section has an unexpected size".into()),
+        _ => Err("unknown page-cache section encoding".into()),
+    }
+}
+
 fn read_u64(file: &mut File, hash: &mut Sha256) -> Result<u64, String> {
     let mut b = [0; 8];
     read_hashed(file, hash, &mut b)?;
@@ -487,17 +683,9 @@ fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
     let total = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or("page-cache vector size overflow")?;
-    let zero = <T as bytemuck::Zeroable>::zeroed();
-    let mut out = vec![zero; count];
-    let bytes = bytemuck::cast_slice_mut(&mut out);
-    let size = std::mem::size_of::<T>();
-    let chunk = (IO_CHUNK / size).max(1) * size;
-    let mut offset = 0;
-    while offset < total {
-        let n = (total - offset).min(chunk);
-        read_hashed(file, hash, &mut bytes[offset..offset + n])?;
-        offset += n;
-    }
+    let bytes = read_compressed_section(file, hash, total)?;
+    let mut out = vec![<T as bytemuck::Zeroable>::zeroed(); count];
+    bytemuck::cast_slice_mut(&mut out).copy_from_slice(&bytes);
     Ok(out)
 }
 
@@ -526,6 +714,7 @@ mod tests {
             }],
             indices: vec![0],
             atlas: vec![0; crate::world_objects::SIDE * 128 * 4],
+            compressed_atlas: None,
             shared_atlas: None,
             processed: 5,
             used_height: 128,
@@ -546,6 +735,8 @@ mod tests {
             page_has_sdr: false,
         }
         .finish();
+        let mut page = page;
+        page.prepare_compressed_atlas().unwrap();
         let mut writer = Writer::new(key).unwrap();
         writer.write_page(&page).unwrap();
         writer.finish(5, 0, 0, 0).unwrap();
@@ -555,6 +746,65 @@ mod tests {
         assert_eq!(restored.vertices[0].pos, page.vertices[0].pos);
         assert_eq!(restored.placements[0].order, 12);
         assert_eq!(restored.placements[0].visibility.reflect, true);
+        assert_eq!(
+            restored.compressed_atlas.as_ref().unwrap().format,
+            crate::scenery_bc::AtlasFormat::Bc1
+        );
         reader.invalidate();
+    }
+
+    #[test]
+    fn cache_section_codec_round_trips_compressed_and_raw_fallback_frames() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pw-world-page-section-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sections.bin");
+
+        let compressible = vec![0x5au8; 128 * 1024];
+        let mut seed = 0x91e1_0da5u32;
+        let mut incompressible = vec![0u8; 128 * 1024];
+        for byte in &mut incompressible {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = (seed >> 24) as u8;
+        }
+
+        let mut writer = File::create(&path).unwrap();
+        let mut write_hash = Sha256::new();
+        write_compressed_section(&mut writer, &mut write_hash, &compressible).unwrap();
+        let raw_fallback_offset = writer.metadata().unwrap().len() as usize;
+        write_compressed_section(&mut writer, &mut write_hash, &incompressible).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+
+        let encoded = fs::read(&path).unwrap();
+        assert_eq!(encoded[0], 1, "compressible section should use Zstandard");
+        assert_eq!(
+            encoded[raw_fallback_offset], 0,
+            "incompressible section should retain original bytes"
+        );
+
+        let mut reader = File::open(&path).unwrap();
+        let mut read_hash = Sha256::new();
+        let decoded_compressed =
+            read_compressed_section(&mut reader, &mut read_hash, compressible.len()).unwrap();
+        let decoded_raw =
+            read_compressed_section(&mut reader, &mut read_hash, incompressible.len()).unwrap();
+        assert_eq!(decoded_compressed, compressible);
+        assert_eq!(decoded_raw, incompressible);
+        assert_eq!(
+            write_hash.finalize().as_slice(),
+            read_hash.finalize().as_slice(),
+            "section framing and stored bytes must remain covered by the record checksum"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

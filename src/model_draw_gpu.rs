@@ -215,7 +215,7 @@ pub struct Draw {
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
     scratch_vertices: Vec<raster::Vertex>,
     // Keep authored textures alive and share repeated per-skin texture slots.
-    textures: Vec<std::sync::Arc<wgpu::Texture>>,
+    textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
 }
 /// Pipeline objects are immutable; thousands of placements must not each
 /// compile and retain the same opaque/alpha pipelines.
@@ -296,7 +296,12 @@ impl Draw {
         poses: &[PosedMesh],
         frame: Frame,
         receivers: &mut ReceiverCache,
-        mut load: impl FnMut(&str) -> Result<(std::sync::Arc<wgpu::Texture>, bool), String>,
+        mut load: impl FnMut(
+            &str,
+        ) -> Result<
+            (std::sync::Arc<model_texture_gpu::TrackedTexture>, bool),
+            String,
+        >,
     ) -> Result<Self, String> {
         let prepared = model_draw::prepare(asset, poses)?;
         // `prepare` is free to drop meshes, so record which pose each surviving
@@ -322,7 +327,8 @@ impl Draw {
             .iter()
             .map(|m| frame.params(m.material, m.color, m.diffuse_alpha_only, m.face_shader))
             .collect::<Result<_, _>>()?;
-        let mut textures: Vec<std::sync::Arc<wgpu::Texture>> = Vec::with_capacity(prepared.len());
+        let mut textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>> =
+            Vec::with_capacity(prepared.len());
         let mut cache: std::collections::HashMap<[String; 2], (usize, bool)> =
             std::collections::HashMap::new();
         let mut loaded: Vec<(usize, bool)> = Vec::with_capacity(prepared.len());

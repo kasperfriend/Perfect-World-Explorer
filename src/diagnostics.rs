@@ -581,8 +581,8 @@ impl Channel {
                  evictions and formats."
             }
             Self::TimingFrame => {
-                "Frame time per stage, once a second: CPU frame, GPU submit, effect \
-                 update, and the frame budget left."
+                "Frame pacing and per-stage CPU/GPU timings, vendor dispatch costs, \
+                 queue waits and presented-frame diagnostics."
             }
             Self::TimingLoad => {
                 "Load timings: world load, terrain build, model preload and the \
@@ -662,7 +662,12 @@ impl Channel {
             | Self::ModelLoads
             | Self::ModelMaterials
             | Self::ModelQueue
-            | Self::TimingLoad => 0,
+            | Self::TimingLoad
+            // TimingFrame reporters already sample themselves once per second.
+            // Do not let one report suppress the other summaries or slow vendor
+            // call diagnostics emitted in the same interval. The channel's token
+            // budget remains the guard against unexpected log volume.
+            | Self::TimingFrame => 0,
             Self::EffectCards
             | Self::EffectUv
             | Self::EffectParticles
@@ -683,8 +688,7 @@ impl Channel {
             | Self::RenderWater
             | Self::RenderPost
             | Self::RenderTextures => 500,
-            Self::TimingFrame
-            | Self::TimingMemory
+            Self::TimingMemory
             | Self::TimingCamera
             | Self::AudioState
             | Self::FogCheck => 1000,
@@ -955,7 +959,11 @@ impl Inner {
         if let Some(file) = self.file(channel) {
             match file.write_all(rendered.as_bytes()) {
                 Ok(()) => self.written[index] += rendered.len() as u64,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!(
+                        "[diagnostics] writing {} log failed: {error}",
+                        channel.key()
+                    );
                     self.files[index] = None;
                 }
             }
@@ -974,24 +982,49 @@ impl Inner {
         let index = channel.index();
         if self.files[index].is_none() {
             let dir = self.dir.clone()?;
-            std::fs::create_dir_all(&dir).ok()?;
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                eprintln!(
+                    "[diagnostics] creating log folder {} failed: {error}",
+                    dir.display()
+                );
+                return None;
+            }
             let path = dir.join(format!("{}.log", channel.key()));
             if self.written[index] > MAX_FILE_BYTES {
-                let _ = std::fs::rename(&path, dir.join(format!("{}.log.1", channel.key())));
+                match std::fs::rename(&path, dir.join(format!("{}.log.1", channel.key()))) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => eprintln!(
+                        "[diagnostics] rotating {} log failed: {error}",
+                        channel.key()
+                    ),
+                }
                 self.written[index] = 0;
             }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok()?;
+            let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    eprintln!(
+                        "[diagnostics] opening {} log {} failed: {error}",
+                        channel.key(),
+                        path.display()
+                    );
+                    return None;
+                }
+            };
             let header = format!(
                 "# {} -- {}\n# {}\n",
                 channel.key(),
                 self.session,
                 channel.label()
             );
-            file.write_all(header.as_bytes()).ok()?;
+            if let Err(error) = file.write_all(header.as_bytes()) {
+                eprintln!(
+                    "[diagnostics] writing {} log header failed: {error}",
+                    channel.key()
+                );
+                return None;
+            }
             self.written[index] += header.len() as u64;
             self.files[index] = Some(file);
         }
@@ -1127,18 +1160,29 @@ pub fn session(text: impl AsRef<str>) {
     let Some(dir) = dir() else {
         return;
     };
-    std::fs::create_dir_all(&dir).ok();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "[diagnostics] creating session log folder {} failed: {error}",
+            dir.display()
+        );
+        return;
+    }
     let stamp = {
         let inner = registry().lock().unwrap_or_else(|e| e.into_inner());
         inner.started.elapsed().as_secs_f32()
     };
     let line = format!("[{stamp:8.3}] {}\n", text.as_ref());
-    if let Ok(mut file) = OpenOptions::new()
+    match OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("session.log"))
     {
-        let _ = file.write_all(line.as_bytes());
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(line.as_bytes()) {
+                eprintln!("[diagnostics] writing session.log failed: {error}");
+            }
+        }
+        Err(error) => eprintln!("[diagnostics] opening session.log failed: {error}"),
     }
 }
 
@@ -1658,13 +1702,34 @@ pub fn suppressed(channel: Channel) -> u64 {
 pub fn clear() {
     let mut inner = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = inner.dir.clone() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("log") {
-                    let _ = std::fs::remove_file(&path);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) == Some("log") {
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => {}
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(error) => eprintln!(
+                                        "[diagnostics] removing log {} failed: {error}",
+                                        path.display()
+                                    ),
+                                }
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "[diagnostics] enumerating log folder {} failed: {error}",
+                            dir.display()
+                        ),
+                    }
                 }
             }
+            Err(error) => eprintln!(
+                "[diagnostics] reading log folder {} failed: {error}",
+                dir.display()
+            ),
         }
     }
     inner.files.iter_mut().for_each(|f| *f = None);
@@ -1697,13 +1762,35 @@ static REFUSED_CLIENT_FOLDER: AtomicBool = AtomicBool::new(false);
 /// Remember `<explorer folder>/pwe-logs`. First call wins: the path cannot change
 /// while a session runs.
 pub fn set_default_dir(dir: impl Into<PathBuf>) {
-    let _ = DEFAULT_DIR.set(dir.into());
+    let candidate = dir.into();
+    if let Err(candidate) = DEFAULT_DIR.set(candidate) {
+        if let Some(existing) = DEFAULT_DIR.get() {
+            if existing != &candidate {
+                eprintln!(
+                    "[Diagnostics] default log folder was already fixed at {}; ignoring later request for {}",
+                    existing.display(),
+                    candidate.display()
+                );
+            }
+        }
+    }
 }
 
 /// Remember the client root. Must be called before [`default_log_dir`] builds
 /// the default, i.e. before [`set_default_dir`].
 pub fn set_client_root(root: impl Into<PathBuf>) {
-    let _ = CLIENT_ROOT.set(root.into());
+    let candidate = root.into();
+    if let Err(candidate) = CLIENT_ROOT.set(candidate) {
+        if let Some(existing) = CLIENT_ROOT.get() {
+            if existing != &candidate {
+                eprintln!(
+                    "[Diagnostics] client root was already fixed at {}; ignoring later request for {}",
+                    existing.display(),
+                    candidate.display()
+                );
+            }
+        }
+    }
 }
 
 /// Where the logs go when nobody has said otherwise: the explorer's own folder,
@@ -1891,15 +1978,37 @@ fn human_bytes(bytes: u64) -> String {
 /// session simply does nothing.
 pub fn open_folder() {
     let Some(dir) = dir() else {
+        eprintln!("[Diagnostics] no diagnostics folder has been configured");
         return;
     };
-    std::fs::create_dir_all(&dir).ok();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "[Diagnostics] creating log folder {} failed: {error}",
+            dir.display()
+        );
+        return;
+    }
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    let result = std::process::Command::new("explorer").arg(&dir).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    let result = std::process::Command::new("open").arg(&dir).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let result = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    #[cfg(not(any(windows, unix)))]
+    {
+        eprintln!(
+            "[Diagnostics] opening folders is unsupported on this platform: {}",
+            dir.display()
+        );
+        return;
+    }
+    #[cfg(any(windows, unix))]
+    if let Err(error) = result {
+        eprintln!(
+            "[Diagnostics] opening log folder {} failed: {error}",
+            dir.display()
+        );
+    }
 }
 
 /// Point the logs at the directory the settings file names, or at the explorer's
@@ -2400,6 +2509,17 @@ mod tests {
         for (index, channel) in Channel::ALL.iter().enumerate() {
             assert_eq!(channel.index(), index, "{} is out of order", channel.key());
         }
+    }
+
+    #[test]
+    fn timing_frame_reports_do_not_suppress_other_stage_summaries() {
+        // CPU renderer, end-to-end pacing and asynchronous GPU timestamp reports
+        // are emitted independently. Their own sample windows already set the
+        // reporting cadence, so a channel-wide one-second gate would discard all
+        // but whichever report happens to be first.
+        assert_eq!(Channel::TimingFrame.throttle_ms(), 0);
+        // The global token bucket in push() still caps pathological output.
+        assert!(BUDGET_PER_SECOND >= 100.0);
     }
 
     #[test]

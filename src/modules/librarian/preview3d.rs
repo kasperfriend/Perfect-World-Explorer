@@ -258,10 +258,8 @@ pub fn action_label(name: &str, index: usize) -> String {
 pub struct Target {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
-    #[cfg(test)]
-    color: wgpu::Texture,
-    #[cfg(test)]
-    depth: wgpu::Texture,
+    color: crate::mem_stats::TrackedGpuTexture,
+    depth: crate::mem_stats::TrackedGpuTexture,
     pub texture_id: egui::TextureId,
 }
 impl Target {
@@ -308,24 +306,27 @@ impl Target {
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
         let texture = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 512,
-                    height: 512,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: if format == PREVIEW_FORMAT {
-                    &[wgpu::TextureFormat::Rgba8UnormSrgb]
-                } else {
-                    &[]
-                },
-            })
+            crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 512,
+                        height: 512,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: if format == PREVIEW_FORMAT {
+                        &[wgpu::TextureFormat::Rgba8UnormSrgb]
+                    } else {
+                        &[]
+                    },
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            )
         };
         let color = texture(
             "Librarian preview",
@@ -352,9 +353,7 @@ impl Target {
         Self {
             color_view: color.create_view(&Default::default()),
             depth_view: depth.create_view(&Default::default()),
-            #[cfg(test)]
             color,
-            #[cfg(test)]
             depth,
             texture_id,
         }
@@ -953,20 +952,24 @@ mod tests {
         );
         let (asset, poses) = crate::model_draw_fixture::fixture();
         let sampler = device.create_sampler(&Default::default());
-        let texture = std::sync::Arc::new(device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
+        let texture = std::sync::Arc::new(crate::model_texture_gpu::TrackedTexture::track(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+            4,
+            "Librarian preview test texture",
+        ));
         let draw = Draw::with_textures(
             &device,
             &queue,

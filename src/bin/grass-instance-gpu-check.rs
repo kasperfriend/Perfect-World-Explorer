@@ -12,6 +12,8 @@ mod environment;
 mod grass_instances;
 #[path = "../indirect_args.rs"]
 mod indirect_args;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../pck.rs"]
 mod pck;
 #[path = "../refraction_fog.rs"]
