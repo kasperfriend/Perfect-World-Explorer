@@ -1007,6 +1007,10 @@ struct Material {
 // Dedicated two-frame volumetric history; parity selects previous/read and current/write.
 @group(2) @binding(0) var<storage, read_write> fog_history: array<u32>;
 @group(3) @binding(0) var<storage, read_write> fog_froxels: array<vec4<f32>>;
+// A shared BVH-leaf list for each 8x8 froxel tile and depth slice. The group
+// leader builds it once; all 64 froxels reuse the conservative candidate set.
+var<workgroup> fog_cluster_leaf_nodes: array<u32, 63>;
+var<workgroup> fog_cluster_leaf_count: u32;
 // Both ping-pong pairs use parity offsets inside one storage binding each.
 // Full render-resolution raster colour: keep reflected trees/buildings crisp even
 // when the tracing G-buffer is deliberately downsampled for performance.
@@ -1635,9 +1639,17 @@ fn volume_local_light(
     // complete shadow-casting irradiance. Each sample is divided by its actual
     // selection probability; the non-shadowing emissive contribution stays
     // exact and never enters the visibility estimator.
-    var stack: array<u32, 16>;
-    var stack_len = 1u;
-    stack[0] = 0u;
+    var stack: array<u32, 64>;
+    var stack_len = 0u;
+    if (params.fog_history_meta.w > 0.5) {
+        for (var i = 0u; i < fog_cluster_leaf_count; i = i + 1u) {
+            stack[i] = fog_cluster_leaf_nodes[i];
+        }
+        stack_len = fog_cluster_leaf_count;
+    } else {
+        stack[0] = 0u;
+        stack_len = 1u;
+    }
     var shadow_total_score = 0.0;
     var shadow_selected_index = 0xffffffffu;
     var shadow_selected_score = 0.0;
@@ -1822,6 +1834,77 @@ fn ray_direction_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> vec3<f32> {
     return normalize(far_world - near_world);
 }
 
+
+fn fog_build_cluster_light_list(workgroup_id: vec3<u32>) {
+    fog_cluster_leaf_count = 0u;
+    let node_count = min(u32(round(params.point_light_bvh_meta.x)), 63u);
+    if (node_count == 0u) { return; }
+
+    let fw = max(u32(params.fog_froxel_meta.x), 1u);
+    let fh = max(u32(params.fog_froxel_meta.y), 1u);
+    let slices = max(u32(params.fog_froxel_meta.z), 1u);
+    let tile_min = workgroup_id.xy * 8u;
+    let tile_max = min(tile_min + vec2<u32>(7u), vec2<u32>(fw - 1u, fh - 1u));
+    let center_pixel = (tile_min + tile_max) / 2u;
+
+    var fog_start = max(params.fog.x * 0.18, 10.0);
+    var fog_end = 500.0;
+    if (params.fog.y > params.fog.x && params.fog.x >= 0.0) {
+        fog_end = params.fog.y;
+    }
+    let volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
+    let far_log = max(volume_end, fog_start + 1.0);
+    let log_ratio = log(far_log / fog_start);
+    let z0 = f32(workgroup_id.z) / f32(slices);
+    let z1 = f32(workgroup_id.z + 1u) / f32(slices);
+    let slice_near = fog_start * exp(log_ratio * z0);
+    let slice_far = fog_start * exp(log_ratio * z1);
+    let sample_distance = fog_start * exp(log_ratio * ((z0 + z1) * 0.5));
+    let center_position = params.eye.xyz
+        + ray_direction_for_pixel(center_pixel, vec2<u32>(fw, fh)) * sample_distance;
+
+    var cluster_radius = max((slice_far - slice_near) * 0.5, 0.5);
+    var corners: array<vec2<u32>, 4>;
+    corners[0] = tile_min;
+    corners[1] = vec2<u32>(tile_max.x, tile_min.y);
+    corners[2] = vec2<u32>(tile_min.x, tile_max.y);
+    corners[3] = tile_max;
+    for (var corner = 0u; corner < 4u; corner = corner + 1u) {
+        let corner_position = params.eye.xyz
+            + ray_direction_for_pixel(corners[corner], vec2<u32>(fw, fh)) * sample_distance;
+        cluster_radius = max(cluster_radius, distance(center_position, corner_position)
+            + (slice_far - slice_near) * 0.5);
+    }
+    cluster_radius = cluster_radius + max(sample_distance * 0.015, 0.5);
+    let cluster_min = center_position - vec3<f32>(cluster_radius);
+    let cluster_max = center_position + vec3<f32>(cluster_radius);
+
+    var stack: array<u32, 64>;
+    var stack_len = 1u;
+    stack[0] = 0u;
+    loop {
+        if (stack_len == 0u) { break; }
+        stack_len = stack_len - 1u;
+        let node_index = stack[stack_len];
+        let node_min = params.point_light_bvh_min[node_index].xyz;
+        let node_max = params.point_light_bvh_max[node_index].xyz;
+        if (any(node_max < cluster_min) || any(node_min > cluster_max)) { continue; }
+        if (params.point_light_bvh_min[node_index].w >= 0.0) {
+            if (fog_cluster_leaf_count < 63u) {
+                fog_cluster_leaf_nodes[fog_cluster_leaf_count] = node_index;
+                fog_cluster_leaf_count = fog_cluster_leaf_count + 1u;
+            }
+        } else {
+            let left = node_index + 1u;
+            let right = u32(params.point_light_bvh_max[node_index].w);
+            if (stack_len + 2u <= 64u) {
+                stack[stack_len] = right;
+                stack[stack_len + 1u] = left;
+                stack_len = stack_len + 2u;
+            }
+        }
+    }
+}
 
 fn fog_hash3(cell: vec3<i32>) -> f32 {
     var h = bitcast<u32>(cell.x) * 0x8da6b343u
@@ -2757,8 +2840,16 @@ fn restir_reuse_history(
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
+fn trace_pass(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(local_invocation_index) local_index: u32,
+) {
     if (params.fog_history_meta.w > 0.5) {
+        if (local_index == 0u) {
+            fog_build_cluster_light_list(workgroup_id);
+        }
+        workgroupBarrier();
         fog_froxel_inject(id);
         return;
     }
