@@ -1500,9 +1500,23 @@ pub(crate) fn dump_ngx_log_files() {
 /// (`docs/blockers.md` B-27).
 pub(crate) fn last_missing_parameter() -> Option<String> {
     let dir = PathBuf::from(ngx_app_dir());
-    let entries = std::fs::read_dir(&dir).ok()?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            super::diag(&format!("[NGX] reading log directory {} failed: {error}", dir.display()));
+            return None;
+        }
+    };
     let mut newest: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                super::diag(&format!("[NGX] reading an entry in {} failed: {error}", dir.display()));
+                continue;
+            }
+        };
         let path = entry.path();
         if !path
             .extension()
@@ -1510,15 +1524,22 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
+        let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+            Ok(modified) => modified,
+            Err(error) => {
+                super::diag(&format!("[NGX] reading modification time for {} failed: {error}", path.display()));
+                continue;
+            }
+        };
         if newest.as_ref().is_some_and(|(stamp, _)| *stamp > modified) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                super::diag(&format!("[NGX] reading diagnostic log {} failed: {error}", path.display()));
+                continue;
+            }
         };
         let hits: Vec<&str> = text
             .lines()

@@ -1595,17 +1595,50 @@ pub(crate) struct SkySelection {
 /// The shipped build resolves day 0 (clear) and night 1 (overcast); the third
 /// row (sunset) is loaded so a region that names it can select it.
 pub(crate) fn sky_selection_from_configs(element: &Path) -> Option<SkySelection> {
-    let mut file = File::open(element.join("configs.pck")).ok()?;
-    let entries = crate::angelica_pck::directory(&mut file).ok()?;
+    let package = element.join("configs.pck");
+    let mut file = match File::open(&package) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[Sky] opening {} failed: {error}", package.display());
+            return None;
+        }
+    };
+    let entries = match crate::angelica_pck::directory(&mut file) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("[Sky] reading {} directory failed: {error}", package.display());
+            return None;
+        }
+    };
     let find = |name: &str| {
         entries
             .iter()
             .find(|entry| entry.name.eq_ignore_ascii_case(name))
     };
-    let list = find("configs/autofamilyconfigs/sky.lst")?;
-    let list_bytes = pck::read_entry(&mut file, list).ok()?;
-    let parsed = crate::sky_config::parse_sky_list(&list_bytes).ok()?;
+    let list = match find("configs/autofamilyconfigs/sky.lst") {
+        Some(entry) => entry,
+        None => {
+            eprintln!("[Sky] {} has no configs/autofamilyconfigs/sky.lst", package.display());
+            return None;
+        }
+    };
+    let list_bytes = match pck::read_entry(&mut file, list) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[Sky] reading sky.lst from {} failed: {error}", package.display());
+            return None;
+        }
+    };
+    let parsed = match crate::sky_config::parse_sky_list(&list_bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("[Sky] parsing sky.lst from {} failed: {error}", package.display());
+            return None;
+        }
+    };
     if parsed.is_empty() {
+        eprintln!("[Sky] {} contains an empty sky.lst", package.display());
         return None;
     }
     let mut sets = Vec::with_capacity(parsed.len());
@@ -1618,11 +1651,15 @@ pub(crate) fn sky_selection_from_configs(element: &Path) -> Option<SkySelection>
     }
     let (mut day, mut night) = (0usize, 1usize);
     if let Some(entry) = find("configs/autofamilyconfigs/autoscene.cfg") {
-        if let Ok(bytes) = pck::read_entry(&mut file, entry) {
-            if let Ok(config) = crate::sky_config::parse_autoscene(&bytes) {
-                day = config.day.max(0) as usize;
-                night = config.night.max(0) as usize;
-            }
+        match pck::read_entry(&mut file, entry) {
+            Ok(bytes) => match crate::sky_config::parse_autoscene(&bytes) {
+                Ok(config) => {
+                    day = config.day.max(0) as usize;
+                    night = config.night.max(0) as usize;
+                }
+                Err(error) => eprintln!("[Sky] parsing autoscene.cfg from {} failed; using day/night defaults: {error}", package.display()),
+            },
+            Err(error) => eprintln!("[Sky] reading autoscene.cfg from {} failed; using day/night defaults: {error}", package.display()),
         }
     }
     Some(SkySelection { sets, day, night })
@@ -1632,21 +1669,35 @@ pub(crate) fn sky_selection_from_configs(element: &Path) -> Option<SkySelection>
 /// the shipped defaults rather than failing the load.
 fn read_sky_images(element: &Path) -> Vec<String> {
     let defaults = || SKY_DEFAULTS.map(str::to_string).to_vec();
-    let Ok(mut cfg_file) = File::open(element.join("configs.pck")) else {
-        return defaults();
+    let package = element.join("configs.pck");
+    let mut cfg_file = match File::open(&package) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return defaults(),
+        Err(error) => {
+            eprintln!("[Sky] opening {} failed; using default sky images: {error}", package.display());
+            return defaults();
+        }
     };
     // `configs.pck` is an Angelica package, not the retail v2 container.
-    let Ok(dir) = crate::angelica_pck::directory(&mut cfg_file) else {
-        return defaults();
+    let dir = match crate::angelica_pck::directory(&mut cfg_file) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("[Sky] reading {} directory failed; using default sky images: {error}", package.display());
+            return defaults();
+        }
     };
     let entries: HashMap<_, _> = dir
         .into_iter()
         .map(|e| (e.name.to_lowercase(), e))
         .collect();
     match entries.get("configs/element_client.cfg") {
-        Some(entry) => pck::read_entry(&mut cfg_file, entry)
-            .map(|b| sky_images_from_config(&String::from_utf8_lossy(&b)).to_vec())
-            .unwrap_or_else(|_| defaults()),
+        Some(entry) => match pck::read_entry(&mut cfg_file, entry) {
+            Ok(bytes) => sky_images_from_config(&String::from_utf8_lossy(&bytes)).to_vec(),
+            Err(error) => {
+                eprintln!("[Sky] reading configs/element_client.cfg from {} failed; using default sky images: {error}", package.display());
+                defaults()
+            }
+        },
         None => defaults(),
     }
 }
