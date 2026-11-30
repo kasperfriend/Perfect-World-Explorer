@@ -746,17 +746,23 @@ float hg_phase(float cos_theta, float g) {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-float fog_multiple_scattering_gain(float sigma_t, float albedo, float strength) {
-    float optical_depth = max(sigma_t, 0.0) * 96.0;
+// Local-irradiance higher-order approximation. Each spectral channel uses
+// its own scattering albedo, while optical depth controls the probability of
+// another interaction. A bounded geometric return avoids artificial gain.
+float3 fog_multiple_scattering_irradiance(
+    float3 irradiance, float sigma_s, float3 sigma_t_rgb, float strength) {
+    float optical_depth = max(luma(sigma_t_rgb), 0.0) * 48.0;
     float interaction_probability = 1.0 - exp(-optical_depth);
-    float loop_gain = clamp(clamp(albedo, 0.0, 1.0) * interaction_probability, 0.0, 0.85);
-    return clamp(clamp(strength, 0.0, 1.0) * loop_gain * loop_gain
-        / max(1.0 - loop_gain, 0.15), 0.0, 0.85);
+    float3 channel_albedo = saturate(max(sigma_s, 0.0) / max(sigma_t_rgb, 1e-6));
+    float3 loop_gain = min(channel_albedo * interaction_probability * 0.5, 0.48);
+    float3 return_fraction = saturate(strength) * loop_gain * loop_gain / max(1.0 - loop_gain, 0.52);
+    return max(irradiance, 0.0) * return_fraction;
 }
 
 float3 fog_normalised_absorption_tint(float3 tint) {
-    float3 safe = max(tint, 1e-4);
-    return safe / max(luma(safe), 1e-4);
+    float3 safe = saturate(tint);
+    float peak = max(safe.r, max(safe.g, safe.b));
+    return peak > 1e-4 ? safe / peak : 1.0;
 }
 
 
@@ -1350,8 +1356,8 @@ void fog_froxel_inject(uint3 id) {
     float3 local = local_light.unshadowed_radiance
         + local_light.shadowable_radiance * filtered_shadow_visibility;
     float3 first_order_irradiance = max(ambient + direct + local, 0.0);
-    float multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
-    float3 multiple_scattering = first_order_irradiance * multiple_gain;
+    float3 multiple_scattering = fog_multiple_scattering_irradiance(
+        first_order_irradiance, sigma_s, current_extinction.xyz, params.fog_scattering.w);
     float4 current = float4(first_order_irradiance + multiple_scattering, sigma_s);
     float current_luma = luma(current.rgb * current.w);
 
