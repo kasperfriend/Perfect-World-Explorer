@@ -212,7 +212,10 @@ impl Drop for Xell {
         if !self.context.is_null() {
             let rc = unsafe { (self.destroy_context)(self.context) };
             if rc != XELL_RESULT_SUCCESS {
-                crate::xess::diag(&format!("[XeLL] destroy context failed ({})", xell_result_name(rc)));
+                crate::xess::diag(&format!(
+                    "[XeLL] destroy context failed ({})",
+                    xell_result_name(rc)
+                ));
             }
             self.context = std::ptr::null_mut();
         }
