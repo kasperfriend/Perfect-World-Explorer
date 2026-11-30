@@ -202,8 +202,14 @@ mod tests {
     #[test]
     fn object_motion_copy_tracks_weather_and_effect_sheets_independently() {
         let clear = WeatherSelection::default();
-        let rain = WeatherSelection { rain: true, snow: false };
-        let snow = WeatherSelection { rain: false, snow: true };
+        let rain = WeatherSelection {
+            rain: true,
+            snow: false,
+        };
+        let snow = WeatherSelection {
+            rain: false,
+            snow: true,
+        };
 
         assert!(!object_motion_sources_present(clear, false, 0));
         assert!(object_motion_sources_present(rain, false, 0));
