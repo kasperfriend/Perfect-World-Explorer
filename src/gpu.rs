@@ -1125,7 +1125,9 @@ impl GpuFrameProfiler {
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
                 if completed.send((index, result.is_ok())).is_err() {
-                    eprintln!("[Timing] GPU timestamp receiver disconnected before readback completion");
+                    eprintln!(
+                        "[Timing] GPU timestamp receiver disconnected before readback completion"
+                    );
                 }
             });
     }
@@ -1245,7 +1247,8 @@ impl FrameBudget {
                     scissors,
                     ", water views scissored to {:.0}% of the screen",
                     self.scissor_cover / self.scissor_frames as f64 * 100.
-                ).expect("writing diagnostic text into String is infallible");
+                )
+                .expect("writing diagnostic text into String is infallible");
             }
             crate::diag!(
                 TimingFrame,
@@ -5150,13 +5153,15 @@ impl Renderer {
                 writeln!(
                     report,
                     "  (no nearby foliage/suspect BMD pages within {detail_radius:.0}u)"
-                ).expect("writing diagnostic text into String is infallible");
+                )
+                .expect("writing diagnostic text into String is infallible");
             } else {
                 writeln!(
                     report,
                     "  nearest foliage/suspect pages within {detail_radius:.0}u (showing {}):",
                     suspect_pages.len()
-                ).expect("writing diagnostic text into String is infallible");
+                )
+                .expect("writing diagnostic text into String is infallible");
                 for (_, line) in suspect_pages {
                     writeln!(report, "{line}")
                         .expect("writing diagnostic text to String is infallible");
