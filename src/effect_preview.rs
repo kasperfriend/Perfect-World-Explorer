@@ -761,7 +761,9 @@ fn capture(
     let slice = readback.slice(..);
     let (sender, receiver) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
+        if sender.send(result).is_err() {
+            eprintln!("[EffectPreview] readback receiver disconnected before mapping completed");
+        }
     });
     device.poll(wgpu::Maintain::Wait);
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
