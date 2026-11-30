@@ -4349,10 +4349,20 @@ impl RaywatcherGpu {
             h,
             GUIDE_FORMAT,
         );
-        let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
-        let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments / à-trous moments B", w, h, GUIDE_FORMAT);
+        let (temporal_colour_tex, temporal_colour) = plane(
+            device,
+            "raywatcher temporal colour / à-trous colour B",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
+        let (temporal_moments_tex, temporal_moments) = plane(
+            device,
+            "raywatcher temporal moments / à-trous moments B",
+            w,
+            h,
+            GUIDE_FORMAT,
+        );
         // The temporal output is read by à-trous pass 0. The B ping-pong plane
         // is not written until pass 1, after that read has completed. Alias the
         // exact same size/format textures instead of allocating another pair.
@@ -4366,7 +4376,13 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
-        let (motion_tex, motion) = copy_texture_plane(device, "raywatcher motion vectors", w, h, wgpu::TextureFormat::Rg16Float);
+        let (motion_tex, motion) = copy_texture_plane(
+            device,
+            "raywatcher motion vectors",
+            w,
+            h,
+            wgpu::TextureFormat::Rg16Float,
+        );
         let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
             device,
             "raywatcher motion coverage",
@@ -4379,7 +4395,13 @@ impl RaywatcherGpu {
         // The output is written later by denoising / DLSS RR. They have identical
         // extent and format and their lifetimes do not overlap, so keep separate
         // views but back both with the single output allocation.
-        let (output, output_view) = plane(device, "raywatcher output / full-resolution raster", w, h, COLOUR_FORMAT);
+        let (output, output_view) = plane(
+            device,
+            "raywatcher output / full-resolution raster",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
         let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
@@ -4905,10 +4927,20 @@ impl RaywatcherGpu {
             h,
             GUIDE_FORMAT,
         );
-        let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour / à-trous colour B", w, h, COLOUR_FORMAT);
-        let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments / à-trous moments B", w, h, GUIDE_FORMAT);
+        let (temporal_colour_tex, temporal_colour) = plane(
+            device,
+            "raywatcher temporal colour / à-trous colour B",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
+        let (temporal_moments_tex, temporal_moments) = plane(
+            device,
+            "raywatcher temporal moments / à-trous moments B",
+            w,
+            h,
+            GUIDE_FORMAT,
+        );
         // The temporal output is read by à-trous pass 0. The B ping-pong plane
         // is not written until pass 1, after that read has completed. Alias the
         // exact same size/format textures instead of allocating another pair.
