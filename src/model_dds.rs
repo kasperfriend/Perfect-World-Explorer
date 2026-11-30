@@ -189,7 +189,7 @@ impl<'a> Dds<'a> {
         // A file may carry bytes past the declared mip chain; the client stops
         // reading at the last mip. Only a chain that runs *past* the file is
         // malformed, and that is caught above by `bytes.get(..)`.
-        let _ = offset;
+        let _end_of_declared_mip_chain = offset;
         Ok(Self { format, mips })
     }
 }
