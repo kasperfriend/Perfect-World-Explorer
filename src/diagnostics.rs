@@ -1932,15 +1932,28 @@ fn human_bytes(bytes: u64) -> String {
 /// session simply does nothing.
 pub fn open_folder() {
     let Some(dir) = dir() else {
+        eprintln!("[Diagnostics] no diagnostics folder has been configured");
         return;
     };
-    std::fs::create_dir_all(&dir).ok();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("[Diagnostics] creating log folder {} failed: {error}", dir.display());
+        return;
+    }
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    let result = std::process::Command::new("explorer").arg(&dir).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    let result = std::process::Command::new("open").arg(&dir).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let result = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    #[cfg(not(any(windows, unix)))]
+    {
+        eprintln!("[Diagnostics] opening folders is unsupported on this platform: {}", dir.display());
+        return;
+    }
+    #[cfg(any(windows, unix))]
+    if let Err(error) = result {
+        eprintln!("[Diagnostics] opening log folder {} failed: {error}", dir.display());
+    }
 }
 
 /// Point the logs at the directory the settings file names, or at the explorer's
