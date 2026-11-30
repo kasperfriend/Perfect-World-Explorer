@@ -4,6 +4,11 @@
 mod bmd;
 #[path = "../bmd_baked.rs"]
 mod bmd_baked;
+// Keep the optional archive-read accelerator in this standalone crate too.
+// Without the SDK this module is a no-op and PCK retains its normal file-read fallback.
+#[path = "../direct_storage.rs"]
+#[allow(dead_code)]
+mod direct_storage;
 #[path = "../pck.rs"]
 mod pck;
 use std::{collections::HashMap, env, fs::File};
