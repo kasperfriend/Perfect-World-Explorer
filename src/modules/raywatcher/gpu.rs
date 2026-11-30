@@ -461,10 +461,22 @@ impl RayParams {
                 params.elapsed_seconds.max(0.0),
                 params.delta_seconds.clamp(0.0, 0.25),
             ],
-            fog_volume_meta: [params.fog_volume_count.min(super::frame::MAX_LOCAL_FOG_VOLUMES as u32) as f32, 0.0, 0.0, 0.0],
+            fog_volume_meta: [
+                params
+                    .fog_volume_count
+                    .min(super::frame::MAX_LOCAL_FOG_VOLUMES as u32) as f32,
+                0.0,
+                0.0,
+                0.0,
+            ],
             fog_volumes: std::array::from_fn(|index| {
                 let volume = params.fog_volumes[index];
-                [volume.center.x, volume.center.y, volume.center.z, volume.radius]
+                [
+                    volume.center.x,
+                    volume.center.y,
+                    volume.center.z,
+                    volume.radius,
+                ]
             }),
             fog_volume_density: std::array::from_fn(|index| {
                 let volume = params.fog_volumes[index];
@@ -7984,7 +7996,8 @@ mod phase_r1_tests {
             samples: 1,
             elapsed_seconds: 0.0,
             delta_seconds: 0.0,
-            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volumes: [super::super::frame::LocalFogVolume::default();
+                super::super::frame::MAX_LOCAL_FOG_VOLUMES],
             fog_volume_count: 0,
         };
         let config = super::super::shade::TransportConfig::new(lighting, 1.0, 1.0, 0.4, 0.002);
@@ -8077,7 +8090,8 @@ mod phase_r1_tests {
             samples: 1,
             elapsed_seconds: 0.0,
             delta_seconds: 0.0,
-            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volumes: [super::super::frame::LocalFogVolume::default();
+                super::super::frame::MAX_LOCAL_FOG_VOLUMES],
             fog_volume_count: 0,
         };
         let packed = RayParams::pack(
@@ -8145,7 +8159,8 @@ mod phase_r1_tests {
             samples: 1,
             elapsed_seconds: 0.0,
             delta_seconds: 0.0,
-            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volumes: [super::super::frame::LocalFogVolume::default();
+                super::super::frame::MAX_LOCAL_FOG_VOLUMES],
             fog_volume_count: 0,
         };
         let config = super::super::shade::TransportConfig::default();
@@ -8372,7 +8387,8 @@ mod phase_r1_tests {
             samples: 1,
             elapsed_seconds: 0.0,
             delta_seconds: 0.0,
-            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volumes: [super::super::frame::LocalFogVolume::default();
+                super::super::frame::MAX_LOCAL_FOG_VOLUMES],
             fog_volume_count: 0,
         };
         let lights = vec![
@@ -8992,8 +9008,10 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("shadow_estimate += shadow_selected_radiance"));
         assert!(RAY_SHADER.contains("shadow_selected_radiance_2"));
         assert!(DXR_SHADER_SOURCE.contains("shadow_selected_radiance_2"));
-        assert!(RAY_SHADER.contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
-        assert!(DXR_SHADER_SOURCE.contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
+        assert!(RAY_SHADER
+            .contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
+        assert!(DXR_SHADER_SOURCE
+            .contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
         assert!(RAY_SHADER.contains("updated_total"));
         assert!(DXR_SHADER_SOURCE.contains("updated_total"));
         assert!(RAY_SHADER.contains("volume_steps = 8u;"));
