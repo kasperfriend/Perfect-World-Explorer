@@ -190,7 +190,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_page_cache.rs` | 62 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
 | `src/world_page_cache.rs` | 127 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/world_page_cache.rs` | 240 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
+| `src/world_page_cache.rs` | 241 | `let-underscore` | **unreachable** | `let _ = fs::remove_dir_all(&self.temp);` |
 | `src/world_page_cache.rs` | 258 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
 | `src/world_page_cache.rs` | 266 | `ok-question` | **probe** | `if &bytes[8..40] != key \|\| u64::from_le_bytes(bytes[40..48].try_into().ok()?) != FORMAT {` |
 | `src/world_page_cache.rs` | 269 | `ok-question` | **probe** | `let pages = usize::try_from(u64::from_le_bytes(bytes[48..56].try_into().ok()?)).ok()?;` |
