@@ -538,9 +538,9 @@ impl Raywatcher {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut volume.radius).speed(1.0).range(0.0..=4096.0).prefix("Radius "));
-                            ui.add(egui::DragValue::new(&mut volume.density).speed(0.05).range(0.0..=4.0).prefix("Density "));
-                            ui.add(egui::DragValue::new(&mut volume.edge_softness).speed(0.01).range(0.02..=1.0).prefix("Edge "));
+                            ui.add(egui::DragValue::new(&mut volume.radius).speed(1.0).clamp_range(0.0..=4096.0).prefix("Radius "));
+                            ui.add(egui::DragValue::new(&mut volume.density).speed(0.05).clamp_range(0.0..=4.0).prefix("Density "));
+                            ui.add(egui::DragValue::new(&mut volume.edge_softness).speed(0.01).clamp_range(0.02..=1.0).prefix("Edge "));
                         });
                     }
                     if let Some(index) = remove_volume {
