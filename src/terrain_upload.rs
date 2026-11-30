@@ -31,9 +31,7 @@ pub fn native_group(source: &[u8], enabled: bool) -> Option<usize> {
             // different: name the rejected native-upload fast path before the
             // caller falls back to the decoded image.
             if source.starts_with(b"DDS ") {
-                eprintln!(
-                    "[TerrainUpload] invalid terrain DDS; using decoded fallback: {error}"
-                );
+                eprintln!("[TerrainUpload] invalid terrain DDS; using decoded fallback: {error}");
             }
             return None;
         }
