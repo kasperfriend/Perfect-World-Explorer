@@ -83,7 +83,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gpu.rs` | 643 | `let-underscore` | **unreachable** | `let _ = write!(` |
 | `src/gpu.rs` | 2811 | `let-underscore` | **unreachable** | `let _ = sky_transition.author(` |
 | `src/gpu.rs` | 4200 | `let-underscore` | **unreachable** | `let _ = tx.send(result);` |
-| `src/gpu.rs` | 4412 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
+| `src/gpu.rs` | 4415 | `let-underscore` | **unreachable** | `let _ = self.raywatcher_harvest.poll_background_build();` |
 | `src/gpu.rs` | 4426 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/gpu.rs` | 4492 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/gpu.rs` | 4506 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
