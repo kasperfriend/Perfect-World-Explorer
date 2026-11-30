@@ -1572,12 +1572,12 @@ impl GpuCuller {
         let (args_buffer, bind) = {
             let mut slots = self.slots.lock().ok()?;
             if slot_index >= slots.len() {
-                let capacity = (list.cmds.len().next_power_of_two()).max(GPU_CULL_MIN_COMMANDS);
+                let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
                 slots.push(self.make_slot(device, capacity));
             }
             let slot = &mut slots[slot_index];
             if slot.capacity < list.cmds.len() {
-                let capacity = list.cmds.len().next_power_of_two();
+                let capacity = list.cmds.len();
                 *slot = self.make_slot(device, capacity);
             }
             queue.write_buffer(&slot.bounds, 0, bounds_bytes);
