@@ -20,12 +20,15 @@ untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
 
 Whole-world baked BMD scenery now has a compute-driven per-command
-frustum-culling path. The shader tests conservative placement AABBs and writes
+frustum-culling path for lists of 64 or more commands. Immutable per-view
+bounds and index records are retained in persistent GPU slots and refreshed
+when the corresponding world-list generation changes; frustum parameters are
+updated for each view. The shader tests conservative placement AABBs and writes
 the instance counts of indexed indirect records; original command and page
 order are retained. It uses multi-draw indirect only when the adapter exposes
-that feature and otherwise submits the same records individually. If the
-pipeline is unavailable or the command buffers exceed the adapter's storage
-binding limit, the existing CPU culling/draw path remains the fallback. This
+that feature and otherwise submits the same records individually. If pipeline or buffer creation fails, or command buffers exceed adapter
+storage/workgroup limits, the existing CPU culling/draw path remains the
+fallback. This
 path is **Implemented, runtime-unverified**; it is frustum-only, not the
 requested two-phase previous-visible-set/Hi-Z occlusion pipeline.
 
