@@ -1368,7 +1368,7 @@ float4 fog_froxel_depth_aware(float2 xy, uint z, uint2 pixel, bool read_extincti
             if(center_depth<=0.0 && tap_depth<=0.0) depth_weight=1.0;
             else if(center_depth>0.0 && tap_depth>0.0){
                 float delta=abs(center_depth-tap_depth);
-                if(delta<=max(8.0,center_depth*0.12)) depth_weight=exp(-delta/max(2.0,center_depth*0.035));
+                if(delta<=max(1.0,center_depth*0.08)) depth_weight=exp(-delta/max(0.5,center_depth*0.025));
             }
             uint index=fog_froxel_cell_index(tap.x,tap.y,z);
             float4 sample_value=read_extinction?fog_froxel_read_extinction(index,false):fog_froxel_read(index,false);
