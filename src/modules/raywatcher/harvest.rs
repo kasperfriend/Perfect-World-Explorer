@@ -271,6 +271,7 @@ pub fn rebuild_distance_threshold(view_distance: f32) -> f32 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildTimings {
     pub build_id: u64,
+    pub near_pass_ms: f64,
     pub terrain_sampling_ms: f64,
     pub tree_harvest_ms: f64,
     pub real_mesh_proxy_ms: f64,
@@ -279,6 +280,7 @@ pub struct BuildTimings {
     pub shader_compile_ms: f64,
     pub dxr_blas_tlas_ms: f64,
     pub dxr_pso_compile_ms: f64,
+    pub dxr_resources_ms: f64,
     pub total_ms: f64,
     pub cache_hit: bool,
 }
@@ -286,6 +288,7 @@ static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING_SHADER_MICROS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
     build_id: 0,
+    near_pass_ms: 0.0,
     terrain_sampling_ms: 0.0,
     tree_harvest_ms: 0.0,
     real_mesh_proxy_ms: 0.0,
@@ -294,6 +297,7 @@ static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
     shader_compile_ms: 0.0,
     dxr_blas_tlas_ms: 0.0,
     dxr_pso_compile_ms: 0.0,
+    dxr_resources_ms: 0.0,
     total_ms: 0.0,
     cache_hit: false,
 });
@@ -316,10 +320,11 @@ fn write_build_timing_line(t: BuildTimings) {
     let mut line = String::new();
     let _ = writeln!(
         line,
-        "build={} cache_hit={} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} total_ms={:.2}",
-        t.build_id, t.cache_hit, t.terrain_sampling_ms, t.tree_harvest_ms,
+        "build={} cache_hit={} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
+        t.build_id, t.cache_hit, t.near_pass_ms, t.terrain_sampling_ms, t.tree_harvest_ms,
         t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
-        t.shader_compile_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms, t.total_ms
+        t.shader_compile_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
+        t.dxr_resources_ms, t.total_ms
     );
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
     let prefix = format!("build={} ", t.build_id);
@@ -347,14 +352,16 @@ fn update_latest_build_timings(update: impl FnOnce(&mut BuildTimings)) {
         return;
     }
     update(&mut timings);
-    timings.total_ms = timings.terrain_sampling_ms
+    timings.total_ms = timings.near_pass_ms
+        + timings.terrain_sampling_ms
         + timings.tree_harvest_ms
         + timings.real_mesh_proxy_ms
         + timings.bvh_build_ms
         + timings.gpu_upload_ms
         + timings.shader_compile_ms
         + timings.dxr_blas_tlas_ms
-        + timings.dxr_pso_compile_ms;
+        + timings.dxr_pso_compile_ms
+        + timings.dxr_resources_ms;
     write_build_timing_line(*timings);
 }
 
@@ -374,7 +381,11 @@ pub(super) fn record_gpu_upload_ms(ms: f64) {
 
 /// Called by the DXR worker after the initial acceleration structures and PSO
 /// are ready. Software mode leaves these phases at zero.
-pub(super) fn record_dxr_timings(blas_tlas_ms: f64, pso_compile_ms: f64) {
+pub(super) fn record_dxr_timings(
+    blas_tlas_ms: f64,
+    pso_compile_ms: f64,
+    resources_ms: f64,
+) {
     update_latest_build_timings(|t| {
         if blas_tlas_ms > 0.0 {
             t.dxr_blas_tlas_ms = blas_tlas_ms;
@@ -382,11 +393,15 @@ pub(super) fn record_dxr_timings(blas_tlas_ms: f64, pso_compile_ms: f64) {
         if pso_compile_ms > 0.0 {
             t.dxr_pso_compile_ms = pso_compile_ms;
         }
+        if resources_ms > 0.0 {
+            t.dxr_resources_ms = resources_ms;
+        }
     });
 }
 
 fn record_background_build_timings(
     build_id: u64,
+    near_pass_ms: f64,
     terrain_sampling_ms: f64,
     tree_harvest_ms: f64,
     real_mesh_proxy_ms: f64,
@@ -398,6 +413,7 @@ fn record_background_build_timings(
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     *timings = BuildTimings {
         build_id,
+        near_pass_ms,
         terrain_sampling_ms,
         tree_harvest_ms,
         real_mesh_proxy_ms,
@@ -406,7 +422,8 @@ fn record_background_build_timings(
         shader_compile_ms,
         dxr_blas_tlas_ms: 0.0,
         dxr_pso_compile_ms: 0.0,
-        total_ms: cpu_total_ms + shader_compile_ms,
+        dxr_resources_ms: 0.0,
+        total_ms: near_pass_ms + cpu_total_ms + shader_compile_ms,
         cache_hit,
     };
     write_build_timing_line(*timings);
@@ -913,7 +930,7 @@ impl Harvester {
                         None
                     };
                     record_background_build_timings(
-                        build_id, 0.0, 0.0, 0.0, 0.0, elapsed_ms, true,
+                        build_id, 0.0, 0.0, 0.0, 0.0, 0.0, elapsed_ms, true,
                     );
                     let _ = tx.send(BgBuildResult {
                         sig,
@@ -1033,11 +1050,11 @@ impl Harvester {
                     scene
                 };
                 if worker_cancel.load(Ordering::Relaxed) { return; }
+                let near_pass_ms = near_started.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
-                    "[Raywatcher] near_pass: radius={near_radius:.0}u tree_instances={near_tree_instances} tree_tris={near_tree_count} page_tris={near_page_added} terrain_lod=[{},{},{},{}] total_tris={} build_ms={:.2}",
+                    "[Raywatcher] near_pass: radius={near_radius:.0}u tree_instances={near_tree_instances} tree_tris={near_tree_count} page_tris={near_page_added} terrain_lod=[{},{},{},{}] total_tris={} build_ms={near_pass_ms:.2}",
                     near_terrain_lod[0], near_terrain_lod[1], near_terrain_lod[2],
                     near_terrain_lod[3], near_triangle_count,
-                    near_started.elapsed().as_secs_f64() * 1000.0,
                 );
                 if near_triangle_count > 0 {
                     if tx.send(BgBuildResult {
@@ -1262,6 +1279,7 @@ impl Harvester {
                 }
                 record_background_build_timings(
                     build_id,
+                    near_pass_ms,
                     terrain_sampling_ms,
                     tree_harvest_ms,
                     real_mesh_proxy_ms,

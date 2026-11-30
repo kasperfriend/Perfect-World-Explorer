@@ -938,7 +938,7 @@ mod imp {
             let pipeline_started = std::time::Instant::now();
             let (root_sig, pso, desc_heap, desc_stride) =
                 unsafe { Self::create_pipeline(dev_ptr)? };
-            let pipeline_ms = pipeline_started.elapsed().as_millis();
+            let pipeline_ms = pipeline_started.elapsed().as_secs_f64() * 1000.0;
             let root_sig_guard = ComGuard(root_sig as *mut c_void);
             let pso_guard = ComGuard(pso as *mut c_void);
             let desc_heap_guard = ComGuard(desc_heap as *mut c_void);
@@ -973,8 +973,8 @@ mod imp {
                 &mut reusable_instance_desc,
             )?;
             let scene_build_elapsed = scene_build_started.elapsed();
-            let scene_build_ms = scene_build_elapsed.as_millis();
-            crate::modules::raywatcher::harvest::record_dxr_timings(scene_build_elapsed.as_secs_f64() * 1000.0, 0.0);
+            let scene_build_ms = scene_build_elapsed.as_secs_f64() * 1000.0;
+            crate::modules::raywatcher::harvest::record_dxr_timings(scene_build_elapsed.as_secs_f64() * 1000.0, 0.0, 0.0);
             let resources_started = std::time::Instant::now();
             let radiance_cache = unsafe {
                 RawBuffer::create(
@@ -1107,13 +1107,16 @@ mod imp {
             };
             tracer.write_scene_descriptors();
             tracer.write_target_descriptors();
-            eprintln!(
-                "[Raywatcher] DXR init profile: pipeline={}ms, scene+AS={}ms ({} triangles), targets/cache={}ms, total={}ms",
+            let resources_ms = resources_started.elapsed().as_secs_f64() * 1000.0;
+            let startup_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
+            crate::modules::raywatcher::harvest::record_dxr_timings(
+                scene_build_elapsed.as_secs_f64() * 1000.0,
                 pipeline_ms,
-                scene_build_ms,
+                resources_ms,
+            );
+            eprintln!(
+                "[Raywatcher] DXR init profile: pipeline={pipeline_ms:.2}ms, scene+AS={scene_build_ms:.2}ms ({} triangles), targets/cache={resources_ms:.2}ms, total={startup_ms:.2}ms",
                 scene.triangles.len(),
-                resources_started.elapsed().as_millis(),
-                startup_started.elapsed().as_millis(),
             );
             Ok(tracer)
         }
@@ -1296,6 +1299,7 @@ mod imp {
             crate::modules::raywatcher::harvest::record_dxr_timings(
                 0.0,
                 pso_compile_started.elapsed().as_secs_f64() * 1000.0,
+                0.0,
             );
             let heap_desc = d12::D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,

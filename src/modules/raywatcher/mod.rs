@@ -742,12 +742,12 @@ impl Raywatcher {
                 timing.terrain_sampling_ms, timing.tree_harvest_ms, timing.real_mesh_proxy_ms
             )).small().monospace());
             ui.label(egui::RichText::new(format!(
-                "BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms",
-                timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms
+                "Near pass: {:.2} ms | BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms",
+                timing.near_pass_ms, timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms
             )).small().monospace());
             ui.label(egui::RichText::new(format!(
-                "DXR BLAS/TLAS: {:.2} ms | DXR PSO: {:.2} ms",
-                timing.dxr_blas_tlas_ms, timing.dxr_pso_compile_ms
+                "DXR BLAS/TLAS: {:.2} ms | DXR PSO: {:.2} ms | DXR resources: {:.2} ms",
+                timing.dxr_blas_tlas_ms, timing.dxr_pso_compile_ms, timing.dxr_resources_ms
             )).small().monospace());
         }
         if let Some(error) = &self.gpu_init_error {
