@@ -377,7 +377,10 @@ impl CharacterAudio {
             Err(error) => {
                 // Keep the error in catalog_error for the diagnostic surface;
                 // missing SFX assets must not look like an empty archive.
-                eprintln!("[Walker] could not read {}: {error}", element.join("sfx.pck").display());
+                eprintln!(
+                    "[Walker] could not read {}: {error}",
+                    element.join("sfx.pck").display()
+                );
                 HashMap::new()
             }
         };
