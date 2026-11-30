@@ -165,7 +165,7 @@ fn main() {
     let source = manifest_dir.join("src/directstorage_shim.cpp");
 
     let status = Command::new("cl.exe")
-        .args(["/nologo", "/c", "/EHsc", "/std:c++17", "/W4", "/O2"])
+        .args(["/nologo", "/c", "/EHsc", "/std:c++17", "/W4", "/O2", "/MD"])
         .arg(format!("/I{}", header_dir.display()))
         .arg(format!("/Fo{}", object.display()))
         .arg(&source)
