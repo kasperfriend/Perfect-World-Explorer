@@ -173,8 +173,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_handoff.rs` | 284 | `let-underscore` | **unreachable** | `let _ = fs::write(path, message.as_bytes());` |
 | `src/world_handoff.rs` | 292 | `let-underscore` | **unreachable** | `let _ = fs::write(path, format!("{FAILED_PREFIX}{reason}"));` |
 | `src/world_handoff.rs` | 308 | `let-underscore` | **unreachable** | `let _ = fs::write(path, b"ready");` |
-| `src/world_objects.rs` | 842 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
-| `src/world_objects.rs` | 812 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 812 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
+| `src/world_objects.rs` | 842 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
 | `src/world_objects.rs` | 851 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
 | `src/world_objects.rs` | 878 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
 | `src/world_objects.rs` | 888 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
