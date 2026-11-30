@@ -11445,6 +11445,30 @@ mod raywatcher_camera_cut_tests {
             240.0,
         ));
     }
+
+    #[test]
+    fn an_unchanged_projection_keeps_temporal_history() {
+        assert!(!camera_projection_changed(
+            (1920, 1080), (1920, 1080), 16000.0, 16000.0, 100.0, 100.0,
+        ));
+    }
+
+    #[test]
+    fn a_viewport_resize_invalidates_temporal_history() {
+        assert!(camera_projection_changed(
+            (1920, 1080), (3440, 1440), 16000.0, 16000.0, 100.0, 100.0,
+        ));
+    }
+
+    #[test]
+    fn render_scale_and_far_plane_changes_invalidate_temporal_history() {
+        assert!(camera_projection_changed(
+            (1920, 1080), (1920, 1080), 16000.0, 16000.0, 100.0, 75.0,
+        ));
+        assert!(camera_projection_changed(
+            (1920, 1080), (1920, 1080), 16000.0, 12000.0, 100.0, 100.0,
+        ));
+    }
 }
 
 #[cfg(test)]
