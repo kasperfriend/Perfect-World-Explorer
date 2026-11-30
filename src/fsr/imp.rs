@@ -299,6 +299,20 @@ impl Drop for FfxLoader {
     }
 }
 
+fn destroy_ffx_context(
+    loader: &FfxLoader,
+    context: &mut *mut c_void,
+    operation: &str,
+) {
+    if context.is_null() {
+        return;
+    }
+    let rc = unsafe { (loader.destroy_context)(context, std::ptr::null()) };
+    if rc != FFX_API_RETURN_OK {
+        super::diag(&format!("[FSR] {operation}: ffxDestroyContext failed (0x{rc:x})"));
+    }
+}
+
 impl FfxLoader {
     pub(crate) fn load(sdk_dir: &str) -> Result<FfxLoader, String> {
         use std::os::windows::ffi::OsStrExt;
@@ -1380,14 +1394,7 @@ pub struct FsrUpscaler {
 impl Drop for FsrUpscaler {
     fn drop(&mut self) {
         self.ring.wait_idle();
-        if !self.context.is_null() {
-            let rc = unsafe {
-                (self.loader.destroy_context)(&mut self.context, std::ptr::null())
-            };
-            if rc != FFX_API_RETURN_OK {
-                super::diag(&format!("[FSR] ffxDestroyContext during upscaler teardown failed (0x{rc:x})"));
-            }
-        }
+        destroy_ffx_context(&self.loader, &mut self.context, "upscaler teardown");
     }
 }
 
@@ -1537,7 +1544,7 @@ impl FsrUpscaler {
                     .unwrap_or_default()
             ));
             last_rc = rc;
-            context = std::ptr::null_mut();
+            destroy_ffx_context(&loader, &mut context, "failed provider creation cleanup");
         }
         if created_override.is_none() && context.is_null() {
             return Err(format!(
@@ -1564,7 +1571,7 @@ impl FsrUpscaler {
         };
         let rc = unsafe { (loader.query)(&mut context, &mut phase_query.header) };
         if rc != FFX_API_RETURN_OK || phase_count <= 0 {
-            unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
+            destroy_ffx_context(&loader, &mut context, "jitter phase query cleanup");
             return Err(format!(
                 "ffxQueryDescUpscaleGetJitterPhaseCount failed (0x{rc:x})"
             ));
@@ -1575,14 +1582,17 @@ impl FsrUpscaler {
         } {
             Ok(natives) => natives,
             Err(error) => {
-                unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
+                destroy_ffx_context(&loader, &mut context, "native texture creation cleanup");
                 return Err(error);
             }
         };
-        let ring = NativeCommandRing::new(&raw_device, "FSR").map_err(|e| {
-            unsafe { (loader.destroy_context)(&mut context, std::ptr::null()) };
-            e
-        })?;
+        let ring = match NativeCommandRing::new(&raw_device, "FSR") {
+            Ok(ring) => ring,
+            Err(error) => {
+                destroy_ffx_context(&loader, &mut context, "command ring creation cleanup");
+                return Err(error);
+            }
+        };
         let mv_pass = FsrMotionVectorPass::new(device);
         let composite = FsrComposite::new(device, format);
 

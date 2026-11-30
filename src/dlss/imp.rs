@@ -536,7 +536,13 @@ impl DlssUpscaler {
                 crate::dlss::result_name(result)
             ));
         }
-        let _ = ring.retire(slot_index, &raw_queue, "DLSS");
+        if let Err(error) = ring.retire(slot_index, &raw_queue, "DLSS") {
+            // NGX has returned a live feature, but its initialization commands
+            // could not be fenced. Release the feature before returning so the
+            // failed constructor does not leave an orphan NGX handle.
+            unsafe { (api.release_feature)(handle) };
+            return Err(error);
+        }
         match params.get_u32(P_FEATURE_INIT_RESULT) {
             Some(result) => crate::dlss::diag(&format!(
                 "[DLSS] feature init result: {}",

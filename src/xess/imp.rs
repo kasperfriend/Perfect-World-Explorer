@@ -183,7 +183,10 @@ impl XessLoader {
 impl Drop for XessLoader {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            let _ = unsafe { (self.destroy_context)(self.context) };
+            let rc = unsafe { (self.destroy_context)(self.context) };
+            if rc != XESS_RESULT_SUCCESS {
+                crate::xess::diag(&format!("[XeSS] xessDestroyContext during loader teardown failed ({})", xess_result_name(rc)));
+            }
             self.context = std::ptr::null_mut();
         }
         unsafe { free_sdk_dll(self.handle) };
@@ -341,8 +344,11 @@ impl XessUpscaler {
             ));
         }
         loader.context = context;
-        let _ =
+        let logging_rc =
             unsafe { (loader.set_logging)(context, XESS_LOGGING_LEVEL_INFO, xess_log_callback) };
+        if logging_rc != XESS_RESULT_SUCCESS {
+            crate::xess::diag(&format!("[XeSS] xessSetLoggingCallback failed ({})", xess_result_name(logging_rc)));
+        }
         let rc = unsafe { (loader.is_optimal_driver)(context) };
         if rc == 2 {
             crate::xess::diag("[XeSS] warning: the installed driver may degrade XeSS quality or performance; a newer driver is recommended");

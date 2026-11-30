@@ -413,7 +413,10 @@ impl XefgLoader {
 impl Drop for XefgLoader {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            let _ = unsafe { (self.destroy_context)(self.context) };
+            let rc = unsafe { (self.destroy_context)(self.context) };
+            if rc != 0 {
+                crate::xess::diag(&format!("[XeSS FG] destroying loader context failed ({})", xefg_result_name(rc)));
+            }
             self.context = std::ptr::null_mut();
         }
         unsafe { free_sdk_dll(self.handle) };
@@ -474,7 +477,10 @@ impl Drop for XessFrameGeneration {
         if !self.loader.context.is_null() {
             let context = self.loader.context;
             self.loader.context = std::ptr::null_mut();
-            let _ = unsafe { (self.loader.destroy_context)(context) };
+            let rc = unsafe { (self.loader.destroy_context)(context) };
+            if rc != 0 {
+                crate::xess::diag(&format!("[XeSS FG] destroying frame-generation context failed ({})", xefg_result_name(rc)));
+            }
         }
         // XeSS-FG is gone; only now destroy XeLL.
         drop(self.xell.take());
@@ -565,7 +571,7 @@ impl XessFrameGeneration {
             ));
         }
         loader.context = context;
-        let _ = unsafe {
+        let logging_rc = unsafe {
             (loader.set_logging)(
                 context,
                 XEFG_LOGGING_LEVEL_INFO,
@@ -573,6 +579,9 @@ impl XessFrameGeneration {
                 std::ptr::null_mut(),
             )
         };
+        if logging_rc != 0 {
+            crate::xess::diag(&format!("[XeSS FG] xefgSwapChainSetLoggingCallback failed ({})", xefg_result_name(logging_rc)));
+        }
         let init_flags = XEFG_INIT_FLAG_INVERTED_DEPTH;
         // UI handling. `BACKBUFFER_HUDLESS` is the mode that keeps the HUD out
         // of the interpolated image without a second UI surface: the proxy is
@@ -832,7 +841,10 @@ impl XessFrameGeneration {
             if !loader.context.is_null() {
                 let context = loader.context;
                 loader.context = std::ptr::null_mut();
-                let _ = unsafe { (loader.destroy_context)(context) };
+                let rc = unsafe { (loader.destroy_context)(context) };
+                if rc != 0 {
+                    crate::xess::diag(&format!("[XeSS FG] destroying context during unwind failed ({})", xefg_result_name(rc)));
+                }
             }
         };
         let (compose, ui, depth, mv) = match resources {

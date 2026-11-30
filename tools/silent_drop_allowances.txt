@@ -40,12 +40,6 @@ src/world_objects.rs:886 unreachable mpsc invalidate to the UI: a closed receive
 src/world_objects.rs:933 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/world_objects.rs:1302 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
-src/dlss/imp.rs:539 unreachable an SDK destroy call's status: the context is being torn down
-src/xess/fg.rs:416 unreachable an SDK destroy call's status: the context is being torn down
-src/xess/fg.rs:477 unreachable an SDK destroy call's status: the context is being torn down
-src/xess/imp.rs:186 unreachable an SDK destroy call's status: the context is being torn down
-src/xess/xell.rs:197 unreachable an SDK latency-marker call's status: a marker is not content
-src/xess/xell.rs:204 unreachable an SDK destroy call's status: the context is being torn down
 src/gfx_file.rs unreachable an absent Name is the documented default; the element is still built and drawn code: name: lookup.one("Name").unwrap_or_default().to_string(),
 src/gfx_file.rs unreachable an absent TexFile is the documented default; the caller names the fallback texture code: texture: lookup.one("TexFile").unwrap_or_default().to_string(),
 src/gfx_file.rs unreachable an absent BindEle is the documented default, i.e. unbound code: bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
