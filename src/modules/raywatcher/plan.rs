@@ -523,11 +523,13 @@ impl Settings {
             finite_or(self.volumetric_fog_light_radius_scale, 1.0).clamp(0.25, 4.0);
         self.volumetric_fog_local_light_strength =
             finite_or(self.volumetric_fog_local_light_strength, 1.0).clamp(0.0, 4.0);
-        self.volumetric_fog_volumes.truncate(super::frame::MAX_LOCAL_FOG_VOLUMES);
+        self.volumetric_fog_volumes
+            .truncate(super::frame::MAX_LOCAL_FOG_VOLUMES);
         for volume in &mut self.volumetric_fog_volumes {
             volume.sanitise();
         }
-        self.volumetric_fog_volumes.retain(|volume| volume.radius > 0.0 && volume.density > 0.0);
+        self.volumetric_fog_volumes
+            .retain(|volume| volume.radius > 0.0 && volume.density > 0.0);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
     }
