@@ -4032,7 +4032,12 @@ mod tests {
         add_shader_compile_ms(&mut timings, 3.5);
         add_shader_compile_ms(&mut timings, 1.5);
         assert_eq!(timings.shader_compile_ms, 5.0);
-        assert_eq!(aggregate_build_work_ms(&timings), 25.0);
+        // Shader time is a nested diagnostic inside the pipeline prewarm
+        // duration, so it must not inflate the aggregate a second time.
+        assert_eq!(aggregate_build_work_ms(&timings), 20.0);
+
+        timings.pipeline_prewarm_ms = 12.0;
+        assert_eq!(aggregate_build_work_ms(&timings), 32.0);
     }
 
     #[test]
