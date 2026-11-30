@@ -6,9 +6,8 @@ use crate::{
     scene::Ornament,
     scenery_visibility::{allows_with_context, Pass, RenderContext, Visibility},
 };
-use glam::Vec3;
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
+use glam::Vec3;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -18,6 +17,7 @@ use std::{
         Arc,
     },
 };
+use wgpu::util::DeviceExt;
 pub(crate) const SIDE: usize = 4096;
 const DEFAULT_MAX_VERTICES: usize = 2_000_000;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
@@ -185,14 +185,11 @@ impl Default for WorldDrawList {
         Self {
             cmds: Vec::new(),
             chunks: Vec::new(),
-            generation: NEXT_WORLD_DRAW_LIST_GENERATION.fetch_add(
-                1,
-                std::sync::atomic::Ordering::Relaxed,
-            ),
+            generation: NEXT_WORLD_DRAW_LIST_GENERATION
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }
-
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
     let r0 = [m[0], m[4], m[8], m[12]];
     let r1 = [m[1], m[5], m[9], m[13]];
@@ -692,7 +689,9 @@ fn run(
             let mut valid = true;
             if reader.page_count() == 0 && !ornaments.is_empty() {
                 eprintln!("Whole-world cache rejected: 0 cached pages for non-empty map");
-                crate::diagnostics::session("[WorldPageCache] empty cache for a non-empty map; rebuilding from source");
+                crate::diagnostics::session(
+                    "[WorldPageCache] empty cache for a non-empty map; rebuilding from source",
+                );
                 reader.invalidate();
                 let _ = tx.send(Message::CacheInvalid);
                 valid = false;
@@ -1362,7 +1361,6 @@ fn extract_rt_triangles(
 /// scenery still extracts true textured RGB albedo and alpha cutouts for RT.
 type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 
-
 /// GPU-side per-command frustum culling for the frozen whole-world scenery
 /// submission list. Each command retains its original order and index range;
 /// the compute pass only changes its indirect instance count from one to zero.
@@ -1522,7 +1520,9 @@ impl GpuCuller {
         let validation_error = pollster::block_on(device.pop_error_scope());
         let memory_error = pollster::block_on(device.pop_error_scope());
         if let Some(error) = validation_error.or(memory_error) {
-            return Err(format!("GPU frustum-culling pipeline creation failed: {error}"));
+            return Err(format!(
+                "GPU frustum-culling pipeline creation failed: {error}"
+            ));
         }
         Ok(Self {
             pipeline,
@@ -1537,7 +1537,8 @@ impl GpuCuller {
     /// preventing later queue writes from overwriting arguments recorded for
     /// an earlier reflection/refraction pass in the same submission.
     pub fn begin_frame(&self) {
-        self.next_slot.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.next_slot
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn make_slot(
@@ -1573,9 +1574,18 @@ impl GpuCuller {
             label: Some("persistent whole-world culling bindings"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bounds.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bounds.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: args.as_entire_binding(),
+                },
             ],
         }));
         device.poll(wgpu::Maintain::Wait);
@@ -1584,7 +1594,14 @@ impl GpuCuller {
         if let Some(error) = validation_error.or(memory_error) {
             return Err(format!("GPU culling buffer creation failed: {error}"));
         }
-        Ok(GpuCullSlot { capacity, generation, bounds, args, params, bind })
+        Ok(GpuCullSlot {
+            capacity,
+            generation,
+            bounds,
+            args,
+            params,
+            bind,
+        })
     }
 
     pub fn prepare(
@@ -1621,7 +1638,9 @@ impl GpuCuller {
             planes: *frustum,
             count: [count, 0, 0, 0],
         };
-        let slot_index = self.next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot_index = self
+            .next_slot
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (args_buffer, bind) = {
             let mut slots = match self.slots.lock() {
                 Ok(slots) => slots,
@@ -1707,7 +1726,11 @@ impl GpuCuller {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
-        Some(GpuCullBatch { args: args_buffer, count, multi_draw: self.multi_draw })
+        Some(GpuCullBatch {
+            args: args_buffer,
+            count,
+            multi_draw: self.multi_draw,
+        })
     }
 }
 
@@ -2069,7 +2092,6 @@ impl GpuPage {
         world_culled_commands_from_meta(&metadata)
     }
 
-
     /// Draw the frozen whole-world command list using GPU-generated indirect
     /// counts. Page and command order are preserved exactly; multi-draw is used
     /// only when the adapter advertises that feature, otherwise each record is
@@ -2101,7 +2123,15 @@ impl GpuPage {
             }
             let page = &pages[page_index];
             if bound != Some(page_index) {
-                pass.set_bind_group(0, if reflected { &page.reflected } else { &page.normal }, &[]);
+                pass.set_bind_group(
+                    0,
+                    if reflected {
+                        &page.reflected
+                    } else {
+                        &page.normal
+                    },
+                    &[],
+                );
                 pass.set_vertex_buffer(0, page.vertex.slice(..));
                 pass.set_index_buffer(page.index.slice(..), wgpu::IndexFormat::Uint32);
                 bound = Some(page_index);
@@ -2885,12 +2915,16 @@ mod gpu_culler_tests {
             let _ = tx.send(result);
         });
         device.poll(wgpu::Maintain::Wait);
-        rx.recv().expect("map callback").expect("map indirect visibility");
+        rx.recv()
+            .expect("map callback")
+            .expect("map indirect visibility");
         let mapped = slice.get_mapped_range();
         for index in 0..64usize {
             let offset = index * crate::indirect_args::DRAW_ARGS as usize + 4;
             let instances = u32::from_le_bytes(
-                mapped[offset..offset + 4].try_into().expect("instance count bytes"),
+                mapped[offset..offset + 4]
+                    .try_into()
+                    .expect("instance count bytes"),
             );
             assert_eq!(instances, if index < 32 { 1 } else { 0 }, "command {index}");
         }
