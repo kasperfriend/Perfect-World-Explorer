@@ -369,7 +369,10 @@ pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) => {}
-        Err(error) => eprintln!("[WorldCatalog] inspecting {} failed: {error}", exact.display()),
+        Err(error) => eprintln!(
+            "[WorldCatalog] inspecting {} failed: {error}",
+            exact.display()
+        ),
     }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -382,7 +385,10 @@ pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
             return None;
         }
         Err(error) => {
-            eprintln!("[WorldCatalog] enumerating {} failed: {error}", dir.display());
+            eprintln!(
+                "[WorldCatalog] enumerating {} failed: {error}",
+                dir.display()
+            );
             return None;
         }
     };
@@ -390,11 +396,18 @@ pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                eprintln!("[WorldCatalog] reading an entry in {} failed: {error}", dir.display());
+                eprintln!(
+                    "[WorldCatalog] reading an entry in {} failed: {error}",
+                    dir.display()
+                );
                 continue;
             }
         };
-        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
             return Some(entry.path());
         }
     }
@@ -420,7 +433,10 @@ pub fn readable_map_id(dir: &Path) -> Option<String> {
                 break;
             }
             Err(error) => {
-                eprintln!("[WorldCatalog] opening map data {} failed: {error}", path.display());
+                eprintln!(
+                    "[WorldCatalog] opening map data {} failed: {error}",
+                    path.display()
+                );
                 readable = false;
                 break;
             }
@@ -489,7 +505,10 @@ fn first_zone_name(dir: &Path) -> Option<String> {
         Err(error) => {
             crate::load_status::dropped(
                 crate::load_status::Category::ZoneNames,
-                format!("{}: cannot read precinct zone names: {error}", path.display()),
+                format!(
+                    "{}: cannot read precinct zone names: {error}",
+                    path.display()
+                ),
             );
             return None;
         }
