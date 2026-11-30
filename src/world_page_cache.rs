@@ -22,7 +22,10 @@ fn cache_io<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Opti
         Ok(value) => Some(value),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            eprintln!("[WorldPageCache] {operation} {} failed: {error}", path.display());
+            eprintln!(
+                "[WorldPageCache] {operation} {} failed: {error}",
+                path.display()
+            );
             None
         }
     }
@@ -77,14 +80,20 @@ pub(crate) fn identity(
         let modified = match metadata.modified() {
             Ok(modified) => modified,
             Err(error) => {
-                eprintln!("[WorldPageCache] reading modification time for {} failed: {error}", path.display());
+                eprintln!(
+                    "[WorldPageCache] reading modification time for {} failed: {error}",
+                    path.display()
+                );
                 return None;
             }
         };
         let modified = match modified.duration_since(UNIX_EPOCH) {
             Ok(modified) => modified,
             Err(error) => {
-                eprintln!("[WorldPageCache] modification time for {} predates UNIX_EPOCH: {error}", path.display());
+                eprintln!(
+                    "[WorldPageCache] modification time for {} predates UNIX_EPOCH: {error}",
+                    path.display()
+                );
                 return None;
             }
         };
@@ -385,7 +394,11 @@ impl Reader {
             return reject("atlas-page count exceeds the total page count");
         }
         let pages_path = dir.join("pages.bin");
-        let pages_file = cache_io("opening cached page data", &pages_path, File::open(&pages_path))?;
+        let pages_file = cache_io(
+            "opening cached page data",
+            &pages_path,
+            File::open(&pages_path),
+        )?;
         Some(Self {
             dir,
             pages_file: Some(pages_file),
