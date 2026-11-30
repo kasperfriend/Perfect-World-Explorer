@@ -316,14 +316,13 @@ impl Drop for XessUpscaler {
 impl XessUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         quality: crate::UpscaleQuality,
     ) -> Result<Self, String> {
-        let _ = queue;
         // One row of the shared matrix per mode (see `crate::modes`): Native AA
         // is `XESS_QUALITY_SETTING_AA` (1.0x), Ultra Quality is
         // `XESS_QUALITY_SETTING_ULTRA_QUALITY` (1.3x), and a mode XeSS does not
