@@ -677,15 +677,32 @@ fn atlas_mip_bytes(height: usize) -> usize {
 /// identical pixels share one slot, which measurably reduces slot count and
 /// page turns. When the page is full and already holds geometry, a fresh
 /// page replaces it in place and the finished page is returned for sending.
-fn allocate_slot(page:&mut Builder,key:TextureKey,tex:&crate::objects::Texture)->Result<(crate::texture_atlas::Slot,Option<Builder>),String>{
-    if let Some(&slot)=page.slots.get(&key){return Ok((slot,None));}
+fn allocate_slot(
+    page: &mut Builder,
+    key: TextureKey,
+    tex: &crate::objects::Texture,
+) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
+    if let Some(&slot) = page.slots.get(&key) {
+        return Ok((slot, None));
+    }
     // Below 512px a later mip's BC block could straddle the slot edge. Large
     // tiles use an aligned grid so the whole compressed mip chain can be shared.
-    let hashes=if tex.width>=512&&tex.height>=512&&tex.width<=SIDE&&tex.height<=SIDE
-        &&tex.width.is_power_of_two()&&tex.height.is_power_of_two()
-        &&tex.rgba.len()==tex.width*tex.height*4 {
-        Some(crate::scenery_bc::encoded_tile_hashes(&tex.rgba,tex.width as u32,tex.height as u32)?)
-    } else {None};
+    let hashes = if tex.width >= 512
+        && tex.height >= 512
+        && tex.width <= SIDE
+        && tex.height <= SIDE
+        && tex.width.is_power_of_two()
+        && tex.height.is_power_of_two()
+        && tex.rgba.len() == tex.width * tex.height * 4
+    {
+        Some(crate::scenery_bc::encoded_tile_hashes(
+            &tex.rgba,
+            tex.width as u32,
+            tex.height as u32,
+        )?)
+    } else {
+        None
+    };
     if let Some((bc1, bc3)) = hashes {
         let encoded_key = (tex.width, tex.height, bc1, bc3);
         if let Some(&slot) = page.encoded_tiles.get(&encoded_key) {
@@ -697,40 +714,53 @@ fn allocate_slot(page:&mut Builder,key:TextureKey,tex:&crate::objects::Texture)-
             return Ok((slot, None));
         }
     }
-    let mut allocate=|target:&mut Builder|{
-        if hashes.is_some(){target.packing.allocate_aligned(tex.width,tex.height,0,false,512)
-            .or_else(||target.packing.allocate(tex.width,tex.height,0,false))}
-        else{target.packing.allocate(tex.width,tex.height,0,false)}
+    let mut allocate = |target: &mut Builder| {
+        if hashes.is_some() {
+            target
+                .packing
+                .allocate_aligned(tex.width, tex.height, 0, false, 512)
+                .or_else(|| target.packing.allocate(tex.width, tex.height, 0, false))
+        } else {
+            target.packing.allocate(tex.width, tex.height, 0, false)
+        }
     };
-    let mut slot=allocate(page); let mut turned=None;
-    if slot.is_none()&&!page.indices.is_empty(){
-        turned=Some(std::mem::replace(page,Builder::new())); slot=allocate(page);
+    let mut slot = allocate(page);
+    let mut turned = None;
+    if slot.is_none() && !page.indices.is_empty() {
+        turned = Some(std::mem::replace(page, Builder::new()));
+        slot = allocate(page);
     }
-    let slot=slot.ok_or("scenery texture exceeds atlas capacity")?;
+    let slot = slot.ok_or("scenery texture exceeds atlas capacity")?;
     if let Some((bc1, bc3)) = hashes {
         if slot.x % 512 == 0 && slot.y % 512 == 0 && slot.w % 512 == 0 && slot.h % 512 == 0 {
             page.encoded_tiles
                 .insert((tex.width, tex.height, bc1, bc3), slot);
         }
     }
-    let required=(slot.y+slot.h)*SIDE*4;
-    if page.atlas.len()<required{page.atlas.resize(required,0);}
-    if tex.width==slot.w&&tex.height==slot.h {
+    let required = (slot.y + slot.h) * SIDE * 4;
+    if page.atlas.len() < required {
+        page.atlas.resize(required, 0);
+    }
+    if tex.width == slot.w && tex.height == slot.h {
         for py in 0..slot.h {
-            let src=py*tex.width*4;let dst=((slot.y+py)*SIDE+slot.x)*4;
-            page.atlas[dst..dst+slot.w*4].copy_from_slice(&tex.rgba[src..src+slot.w*4]);
+            let src = py * tex.width * 4;
+            let dst = ((slot.y + py) * SIDE + slot.x) * 4;
+            page.atlas[dst..dst + slot.w * 4].copy_from_slice(&tex.rgba[src..src + slot.w * 4]);
         }
     } else {
         for py in 0..slot.h {
-            let sy=(((2*py+1)*tex.height)/(2*slot.h)).min(tex.height-1);
+            let sy = (((2 * py + 1) * tex.height) / (2 * slot.h)).min(tex.height - 1);
             for px in 0..slot.w {
-                let sx=(((2*px+1)*tex.width)/(2*slot.w)).min(tex.width-1);
-                let src=(sy*tex.width+sx)*4;let dst=((slot.y+py)*SIDE+slot.x+px)*4;
-                page.atlas[dst..dst+4].copy_from_slice(&tex.rgba[src..src+4]);
+                let sx = (((2 * px + 1) * tex.width) / (2 * slot.w)).min(tex.width - 1);
+                let src = (sy * tex.width + sx) * 4;
+                let dst = ((slot.y + py) * SIDE + slot.x + px) * 4;
+                page.atlas[dst..dst + 4].copy_from_slice(&tex.rgba[src..src + 4]);
             }
         }
     }
-    page.used_height=page.used_height.max(slot.y+slot.h);page.slots.insert(key,slot);Ok((slot,turned))
+    page.used_height = page.used_height.max(slot.y + slot.h);
+    page.slots.insert(key, slot);
+    Ok((slot, turned))
 }
 
 fn emit_page(
@@ -1681,8 +1711,10 @@ impl GpuPage {
         };
         self.atlas_thumb = Arc::new((0, 0, Vec::new()));
         if bytes > 0 {
-            eprintln!("[MEM] scenery RT atlas thumbnail released {:.2} MiB",
-                bytes as f64 / (1024.0 * 1024.0));
+            eprintln!(
+                "[MEM] scenery RT atlas thumbnail released {:.2} MiB",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
         }
     }
 
@@ -1980,8 +2012,9 @@ impl GpuPage {
         let index_bytes = page.indices.capacity() * std::mem::size_of::<u32>();
         let atlas_bytes = page.atlas.capacity()
             + page.mips.iter().map(Vec::capacity).sum::<usize>()
-            + page.compressed_atlas.as_ref().map_or(0, |atlas|
-                atlas.levels.iter().map(Vec::capacity).sum::<usize>());
+            + page.compressed_atlas.as_ref().map_or(0, |atlas| {
+                atlas.levels.iter().map(Vec::capacity).sum::<usize>()
+            });
         drop(page.vertices);
         drop(page.indices);
         drop(page.atlas);
@@ -1989,8 +2022,10 @@ impl GpuPage {
         drop(page.compressed_atlas);
         let released = vertex_bytes + index_bytes + atlas_bytes;
         if released >= 1024 * 1024 {
-            eprintln!("[MEM] scenery CPU upload sources released {:.2} MiB",
-                released as f64 / (1024.0 * 1024.0));
+            eprintln!(
+                "[MEM] scenery CPU upload sources released {:.2} MiB",
+                released as f64 / (1024.0 * 1024.0)
+            );
         }
         let vertex_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
@@ -2831,7 +2866,6 @@ mod raywatcher_extract_tests {
         );
     }
 
-
     #[test]
     fn bc1_equivalent_but_bc3_distinct_tiles_do_not_alias() {
         // Both alpha values remain opaque to BC1's punch-through mode, so its
@@ -2859,7 +2893,12 @@ mod raywatcher_extract_tests {
         assert!(second_turn.is_none());
         assert_ne!(
             (opaque_slot.x, opaque_slot.y, opaque_slot.w, opaque_slot.h),
-            (fractional_slot.x, fractional_slot.y, fractional_slot.w, fractional_slot.h),
+            (
+                fractional_slot.x,
+                fractional_slot.y,
+                fractional_slot.w,
+                fractional_slot.h
+            ),
             "a matching BC1 hash alone must not merge tiles whose BC3 alpha differs"
         );
         assert_eq!(builder.deduplicated_tiles, 0);
