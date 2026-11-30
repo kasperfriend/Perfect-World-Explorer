@@ -415,7 +415,7 @@ pub fn encoded_tile_hashes(
     rgba: &[u8],
     width: u32,
     height: u32,
-) -> Result<([u8; 32], [u8; 32]), String> {
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
     use sha2::{Digest, Sha256};
 
     if width < 512 || height < 512 || !width.is_power_of_two() || !height.is_power_of_two() {
@@ -434,6 +434,14 @@ pub fn encoded_tile_hashes(
         ));
     }
 
+    // Raster BC equality alone is insufficient: RT material extraction samples
+    // the original RGBA atlas. Preserve that source identity as well, so BC
+    // quantization cannot merge tiles with different CPU-side albedo or alpha.
+    let mut source_hash = Sha256::new();
+    source_hash.update(b"PWE-source-atlas-tile-v1");
+    source_hash.update(width.to_le_bytes());
+    source_hash.update(height.to_le_bytes());
+    source_hash.update(rgba);
     let mut bc1_hash = Sha256::new();
     let mut bc3_hash = Sha256::new();
     for (hash, format) in [
@@ -490,7 +498,11 @@ pub fn encoded_tile_hashes(
         mip_height = next_height;
     }
 
-    Ok((bc1_hash.finalize().into(), bc3_hash.finalize().into()))
+    Ok((
+        source_hash.finalize().into(),
+        bc1_hash.finalize().into(),
+        bc3_hash.finalize().into(),
+    ))
 }
 
 pub fn estimated_bytes(width: u32, height: u32, mip_count: u32, format: AtlasFormat) -> usize {
@@ -595,7 +607,20 @@ mod tests {
         };
 
         let actual = encoded_tile_hashes(&rgba, width as u32, height as u32).unwrap();
-        assert_eq!(actual.0, reference_hash(AtlasFormat::Bc1));
-        assert_eq!(actual.1, reference_hash(AtlasFormat::Bc3));
+        assert_eq!(actual.1, reference_hash(AtlasFormat::Bc1));
+        assert_eq!(actual.2, reference_hash(AtlasFormat::Bc3));
+    }
+
+    #[test]
+    fn source_hash_distinguishes_rgba_that_quantizes_to_identical_bc() {
+        // These colours fall into the same RGB565 bucket, so their BC mip
+        // chains match even though the original pixels are not interchangeable.
+        let first = vec![100u8, 100, 100, 255].repeat(512 * 512);
+        let second = vec![101u8, 101, 101, 255].repeat(512 * 512);
+        let first_hashes = encoded_tile_hashes(&first, 512, 512).unwrap();
+        let second_hashes = encoded_tile_hashes(&second, 512, 512).unwrap();
+        assert_ne!(first_hashes.0, second_hashes.0);
+        assert_eq!(first_hashes.1, second_hashes.1);
+        assert_eq!(first_hashes.2, second_hashes.2);
     }
 }

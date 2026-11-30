@@ -579,7 +579,8 @@ struct Builder {
     atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
-    encoded_tiles: HashMap<(usize, usize, [u8; 32], [u8; 32]), crate::texture_atlas::Slot>,
+    encoded_tiles:
+        HashMap<(usize, usize, [u8; 32], [u8; 32], [u8; 32]), crate::texture_atlas::Slot>,
     deduplicated_tiles: usize,
     deduplicated_tile_bytes: usize,
     packing: crate::texture_atlas::Atlas,
@@ -619,12 +620,6 @@ impl Builder {
         }
     }
     fn page(self, processed: usize) -> Page {
-        if self.deduplicated_tiles > 0 {
-            eprintln!(
-                "[MEM] scenery BC tiles deduplicated={} raw_atlas_bytes_saved={}",
-                self.deduplicated_tiles, self.deduplicated_tile_bytes
-            );
-        }
         Page {
             vertices: self.vertices,
             indices: self.indices,
@@ -665,6 +660,25 @@ fn remember_atlas(page: &Builder, source: usize, slots: &mut HashMap<TextureKey,
         );
     }
 }
+#[derive(Default)]
+struct AtlasTileDedupStats {
+    duplicate_tiles: usize,
+    rgba_mip_bytes_saved: usize,
+}
+
+fn log_atlas_tile_dedup(stats: &AtlasTileDedupStats, cache_hit: bool) {
+    eprintln!(
+        "[MEM] scenery atlas tile dedup: duplicate_tiles={} rgba_mip_bytes_saved={} cache_hit={}",
+        stats.duplicate_tiles, stats.rgba_mip_bytes_saved, cache_hit
+    );
+}
+
+fn atlas_tile_mip_bytes(width: usize, height: usize) -> usize {
+    (0..8)
+        .map(|level| (width >> level).max(1) * (height >> level).max(1) * 4)
+        .sum()
+}
+
 fn atlas_mip_bytes(height: usize) -> usize {
     let height = height.clamp(crate::texture_atlas::UNIT, SIDE);
     (0..8)
@@ -681,6 +695,15 @@ fn allocate_slot(
     page: &mut Builder,
     key: TextureKey,
     tex: &crate::objects::Texture,
+) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
+    allocate_slot_impl(page, key, tex, None)
+}
+
+fn allocate_slot_impl(
+    page: &mut Builder,
+    key: TextureKey,
+    tex: &crate::objects::Texture,
+    dedup_stats: Option<&mut AtlasTileDedupStats>,
 ) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
     if let Some(&slot) = page.slots.get(&key) {
         return Ok((slot, None));
@@ -703,14 +726,20 @@ fn allocate_slot(
     } else {
         None
     };
-    if let Some((bc1, bc3)) = hashes {
-        let encoded_key = (tex.width, tex.height, bc1, bc3);
+    if let Some((source, bc1, bc3)) = hashes {
+        let encoded_key = (tex.width, tex.height, source, bc1, bc3);
         if let Some(&slot) = page.encoded_tiles.get(&encoded_key) {
             page.slots.insert(key, slot);
             page.deduplicated_tiles += 1;
             page.deduplicated_tile_bytes = page
                 .deduplicated_tile_bytes
                 .saturating_add(slot.w * slot.h * 4);
+            if let Some(stats) = dedup_stats {
+                stats.duplicate_tiles += 1;
+                stats.rgba_mip_bytes_saved = stats
+                    .rgba_mip_bytes_saved
+                    .saturating_add(atlas_tile_mip_bytes(slot.w, slot.h));
+            }
             return Ok((slot, None));
         }
     }
@@ -731,10 +760,10 @@ fn allocate_slot(
         slot = allocate(page);
     }
     let slot = slot.ok_or("scenery texture exceeds atlas capacity")?;
-    if let Some((bc1, bc3)) = hashes {
+    if let Some((source, bc1, bc3)) = hashes {
         if slot.x % 512 == 0 && slot.y % 512 == 0 && slot.w % 512 == 0 && slot.h % 512 == 0 {
             page.encoded_tiles
-                .insert((tex.width, tex.height, bc1, bc3), slot);
+                .insert((tex.width, tex.height, source, bc1, bc3), slot);
         }
     }
     let required = (slot.y + slot.h) * SIDE * 4;
@@ -890,6 +919,9 @@ fn run(
                 }
             }
             if valid {
+                // A cache hit reuses an already-packed result; no new packer
+                // deduplication pass ran during this particular world load.
+                log_atlas_tile_dedup(&AtlasTileDedupStats::default(), true);
                 log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
                 let world_draw_cmds = world_culled_commands_from_meta(&metadata);
                 let _ = tx.send(Message::Done {
@@ -943,6 +975,7 @@ fn run(
     let max_vertices = vertex_limit;
     let mut page = Builder::new();
     let mut world_metadata = Vec::new();
+    let mut tile_dedup_stats = AtlasTileDedupStats::default();
     let mut shared_slots: HashMap<TextureKey, SharedSlot> = HashMap::new();
     let mut shared_geometry = HashMap::<usize, Builder>::new();
     let mut skipped = 0usize;
@@ -1097,7 +1130,12 @@ fn run(
                     }
                     (target, shared.slot)
                 } else {
-                    let (slot, turned) = allocate_slot(&mut page, key, tex)?;
+                    let (slot, turned) = allocate_slot_impl(
+                        &mut page,
+                        key,
+                        tex,
+                        Some(&mut tile_dedup_stats),
+                    )?;
                     if let Some(finished) = turned {
                         atlas_pages += 1;
                         atlas_bytes += atlas_mip_bytes(finished.used_height);
@@ -1202,6 +1240,7 @@ fn run(
             return Ok(());
         }
     }
+    log_atlas_tile_dedup(&tile_dedup_stats, false);
     log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
     if geometry_survey {
         let mesh_uses: usize = mesh_reuse.values().map(|entry| entry.0).sum();
@@ -2877,9 +2916,9 @@ mod raywatcher_extract_tests {
         };
         let opaque = texture(255);
         let fractional = texture(200);
-        let (opaque_bc1, opaque_bc3) =
+        let (_, opaque_bc1, opaque_bc3) =
             crate::scenery_bc::encoded_tile_hashes(&opaque.rgba, 512, 512).unwrap();
-        let (fractional_bc1, fractional_bc3) =
+        let (_, fractional_bc1, fractional_bc3) =
             crate::scenery_bc::encoded_tile_hashes(&fractional.rgba, 512, 512).unwrap();
         assert_eq!(opaque_bc1, fractional_bc1);
         assert_ne!(opaque_bc3, fractional_bc3);
@@ -2906,7 +2945,7 @@ mod raywatcher_extract_tests {
     }
 
     #[test]
-    fn bc_encoded_equivalent_tiles_reuse_one_atlas_slot() {
+    fn bc_encoded_equivalent_but_source_distinct_tiles_keep_separate_slots() {
         let texture = |rgba: [u8; 4]| crate::objects::Texture {
             width: 512,
             height: 512,
@@ -2915,11 +2954,11 @@ mod raywatcher_extract_tests {
         let first = texture([80, 120, 180, 255]);
         let second = texture([81, 121, 181, 255]);
         assert_ne!(first.rgba, second.rgba);
-        assert_eq!(
-            crate::scenery_bc::encoded_tile_hashes(&first.rgba, 512, 512).unwrap(),
-            crate::scenery_bc::encoded_tile_hashes(&second.rgba, 512, 512).unwrap(),
-            "the fixture must encode to identical BC1 and BC3 mip chains"
-        );
+        let first_hashes = crate::scenery_bc::encoded_tile_hashes(&first.rgba, 512, 512).unwrap();
+        let second_hashes = crate::scenery_bc::encoded_tile_hashes(&second.rgba, 512, 512).unwrap();
+        assert_ne!(first_hashes.0, second_hashes.0);
+        assert_eq!(first_hashes.1, second_hashes.1);
+        assert_eq!(first_hashes.2, second_hashes.2);
         let mut builder = Builder::new();
         let (first_slot, first_turn) =
             allocate_slot(&mut builder, TextureKey::Content(1), &first).unwrap();
@@ -2928,12 +2967,48 @@ mod raywatcher_extract_tests {
         let (second_slot, second_turn) =
             allocate_slot(&mut builder, TextureKey::Content(2), &second).unwrap();
         assert!(second_turn.is_none());
-        assert_eq!(
+        assert_ne!(
             (first_slot.x, first_slot.y, first_slot.w, first_slot.h),
             (second_slot.x, second_slot.y, second_slot.w, second_slot.h)
         );
-        assert_eq!(builder.deduplicated_tiles, 1);
-        assert_eq!(builder.deduplicated_tile_bytes, 512 * 512 * 4);
+        assert_eq!(builder.deduplicated_tiles, 0);
+        assert_eq!(builder.deduplicated_tile_bytes, 0);
         assert_eq!(builder.atlas.len(), allocated_bytes);
+    }
+
+    #[test]
+    fn identical_source_tiles_reuse_slot_and_count_all_mips() {
+        let texture = crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: [80, 120, 180, 255].repeat(512 * 512),
+        };
+        let duplicate = crate::objects::Texture {
+            width: 512,
+            height: 512,
+            rgba: texture.rgba.clone(),
+        };
+        let mut builder = Builder::new();
+        let mut stats = AtlasTileDedupStats::default();
+        let (first, _) = allocate_slot_impl(
+            &mut builder,
+            TextureKey::Content(41),
+            &texture,
+            Some(&mut stats),
+        )
+        .unwrap();
+        let (second, _) = allocate_slot_impl(
+            &mut builder,
+            TextureKey::Content(42),
+            &duplicate,
+            Some(&mut stats),
+        )
+        .unwrap();
+        assert_eq!(
+            (first.x, first.y, first.w, first.h),
+            (second.x, second.y, second.w, second.h)
+        );
+        assert_eq!(stats.duplicate_tiles, 1);
+        assert_eq!(stats.rgba_mip_bytes_saved, atlas_tile_mip_bytes(512, 512));
     }
 }
