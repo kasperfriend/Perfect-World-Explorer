@@ -978,13 +978,24 @@ impl Draw {
         ];
         let targets = if key.motion {
             vec![
-                Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rg16Float, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rg16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
             ]
         } else {
             vec![Some(wgpu::ColorTargetState {
                 format: self.device_format,
-                blend: Some(wgpu::BlendState { color: component, alpha: component }),
+                blend: Some(wgpu::BlendState {
+                    color: component,
+                    alpha: component,
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })]
         };
@@ -1451,28 +1462,47 @@ mod tests {
         let png = grey_png();
         let mut read = |_: &str| Ok(png.clone());
         draw.update(
-            &harness.device, &harness.queue, quads,
-            glam::Mat4::IDENTITY.to_cols_array_2d(), [0.; 4],
-            [0., 0., 0., 100.], None, &mut read,
-        ).unwrap();
-        let size = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+            &harness.device,
+            &harness.queue,
+            quads,
+            glam::Mat4::IDENTITY.to_cols_array_2d(),
+            [0.; 4],
+            [0., 0., 0., 100.],
+            None,
+            &mut read,
+        )
+        .unwrap();
+        let size = wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        };
         let motion = harness.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("effect RG16 motion attachment"), size,
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            label: Some("effect RG16 motion attachment"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rg16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let coverage = harness.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("effect R8 coverage attachment"), size,
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            label: Some("effect R8 coverage attachment"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let depth = harness.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("effect motion depth"), size,
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            label: Some("effect motion depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
@@ -1482,17 +1512,20 @@ mod tests {
         let depth_view = depth.create_view(&Default::default());
         let colour = harness.target.create_view(&Default::default());
         let pixels = harness.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effect motion readback"), size: 256,
+            label: Some("effect motion readback"),
+            size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let coverage_readback = harness.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effect coverage readback"), size: 256,
+            label: Some("effect coverage readback"),
+            size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let depths = harness.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effect motion depth readback"), size: 256,
+            label: Some("effect motion depth readback"),
+            size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1501,15 +1534,23 @@ mod tests {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("effect colour test pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &colour, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    view: &colour,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.),
+                        store: wgpu::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None, occlusion_query_set: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
             });
             draw.draw(&mut pass);
         }
@@ -1518,20 +1559,32 @@ mod tests {
                 label: Some("effect motion test pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &motion_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        view: &motion_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &coverage_view, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        view: &coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None, occlusion_query_set: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
             });
             draw.draw_motion(&harness.queue, &mut pass, current_vp, (4, 4));
         }
@@ -1541,10 +1594,19 @@ mod tests {
             (&depth, &depths, wgpu::TextureAspect::DepthOnly),
         ] {
             encoder.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect },
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect,
+                },
                 wgpu::ImageCopyBuffer {
                     buffer,
-                    layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) },
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(4),
+                    },
                 },
                 size,
             );
@@ -1553,7 +1615,9 @@ mod tests {
         let read = |buffer: &wgpu::Buffer| {
             let slice = buffer.slice(..);
             let (sender, receiver) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| { sender.send(result).unwrap(); });
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).unwrap();
+            });
             harness.device.poll(wgpu::Maintain::Wait);
             receiver.recv().unwrap().unwrap();
             let bytes = slice.get_mapped_range().to_vec();
