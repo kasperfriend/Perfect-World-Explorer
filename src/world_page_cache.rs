@@ -1083,6 +1083,7 @@ mod tests {
         let mut key = [0; 32];
         key.copy_from_slice(&digest);
         let page = Page {
+            gpu_upload: None,
             vertices: vec![Vertex {
                 pos: [1., 2., 3.],
                 normal: [0., 1., 0.],
