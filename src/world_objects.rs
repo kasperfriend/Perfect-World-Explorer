@@ -1452,6 +1452,8 @@ pub struct GpuCullBatch {
 
 impl GpuCuller {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("whole-world GPU culling layout"),
             entries: &[
@@ -1492,7 +1494,6 @@ impl GpuCuller {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("whole-world per-command frustum culling"),
             source: wgpu::ShaderSource::Wgsl(GPU_CULL_SHADER.into()),
@@ -1504,7 +1505,9 @@ impl GpuCuller {
             entry_point: "main",
         });
         device.poll(wgpu::Maintain::Wait);
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        let validation_error = pollster::block_on(device.pop_error_scope());
+        let memory_error = pollster::block_on(device.pop_error_scope());
+        if let Some(error) = validation_error.or(memory_error) {
             return Err(format!("GPU frustum-culling pipeline creation failed: {error}"));
         }
         Ok(Self {
