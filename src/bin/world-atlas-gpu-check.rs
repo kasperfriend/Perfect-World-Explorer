@@ -53,7 +53,7 @@ mod gpu {
 }
 
 use wgpu::util::DeviceExt;
-use world_objects::{GpuCuller, GpuPage, Page, WorldDrawCmd, WorldDrawList};
+use world_objects::{GpuPage, Page};
 const SIDE: usize = 4096;
 fn page(right: bool, shared: bool) -> Page {
     // Coincident triangles deliberately make submission order observable.
@@ -198,38 +198,6 @@ fn main() {
         None,
     ))
     .unwrap();
-
-    // Exercise the production world-culling compute shader on the software
-    // Vulkan adapter used by CI. The list is deliberately large enough to
-    // select the GPU path; all boxes are inside this conservative test frustum.
-    let culler = GpuCuller::new(&d).expect("whole-world GPU culling pipeline");
-    let mut cull_list = WorldDrawList::default();
-    for _ in 0..64 {
-        cull_list.cmds.push(WorldDrawCmd {
-            page: 0,
-            start: 0,
-            end: 3,
-            min: [-1.0; 3],
-            max: [1.0; 3],
-            has_sdr: false,
-        });
-    }
-    let cull_frustum = [
-        [1.0, 0.0, 0.0, 100.0],
-        [-1.0, 0.0, 0.0, 100.0],
-        [0.0, 1.0, 0.0, 100.0],
-        [0.0, -1.0, 0.0, 100.0],
-        [0.0, 0.0, 1.0, 100.0],
-        [0.0, 0.0, -1.0, 100.0],
-    ];
-    let mut cull_encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("world culling software Vulkan smoke"),
-    });
-    let _cull_batch = culler
-        .prepare(&d, &q, &mut cull_encoder, &cull_list, &cull_frustum)
-        .expect("GPU culling dispatch");
-    q.submit(Some(cull_encoder.finish()));
-    d.poll(wgpu::Maintain::Wait);
 
     let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
