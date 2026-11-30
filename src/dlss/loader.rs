@@ -298,7 +298,9 @@ fn core(
     match CORE.set(core) {
         Ok(()) => {}
         Err(_candidate) => {
-            super::diag("[NGX] another thread initialised the shared core first; using that instance");
+            super::diag(
+                "[NGX] another thread initialised the shared core first; using that instance",
+            );
         }
     }
     CORE.get()
@@ -849,7 +851,9 @@ impl NgxCore {
             let name = match std::ffi::CString::new(name) {
                 Ok(name) => name,
                 Err(error) => {
-                    super::diag(&format!("[NGX] invalid static capability parameter name {name:?}: {error}"));
+                    super::diag(&format!(
+                        "[NGX] invalid static capability parameter name {name:?}: {error}"
+                    ));
                     return None;
                 }
             };
@@ -1155,7 +1159,10 @@ fn exported_names(path: &Path) -> Vec<String> {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
-            super::diag(&format!("[NGX] reading PE module {} failed: {error}", path.display()));
+            super::diag(&format!(
+                "[NGX] reading PE module {} failed: {error}",
+                path.display()
+            ));
             return Vec::new();
         }
     };
@@ -1322,7 +1329,10 @@ fn ngx_core_candidates(sdk_dir: &str) -> Vec<PathBuf> {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                super::diag(&format!("[NGX] enumerating driver store {} failed: {error}", repository.display()));
+                super::diag(&format!(
+                    "[NGX] enumerating driver store {} failed: {error}",
+                    repository.display()
+                ));
                 None
             }
         };
@@ -1332,7 +1342,10 @@ fn ngx_core_candidates(sdk_dir: &str) -> Vec<PathBuf> {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        super::diag(&format!("[NGX] reading a driver-store entry in {} failed: {error}", repository.display()));
+                        super::diag(&format!(
+                            "[NGX] reading a driver-store entry in {} failed: {error}",
+                            repository.display()
+                        ));
                         continue;
                     }
                 };
@@ -1344,7 +1357,10 @@ fn ngx_core_candidates(sdk_dir: &str) -> Vec<PathBuf> {
                 if !is_nvidia || !is_directory(&path, "driver-store package") {
                     continue;
                 }
-                if !names.iter().any(|name| is_file(&path.join(name), "driver NGX core candidate")) {
+                if !names
+                    .iter()
+                    .any(|name| is_file(&path.join(name), "driver NGX core candidate"))
+                {
                     continue;
                 }
                 let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
@@ -1385,7 +1401,10 @@ fn is_file(path: &Path, purpose: &str) -> bool {
         Ok(metadata) => metadata.is_file(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
-            super::diag(&format!("[NGX] inspecting {purpose} {} failed: {error}", path.display()));
+            super::diag(&format!(
+                "[NGX] inspecting {purpose} {} failed: {error}",
+                path.display()
+            ));
             false
         }
     }
@@ -1397,7 +1416,10 @@ fn is_directory(path: &Path, purpose: &str) -> bool {
         Ok(metadata) => metadata.is_dir(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
-            super::diag(&format!("[NGX] inspecting {purpose} {} failed: {error}", path.display()));
+            super::diag(&format!(
+                "[NGX] inspecting {purpose} {} failed: {error}",
+                path.display()
+            ));
             false
         }
     }
@@ -1524,7 +1546,10 @@ pub(crate) fn dump_ngx_log_files() {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
         Err(error) => {
-            super::diag(&format!("[NGX] enumerating log directory {} failed: {error}", dir.display()));
+            super::diag(&format!(
+                "[NGX] enumerating log directory {} failed: {error}",
+                dir.display()
+            ));
             return;
         }
     };
@@ -1532,7 +1557,10 @@ pub(crate) fn dump_ngx_log_files() {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                super::diag(&format!("[NGX] reading an entry in log directory {} failed: {error}", dir.display()));
+                super::diag(&format!(
+                    "[NGX] reading an entry in log directory {} failed: {error}",
+                    dir.display()
+                ));
                 continue;
             }
         };
@@ -1547,7 +1575,10 @@ pub(crate) fn dump_ngx_log_files() {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                super::diag(&format!("[NGX] reading NGX log {} failed: {error}", path.display()));
+                super::diag(&format!(
+                    "[NGX] reading NGX log {} failed: {error}",
+                    path.display()
+                ));
                 continue;
             }
         };
@@ -1586,7 +1617,10 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            super::diag(&format!("[NGX] reading log directory {} failed: {error}", dir.display()));
+            super::diag(&format!(
+                "[NGX] reading log directory {} failed: {error}",
+                dir.display()
+            ));
             return None;
         }
     };
@@ -1595,7 +1629,10 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                super::diag(&format!("[NGX] reading an entry in {} failed: {error}", dir.display()));
+                super::diag(&format!(
+                    "[NGX] reading an entry in {} failed: {error}",
+                    dir.display()
+                ));
                 continue;
             }
         };
@@ -1609,7 +1646,10 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
             Ok(modified) => modified,
             Err(error) => {
-                super::diag(&format!("[NGX] reading modification time for {} failed: {error}", path.display()));
+                super::diag(&format!(
+                    "[NGX] reading modification time for {} failed: {error}",
+                    path.display()
+                ));
                 continue;
             }
         };
@@ -1619,7 +1659,10 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                super::diag(&format!("[NGX] reading diagnostic log {} failed: {error}", path.display()));
+                super::diag(&format!(
+                    "[NGX] reading diagnostic log {} failed: {error}",
+                    path.display()
+                ));
                 continue;
             }
         };
