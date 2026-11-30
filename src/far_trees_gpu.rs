@@ -1816,28 +1816,41 @@ impl FarTrees {
             total_low_coverage,
         ).expect("writing diagnostic text into String is infallible");
         for (nearest_d, near_cnt, np, sp) in rows {
-            let d0 = sp.lod_diags.first().copied().unwrap_or_default();
-            let warn = if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 {
-                " [WARN: NO_FOLIAGE_IN_LOD0]"
-            } else if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 {
-                " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
-            } else if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) {
-                " [WARN: MANY_LEAVES_SKIPPED]"
-            } else {
-                ""
-            };
-            let has_skipped_leaves = d0.leaves_skipped > 0;
-            let has_leaf_tris = (d0.fixed_3d_leaves + d0.billboard_leaves) > 0;
-            let leaf_cov_warn = if has_skipped_leaves && has_leaf_tris {
-                let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
-                let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
-                if skip_pct > 30.0 {
-                    format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
-                } else {
-                    "".to_string()
+            let d0 = sp.lod_diags.first().copied();
+            let warn = match d0 {
+                None => " [WARN: NO_LOD0_DIAGNOSTICS]",
+                Some(d0)
+                    if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 =>
+                {
+                    " [WARN: NO_FOLIAGE_IN_LOD0]"
                 }
-            } else {
-                "".to_string()
+                Some(_) if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 => {
+                    " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
+                }
+                Some(d0)
+                    if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) =>
+                {
+                    " [WARN: MANY_LEAVES_SKIPPED]"
+                }
+                Some(_) => "",
+            };
+            let has_skipped_leaves = matches!(d0, Some(d0) if d0.leaves_skipped > 0);
+            let has_leaf_tris = matches!(
+                d0,
+                Some(d0) if d0.fixed_3d_leaves + d0.billboard_leaves > 0
+            );
+            let leaf_cov_warn = match d0 {
+                Some(d0) if has_skipped_leaves && has_leaf_tris => {
+                    let denom =
+                        (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
+                    let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
+                    if skip_pct > 30.0 {
+                        format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
             };
             writeln!(
                 out,

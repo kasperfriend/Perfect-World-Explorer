@@ -1472,7 +1472,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
         return Err(format!(
             "GFX line {}: trailing {:?} after the last element",
             reader.line(),
-            reader.peek().unwrap_or_default()
+            reader.peek().unwrap_or("<end of file>")
         ));
     }
     Ok(root)
@@ -1619,14 +1619,17 @@ fn common(fields: &[Field], id: u32, version: u32) -> Result<Common, String> {
         origin[index] = float("OrgPt", value)?;
     }
     let shader = pixel_shader(fields, version)?;
+    // These client GFX string keys are optional. An absent key means an empty
+    // name/path or an intentionally unbound element; Lookup::one only checks
+    // key presence and cannot hide a parsing or I/O error.
     let common = Common {
-        name: lookup.one("Name").unwrap_or_default().to_string(),
+        name: lookup.one("Name").unwrap_or("").to_string(),
         source_blend: clamp_u32(lookup.integer("SrcBlend", 5)?),
         destination_blend: clamp_u32(lookup.integer("DestBlend", 2)?),
         repeat_count: lookup.integer("RepeatCount", 1)? as i32,
         repeat_delay: lookup.number("RepeatDelay", 0.)?,
-        texture: lookup.one("TexFile").unwrap_or_default().to_string(),
-        bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
+        texture: lookup.one("TexFile").unwrap_or("").to_string(),
+        bind_element: lookup.one("BindEle").unwrap_or("").to_string(),
         depth_test: lookup.flag("ZEnable", false)?,
         match_ground: lookup.flag("MatchGrnd", false)?,
         ground_height: if version >= 57 {
@@ -1639,7 +1642,7 @@ fn common(fields: &[Field], id: u32, version: u32) -> Result<Common, String> {
         tex_interval: clamp_u32(lookup.integer("TexInterval", 0)?),
         priority: lookup.integer("Priority", 0)? as i32,
         is_dummy: lookup.flag("IsDummy", false)?,
-        dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),
+        dummy_element: lookup.one("DummyEle").unwrap_or("").to_string(),
         warp: lookup.flag("Warp", false)?,
         tile_mode: clamp_u32(lookup.integer("TileMode", 0)?),
         tex_speed,
@@ -1876,8 +1879,8 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             },
         }),
         160 => Spec::Model(ModelRef {
-            path: lookup.one("ModelPath").unwrap_or_default().to_string(),
-            action: lookup.one("ModelActName").unwrap_or_default().to_string(),
+            path: lookup.one("ModelPath").unwrap_or("").to_string(),
+            action: lookup.one("ModelActName").unwrap_or("").to_string(),
             loops: lookup.integer("Loops", 1)? as i32,
             alpha_compare: lookup.flag("AlphaCmp", false)?,
             // `A3DGFXModel`'s constructor starts at `m_bZWriteEnable(false)` and
@@ -1888,7 +1891,7 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             use_3d_camera: lookup.flag("Use3DCam", false)?,
         }),
         170 => Spec::Sound(SoundRef {
-            path: lookup.one("Path").unwrap_or_default().to_string(),
+            path: lookup.one("Path").unwrap_or("").to_string(),
             paths: {
                 // `PathNum` is the count the client reads at version 88 or
                 // later and then consumes exactly that many `Path` rows

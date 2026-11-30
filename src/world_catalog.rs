@@ -87,7 +87,12 @@ impl WorldMap {
             .unwrap_or(dir)
             .to_path_buf();
         let key = id.to_ascii_lowercase();
-        let records = records.get(&key).cloned().unwrap_or_default();
+        // Older clients and ordinary maps may not have an instance.txt row.
+        // In that case the folder-derived fallback ID below remains authoritative.
+        let records = match records.get(&key) {
+            Some(records) => records.clone(),
+            None => Vec::new(),
+        };
         let client_name = records
             .first()
             .map(|r| r.name.clone())

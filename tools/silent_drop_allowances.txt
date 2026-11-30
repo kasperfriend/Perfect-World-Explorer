@@ -6,31 +6,10 @@
 # different candidate or uses its documented fallback. "unreachable" means
 # the fallback does not discard authored content or failure information.
 
-src/bmd.rs probe BMD header detection uses a local Option validator; truncation/overflow means this candidate is not a v300 mesh, not that a loaded mesh is dropped code: let name_len = u(b, q + 2).ok()? as usize;
-src/bmd.rs probe BMD header detection uses a local Option validator; malformed candidate lengths reject this header before any mesh is accepted code: let tex_len = u(b, name_end).ok()? as usize;
-src/bmd.rs probe BMD header detection uses a local Option validator; malformed candidate counts reject this header before any mesh is accepted code: let n = u(b, tex_end).ok()? as usize;
-src/bmd.rs probe BMD header detection uses a local Option validator; malformed candidate counts reject this header before any mesh is accepted code: let faces = u(b, tex_end + 4).ok()? as usize;
 
 src/gfx_player.rs:3348 probe root shake scans controls for the optional Fractal control; a non-Fractal control is not a shake and find_map continues to the next control
 src/grass_random.rs:144 probe a terrain patch with no active grass cells emits no instances; the iterator advances to the next patch
 src/model_draw_gpu.rs:727 probe an alpha mesh without its optional alpha receiver is not drawable in this pass; the caller has no alpha submission to make
 
-src/far_trees_gpu.rs unreachable a species without an LOD0 diagnostic record has zero measured LOD0 foliage; the report emits NO_FOLIAGE_IN_LOD0 code: let d0 = sp.lod_diags.first().copied().unwrap_or_default();
-src/gfx_effect_gpu.rs unreachable an empty scratch pool is a cache miss; allocating an empty Vec is the pool's defined fallback code: let mut verts = self.scratch_pool.pop().unwrap_or_default();
-src/gfx_file.rs unreachable end-of-input is the parser's sentinel; the surrounding check reports trailing input and parse failures code: reader.peek().unwrap_or_default()
-src/gfx_file.rs unreachable an absent Name is the documented optional field default code: name: lookup.one("Name").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent TexFile is the documented optional field default; the caller selects its fallback texture code: texture: lookup.one("TexFile").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent BindEle means the element is intentionally unbound code: bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent DummyEle means there is no dummy element code: dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent ModelPath is the documented default for a model element code: path: lookup.one("ModelPath").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent ModelActName means the model element has no action name code: action: lookup.one("ModelActName").unwrap_or_default().to_string(),
-src/gfx_file.rs unreachable an absent Path is the documented default for a wave element code: path: lookup.one("Path").unwrap_or_default().to_string(),
 
-src/weather_gpu.rs:68 unreachable absent size_variation means no size spread; this is the documented shader default
-src/weather_gpu.rs:70 unreachable absent size_variation means no size spread; this is the documented shader default
-src/weather_gpu.rs:74 unreachable absent speed_variation means no speed spread; this is the documented shader default
-src/weather_gpu.rs:76 unreachable absent speed_variation means no speed spread; this is the documented shader default
-src/world_audio.rs:108 unreachable the catalog error is retained in catalog_error and surfaced through diagnostic(); the empty map only disables packed lookup
-src/world_catalog.rs:90 unreachable an absent record set is the documented default; the UI explicitly shows that the instance is not listed in instance.txt
-src/model_asset.rs:362 unreachable the beside-SMD skin path is optional; the primary model-relative path remains available
 

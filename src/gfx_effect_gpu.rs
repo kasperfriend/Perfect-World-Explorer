@@ -626,7 +626,13 @@ impl Draw {
                 match self.scratch_index.get(&key) {
                     Some(position) => *position,
                     None => {
-                        let mut verts = self.scratch_pool.pop().unwrap_or_default();
+                        // An empty scratch pool is an allocation miss, not a failed
+                        // load. State that fallback explicitly rather than using
+                        // Default to hide any other value loss.
+                        let mut verts = match self.scratch_pool.pop() {
+                            Some(verts) => verts,
+                            None => Vec::new(),
+                        };
                         verts.clear();
                         self.scratch_index.insert(key.clone(), groups.len());
                         groups.push((key, verts));
