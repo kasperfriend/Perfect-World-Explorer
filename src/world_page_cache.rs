@@ -407,7 +407,7 @@ fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<
         let raw_size = u32::try_from(raw_chunk.len()).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar raw block exceeds u32")
         })?;
-        let checksum: [u8; 32] = Sha256::digest(raw_chunk).into();
+        let checksum: [u8; 32] = Sha256::digest(&compressed).into();
         gpu_file.write_all(&compressed)?;
         chunks.push(crate::world_objects::GpuPageUploadChunk {
             file_offset,
