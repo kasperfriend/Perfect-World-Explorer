@@ -1817,6 +1817,175 @@ impl WorldPageMeta {
         }
     }
 }
+#[cfg(all(windows, pwe_directstorage))]
+fn try_gpu_cached_page_upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    page: &Page,
+    atlas: Option<&wgpu::Texture>,
+) -> Result<(wgpu::Buffer, wgpu::Buffer), String> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let upload = page
+        .gpu_upload
+        .as_ref()
+        .ok_or_else(|| "page has no GDeflate GPU upload sidecar".to_string())?;
+    if upload.chunks.is_empty() || upload.chunks.len() > 64 {
+        return Err("GPU sidecar block count is outside DirectStorage batch limits".into());
+    }
+    if upload.vertex_bytes as usize != page.vertices.len() * std::mem::size_of::<Vertex>()
+        || upload.index_bytes as usize != page.indices.len() * std::mem::size_of::<u32>()
+        || upload.raw_size == 0
+    {
+        return Err("GPU sidecar geometry sizes do not match the CPU page".into());
+    }
+    if page.shared_atlas.is_none() {
+        let texture = atlas.ok_or("GPU atlas target is missing")?;
+        if upload.atlas_regions.len() != 8 {
+            return Err("GPU sidecar does not contain all eight atlas mip levels".into());
+        }
+        let extent = texture.size();
+        if extent.width != SIDE as u32 || extent.height != page.used_height as u32 {
+            return Err("GPU atlas target extent does not match the cached page".into());
+        }
+    } else if atlas.is_some() || !upload.atlas_regions.is_empty() {
+        return Err("shared-atlas GPU page unexpectedly owns atlas mip data".into());
+    }
+
+    // Validate the stored compressed bytes before DirectStorage reads the file
+    // by path. This keeps a damaged sidecar from becoming a successful but
+    // visibly corrupted GPU upload; the checksummed CPU page remains available.
+    let mut file = std::fs::File::open(&upload.path)
+        .map_err(|e| format!("could not open GPU page sidecar: {e}"))?;
+    let mut ranges = Vec::with_capacity(upload.chunks.len());
+    let mut expected_raw_offset = 0u64;
+    for chunk in &upload.chunks {
+        if chunk.codec != 1 || chunk.raw_offset != expected_raw_offset || chunk.raw_size == 0 {
+            return Err("GPU page sidecar has a non-GDeflate or non-contiguous block".into());
+        }
+        file.seek(SeekFrom::Start(chunk.file_offset))
+            .map_err(|e| format!("could not seek GPU page sidecar: {e}"))?;
+        let mut compressed = vec![0u8; chunk.stored_size as usize];
+        file.read_exact(&mut compressed)
+            .map_err(|e| format!("could not read GPU page sidecar block: {e}"))?;
+        let digest = sha2::Sha256::digest(&compressed);
+        if digest.as_slice() != chunk.checksum {
+            return Err("GPU page sidecar compressed-block checksum mismatch".into());
+        }
+        ranges.push((
+            chunk.file_offset,
+            chunk.stored_size,
+            chunk.raw_offset,
+            chunk.raw_size,
+        ));
+        expected_raw_offset = expected_raw_offset
+            .checked_add(u64::from(chunk.raw_size))
+            .ok_or_else(|| "GPU page sidecar raw offset overflow".to_string())?;
+    }
+    if expected_raw_offset != u64::from(upload.raw_size) {
+        return Err("GPU page sidecar blocks do not cover the output buffer".into());
+    }
+
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let destination_result = crate::direct_storage::create_gpu_destination_buffer(
+        device,
+        "DirectStorage GDeflate page staging buffer",
+        u64::from(upload.raw_size),
+    );
+    device.poll(wgpu::Maintain::Wait);
+    let validation_error = pollster::block_on(device.pop_error_scope());
+    let memory_error = pollster::block_on(device.pop_error_scope());
+    let destination = destination_result?;
+    if let Some(error) = validation_error.or(memory_error) {
+        return Err(format!("wgpu could not import the DirectStorage buffer: {error}"));
+    }
+
+    // The DirectStorage queue uses the D3D12 device recovered from this same
+    // wgpu device. Its status fence/event is complete before wgpu records copies.
+    crate::direct_storage::gpu_decompress_file_chunks(&file, &destination, &ranges)?;
+
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let vertex = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("whole-world object vertices (GPU cache copy)"),
+        size: u64::from(upload.vertex_bytes).max(4),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let index = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("whole-world object indices (GPU cache copy)"),
+        size: u64::from(upload.index_bytes).max(4),
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("copy DirectStorage page buffer into wgpu resources"),
+    });
+    if upload.vertex_bytes > 0 {
+        encoder.copy_buffer_to_buffer(
+            destination.buffer(),
+            0,
+            &vertex,
+            0,
+            u64::from(upload.vertex_bytes),
+        );
+    }
+    if upload.index_bytes > 0 {
+        encoder.copy_buffer_to_buffer(
+            destination.buffer(),
+            u64::from(upload.vertex_bytes),
+            &index,
+            0,
+            u64::from(upload.index_bytes),
+        );
+    }
+    if let Some(texture) = atlas {
+        for region in &upload.atlas_regions {
+            encoder.copy_buffer_to_texture(
+                wgpu::ImageCopyBuffer {
+                    buffer: destination.buffer(),
+                    layout: wgpu::ImageDataLayout {
+                        offset: region.offset,
+                        bytes_per_row: Some(region.row_pitch),
+                        rows_per_image: Some(region.height),
+                    },
+                },
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: region.mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: region.width,
+                    height: region.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    queue.submit(Some(encoder.finish()));
+    device.poll(wgpu::Maintain::Wait);
+    let validation_error = pollster::block_on(device.pop_error_scope());
+    let memory_error = pollster::block_on(device.pop_error_scope());
+    if let Some(error) = validation_error.or(memory_error) {
+        return Err(format!("wgpu page buffer/atlas copy failed: {error}"));
+    }
+    Ok((vertex, index))
+}
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+fn try_gpu_cached_page_upload(
+    _device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+    _page: &Page,
+    _atlas: Option<&wgpu::Texture>,
+) -> Result<(wgpu::Buffer, wgpu::Buffer), String> {
+    Err("DirectStorage GPU page upload is unavailable in this build".into())
+}
+
 impl GpuPage {
     pub fn release_cpu_ranges(&mut self) {
         self.placements.clear();
@@ -1855,35 +2024,50 @@ impl GpuPage {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut width = SIDE;
-        let mut height = page.used_height;
-        for mip in 0..8u32 {
-            let level = if mip == 0 {
-                &page.atlas
-            } else {
-                &page.mips[(mip - 1) as usize]
-            };
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &image,
-                    mip_level: mip,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                level,
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some((width * 4) as u32),
-                    rows_per_image: Some(height as u32),
-                },
-                wgpu::Extent3d {
-                    width: width as u32,
-                    height: height as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            width /= 2;
-            height /= 2;
+        let gpu_buffers = if page.gpu_upload.is_some() {
+            match try_gpu_cached_page_upload(device, queue, &page, Some(&image)) {
+                Ok(buffers) => Some(buffers),
+                Err(error) => {
+                    crate::diagnostics::session(&format!(
+                        "[WorldPageCache] GPU atlas/geometry upload fell back to CPU: {error}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if gpu_buffers.is_none() {
+            let mut width = SIDE;
+            let mut height = page.used_height;
+            for mip in 0..8u32 {
+                let level = if mip == 0 {
+                    &page.atlas
+                } else {
+                    &page.mips[(mip - 1) as usize]
+                };
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &image,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    level,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some((width * 4) as u32),
+                        rows_per_image: Some(height as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: width as u32,
+                        height: height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                width /= 2;
+                height /= 2;
+            }
         }
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
@@ -1921,7 +2105,19 @@ impl GpuPage {
         } else {
             Arc::new((SIDE, page.used_height, page.atlas.clone()))
         };
-        Self::geometry(device, page, normal, reflected, atlas_thumb)
+        if let Some((vertex, index)) = gpu_buffers {
+            Self::geometry_with_buffers(
+                device,
+                page,
+                normal,
+                reflected,
+                atlas_thumb,
+                vertex,
+                index,
+            )
+        } else {
+            Self::geometry(device, page, normal, reflected, atlas_thumb)
+        }
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
     /// original texture/view alive; no second allocation or texture upload.
@@ -1939,12 +2135,31 @@ impl GpuPage {
             let source = existing
                 .get(source)
                 .expect("shared atlas must precede its geometry");
+            let atlas_thumb = Arc::clone(&source.atlas_thumb);
+            if page.gpu_upload.is_some() {
+                match try_gpu_cached_page_upload(device, queue, &page, None) {
+                    Ok((vertex, index)) => {
+                        return Self::geometry_with_buffers(
+                            device,
+                            page,
+                            Arc::clone(&source.normal),
+                            Arc::clone(&source.reflected),
+                            atlas_thumb,
+                            vertex,
+                            index,
+                        );
+                    }
+                    Err(error) => crate::diagnostics::session(&format!(
+                        "[WorldPageCache] GPU shared-atlas geometry upload fell back to CPU: {error}"
+                    )),
+                }
+            }
             Self::geometry(
                 device,
                 page,
                 Arc::clone(&source.normal),
                 Arc::clone(&source.reflected),
-                Arc::clone(&source.atlas_thumb),
+                atlas_thumb,
             )
         } else {
             Self::upload(device, queue, layout, sampler, normal, reflected, page)
@@ -1976,6 +2191,28 @@ impl GpuPage {
         atlas_thumb: AtlasThumb,
     ) -> Self {
         use wgpu::util::DeviceExt;
+        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole-world object vertices"),
+            contents: bytemuck::cast_slice(&page.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("whole-world object indices"),
+            contents: bytemuck::cast_slice(&page.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Self::geometry_with_buffers(device, page, normal, reflected, atlas_thumb, vertex, index)
+    }
+
+    fn geometry_with_buffers(
+        _device: &wgpu::Device,
+        page: Page,
+        normal: Arc<wgpu::BindGroup>,
+        reflected: Arc<wgpu::BindGroup>,
+        atlas_thumb: AtlasThumb,
+        vertex: wgpu::Buffer,
+        index: wgpu::Buffer,
+    ) -> Self {
         let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
             let atlas_h = page.atlas.len() / (SIDE * 4);
             extract_rt_triangles(
@@ -1997,16 +2234,6 @@ impl GpuPage {
             )
         };
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
-        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world object vertices"),
-            contents: bytemuck::cast_slice(&page.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world object indices"),
-            contents: bytemuck::cast_slice(&page.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
         Self {
             vertex,
             index,
