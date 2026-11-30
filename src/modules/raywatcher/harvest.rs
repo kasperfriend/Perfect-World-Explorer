@@ -2663,6 +2663,44 @@ pub(crate) fn sample_terrain_tris_height(tris: &[RayTriangle], x: f32, z: f32) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn scene_cache_identity_uses_all_256_content_fingerprint_bits() {
+        let config = HarvestConfig::default();
+        let trees = TreeHarvestConfig {
+            eye: Vec3::ZERO,
+            view_direction: Vec3::Z,
+            max_distance: 640.0,
+            lod_scale: 1.0,
+            triangle_budget: 420_000,
+            source_fingerprint: [0; 32],
+        };
+        let make_key = |content_fingerprint| {
+            scene_cache_key(
+                config,
+                Vec3::ZERO,
+                Vec3::Z,
+                Mat4::IDENTITY,
+                1024.0,
+                2.0,
+                7,
+                123,
+                content_fingerprint,
+                60_000,
+                trees,
+                false,
+                &[],
+                &[],
+                &[],
+            )
+        };
+        let first = [0u8; 32];
+        let mut second = first;
+        // The low 64-bit fast rebuild key is unchanged; the persistent key must
+        // still observe changes anywhere in the full SHA-256 fingerprint.
+        second[31] = 1;
+        assert_ne!(make_key(first), make_key(second));
+    }
+
     fn flat_field(heights: &[f32], w: u32, h: u32) -> HeightField<'_> {
         HeightField {
             heights,
