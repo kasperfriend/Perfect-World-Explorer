@@ -1124,7 +1124,9 @@ impl GpuFrameProfiler {
         slot.readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = completed.send((index, result.is_ok()));
+                if completed.send((index, result.is_ok())).is_err() {
+                    eprintln!("[Timing] GPU timestamp receiver disconnected before readback completion");
+                }
             });
     }
 
@@ -3454,10 +3456,11 @@ impl Renderer {
         let mut sky_transition = crate::sky_transition::Machine::new(
             crate::sky_transition::Triple(sky.day_set().min(2) as u8),
         );
-        let _ = sky_transition.author(
-            crate::sky_transition::Triple(sky.day_set().min(2) as u8),
-            crate::sky_transition::Triple(sky.night_set().min(2) as u8),
-        );
+        let day = crate::sky_transition::Triple(sky.day_set().min(2) as u8);
+        let night = crate::sky_transition::Triple(sky.night_set().min(2) as u8);
+        if !sky_transition.author(day, night) && day != night {
+            eprintln!("[Sky] could not install authored day/night pairing {day:?}/{night:?}; retaining the machine defaults");
+        }
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
@@ -4863,7 +4866,9 @@ impl Renderer {
                 .name("pwe-raywatcher-dxr-probe".to_string())
                 .spawn(move || {
                     let result = crate::modules::raywatcher::dxr::probe_hardware_rt(&worker_device);
-                    let _ = tx.send(result);
+                    if tx.send(result).is_err() {
+                        eprintln!("[Raywatcher] result receiver disconnected before background work completed");
+                    }
                 }) {
                 Ok(_) => self.raywatcher_hw_probe_init = Some(rx),
                 Err(err) => {
@@ -5046,7 +5051,7 @@ impl Renderer {
             ^ (u64::from(self.world_done) << 62);
         let t_rw_frame = std::time::Instant::now();
         // Poll any completed background BVH build without blocking the frame.
-        let _ = self.raywatcher_harvest.poll_background_build();
+        drop(self.raywatcher_harvest.poll_background_build());
         if !settings.diagnostics_log {
             self.raywatcher_diag_last_write = None;
         } else if self
@@ -5420,7 +5425,9 @@ impl Renderer {
                             worker_hardware,
                             result.is_ok()
                         );
-                        let _ = tx.send(result);
+                        if tx.send(result).is_err() {
+                            eprintln!("[Raywatcher] result receiver disconnected before background work completed");
+                        }
                     });
                 match spawn {
                     Ok(_) => {
@@ -6475,7 +6482,7 @@ impl Renderer {
         // write it, so a frame with no producer still hands the motion-vector
         // pass a zeroed surface instead of the previous frame's vectors.
         {
-            let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
@@ -8680,7 +8687,9 @@ pub fn run(
                         menu_page = menu_page.right_click(captured);
                         keys.clear();
                         if captured {
-                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                                eprintln!("[Input] releasing mouse capture failed: {error}");
+                            }
                             window.set_cursor_visible(true);
                             captured = false;
                         }
@@ -8773,7 +8782,9 @@ pub fn run(
                     // application never sends us its KeyUp event.
                     keys.clear();
                     if !focused {
-                        let _ = window.set_cursor_grab(CursorGrabMode::None);
+                        if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                            eprintln!("[Input] releasing mouse capture failed: {error}");
+                        }
                         window.set_cursor_visible(true);
                         captured = false;
                     }
@@ -10659,7 +10670,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                             menu_page = MenuPage::Closed;
                                                             keys.clear();
                                                             if captured {
-                                                                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                                                                if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                                                                    eprintln!("[Input] releasing mouse capture failed: {error}");
+                                                                }
                                                                 window.set_cursor_visible(true);
                                                                 captured = false;
                                                             }
@@ -10814,7 +10827,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             timestamp_writes: None,
                                             occlusion_query_set: None,
                                         });
-                                        let _ = &mut pass;
+                                        drop(pass);
                                     }
                                     renderer.queue.submit(Some(encoder.finish()));
                                     ui_visible = true;
@@ -11162,7 +11175,9 @@ fn read_target_pixels(
     renderer.queue.submit(Some(e.finish()));
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if tx.send(r).is_err() {
+            eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+        }
     });
     renderer.device.poll(wgpu::Maintain::Wait);
     rx.recv()
@@ -11510,7 +11525,9 @@ pub fn preview(
     renderer.queue.submit(Some(e.finish()));
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if tx.send(r).is_err() {
+            eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+        }
     });
     renderer.device.poll(wgpu::Maintain::Wait);
     rx.recv()
