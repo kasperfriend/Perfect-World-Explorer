@@ -651,7 +651,11 @@ impl Raywatcher {
         use std::fmt::Write;
         let _ = writeln!(out, "[{SECTION}]");
         let _ = writeln!(out, "mode={}", self.settings.mode.token());
-        let _ = writeln!(out, "enable_nrd_denoiser={}", u8::from(self.settings.enable_nrd_denoiser));
+        let _ = writeln!(
+            out,
+            "enable_nrd_denoiser={}",
+            u8::from(self.settings.enable_nrd_denoiser)
+        );
         let _ = writeln!(
             out,
             "reconstruction={}",
