@@ -1431,7 +1431,7 @@ pub fn read_entries_in(
                 range_indices.clear();
             }
         }
-        if !ranges.is_empty() && crate::direct_storage::read_ranges(&first_and_rest[0].0, &mut ranges) {
+        if !ranges.is_empty() && direct_storage::read_ranges(&first_and_rest[0].0, &mut ranges) {
             for &index in &range_indices {
                 direct_storage_done[index] = true;
             }
