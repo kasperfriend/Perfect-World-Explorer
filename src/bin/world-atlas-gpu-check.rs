@@ -28,19 +28,6 @@ mod diagnostics {
     pub use crate::diag_stub::diagnostics::*;
     pub fn session(_line: &str) {}
 }
-// The isolated GPU atlas harness does not construct the native FSR/DX12
-// integration. Its DirectStorage GPU sidecar path intentionally declines and
-// exercises the production CPU-upload fallback instead.
-#[cfg(windows)]
-mod fsr {
-    pub(crate) fn raw_dx12(
-        _device: &wgpu::Device,
-    ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
-        Err("native DX12 interop is disabled in the isolated atlas check".into())
-    }
-}
-#[cfg(not(windows))]
-mod fsr {}
 // The world-page cache uses the optional codec bridge; this target compiles
 // the SDK-absent fallback on non-Windows CI.
 #[path = "../direct_storage.rs"]
