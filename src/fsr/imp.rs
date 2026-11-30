@@ -1029,8 +1029,8 @@ impl FsrComposite {
     }
 }
 
-/// Pick the provider version id to force. Prefers the exact version the app
-/// was built against; otherwise the newest enumerated provider wins.
+/// Native resources consumed by the FFX upscaler. All optional texture
+/// bindings are explicit in the create context and dispatch descriptor.
 struct FsrNatives {
     color: NativeTexture2D,
     depth: NativeTexture2D,
@@ -1222,7 +1222,12 @@ impl NativeCommandRing {
             }
         }
         let slot = &mut self.slots[index];
-        slot.allocator.reset();
+        let allocator_hr = slot.allocator.reset();
+        if allocator_hr < 0 {
+            return Err(format!(
+                "{tag}: ID3D12CommandAllocator::Reset failed (HRESULT 0x{allocator_hr:08x})"
+            ));
+        }
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
@@ -1246,7 +1251,12 @@ impl NativeCommandRing {
         if slot.retired != 0 && self.fence.get_value() < slot.retired {
             return Ok(None);
         }
-        slot.allocator.reset();
+        let allocator_hr = slot.allocator.reset();
+        if allocator_hr < 0 {
+            return Err(format!(
+                "{tag}: ID3D12CommandAllocator::Reset failed (HRESULT 0x{allocator_hr:08x})"
+            ));
+        }
         let hr = slot
             .list
             .reset(&slot.allocator, d3d12::PipelineState::null());
@@ -1353,16 +1363,38 @@ impl NativeCommandRing {
         Ok(())
     }
 
-    /// Wait for all tracked submissions during teardown. The same finite
-    /// timeout as normal slot acquisition applies here: a lost device or a
-    /// failed queue signal must not trap the render thread in an infinite wait.
+    /// Wait for every successfully signalled submission before releasing its
+    /// allocator/list resources. A known fence value must complete before the
+    /// resources can be destroyed; D3D12 signals the fence with UINT64_MAX on
+    /// device removal, which also releases this wait. A failed Signal is handled
+    /// separately by `fault`, because that value is not a valid completion target.
     pub(crate) fn wait_idle(&self) {
         if let Some(reason) = self.fault.as_deref() {
-            eprintln!("[{}] skipping D3D12 idle wait because the ring cannot track its last submission: {reason}", self.tag);
+            eprintln!("[{}] skipping D3D12 fence wait after failed queue submission: {reason}", self.tag);
             return;
         }
-        if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
-            eprintln!("[{}] D3D12 teardown fence wait failed: {error}", self.tag);
+        while self.fence.get_value() < self.fence_value {
+            let hr = self.fence.set_event_on_completion(self.fence_event, self.fence_value);
+            if hr < 0 {
+                eprintln!(
+                    "[{}] registering teardown fence wait failed (HRESULT 0x{hr:08x}); checking again",
+                    self.tag
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            match self.fence_event.wait(1000) {
+                WAIT_OBJECT_0 => {}
+                WAIT_FAILED => {
+                    eprintln!("[{}] teardown fence event wait failed; checking again", self.tag);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => {
+                    // WAIT_TIMEOUT is expected while GPU work is still in flight.
+                    // Always re-check the fence, rather than treating an event
+                    // wake as proof that this target completed.
+                }
+            }
         }
     }
 }
@@ -1414,9 +1446,9 @@ impl FsrUpscaler {
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
 
-        // Enumerate the providers the loader can reach and force the newest
-        // FSR 4.1-compatible one available; GetVersions needs only the device
-        // pointer carried by the query desc itself.
+        // Enumerate providers and honor the user's selected FSR major exactly.
+        // Automatic mode may choose the newest advertised provider. GetVersions
+        // needs only the device pointer carried by the query descriptor.
         let mut count: u64 = 0;
         let mut probe = FfxQueryDescGetVersions {
             header: FfxApiHeader::new(FFX_API_QUERY_DESC_TYPE_GET_VERSIONS),

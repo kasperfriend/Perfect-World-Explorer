@@ -33,8 +33,9 @@
 //! first, then the native lists execute, then the proxy presents. The native
 //! lists restore every tracked state so wgpu's tracker never desynchronises.
 
+use super::choose_version_for_major;
 use super::imp::{
-    choose_version_for_major, raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader,
+    raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader,
     FfxApiResource, FfxCreateBackendDX12Desc, FfxLoader, FfxOverrideVersion,
     FfxQueryDescGetVersions, NativeTexture2D, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
     FFX_API_RESOURCE_STATE_RENDER_TARGET, FFX_API_SURFACE_FORMAT_R16G16_FLOAT,
