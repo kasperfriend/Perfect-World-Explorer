@@ -9347,6 +9347,8 @@ mod persistent_shader_cache_tests {
 mod raywatcher_froxel_optimization_tests {
     use super::*;
 
+    const DXR_SHADER_SOURCE: &str = include_str!("dxr_trace.hlsl");
+
     #[test]
     fn asynchronous_froxel_updates_keep_parity_stable_on_skipped_frames() {
         assert_eq!(fog_froxel_update_state(0), (0, true));
