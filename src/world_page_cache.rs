@@ -52,7 +52,7 @@ pub(crate) fn identity(
     }
     let root = element.canonicalize().ok()?;
     let mut hash = Sha256::new();
-    hash.update(b"PWWORLD-FINAL-PAGES-V1");
+    hash.update(b"PWWORLD-FINAL-PAGES-V2");
     hash.update(FORMAT.to_le_bytes());
     hash.update((std::mem::size_of::<crate::gpu::Vertex>() as u64).to_le_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
@@ -253,6 +253,8 @@ fn encode_blocks(path: &Path) -> std::io::Result<()> {
     let mut output = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     output.write_all(BLOCK_MAGIC)?;
     let mut raw = vec![0u8; IO_CHUNK];
+    let mut compressed_blocks = 0usize;
+    let mut raw_blocks = 0usize;
     loop {
         let mut used = 0;
         while used < raw.len() {
@@ -264,8 +266,14 @@ fn encode_blocks(path: &Path) -> std::io::Result<()> {
         let block = &raw[..used];
         let compressed = crate::direct_storage::gdeflate_compress(block);
         let (codec, payload) = match compressed {
-            Some(bytes) if bytes.len() < block.len() => (1u8, bytes),
-            _ => (0u8, block.to_vec()),
+            Some(bytes) if bytes.len() < block.len() => {
+                compressed_blocks += 1;
+                (1u8, bytes)
+            }
+            _ => {
+                raw_blocks += 1;
+                (0u8, block.to_vec())
+            }
         };
         let stored_len = u32::try_from(payload.len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stored block too large"))?;
@@ -281,6 +289,9 @@ fn encode_blocks(path: &Path) -> std::io::Result<()> {
     output.sync_all()?;
     drop(output);
     drop(input);
+    crate::diagnostics::session(&format!(
+        "[WorldPageCache] v2 blocks published: {compressed_blocks} GDeflate, {raw_blocks} raw fallback blocks"
+    ));
     fs::remove_file(path)?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -323,7 +334,10 @@ impl BlockReader {
         let decoded = match codec[0] {
             0 if stored_len == raw_len => payload,
             1 => crate::direct_storage::gdeflate_decompress(&payload, raw_len)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "GDeflate decode unavailable or failed"))?,
+                .ok_or_else(|| {
+                    crate::diagnostics::session("[WorldPageCache] GDeflate block decode failed; invalidating cache and rebuilding through normal world loading");
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "GDeflate decode unavailable or failed")
+                })?,
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown world-page block codec")),
         };
         if Sha256::digest(&decoded).as_slice() != expected_hash {
