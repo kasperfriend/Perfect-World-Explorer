@@ -989,14 +989,20 @@ impl Harvester {
                     near_terrain_lod[3], near_triangle_count,
                     near_started.elapsed().as_secs_f64() * 1000.0,
                 );
-                if tx.send(BgBuildResult {
-                    sig, eye, far_bucket, terrain_generation, content_hash, config,
-                    scene: std::sync::Arc::new(near_scene),
-                    triangles: near_triangle_count,
-                    final_pass: false,
-                    instances: near_instance_count,
-                    note: near_note,
-                }).is_err() { return; }
+                if near_triangle_count > 0 {
+                    if tx.send(BgBuildResult {
+                        sig, eye, far_bucket, terrain_generation, content_hash, config,
+                        scene: std::sync::Arc::new(near_scene),
+                        triangles: near_triangle_count,
+                        final_pass: false,
+                        instances: near_instance_count,
+                        note: near_note,
+                    }).is_err() {
+                        return;
+                    }
+                } else {
+                    eprintln!("[Raywatcher] near_pass: empty; keeping raster output until full scene is ready");
+                }
                 if worker_cancel.load(Ordering::Relaxed) { return; }
 
                 // Boost #18: Pre-allocate triangle/material storage to avoid multi-MB Vec reallocations.
@@ -3139,6 +3145,46 @@ mod tests {
             harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 5, 43),
             "an intentional config change remains immediate"
         );
+    }
+
+    #[test]
+    fn background_build_publishes_near_then_final_without_clearing_worker_early() {
+        let mut harvester = Harvester::new();
+        let config = HarvestConfig::default();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let sig = frustum_signature(config, eye, Vec3::Z, 1200.0, 0, 7);
+        let scene = std::sync::Arc::new(SceneGeometry::build_triangles_only(
+            Vec::new(),
+            Vec::new(),
+        ));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        harvester.pending_bg = Some(rx);
+        harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
+
+        for final_pass in [false, true] {
+            tx.send(BgBuildResult {
+                sig,
+                eye,
+                far_bucket: 9,
+                terrain_generation: 0,
+                content_hash: 7,
+                config,
+                scene: std::sync::Arc::clone(&scene),
+                triangles: 0,
+                final_pass,
+                instances: 0,
+                note: None,
+            })
+            .unwrap();
+        }
+
+        assert!(harvester.poll_background_build().is_some());
+        assert!(harvester.is_building_in_background());
+        assert!(!harvester.cached_final);
+        assert!(harvester.poll_background_build().is_some());
+        assert!(!harvester.is_building_in_background());
+        assert!(harvester.cached_final);
     }
 
     #[test]
