@@ -154,7 +154,10 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("[Raywatcher] reading shader-cache metadata {} failed: {error}", path.display());
+            eprintln!(
+                "[Raywatcher] reading shader-cache metadata {} failed: {error}",
+                path.display()
+            );
             return None;
         }
     };
@@ -167,7 +170,10 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("[Raywatcher] reading shader cache {} failed: {error}", path.display());
+            eprintln!(
+                "[Raywatcher] reading shader cache {} failed: {error}",
+                path.display()
+            );
             remove_cache_file(&path, "removing unreadable shader cache");
             return None;
         }
