@@ -51,11 +51,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
 | `src/effect_preview.rs` | 749 | `let-underscore` | **named** | `let _ = sender.send(result);` |
-| `src/far_trees_gpu.rs` | 1897 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1937 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1946 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
-| `src/far_trees_gpu.rs` | 1969 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
-| `src/far_trees_gpu.rs` | 1986 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1885 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1925 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1934 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
+| `src/far_trees_gpu.rs` | 1957 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1974 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/fsr/fg.rs` | 333 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 568 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 578 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
