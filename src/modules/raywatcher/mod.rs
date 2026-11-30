@@ -194,6 +194,7 @@ impl Raywatcher {
                 != self.settings.volumetric_fog_light_radius_scale
             || settings.volumetric_fog_local_light_strength
                 != self.settings.volumetric_fog_local_light_strength
+            || settings.volumetric_fog_volumes != self.settings.volumetric_fog_volumes
             || settings.debug_view != self.settings.debug_view
         {
             self.pending_reset = true;
@@ -844,6 +845,14 @@ impl Raywatcher {
             "volumetric_fog_local_light_strength={}",
             self.settings.volumetric_fog_local_light_strength
         );
+        for (index, volume) in self.settings.volumetric_fog_volumes.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "volumetric_fog_volume_{index}={},{},{},{},{},{}",
+                volume.center.x, volume.center.y, volume.center.z,
+                volume.radius, volume.density, volume.edge_softness
+            );
+        }
         for (name, on) in [
             ("shadows", effects.shadows),
             ("lighting", effects.lighting),
@@ -1001,6 +1010,19 @@ impl Raywatcher {
         if let Some(v) = get("volumetric_fog_local_light_strength").and_then(|v| v.parse().ok()) {
             s.volumetric_fog_local_light_strength = v;
         }
+        s.volumetric_fog_volumes.clear();
+        for index in 0..frame::MAX_LOCAL_FOG_VOLUMES {
+            let Some(encoded) = get(&format!("volumetric_fog_volume_{index}")) else { continue; };
+            let values: Option<Vec<f32>> = encoded.split(',')
+                .map(|part| part.trim().parse::<f32>().ok())
+                .collect();
+            if let Some(values) = values.filter(|values| values.len() == 6) {
+                s.volumetric_fog_volumes.push(frame::LocalFogVolume::new(
+                    glam::Vec3::new(values[0], values[1], values[2]),
+                    values[3], values[4], values[5],
+                ));
+            }
+        }
         if let Some(v) = get("camera_light_enabled").and_then(parse_flag) {
             s.camera_light_enabled = v;
         }
@@ -1041,6 +1063,7 @@ impl Raywatcher {
                 != self.settings.volumetric_fog_light_radius_scale
             || s.volumetric_fog_local_light_strength
                 != self.settings.volumetric_fog_local_light_strength
+            || s.volumetric_fog_volumes != self.settings.volumetric_fog_volumes
             || s.debug_view != self.settings.debug_view;
         self.settings = s;
         if reset {
