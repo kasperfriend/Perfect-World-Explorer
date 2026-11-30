@@ -186,8 +186,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_objects.rs` | 730 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
 | `src/world_objects.rs` | 736 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
 | `src/world_objects.rs` | 984 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
-| `src/world_objects.rs` | 1570 | `ok-question` | **probe** | `let count = u32::try_from(list.cmds.len()).ok()?;` |
-| `src/world_objects.rs` | 1598 | `ok-question` | **probe** | `let mut slots = self.slots.lock().ok()?;` |
+| `src/world_objects.rs` | 1583 | `ok-question` | **probe** | `let count = u32::try_from(list.cmds.len()).ok()?;` |
+| `src/world_objects.rs` | 1611 | `ok-question` | **probe** | `let mut slots = self.slots.lock().ok()?;` |
 | `src/world_page_cache.rs` | 53 | `ok-question` | **probe** | `let root = element.canonicalize().ok()?;` |
 | `src/world_page_cache.rs` | 62 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
