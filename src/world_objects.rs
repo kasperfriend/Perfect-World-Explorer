@@ -1454,6 +1454,16 @@ pub struct GpuCullBatch {
     multi_draw: bool,
 }
 
+impl GpuCullBatch {
+    pub(crate) fn args_buffer(&self) -> &wgpu::Buffer {
+        &self.args
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 impl GpuCuller {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -1549,7 +1559,8 @@ impl GpuCuller {
             size: capacity as u64 * crate::indirect_args::DRAW_ARGS,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         }));
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2771,3 +2782,90 @@ mod raywatcher_extract_tests {
         );
     }
 }
+#[cfg(test)]
+mod gpu_culler_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a software Vulkan adapter; run in the dedicated CI regression step"]
+    fn gpu_world_culler_executes_and_updates_indirect_visibility() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+        .expect("software Vulkan adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("world culler regression device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        ))
+        .expect("world culler regression device");
+
+        let culler = GpuCuller::new(&device).expect("world culler compute pipeline");
+        let mut list = WorldDrawList::default();
+        for index in 0..64u32 {
+            let (min, max) = if index < 32 {
+                ([-1.0; 3], [1.0; 3])
+            } else {
+                ([20.0, -1.0, -1.0], [21.0, 1.0, 1.0])
+            };
+            list.cmds.push(WorldDrawCmd {
+                page: 0,
+                start: index * 3,
+                end: index * 3 + 3,
+                min,
+                max,
+                has_sdr: false,
+            });
+        }
+        let frustum = [
+            [1.0, 0.0, 0.0, 10.0],
+            [-1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("world culler regression encoder"),
+        });
+        let batch = culler
+            .prepare(&device, &queue, &mut encoder, &list, &frustum)
+            .expect("GPU culling batch");
+        assert_eq!(batch.count(), 64);
+
+        let byte_len = u64::from(batch.count()) * crate::indirect_args::DRAW_ARGS;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world culler indirect visibility readback"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(batch.args_buffer(), 0, &readback, 0, byte_len);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().expect("map callback").expect("map indirect visibility");
+        let mapped = slice.get_mapped_range();
+        for index in 0..64usize {
+            let offset = index * crate::indirect_args::DRAW_ARGS as usize + 4;
+            let instances = u32::from_le_bytes(
+                mapped[offset..offset + 4].try_into().expect("instance count bytes"),
+            );
+            assert_eq!(instances, u32::from(index < 32), "command {index}");
+        }
+        drop(mapped);
+        readback.unmap();
+    }
+}
+
