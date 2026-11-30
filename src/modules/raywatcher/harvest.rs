@@ -1015,6 +1015,11 @@ impl Harvester {
         //    `far`.
         let mut terrain_lod_tris = [0usize; 4];
         if let Some(ground_fn) = ground {
+            // Compute the remaining budget before borrowing the triangle vector
+            // mutably for the terrain emitter.
+            let terrain_budget = MAX_SCENE_TRIANGLES
+                .saturating_sub(triangles.len())
+                .saturating_sub(direct_proxy_reserve);
             terrain_lod_tris = push_terrain_frustum_cancellable(
                 &mut triangles,
                 &mut materials,
@@ -1024,7 +1029,7 @@ impl Harvester {
                 base_cell.max(0.5),
                 config,
                 ground_fn,
-                MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()).saturating_sub(direct_proxy_reserve),
+                terrain_budget,
                 None,
             )
             .unwrap_or([0; 4]);
