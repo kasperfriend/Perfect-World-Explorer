@@ -28,7 +28,7 @@ A normal wgpu render/compute pipeline is still device-bound and rebuilt when the
 
 ## Scene identity, storage limits and tree reuse
 
-The harvested-scene key includes the immutable terrain-source fingerprint, per-page ray-geometry fingerprints, the loaded tree-species fingerprint, water geometry, harvest configuration, camera/frustum inputs, LOD scale and the active CPU-BVH/DXR mode. The cache stores the triangle/material arrays, BVH nodes and order, bounds and build metadata. Each file has a format version, key and SHA-256 payload checksum; invalid files are deleted and rebuilt.
+The harvested-scene key includes the full 256-bit world-content digest (covering the immutable terrain-source fingerprint and every per-page ray-geometry fingerprint), the loaded tree-species fingerprint, water geometry, harvest configuration, camera/frustum inputs, LOD scale and the active CPU-BVH/DXR mode. The shorter 64-bit content value remains only a fast in-memory rebuild signature; it is not used as the persistent cache's sole content identity. The cache stores the triangle/material arrays, BVH nodes and order, bounds and build metadata. Each file has a format version, key and SHA-256 payload checksum; invalid files are deleted and rebuilt.
 
 - One scene-cache file is limited to 512 MiB.
 - The scene-cache directory is pruned oldest-first to a 2 GiB total budget, while protecting the entry currently being written.
@@ -55,7 +55,7 @@ Content snapshots are coalesced for 1.5 seconds. Every distinct terrain/content/
 
 The world-terrain startup upload path submits bounded batches and calls Maintain::Poll instead of waiting for GPU completion on the render thread. Queue ordering keeps later draws behind the uploads, while completed staging resources can retire as the device progresses. The two Maintain::Wait calls remaining in the terrain upload file are test readbacks. Other waits elsewhere are scoped to asynchronous pipeline validation, swapchain handover, SDK initialization or explicit readback; they are not the main-thread terrain startup flush removed here.
 
-Raywatcher build timing is always written to the diagnostics log raywatcher-builds.log; it does not require an environment variable. The snapshot includes near-pass time, terrain sampling, tree harvesting, real-mesh proxy work, BVH build, GPU upload, shader-module creation, DXR BLAS/TLAS, DXR PSO creation, DXR resource setup and total time. DXR resource timing is correlated with the scene build even when the near scene initializes the GPU before the far pass finishes.
+Raywatcher build timing is always written to the diagnostics log raywatcher-builds.log; it does not require an environment variable. The log retains at most 256 recent build rows and updates the active build row as phases complete. Its CPU worker duration already includes the near pass; near-pass time is shown separately as a sub-phase and is not added a second time. The snapshot also includes terrain sampling, tree harvesting, real-mesh proxy work, BVH build, GPU upload, shader-module creation, DXR BLAS/TLAS, DXR PSO creation and DXR resource setup. GPU/DXR setup is asynchronous and can overlap CPU harvesting, so the aggregate work duration is not a substitute for a measured end-to-end wall-clock startup time. DXR resource timing is correlated with the scene build even when the near scene initializes the GPU before the far pass finishes.
 
 ## Validation boundary
 
