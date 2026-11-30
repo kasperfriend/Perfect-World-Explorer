@@ -7,9 +7,7 @@
 # the fallback does not discard authored content or failure information.
 
 
-src/gfx_player.rs:3348 probe root shake scans controls for the optional Fractal control; a non-Fractal control is not a shake and find_map continues to the next control
 src/grass_random.rs:144 probe a terrain patch with no active grass cells emits no instances; the iterator advances to the next patch
-src/model_draw_gpu.rs:727 probe an alpha mesh without its optional alpha receiver is not drawable in this pass; the caller has no alpha submission to make
 
 
 
