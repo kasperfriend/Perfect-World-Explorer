@@ -266,8 +266,8 @@ fn store_to(root: &Path, key: &[u8; 32], scene: &SceneGeometry) -> Result<(), St
     fs::create_dir_all(root).map_err(|error| format!("{}: {error}", root.display()))?;
     let path = cache_path(root, key);
     let payload = encode_payload(scene);
-    if payload.len() as u64 > MAX_FILE_BYTES {
-        return Err("scene payload exceeds the cache file size limit".into());
+    if payload.len().saturating_add(HEADER_BYTES) as u64 > MAX_FILE_BYTES {
+        return Err("scene file exceeds the cache file size limit".into());
     }
     let bytes = encode_file(key, &payload);
     let temp = path.with_extension(format!(

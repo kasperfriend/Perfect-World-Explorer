@@ -542,6 +542,7 @@ fn scene_cache_key(
     base_cell: f32,
     terrain_generation: u64,
     content_hash: u64,
+    content_fingerprint: [u8; 32],
     page_tri_budget: usize,
     tree_harvest: TreeHarvestConfig,
     skip_cpu_bvh: bool,
@@ -551,7 +552,7 @@ fn scene_cache_key(
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"PWE-RAYWATCHER-SCENE-INPUT-1");
+    hash.update(b"PWE-RAYWATCHER-SCENE-INPUT-2");
     for value in [
         config.radius,
         config.min_instance_size,
@@ -580,6 +581,7 @@ fn scene_cache_key(
     hash.update((config.max_instances as u64).to_le_bytes());
     hash.update(terrain_generation.to_le_bytes());
     hash.update(content_hash.to_le_bytes());
+    hash.update(content_fingerprint);
     hash.update((page_tri_budget as u64).to_le_bytes());
     hash.update((tree_harvest.triangle_budget as u64).to_le_bytes());
     hash.update(tree_harvest.source_fingerprint);
@@ -943,6 +945,7 @@ impl Harvester {
         base_cell: f32,
         terrain_generation: u64,
         content_hash: u64,
+        content_fingerprint: [u8; 32],
         ground: Option<Box<dyn Fn(f32, f32) -> f32 + Send>>,
         page_tris: Vec<std::sync::Arc<[crate::world_objects::RtMeshTriangle]>>,
         near_page_count: usize,
@@ -1001,6 +1004,7 @@ impl Harvester {
                     base_cell,
                     terrain_generation,
                     content_hash,
+                    content_fingerprint,
                     page_tri_budget,
                     tree_harvest,
                     skip_cpu_bvh,

@@ -4405,6 +4405,8 @@ impl Renderer {
         let content_digest = content_hasher.finalize();
         let content_hash =
             u64::from_le_bytes(content_digest[..8].try_into().expect("SHA-256 prefix"));
+        let mut content_fingerprint = [0u8; 32];
+        content_fingerprint.copy_from_slice(&content_digest);
         let t_rw_frame = std::time::Instant::now();
         // Poll any completed background BVH build without blocking the frame.
         let _ = self.raywatcher_harvest.poll_background_build();
@@ -4637,6 +4639,7 @@ impl Renderer {
                 base_cell,
                 0,
                 content_hash,
+                content_fingerprint,
                 ground_box,
                 page_tris,
                 near_page_count,
