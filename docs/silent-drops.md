@@ -4,10 +4,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 8 |
+| named | 9 |
 | unreachable | 0 |
-| probe | 40 |
-| fix | 0 |
+| probe | 44 |
+| fix | 22 |
 | ? | 0 |
 
 ## Sites
@@ -32,10 +32,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 1804 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 1850 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 5920 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 6892 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 1811 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 1857 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 6873 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -45,6 +44,34 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/harvest.rs` | 392 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/harvest.rs` | 400 | `unwrap_or_default` | **fix** | `let previous = std::fs::read_to_string(&path).unwrap_or_default();` |
+| `src/modules/raywatcher/mod.rs` | 854 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 859 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 864 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 869 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 874 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 879 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 884 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 889 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 894 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 899 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 904 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 913 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");` |
+| `src/modules/raywatcher/mod.rs` | 919 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");` |
+| `src/modules/raywatcher/mod.rs` | 921 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 926 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 931 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/mod.rs` | 937 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/scene_cache.rs` | 109 | `ok-question` | **probe** | `let raw = u64::from_le_bytes(bytes.get(*offset..end)?.try_into().ok()?);` |
+| `src/modules/raywatcher/scene_cache.rs` | 155 | `ok-question` | **probe** | `let depth = u32::from_le_bytes(tail[..4].try_into().ok()?);` |
+| `src/modules/raywatcher/scene_cache.rs` | 156 | `ok-question` | **probe** | `let widest_leaf = u32::from_le_bytes(tail[4..8].try_into().ok()?);` |
+| `src/modules/raywatcher/scene_cache.rs` | 210 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != VERSION` |
+| `src/modules/raywatcher/scene_cache.rs` | 215 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[44..52].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/scene_cache.rs` | 240 | `let-underscore` | **fix** | `let _ = fs::remove_file(&path);` |
+| `src/modules/raywatcher/scene_cache.rs` | 247 | `let-underscore` | **named** | `let _ = fs::remove_file(&path);` |
+| `src/modules/raywatcher/scene_cache.rs` | 289 | `let-underscore` | **fix** | `let _ = fs::remove_file(&temp);` |
+| `src/modules/raywatcher/scene_cache.rs` | 296 | `let-underscore` | **fix** | `let _ = fs::remove_file(&temp);` |
 | `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
@@ -52,9 +79,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/sky_gpu.rs` | 1536 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
-| `src/terrain_store.rs` | 787 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 794 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 829 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 823 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 830 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 865 | `ok-question` | **probe** | `.ok()?` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
