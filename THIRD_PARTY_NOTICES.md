@@ -18,12 +18,13 @@ it, not this page, is authoritative for your copy.
 
 ## NVIDIA Real-time Denoisers (NRD)
 
-**Pinned upstream:** NVIDIA-RTX/NRD, tag `v4.18.1`
-(repository: https://github.com/NVIDIA-RTX/NRD). The NRD API and shader
-permutations must be treated as version-specific; do not silently track
-`master`. This pin is the integration target for REBLUR specular and SIGMA
-shadow denoising. REBLUR diffuse is not enabled unless Raywatcher is changed
-to output a separate noisy diffuse-radiance signal.
+**Pinned upstream:** NVIDIA-RTX/NRD commit `5a28bc77a81d47915c87a6e883559926730733ab`
+(repository: https://github.com/NVIDIA-RTX/NRD/tree/5a28bc77a81d47915c87a6e883559926730733ab).
+This is the immutable source revision inspected for this integration. The NRD
+API and shader permutations must be treated as revision-specific; do not
+silently track `master`. This pin is the integration target for REBLUR specular
+and SIGMA shadow denoising. REBLUR diffuse is not enabled unless Raywatcher is
+changed to output a separate noisy diffuse-radiance signal.
 
 **License:** NVIDIA RTX SDKs License, supplied by upstream as
 `LICENSE.txt` (not MIT). Copyright remains with NVIDIA Corporation and its
