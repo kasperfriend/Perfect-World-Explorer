@@ -400,9 +400,7 @@ pub fn pinned_picture() -> Option<Pic> {
     let raw = match raw.into_string() {
         Ok(raw) => raw,
         Err(raw) => {
-            eprintln!(
-                "PWE_LOADING_PICTURE is not valid Unicode ({raw:?}); ignoring the pin"
-            );
+            eprintln!("PWE_LOADING_PICTURE is not valid Unicode ({raw:?}); ignoring the pin");
             return None;
         }
     };
