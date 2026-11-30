@@ -1346,10 +1346,14 @@ type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 /// GPU-side per-command frustum culling for the frozen whole-world scenery
 /// submission list. Each command retains its original order and index range;
 /// the compute pass only changes its indirect instance count from one to zero.
+const GPU_CULL_MIN_COMMANDS: usize = 64;
+
 pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     multi_draw: bool,
+    slots: std::sync::Mutex<Vec<GpuCullSlot>>,
+    next_slot: std::sync::atomic::AtomicUsize,
 }
 
 #[repr(C)]
@@ -1384,9 +1388,9 @@ fn finite3(v: vec3<f32>) -> bool {
     return all(v >= vec3<f32>(-3.0e38)) && all(v <= vec3<f32>(3.0e38));
 }
 
-// Invalid bounds are kept visible: culling must never hide an object because
-// an asset supplied a non-finite or inverted box.
 fn visible(b: Bounds) -> bool {
+    // Invalid or inverted bounds are fail-open so uncertain asset data can
+    // never make visible scenery disappear.
     if !finite3(b.min.xyz) || !finite3(b.max.xyz) || any(b.min.xyz > b.max.xyz) {
         return true;
     }
@@ -1411,8 +1415,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+struct GpuCullSlot {
+    capacity: usize,
+    bounds: wgpu::Buffer,
+    args: std::sync::Arc<wgpu::Buffer>,
+    params: wgpu::Buffer,
+    bind: std::sync::Arc<wgpu::BindGroup>,
+}
+
 pub struct GpuCullBatch {
-    args: wgpu::Buffer,
+    args: std::sync::Arc<wgpu::Buffer>,
     count: u32,
     multi_draw: bool,
 }
@@ -1473,21 +1485,70 @@ impl GpuCuller {
             pipeline,
             layout,
             multi_draw: crate::indirect_args::multi_draw(device),
+            slots: std::sync::Mutex::new(Vec::new()),
+            next_slot: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    /// Encode a culling dispatch and return the same ordered draw records for
-    /// the following render pass. Resource-limit or empty-list cases return
-    /// None so the caller can use the established CPU culling path unchanged.
+    /// Start a new renderer frame. Each view gets a distinct persistent slot,
+    /// preventing later queue writes from overwriting arguments recorded for
+    /// an earlier reflection/refraction pass in the same submission.
+    pub fn begin_frame(&self) {
+        self.next_slot.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn make_slot(
+        &self,
+        device: &wgpu::Device,
+        capacity: usize,
+    ) -> GpuCullSlot {
+        let bounds = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("persistent whole-world culling bounds"),
+            size: (capacity * std::mem::size_of::<GpuCullBounds>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let args = std::sync::Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("persistent GPU-generated world draw arguments"),
+            size: capacity as u64 * crate::indirect_args::DRAW_ARGS,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("persistent world culling parameters"),
+            size: std::mem::size_of::<GpuCullParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = std::sync::Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("persistent whole-world culling bindings"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: bounds.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
+            ],
+        }));
+        GpuCullSlot { capacity, bounds, args, params, bind }
+    }
+
     pub fn prepare(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         list: &WorldDrawList,
         frustum: &[[f32; 4]; 6],
     ) -> Option<GpuCullBatch> {
         let count = u32::try_from(list.cmds.len()).ok()?;
-        if count == 0 {
+        if count < GPU_CULL_MIN_COMMANDS as u32 {
+            return None;
+        }
+        let workgroups = count.div_ceil(64);
+        let limits = device.limits();
+        if workgroups > limits.max_compute_workgroups_per_dimension {
             return None;
         }
         let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
@@ -1499,7 +1560,7 @@ impl GpuCuller {
             .collect();
         let bounds_bytes = bytemuck::cast_slice(&bounds);
         let args_bytes = bytemuck::cast_slice(&args);
-        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        let limit = u64::from(limits.max_storage_buffer_binding_size);
         if bounds_bytes.len() as u64 > limit || args_bytes.len() as u64 > limit {
             return None;
         }
@@ -1507,30 +1568,23 @@ impl GpuCuller {
             planes: *frustum,
             count: [count, 0, 0, 0],
         };
-        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world culling frustum parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bounds_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world culling bounds"),
-            contents: bounds_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let args_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world GPU-generated indexed draw arguments"),
-            contents: args_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("whole-world GPU culling bindings"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bounds_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: args_buffer.as_entire_binding() },
-            ],
-        });
+        let slot_index = self.next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (args_buffer, bind) = {
+            let mut slots = self.slots.lock().ok()?;
+            if slot_index >= slots.len() {
+                let capacity = (list.cmds.len().next_power_of_two()).max(GPU_CULL_MIN_COMMANDS);
+                slots.push(self.make_slot(device, capacity));
+            }
+            let slot = &mut slots[slot_index];
+            if slot.capacity < list.cmds.len() {
+                let capacity = list.cmds.len().next_power_of_two();
+                *slot = self.make_slot(device, capacity);
+            }
+            queue.write_buffer(&slot.bounds, 0, bounds_bytes);
+            queue.write_buffer(&slot.args, 0, args_bytes);
+            queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
+            (std::sync::Arc::clone(&slot.args), std::sync::Arc::clone(&slot.bind))
+        };
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("whole-world GPU frustum culling"),
@@ -1538,7 +1592,7 @@ impl GpuCuller {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(workgroups, 1, 1);
         }
         Some(GpuCullBatch { args: args_buffer, count, multi_draw: self.multi_draw })
     }
