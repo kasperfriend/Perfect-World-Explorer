@@ -213,3 +213,55 @@ mod tests {
         assert!(cfg!(not(pwe_directstorage)) || cfg!(windows));
     }
 }
+
+
+/// Compress a byte block with the vendored DirectStorage GDeflate CPU codec.
+/// A missing result means the optional SDK/runtime is unavailable or rejected
+/// the data; callers must retain their existing cache representation.
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) fn gdeflate_compress(input: &[u8]) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn pwe_dstorage_gdeflate_bound(size: usize) -> usize;
+        fn pwe_dstorage_gdeflate_compress(source: *const c_void, source_size: usize, destination: *mut c_void, destination_capacity: usize, destination_size: *mut usize) -> i32;
+    }
+    if input.is_empty() { return None; }
+    let capacity = unsafe { pwe_dstorage_gdeflate_bound(input.len()) };
+    if capacity == 0 {
+        eprintln!("[DirectStorage] GDeflate codec unavailable; retaining uncompressed cache page");
+        return None;
+    }
+    let mut output = vec![0u8; capacity];
+    let mut written = 0usize;
+    let ok = unsafe { pwe_dstorage_gdeflate_compress(input.as_ptr().cast(), input.len(), output.as_mut_ptr().cast(), output.len(), &mut written) };
+    if ok == 0 || written == 0 || written > output.len() {
+        eprintln!("[DirectStorage] GDeflate CPU compression failed; retaining uncompressed cache page");
+        return None;
+    }
+    output.truncate(written);
+    Some(output)
+}
+
+/// Decode one GDeflate block; the expected size comes from the page record.
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn pwe_dstorage_gdeflate_decompress(source: *const c_void, source_size: usize, destination: *mut c_void, destination_capacity: usize, destination_size: *mut usize) -> i32;
+    }
+    if input.is_empty() || expected_size == 0 { return None; }
+    let mut output = vec![0u8; expected_size];
+    let mut written = 0usize;
+    let ok = unsafe { pwe_dstorage_gdeflate_decompress(input.as_ptr().cast(), input.len(), output.as_mut_ptr().cast(), output.len(), &mut written) };
+    if ok == 0 || written != expected_size {
+        eprintln!("[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size");
+        return None;
+    }
+    Some(output)
+}
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) fn gdeflate_compress(_input: &[u8]) -> Option<Vec<u8>> { None }
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) fn gdeflate_decompress(_input: &[u8], _expected_size: usize) -> Option<Vec<u8>> { None }
