@@ -147,10 +147,13 @@ pub struct Files {
 
 impl Files {
     pub fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[WorldHandoff] system clock predates UNIX_EPOCH while naming marker files: {error}");
+                0
+            }
+        };
         let stem = format!("pwe-world-handoff-{}-{nonce}", std::process::id());
         let root = std::env::temp_dir();
         let files = Self {
