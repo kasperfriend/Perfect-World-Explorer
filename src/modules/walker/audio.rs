@@ -340,11 +340,18 @@ impl CharacterAudio {
             .map_err(|e| e.to_string())
             .and_then(|mut file| pck::directory(&mut file));
         let catalog_error = catalog.as_ref().err().cloned();
-        let packed = catalog
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| (entry.name.to_lowercase(), entry))
-            .collect();
+        let packed = match catalog {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| (entry.name.to_lowercase(), entry))
+                .collect(),
+            Err(error) => {
+                // Keep the error in catalog_error for the diagnostic surface;
+                // missing SFX assets must not look like an empty archive.
+                eprintln!("[Walker] could not read {}: {error}", element.join("sfx.pck").display());
+                HashMap::new()
+            }
+        };
         #[cfg(windows)]
         let (tx, rx) = {
             let (tx, input) = std::sync::mpsc::channel();
