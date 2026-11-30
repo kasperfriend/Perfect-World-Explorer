@@ -4973,7 +4973,13 @@ impl RaywatcherGpu {
         // The output is written later by denoising / DLSS RR. They have identical
         // extent and format and their lifetimes do not overlap, so keep separate
         // views but back both with the single output allocation.
-        let (output, output_view) = plane(device, "raywatcher output / full-resolution raster", w, h, COLOUR_FORMAT);
+        let (output, output_view) = plane(
+            device,
+            "raywatcher output / full-resolution raster",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
         let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
@@ -7447,7 +7453,10 @@ mod reflection_sampling_regression_tests {
         let dispatch = GPU_SOURCE
             .find("label: Some(\"raywatcher atrous\"),\n                timestamp_writes: None,")
             .expect("à-trous dispatch");
-        assert!(dispatch < first_copy, "copy iteration 0 only after its dispatch has completed");
+        assert!(
+            dispatch < first_copy,
+            "copy iteration 0 only after its dispatch has completed"
+        );
     }
 
     #[test]
@@ -7488,14 +7497,19 @@ mod reflection_sampling_regression_tests {
             2,
             "constructor and resize must sample the shared output allocation for the trace"
         );
-        assert!(!production_source.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture"));
+        assert!(
+            !production_source.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture")
+        );
         let trace = GPU_SOURCE
             .find("label: Some(\"raywatcher trace\"),\n                timestamp_writes: None,")
             .expect("trace dispatch");
         let temporal = GPU_SOURCE
             .find("label: Some(\"raywatcher temporal\"),\n                timestamp_writes: None,")
             .expect("temporal dispatch");
-        assert!(trace < temporal, "trace must finish reading the raster surface before denoising overwrites it");
+        assert!(
+            trace < temporal,
+            "trace must finish reading the raster surface before denoising overwrites it"
+        );
     }
 
     #[test]
