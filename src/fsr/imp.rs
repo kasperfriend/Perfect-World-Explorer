@@ -1504,14 +1504,13 @@ impl Drop for FsrUpscaler {
 impl FsrUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         fsr_version_major: u32,
     ) -> Result<FsrUpscaler, String> {
-        let _ = queue;
         let loader = FfxLoader::load(sdk_dir)?;
         // Owned clones of the hal handles; the originals belong to wgpu.
         let (raw_device, raw_queue) = raw_dx12(device)?;

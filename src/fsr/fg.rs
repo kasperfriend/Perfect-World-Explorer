@@ -350,7 +350,7 @@ impl FrameGeneration {
     /// `hwnd` must be a valid window handle for this thread's process.
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -358,7 +358,6 @@ impl FrameGeneration {
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
     ) -> Result<FrameGeneration, String> {
-        let _ = queue;
         let loader = FfxLoader::load(sdk_dir)?;
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;

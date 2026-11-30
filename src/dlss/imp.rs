@@ -406,14 +406,13 @@ fn write_evaluate_parameters(
 impl DlssUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         requested_extent: (u32, u32),
         display_extent: (u32, u32),
         format: wgpu::TextureFormat,
         quality: crate::UpscaleQuality,
     ) -> Result<Self, String> {
-        let _ = queue;
         // The mode comes from the shared matrix (`crate::modes`), so the value
         // written to `PerfQualityValue` is the one the table advertises and a
         // mode DLSS does not have is refused here instead of being folded into
