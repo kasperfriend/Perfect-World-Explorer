@@ -131,7 +131,10 @@ impl Xell {
         let logging_rc =
             unsafe { set_logging_callback(context, XELL_LOGGING_LEVEL_WARNING, xell_log_callback) };
         if logging_rc != XELL_RESULT_SUCCESS {
-            crate::xess::diag(&format!("[XeLL] set logging callback failed ({})", xell_result_name(logging_rc)));
+            crate::xess::diag(&format!(
+                "[XeLL] set logging callback failed ({})",
+                xell_result_name(logging_rc)
+            ));
         }
         // Latency reduction is always enabled while XeLL lives. The frame
         // limiter is not used (0 = no cap), matching the engine's own pace.
