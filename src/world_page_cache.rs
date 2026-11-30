@@ -409,7 +409,17 @@ fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<
             gpu_file.seek(SeekFrom::End(0))?;
             return Ok(None);
         }
-        let file_offset = gpu_file.seek(SeekFrom::End(0))?;
+        let current_offset = gpu_file.seek(SeekFrom::End(0))?;
+        let file_offset = current_offset
+            .checked_add(15)
+            .map(|offset| offset & !15)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar alignment overflow")
+            })?;
+        if file_offset != current_offset {
+            const ZERO_PAD: [u8; 16] = [0; 16];
+            gpu_file.write_all(&ZERO_PAD[..(file_offset - current_offset) as usize])?;
+        }
         let stored_size = u32::try_from(compressed.len()).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar block exceeds u32")
         })?;
@@ -521,13 +531,16 @@ fn read_gpu_page_metadata(
         let mut checksum = [0u8; 32];
         read_hashed(file, hash, &mut checksum)?;
         if codec[0] != 1 || stored_size == 0 || raw_size == 0 || raw_size as usize > IO_CHUNK
-            || raw_offset != expected_raw_offset || file_offset != *gpu_end
+            || raw_offset != expected_raw_offset
+            || file_offset % 16 != 0
+            || file_offset < *gpu_end
+            || file_offset - *gpu_end >= 16
             || file_offset.checked_add(u64::from(stored_size)).map_or(true, |end| end > gpu_file_len) {
-            return Err("invalid or non-contiguous GPU page sidecar block".into());
+            return Err("invalid or non-contiguous/aligned GPU page sidecar block".into());
         }
         expected_raw_offset = expected_raw_offset.checked_add(u64::from(raw_size))
             .ok_or("GPU page raw offset overflow")?;
-        *gpu_end = gpu_end.checked_add(u64::from(stored_size)).ok_or("GPU file offset overflow")?;
+        *gpu_end = file_offset.checked_add(u64::from(stored_size)).ok_or("GPU file offset overflow")?;
         chunks.push(crate::world_objects::GpuPageUploadChunk {
             file_offset,
             stored_size,
