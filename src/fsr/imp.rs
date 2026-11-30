@@ -42,6 +42,7 @@ pub(crate) const FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM: u32 = 14;
 pub(crate) const FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB: u32 = 15;
 pub(crate) const FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB: u32 = 12;
 const FFX_UPSCALE_ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
+const FFX_UPSCALE_ENABLE_DEBUG_CHECKING: u32 = 1 << 7;
 const FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE: u32 = 1 << 8;
 const FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB: u32 = 1 << 1;
 
@@ -1125,6 +1126,8 @@ pub(crate) struct NativeCommandRing {
     fence: d3d12::Fence,
     fence_event: d3d12::Event,
     fence_value: u64,
+    fault: Option<String>,
+    tag: String,
 }
 
 impl NativeCommandRing {
@@ -1180,12 +1183,15 @@ impl NativeCommandRing {
             fence,
             fence_event,
             fence_value: 0,
+            fault: None,
+            tag: tag.to_string(),
         })
     }
 
     /// Wait (bounded, only if the slot's previous work has not retired),
     /// reset the slot's allocator and list, and return its index.
     pub(crate) fn acquire(&mut self, tag: &str) -> Result<usize, String> {
+        self.ensure_healthy(tag)?;
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let retired = self.slots[index].retired;
@@ -1219,6 +1225,7 @@ impl NativeCommandRing {
     /// the caller can keep the previous valid AS for this frame instead of
     /// stalling the render thread.
     pub(crate) fn try_acquire(&mut self, tag: &str) -> Result<Option<usize>, String> {
+        self.ensure_healthy(tag)?;
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
         let slot = &mut self.slots[index];
@@ -1249,30 +1256,48 @@ impl NativeCommandRing {
         self.fence_value
     }
 
-    /// Close the slot's list, submit it on `queue`, and stamp it with the new
-    /// fence value so the next `acquire` of this slot waits only if needed.
+    fn ensure_healthy(&self, tag: &str) -> Result<(), String> {
+        match self.fault.as_deref() {
+            Some(reason) => Err(format!(
+                "{tag}: native D3D12 command ring is disabled after an earlier submission failure: {reason}"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Close the slot's list, submit it on `queue`, and stamp it only after
+    /// the queue accepts the fence signal. A failed signal must never become a
+    /// fence value that teardown waits for forever.
     pub(crate) fn retire(
         &mut self,
         index: usize,
         queue: &d3d12::CommandQueue,
         tag: &str,
     ) -> Result<(), String> {
-        let slot = &mut self.slots[index];
-        let hr = slot.list.close();
-        if hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})"
-            ));
+        self.ensure_healthy(tag)?;
+        let next_fence = self.fence_value.checked_add(1).ok_or_else(|| {
+            format!("{tag}: D3D12 fence value overflow")
+        })?;
+        {
+            let slot = &mut self.slots[index];
+            let hr = slot.list.close();
+            if hr < 0 {
+                return Err(format!(
+                    "{tag}: ID3D12GraphicsCommandList::Close failed (HRESULT 0x{hr:08x})"
+                ));
+            }
+            queue.execute_command_lists(std::slice::from_ref(&slot.list.as_list()));
         }
-        queue.execute_command_lists(std::slice::from_ref(&slot.list.as_list()));
-        self.fence_value += 1;
-        slot.retired = self.fence_value;
-        let signal_hr = queue.signal(&self.fence, self.fence_value);
+        let signal_hr = queue.signal(&self.fence, next_fence);
         if signal_hr < 0 {
-            return Err(format!(
-                "{tag}: ID3D12CommandQueue::Signal failed (HRESULT 0x{signal_hr:08x})"
-            ));
+            let error = format!(
+                "{tag}: ID3D12CommandQueue::Signal failed (HRESULT 0x{signal_hr:08x}); the ring cannot safely reuse or wait for this submission"
+            );
+            self.fault = Some(error.clone());
+            return Err(error);
         }
+        self.slots[index].retired = next_fence;
+        self.fence_value = next_fence;
         Ok(())
     }
 
@@ -1314,23 +1339,16 @@ impl NativeCommandRing {
         Ok(())
     }
 
-    /// Block until every submitted slot has retired (Drop paths only). Never
-    /// release allocator/list resources while the GPU may still be executing
-    /// them; device removal completes D3D12 fences with UINT64_MAX.
+    /// Wait for all tracked submissions during teardown. The same finite
+    /// timeout as normal slot acquisition applies here: a lost device or a
+    /// failed queue signal must not trap the render thread in an infinite wait.
     pub(crate) fn wait_idle(&self) {
-        while self.fence.get_value() < self.fence_value {
-            let hr = self
-                .fence
-                .set_event_on_completion(self.fence_event, self.fence_value);
-            if hr < 0 {
-                eprintln!("[FSR] D3D12 fence wait registration failed (HRESULT 0x{hr:08x}); retrying until completion");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            if self.fence_event.wait(u32::MAX) == WAIT_FAILED {
-                eprintln!("[FSR] D3D12 fence event wait failed; retrying until completion");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+        if let Some(reason) = self.fault.as_deref() {
+            eprintln!("[{}] skipping D3D12 idle wait because the ring cannot track its last submission: {reason}", self.tag);
+            return;
+        }
+        if let Err(error) = self.wait_for_fence(self.fence_value, &self.tag) {
+            eprintln!("[{}] D3D12 teardown fence wait failed: {error}", self.tag);
         }
     }
 }
@@ -1363,8 +1381,11 @@ impl Drop for FsrUpscaler {
     fn drop(&mut self) {
         self.ring.wait_idle();
         if !self.context.is_null() {
-            unsafe {
-                (self.loader.destroy_context)(&mut self.context, std::ptr::null());
+            let rc = unsafe {
+                (self.loader.destroy_context)(&mut self.context, std::ptr::null())
+            };
+            if rc != FFX_API_RETURN_OK {
+                super::diag(&format!("[FSR] ffxDestroyContext during upscaler teardown failed (0x{rc:x})"));
             }
         }
     }
@@ -1435,25 +1456,31 @@ impl FsrUpscaler {
             ));
         }
 
-        // Try the selected provider first, then every other advertised
-        // provider newest-first, and finally the loader's own default choice
-        // when the enumeration came back empty. SDK 2.x providers require a
-        // ffxCreateContextDescUpscaleVersion in the chain; every advertised
-        // id is trusted to be create-able, but hardware the SDK under-filters
-        // still reaches us here.
-        let mut override_ids: Vec<u64> = Vec::new();
-        if let Some(id) = chosen_version {
-            override_ids.push(id);
-        }
-        for id in enumerated_ids.iter().copied() {
-            if Some(id) != chosen_version {
-                override_ids.push(id);
+        // A concrete FSR 2/3/4 choice is a contract, not a preference:
+        // never let an FSR 3.1 selection silently create an FSR 4 context (or
+        // vice versa) when the requested provider is absent or fails. Only
+        // automatic mode may walk the advertised providers newest-first.
+        let candidates: Vec<Option<u64>> = if fsr_version_major == 0 {
+            if enumerated_ids.is_empty() {
+                vec![None]
+            } else {
+                let mut ids = Vec::with_capacity(enumerated_ids.len());
+                if let Some(id) = chosen_version {
+                    ids.push(id);
+                }
+                ids.extend(enumerated_ids.iter().copied().filter(|id| Some(*id) != chosen_version));
+                ids.into_iter().map(Some).collect()
             }
-        }
-        let candidates: Vec<Option<u64>> = if override_ids.is_empty() {
-            vec![None]
         } else {
-            override_ids.into_iter().map(Some).collect()
+            let selected = chosen_version.ok_or_else(|| {
+                format!(
+                    "FSR {} was requested, but the FFX loader did not advertise an FSR {} provider (available: {:?})",
+                    fsr_version_major,
+                    fsr_version_major,
+                    enumerated_ids.iter().map(|id| format!("{}.{}.{}", (id >> 22) & 0x3ff, (id >> 12) & 0xff, id & 0xfff)).collect::<Vec<_>>()
+                )
+            })?;
+            vec![Some(selected)]
         };
         let mut context: *mut c_void = std::ptr::null_mut();
         let mut last_rc: FfxReturnCode = FFX_API_RETURN_OK;
@@ -1479,7 +1506,9 @@ impl FsrUpscaler {
             });
             let mut upscale = FfxCreateContextDescUpscale {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE),
-                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
+                flags: FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+                    | FFX_UPSCALE_ENABLE_DEBUG_CHECKING
+                    | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE,
                 max_render_size: FfxApiDimensions2D {
                     width: render_extent.0,
                     height: render_extent.1,
@@ -1871,7 +1900,9 @@ impl FsrUpscaler {
             // `enableSharpening` is set) and 1 is FFX's documented maximum.
             enable_sharpening: sharpness > 0.0,
             sharpness: sharpness.clamp(0.0, 1.0),
-            frame_time_delta: frame_time_ms.clamp(0.1, 1000.0),
+            // AMD specifies frameTimeDelta in milliseconds and warns that values
+            // below 1 ms can invalidate temporal auto-exposure history.
+            frame_time_delta: frame_time_ms.clamp(1.0, 1000.0),
             pre_exposure: 1.0,
             reset: self.reset_history,
             // The same numbers the projection matrix was built from. FFX uses
@@ -1972,31 +2003,18 @@ pub(crate) fn raw_dx12(
     Ok((raw_device, raw_queue))
 }
 
-/// Pick the provider version id to force. Prefers the provider whose major
-/// version equals `wanted_major` (2, 3 or 4; 0 = automatic); within a major,
-/// the newest wins. Falls back to the newest enumerated provider overall when
-/// the requested major is not advertised by the DLL.
+/// Pick the provider version id to force. An explicit major is strict:
+/// return `None` when that generation is not actually advertised. Major 0
+/// means automatic selection of the newest real provider.
 pub(crate) fn choose_version_for_major(ids: &[u64], wanted_major: u32) -> Option<u64> {
-    if ids.is_empty() {
-        return None;
-    }
     let major = |id: u64| ((id >> 22) & 0x3ff) as u32;
-    let real = |id: u64| id != 0;
     if wanted_major == 0 {
-        return ids.iter().copied().filter(|&id| real(id)).max();
+        return ids.iter().copied().filter(|&id| id != 0).max();
     }
     ids.iter()
         .copied()
-        .filter(|&id| real(id) && major(id) == wanted_major)
+        .filter(|&id| id != 0 && major(id) == wanted_major)
         .max()
-        .or_else(|| {
-            super::diag(&format!(
-                "[FSR] no FSR major.{} provider advertised (found {:?}); using the newest available",
-                wanted_major,
-                ids.iter().map(|i| format!("0x{i:x}")).collect::<Vec<_>>()
-            ));
-            ids.iter().copied().filter(|&id| real(id)).max()
-        })
 }
 
 impl FsrUpscaler {

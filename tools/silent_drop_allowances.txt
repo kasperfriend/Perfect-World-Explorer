@@ -32,13 +32,6 @@ src/world_audio.rs:297 unreachable mpsc status to the UI: a closed receiver mean
 src/world_audio.rs:322 unreachable mpsc status to the UI: a closed receiver means the window is gone
 src/world_audio.rs:379 unreachable mpsc status to the UI: a closed receiver means the window is gone
 src/world_audio.rs:385 unreachable mpsc status to the UI: a closed receiver means the window is gone
-src/world_handoff.rs:200 unreachable mpsc progress to the UI: a closed receiver means the window is gone
-src/world_handoff.rs:231 unreachable mpsc ready to the UI: a closed receiver means the window is gone
-src/world_handoff.rs:235 unreachable child.kill on a process we are abandoning
-src/world_handoff.rs:236 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
-src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver means the window is gone
-src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
-src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
 src/world_objects.rs:847 unreachable mpsc error to the UI: a closed receiver means the window is gone
 src/world_objects.rs:923 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:877 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
@@ -82,20 +75,8 @@ src/world_catalog.rs:90 unreachable an absent record set is the documented defau
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
 src/pck.rs unreachable caller already range-checked n; the stem exists because Package::open rejects a path without one; code: let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
 src/windows_setup.rs:1334 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
-src/world_handoff.rs:205 unreachable mpsc window-shown signal to the UI: a closed receiver means the window is gone
 src/loading_screen.rs:714 unreachable pre-epoch system clock falls back to zero duration for random seed
 src/windows_setup.rs:454 unreachable mpsc progress send to the UI: a closed receiver means the window is gone
-src/world_handoff.rs:117 unreachable an absent optional field is the documented default of the handoff request
-src/world_handoff.rs:127 unreachable an unlink of a stale marker
-src/world_handoff.rs:128 unreachable an unlink of a stale marker
-src/world_handoff.rs:129 unreachable an unlink of a stale marker
-src/world_handoff.rs:130 unreachable an unlink of a stale marker
-src/world_handoff.rs:146 unreachable an unlink of a stale marker
-src/world_handoff.rs:165 unreachable an unlink of a stale marker
-src/world_handoff.rs:276 unreachable an unlink of a stale marker
-src/world_handoff.rs:284 unreachable an unlink of a stale marker
-src/world_handoff.rs:292 unreachable an unlink of a stale marker
-src/world_handoff.rs:308 unreachable an unlink of a stale marker
 src/dlss/loader.rs unreachable NGX parameter names passed here are static SDK identifiers without NUL bytes; CString construction cannot fail; code: let name = std::ffi::CString::new(name).ok()?;
 src/fsr/imp.rs unreachable no provider override was selected, so an empty prefix is the intended diagnostic text; code: .unwrap_or_default()
 src/far_trees_gpu.rs unreachable fmt::Write into String is infallible because String implements fmt::Write without I/O; code: let _ = writeln!(
@@ -118,3 +99,5 @@ src/fsr/fg.rs unreachable an absent SDK option is the documented default value; 
 src/xess/fg.rs unreachable an SDK marker call's status: a marker is not content; code: let _ = unsafe {
 src/xess/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = unsafe { (loader.destroy_context)(context) };
 src/gpu.rs unreachable async timestamp readback completion is ignored only after its owning profiler has been dropped; no render result is lost; code: let _ = completed.send((index, result.is_ok()));
+
+src/world_handoff.rs unreachable a system clock before UNIX_EPOCH yields zero elapsed nanoseconds for the temporary-file nonce code: .unwrap_or_default()

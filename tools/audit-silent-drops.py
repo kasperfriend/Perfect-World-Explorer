@@ -36,12 +36,12 @@ PATTERNS = [
 ]
 
 # Files that are not loaders on a player's path.
-SKIP_DIRS = {"bin", "modules"}
-SKIP_FILES = {"diagnostics.rs"}
+SKIP_DIRS = {"bin"}
+SKIP_FILES = set()
 
 
 def rust_sources():
-    """Every .rs under src/, minus tests, bin tools and the excluded set."""
+    """Every .rs under src/, minus tests and standalone bin tools. Runtime modules and diagnostics are included."""
     for base, dirs, files in os.walk(os.path.join(ROOT, "src")):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for f in sorted(files):
@@ -226,7 +226,7 @@ def main():
         counts[r[3]] = counts.get(r[3], 0) + 1
     out.append("| category | sites |")
     out.append("|---|---|")
-    for c in ("named", "unreachable", "fix", "?"):
+    for c in ("named", "unreachable", "probe", "fix", "?"):
         out.append(f"| {c} | {counts.get(c, 0)} |")
     out.append("")
     out.append("## Sites")
