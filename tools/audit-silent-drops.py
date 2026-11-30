@@ -264,6 +264,12 @@ def main():
             for kind, rx, _desc in PATTERNS:
                 if not rx.search(line):
                     continue
+                # The regex is deliberately cheap and may match any plain
+                # else-open brace. Only blocks that actually contain a
+                # continue belong to this audit category. A branch without
+                # continue is not an unclassified drop; it is not a candidate.
+                if kind == "else-continue" and not branch_contains_continue(lines, i):
+                    continue
                 # Else branches may send their diagnostic through a helper
                 # several lines into the nested match (for example audio sink
                 # creation); include that complete local branch context.
