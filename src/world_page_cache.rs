@@ -797,7 +797,6 @@ impl Reader {
             gpu_file_len,
             gpu_end: GPU_PAGE_MAGIC.len() as u64,
             dir,
-            gpu_file: Some(gpu_file),
             pages_file: Some(pages_file),
             pages,
             next_page: 0,
