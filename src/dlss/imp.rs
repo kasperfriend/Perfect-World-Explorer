@@ -304,7 +304,10 @@ impl Drop for DlssUpscaler {
         if !self.handle.is_null() {
             let result = unsafe { (self.api.release_feature)(self.handle) };
             if !crate::dlss::succeeded(result) {
-                crate::dlss::diag(&format!("[DLSS] releasing super-resolution feature failed ({})", crate::dlss::result_name(result)));
+                crate::dlss::diag(&format!(
+                    "[DLSS] releasing super-resolution feature failed ({})",
+                    crate::dlss::result_name(result)
+                ));
             }
             self.handle = std::ptr::null_mut();
         }
@@ -542,7 +545,10 @@ impl DlssUpscaler {
             // failed constructor does not leave an orphan NGX handle.
             let release_result = unsafe { (api.release_feature)(handle) };
             if !crate::dlss::succeeded(release_result) {
-                crate::dlss::diag(&format!("[DLSS] releasing feature after command-ring failure also failed ({})", crate::dlss::result_name(release_result)));
+                crate::dlss::diag(&format!(
+                    "[DLSS] releasing feature after command-ring failure also failed ({})",
+                    crate::dlss::result_name(release_result)
+                ));
             }
             return Err(error);
         }
