@@ -628,6 +628,7 @@ pub struct MusicPlayer {
     zone_error: Option<String>,
     catalog_error: Option<String>,
     unresolved: Vec<String>,
+    worker_error: Option<String>,
     last_zone: Option<usize>,
     last_enabled: bool,
     last_volume: f32,
@@ -672,6 +673,7 @@ impl MusicPlayer {
             zone_error,
             catalog_error,
             unresolved: Vec::new(),
+            worker_error: None,
             last_zone: None,
             last_enabled: false,
             last_volume: -1.,
@@ -685,9 +687,16 @@ impl MusicPlayer {
     }
     pub fn update(&mut self, enabled: bool, volume: f32, x: f32, z: f32) {
         #[cfg(windows)]
-        while let Ok(s) = self.rx.try_recv() {
-            if enabled {
-                self.status = s;
+        loop {
+            match self.rx.try_recv() {
+                Ok(message) if enabled => self.status = message,
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worker_error
+                        .get_or_insert_with(|| "Music playback worker disconnected".into());
+                    break;
+                }
             }
         }
         if self.last_check.elapsed() < std::time::Duration::from_millis(100)
@@ -736,21 +745,24 @@ impl MusicPlayer {
         } else {
             format!("{label}: {} available tracks", paths.len())
         };
-        let req = Request {
-            enabled,
-            volume,
-            repeat: false,
-            zone,
-            paths,
-        };
         #[cfg(windows)]
-        let _ = self.tx.send(req);
-        #[cfg(not(windows))]
+        if self
+            .tx
+            .send(Request {
+                enabled,
+                volume,
+                repeat: false,
+                zone,
+                paths,
+            })
+            .is_err()
         {
-            let _ = req;
-            if enabled {
-                self.status.push_str(" (audio playback is Windows-only)");
-            }
+            self.worker_error
+                .get_or_insert_with(|| "Music playback worker disconnected".into());
+        }
+        #[cfg(not(windows))]
+        if enabled {
+            self.status.push_str(" (audio playback is Windows-only)");
         }
     }
     pub fn status(&self) -> &str {
@@ -764,6 +776,9 @@ impl MusicPlayer {
         }
         if let Some(error) = &self.catalog_error {
             messages.push(format!("sfx.pck unavailable: {error}"));
+        }
+        if let Some(error) = &self.worker_error {
+            messages.push(error.clone());
         }
         if !self.unresolved.is_empty() {
             let examples = self
@@ -799,6 +814,7 @@ pub struct AmbiencePlayer {
     last_volume: f32,
     last_check: Instant,
     status: String,
+    worker_error: Option<String>,
     #[cfg(windows)]
     tx: std::sync::mpsc::Sender<Request>,
     #[cfg(windows)]
@@ -863,9 +879,16 @@ impl AmbiencePlayer {
     }
     pub fn update(&mut self, enabled: bool, volume: f32, x: f32, z: f32, night: bool) {
         #[cfg(windows)]
-        while let Ok(s) = self.rx.try_recv() {
-            if enabled {
-                self.status = s;
+        loop {
+            match self.rx.try_recv() {
+                Ok(message) if enabled => self.status = message,
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worker_error
+                        .get_or_insert_with(|| "Ambience playback worker disconnected".into());
+                    break;
+                }
             }
         }
         if self.last_check.elapsed() < std::time::Duration::from_millis(100)
@@ -922,27 +945,44 @@ impl AmbiencePlayer {
                 paths[0].label()
             )
         };
-        let req = Request {
-            enabled,
-            volume,
-            repeat: true,
-            zone,
-            paths,
-        };
         #[cfg(windows)]
-        let _ = self.tx.send(req);
-        #[cfg(not(windows))]
+        if self
+            .tx
+            .send(Request {
+                enabled,
+                volume,
+                repeat: true,
+                zone,
+                paths,
+            })
+            .is_err()
         {
-            let _ = req;
-            if enabled {
-                self.status.push_str(" (audio playback is Windows-only)");
-            }
+            self.worker_error
+                .get_or_insert_with(|| "Ambience playback worker disconnected".into());
+        }
+        #[cfg(not(windows))]
+        if enabled {
+            self.status.push_str(" (audio playback is Windows-only)");
+        }
+        if let Some(error) = &self.worker_error {
+            self.status.push_str("; ");
+            self.status.push_str(error);
         }
     }
     pub fn status(&self) -> &str {
         &self.status
     }
 }
+#[cfg(windows)]
+fn send_status(status: &std::sync::mpsc::Sender<String>, message: String) -> bool {
+    if status.send(message).is_err() {
+        eprintln!("[Music] status receiver disconnected; stopping audio worker");
+        false
+    } else {
+        true
+    }
+}
+
 #[cfg(windows)]
 fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc::Sender<String>) {
     use rodio::{Decoder, OutputStream, Sink, Source};
@@ -999,7 +1039,9 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
             match OutputStream::try_default() {
                 Ok(o) => output = Some(o),
                 Err(e) => {
-                    let _ = status.send(format!("Audio output unavailable: {e}"));
+                    if !send_status(&status, format!("Audio output unavailable: {e}")) {
+                        return;
+                    }
                     retry_at = Instant::now() + Duration::from_secs(2);
                     continue;
                 }
@@ -1011,12 +1053,17 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
             // A format this build has no decoder for is named once, not retried
             // as if the file were corrupt.
             if !decodable(&path.label()) {
-                let _ = status.send(format!(
-                    "No {} decoder for {} (this build decodes {})",
-                    path.label().rsplit_once('.').map(|(_, e)| e).unwrap_or("?"),
-                    path.label(),
-                    DECODABLE_EXTENSIONS.join(", ")
-                ));
+                if !send_status(
+                    &status,
+                    format!(
+                        "No {} decoder for {} (this build decodes {})",
+                        path.label().rsplit_once('.').map(|(_, e)| e).unwrap_or("?"),
+                        path.label(),
+                        DECODABLE_EXTENSIONS.join(", ")
+                    ),
+                ) {
+                    return;
+                }
                 retry_at = Instant::now() + Duration::from_millis(250);
                 continue;
             }
@@ -1056,7 +1103,9 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
                     let s = match Sink::try_new(&output.as_ref().unwrap().1) {
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = status.send(format!("Audio output error: {e}"));
+                            if !send_status(&status, format!("Audio output error: {e}")) {
+                                return;
+                            }
                             retry_at = Instant::now() + Duration::from_secs(2);
                             continue;
                         }
@@ -1067,7 +1116,9 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
                     } else {
                         s.append(source);
                     }
-                    let _ = status.send(format!("Playing: {}", path.label()));
+                    if !send_status(&status, format!("Playing: {}", path.label())) {
+                        return;
+                    }
                     sink = Some(s);
                 }
                 Err(e) => {
@@ -1078,15 +1129,20 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
                     // already advanced, so the next pass takes the next track;
                     // only a playlist where nothing decodes keeps retrying.
                     failures += 1;
-                    let _ = status.send(format!(
-                        "Cannot decode {}: {e}{}",
-                        path.label(),
-                        if failures >= paths.len() {
-                            " (no track in this zone decodes)"
-                        } else {
-                            ""
-                        }
-                    ));
+                    if !send_status(
+                        &status,
+                        format!(
+                            "Cannot decode {}: {e}{}",
+                            path.label(),
+                            if failures >= paths.len() {
+                                " (no track in this zone decodes)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    ) {
+                        return;
+                    }
                     retry_at = Instant::now() + Duration::from_millis(250);
                 }
             }
