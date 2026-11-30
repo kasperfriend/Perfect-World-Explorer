@@ -2100,7 +2100,6 @@ fn push_terrain_frustum_cancellable(
             }
             remaining_budget = remaining_budget.saturating_sub(triangles.len() - chunk_start_triangles);
         }
-    }
     Some(lod_tris)
 }
 
