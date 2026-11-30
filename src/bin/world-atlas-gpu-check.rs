@@ -32,6 +32,8 @@ mod diagnostics {
 // the SDK-absent fallback on non-Windows CI.
 #[path = "../direct_storage.rs"]
 mod direct_storage;
+#[path = "../indirect_args.rs"]
+mod indirect_args;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
