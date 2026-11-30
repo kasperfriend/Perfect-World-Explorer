@@ -1138,6 +1138,10 @@ pub(crate) struct NativeCommandRing {
     slots: Vec<NativeCommandSlot>,
     next: usize,
     fence: d3d12::Fence,
+    /// Secondary fence used only if the primary queue signal itself fails.
+    /// It lets teardown prove that already-submitted command lists drained.
+    recovery_fence: d3d12::Fence,
+    recovery_fence_value: Option<u64>,
     fence_event: d3d12::Event,
     fence_value: u64,
     fault: Option<String>,
@@ -1156,6 +1160,10 @@ impl NativeCommandRing {
         let (fence, hr) = raw_device.create_fence(0);
         if hr < 0 {
             return Err(format!("{tag}: create_fence failed (HRESULT 0x{hr:08x})"));
+        }
+        let (recovery_fence, hr) = raw_device.create_fence(0);
+        if hr < 0 {
+            return Err(format!("{tag}: create recovery fence failed (HRESULT 0x{hr:08x})"));
         }
         let fence_event = d3d12::Event::create(false, false);
         let mut slots = Vec::with_capacity(6);
@@ -1195,6 +1203,8 @@ impl NativeCommandRing {
             slots,
             next: 0,
             fence,
+            recovery_fence,
+            recovery_fence_value: None,
             fence_event,
             fence_value: 0,
             fault: None,
@@ -1317,6 +1327,17 @@ impl NativeCommandRing {
             let error = format!(
                 "{tag}: ID3D12CommandQueue::Signal failed (HRESULT 0x{signal_hr:08x}); the ring cannot safely reuse or wait for this submission"
             );
+            // The command list was already submitted. Try a second queue
+            // signal on an independent fence so teardown can still wait for
+            // that work to drain before releasing the allocator/resources.
+            let recovery_hr = queue.signal(&self.recovery_fence, 1);
+            if recovery_hr >= 0 {
+                self.recovery_fence_value = Some(1);
+            } else {
+                eprintln!(
+                    "[{tag}] recovery fence signal also failed (HRESULT 0x{recovery_hr:08x}); the device/queue may be removed"
+                );
+            }
             self.fault = Some(error.clone());
             return Err(error);
         }
@@ -1363,6 +1384,45 @@ impl NativeCommandRing {
         Ok(())
     }
 
+    /// The primary fence signal can fail after ExecuteCommandLists was accepted.
+    /// A second fence signalled on the same queue is ordered after that work and
+    /// gives teardown a valid completion target. This wait is bounded because a
+    /// non-completing recovery fence indicates a removed or wedged device.
+    fn wait_for_recovery_fence(&self, target: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.recovery_fence.get_value() < target {
+            let hr = self
+                .recovery_fence
+                .set_event_on_completion(self.fence_event, target);
+            if hr < 0 {
+                eprintln!(
+                    "[{}] registering recovery fence wait failed (HRESULT 0x{hr:08x})",
+                    self.tag
+                );
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                eprintln!(
+                    "[{}] timed out after 10 s waiting for recovery fence {target} (completed {})",
+                    self.tag,
+                    self.recovery_fence.get_value()
+                );
+                return;
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            match self.fence_event.wait(timeout_ms) {
+                WAIT_OBJECT_0 => {}
+                WAIT_FAILED => {
+                    eprintln!("[{}] recovery fence event wait failed (WAIT_FAILED)", self.tag);
+                    return;
+                }
+                _ if self.recovery_fence.get_value() >= target => return,
+                _ => {}
+            }
+        }
+    }
+
     /// Wait for every successfully signalled submission before releasing its
     /// allocator/list resources. A known fence value must complete before the
     /// resources can be destroyed; D3D12 signals the fence with UINT64_MAX on
@@ -1370,7 +1430,18 @@ impl NativeCommandRing {
     /// separately by `fault`, because that value is not a valid completion target.
     pub(crate) fn wait_idle(&self) {
         if let Some(reason) = self.fault.as_deref() {
-            eprintln!("[{}] skipping D3D12 fence wait after failed queue submission: {reason}", self.tag);
+            if let Some(target) = self.recovery_fence_value {
+                eprintln!(
+                    "[{}] primary fence failed; waiting for recovery fence {target}: {reason}",
+                    self.tag
+                );
+                self.wait_for_recovery_fence(target);
+            } else {
+                eprintln!(
+                    "[{}] skipping D3D12 fence wait after both primary and recovery signals failed: {reason}",
+                    self.tag
+                );
+            }
             return;
         }
         while self.fence.get_value() < self.fence_value {
