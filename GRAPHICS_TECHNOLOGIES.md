@@ -7,6 +7,27 @@ the selected one.
 
 ## Upscaling
 
+## World-page GDeflate, GPU culling and NRD status
+
+This branch adds an optional DirectStorage 1.4 GDeflate CPU-codec bridge using
+the public `IDStorageCompressionCodec` API resolved from the runtime DLL. It is
+**codec plumbing only**, not a completed world-page-cache implementation: the
+cache still uses its existing uncompressed format and `world-pages-v1` namespace.
+No GPU destination queue or GPU decompression path is connected.
+
+The existing static scenery visibility path, Hi-Z pyramid and indirect draw
+path are unchanged. There is no compute-driven two-phase culling, SPD-style
+single-dispatch Hi-Z rebuild, meshlet generation or projected-error cluster LOD
+in this branch. Native-derived scenery class/pass distances and reflect/refract
+gates remain untouched.
+
+Raywatcher now stores an opt-in `enable_nrd_denoiser` setting in its own module
+section and exposes the requested checkbox. The NVIDIA NRD backend is **not
+integrated**: enabling the checkbox deliberately retains the existing denoiser
+and reports that limitation. No NRD shader bytecode, shared library, dispatch,
+reduced-resolution RT path or disocclusion history implementation is included.
+These UI/state changes are not a denoiser implementation.
+
 | Entry (Graphics tab) | Status | Gate |
 |---|---|---|
 | Off | **Works** (bilinear blit). | Always available. |
