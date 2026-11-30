@@ -972,7 +972,9 @@ mod imp {
                 &mut reusable_scratch,
                 &mut reusable_instance_desc,
             )?;
-            let scene_build_ms = scene_build_started.elapsed().as_millis();
+            let scene_build_elapsed = scene_build_started.elapsed();
+            let scene_build_ms = scene_build_elapsed.as_millis();
+            super::harvest::record_dxr_timings(scene_build_elapsed.as_secs_f64() * 1000.0, 0.0);
             let resources_started = std::time::Instant::now();
             let radiance_cache = unsafe {
                 RawBuffer::create(
@@ -1233,6 +1235,7 @@ mod imp {
                 Flags: d12::D3D12_PIPELINE_STATE_FLAG_NONE,
             };
             let mut pso: *mut d12::ID3D12PipelineState = null_mut();
+            let pso_compile_started = std::time::Instant::now();
             let mut hr = (*dev_ptr).CreateComputePipelineState(
                 &pso_desc,
                 &IID_ID3D12_PIPELINE_STATE,
@@ -1288,6 +1291,7 @@ mod imp {
                 }
             }
 
+            super::harvest::record_dxr_timings(0.0, pso_compile_started.elapsed().as_secs_f64() * 1000.0);
             let heap_desc = d12::D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 NumDescriptors: HEAP_SLOTS,

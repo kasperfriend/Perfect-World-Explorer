@@ -220,37 +220,38 @@ pub(super) fn create_shader_module(
     label: &'static str,
     source: &'static str,
 ) -> wgpu::ShaderModule {
-    let key = cache_key(source);
-    let (words, hit) = match load(&key) {
-        Some(words) => (words, true),
-        None => match compile_validated_wgsl_to_spirv(source) {
-            Ok(words) => {
-                store(&key, &words);
-                (words, false)
-            }
-            Err(error) => {
-                eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
-                return device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let started = std::time::Instant::now();
+    let module = {
+        let key = cache_key(source);
+        match load(&key) {
+            Some(words) => {
+                eprintln!("[Raywatcher] shader cache hit: {label} ({})", cache_path(&key).display());
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
-                });
+                    source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
+                })
             }
-        },
+            None => match compile_validated_wgsl_to_spirv(source) {
+                Ok(words) => {
+                    store(&key, &words);
+                    eprintln!("[Raywatcher] shader compiled and cached: {label} ({})", cache_path(&key).display());
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
+                    })
+                }
+                Err(error) => {
+                    eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+                    })
+                }
+            },
+        }
     };
-    eprintln!(
-        "[Raywatcher] shader {}: {} ({})",
-        if hit {
-            "cache hit"
-        } else {
-            "compiled and cached"
-        },
-        label,
-        cache_path(&key).display()
-    );
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
-    })
+    super::harvest::record_shader_compile_ms(started.elapsed().as_secs_f64() * 1000.0);
+    module
 }
 
 #[cfg(test)]

@@ -22,7 +22,8 @@
 //! so a still camera does not rebuild a BVH every frame.
 
 use glam::{Mat4, Vec3};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use super::bvh::{RayMaterial, RayTriangle, SceneGeometry};
 
@@ -261,6 +262,148 @@ impl HeightField<'_> {
 /// larger. Prevents rebuild stalls on small camera movements.
 pub fn rebuild_distance_threshold(view_distance: f32) -> f32 {
     (view_distance * 0.25).max(256.0)
+}
+
+
+/// Latest Raywatcher scene-build timings. The snapshot is shared with shader,
+/// GPU-upload and DXR initialization so the settings tab and diagnostics log
+/// show one correlated build rather than independent startup messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildTimings {
+    pub build_id: u64,
+    pub terrain_sampling_ms: f64,
+    pub tree_harvest_ms: f64,
+    pub real_mesh_proxy_ms: f64,
+    pub bvh_build_ms: f64,
+    pub gpu_upload_ms: f64,
+    pub shader_compile_ms: f64,
+    pub dxr_blas_tlas_ms: f64,
+    pub dxr_pso_compile_ms: f64,
+    pub total_ms: f64,
+    pub cache_hit: bool,
+}
+static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_SHADER_MICROS: AtomicU64 = AtomicU64::new(0);
+static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
+    build_id: 0,
+    terrain_sampling_ms: 0.0,
+    tree_harvest_ms: 0.0,
+    real_mesh_proxy_ms: 0.0,
+    bvh_build_ms: 0.0,
+    gpu_upload_ms: 0.0,
+    shader_compile_ms: 0.0,
+    dxr_blas_tlas_ms: 0.0,
+    dxr_pso_compile_ms: 0.0,
+    total_ms: 0.0,
+    cache_hit: false,
+});
+
+pub fn latest_build_timings() -> BuildTimings {
+    *LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_build_timing_line(t: BuildTimings) {
+    use std::fmt::Write as _;
+    let dir = crate::diagnostics::dir().unwrap_or_else(crate::diagnostics::default_log_dir);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("[Raywatcher] cannot create timing log directory {}: {error}", dir.display());
+        return;
+    }
+    let path = dir.join("raywatcher-builds.log");
+    let mut line = String::new();
+    let _ = writeln!(
+        line,
+        "build={} cache_hit={} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} total_ms={:.2}",
+        t.build_id, t.cache_hit, t.terrain_sampling_ms, t.tree_harvest_ms,
+        t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
+        t.shader_compile_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms, t.total_ms
+    );
+    let previous = std::fs::read_to_string(&path).unwrap_or_default();
+    let prefix = format!("build={} ", t.build_id);
+    let mut contents = previous
+        .lines()
+        .filter(|existing| !existing.starts_with(&prefix))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !contents.is_empty() {
+        contents.push('\n');
+    }
+    contents.push_str(line.trim_end());
+    contents.push('\n');
+    if let Err(error) = std::fs::write(&path, contents) {
+        eprintln!("[Raywatcher] cannot write timing log {}: {error}", path.display());
+    }
+}
+
+fn update_latest_build_timings(update: impl FnOnce(&mut BuildTimings)) {
+    let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if timings.build_id == 0 {
+        return;
+    }
+    update(&mut timings);
+    timings.total_ms = timings.terrain_sampling_ms
+        + timings.tree_harvest_ms
+        + timings.real_mesh_proxy_ms
+        + timings.bvh_build_ms
+        + timings.gpu_upload_ms
+        + timings.shader_compile_ms
+        + timings.dxr_blas_tlas_ms
+        + timings.dxr_pso_compile_ms;
+    write_build_timing_line(*timings);
+}
+
+/// Called by shader-module creation; includes cache hits and misses.
+pub(super) fn record_shader_compile_ms(ms: f64) {
+    if ms.is_finite() && ms > 0.0 {
+        PENDING_SHADER_MICROS.fetch_add((ms * 1000.0).round() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Called after the immutable scene buffers have been uploaded to wgpu.
+pub(super) fn record_gpu_upload_ms(ms: f64) {
+    if ms.is_finite() && ms >= 0.0 {
+        update_latest_build_timings(|t| t.gpu_upload_ms = ms);
+    }
+}
+
+/// Called by the DXR worker after the initial acceleration structures and PSO
+/// are ready. Software mode leaves these phases at zero.
+pub(super) fn record_dxr_timings(blas_tlas_ms: f64, pso_compile_ms: f64) {
+    update_latest_build_timings(|t| {
+        if blas_tlas_ms > 0.0 {
+            t.dxr_blas_tlas_ms = blas_tlas_ms;
+        }
+        if pso_compile_ms > 0.0 {
+            t.dxr_pso_compile_ms = pso_compile_ms;
+        }
+    });
+}
+
+fn record_background_build_timings(
+    build_id: u64,
+    terrain_sampling_ms: f64,
+    tree_harvest_ms: f64,
+    real_mesh_proxy_ms: f64,
+    bvh_build_ms: f64,
+    cpu_total_ms: f64,
+) {
+    let shader_compile_ms =
+        PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+    let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    *timings = BuildTimings {
+        build_id,
+        terrain_sampling_ms,
+        tree_harvest_ms,
+        real_mesh_proxy_ms,
+        bvh_build_ms,
+        gpu_upload_ms: 0.0,
+        shader_compile_ms,
+        dxr_blas_tlas_ms: 0.0,
+        dxr_pso_compile_ms: 0.0,
+        total_ms: cpu_total_ms + shader_compile_ms,
+        cache_hit: false,
+    };
+    write_build_timing_line(*timings);
 }
 
 struct BgBuildResult {
@@ -525,6 +668,7 @@ impl Harvester {
         let _ = &water;
         let water_quads = 0usize;
 
+        let build_id = NEXT_BUILD_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = std::sync::Arc::clone(&cancel);
@@ -574,6 +718,7 @@ impl Harvester {
                     });
                 }
                 let tree_harvest_ms = tree_started.elapsed().as_secs_f64() * 1000.0;
+                let terrain_started = std::time::Instant::now();
                 if let Some(ground_fn) = ground {
                     let Some(lod) = push_terrain_frustum_cancellable(
                         &mut triangles,
@@ -590,6 +735,8 @@ impl Harvester {
                     };
                     terrain_lod_tris = lod;
                 }
+                let terrain_sampling_ms = terrain_started.elapsed().as_secs_f64() * 1000.0;
+                let mesh_proxy_started = std::time::Instant::now();
                 // Unpack O(1)-cloned page Arc slices entirely off the main thread.
                 // Never stride individual triangles (`step > 1` skips every 2nd
                 // triangle of quads, turning sails/walls into checkerboards).
@@ -677,8 +824,10 @@ impl Harvester {
                 }
 
                 if triangles.len() > MAX_SCENE_TRIANGLES {
+                    eprintln!("[Raywatcher] ERROR: triangle budget invariant violated ({} > {}); applying final safety truncate", triangles.len(), MAX_SCENE_TRIANGLES);
                     triangles.truncate(MAX_SCENE_TRIANGLES);
                 }
+                let real_mesh_proxy_ms = mesh_proxy_started.elapsed().as_secs_f64() * 1000.0;
                 let total_tris = triangles.len();
                 let note = if total_tris == 0 {
                     Some("no geometry inside the visible frustum yet".to_string())
@@ -707,25 +856,21 @@ impl Harvester {
                 let scene = std::sync::Arc::new(scene);
                 let bvh_ms = t_bvh.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                if std::env::var_os("PWE_RT_DEBUG").is_some() {
-                    let (mut k_water, mut k_terrain, mut k_mesh, mut k_proxy) = (0usize, 0usize, 0usize, 0usize);
-                    for t in scene.triangles() {
-                        match t.kind() as u32 {
-                            1 => k_water += 1,
-                            2 => k_terrain += 1,
-                            3 => k_mesh += 1,
-                            4 => k_proxy += 1,
-                            _ => {}
-                        }
+                let (mut k_water, mut k_terrain, mut k_mesh, mut k_proxy) = (0usize, 0usize, 0usize, 0usize);
+                for t in scene.triangles() {
+                    match t.kind() as u32 {
+                        1 => k_water += 1,
+                        2 => k_terrain += 1,
+                        3 => k_mesh += 1,
+                        4 => k_proxy += 1,
+                        _ => {}
                     }
-                    eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) water_quads={water_quads} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
-                        terrain_lod_tris[0],
-                        terrain_lod_tris[1],
-                        terrain_lod_tris[2],
-                        terrain_lod_tris[3],
-                    );
                 }
+                eprintln!(
+                    "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) water_quads={water_quads} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) proxy_tris={proxy_tris} total_tris={total_tris} terrain_sampling_ms={terrain_sampling_ms:.2} real_mesh_proxy_ms={real_mesh_proxy_ms:.2} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                    terrain_lod_tris[0], terrain_lod_tris[1], terrain_lod_tris[2], terrain_lod_tris[3],
+                );
+                record_background_build_timings(build_id, terrain_sampling_ms, tree_harvest_ms, real_mesh_proxy_ms, bvh_ms, total_ms);
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }

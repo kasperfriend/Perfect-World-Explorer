@@ -5635,7 +5635,9 @@ impl RaywatcherGpu {
             .map(|_| mk_denoise_buf("raywatcher atrous params"))
             .collect();
         let scene_geom = scene.clone();
+        let upload_started = std::time::Instant::now();
         let scene_buffers = SceneBuffers::upload(device, scene);
+        super::harvest::record_gpu_upload_ms(upload_started.elapsed().as_secs_f64() * 1000.0);
         let grid = GridTargets::new(device, grid_extent.0, grid_extent.1);
         let sky_env_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raywatcher sky env atlas"),
@@ -6661,7 +6663,9 @@ impl RaywatcherGpu {
         // structure build. Keep the sole worker and let poll_dxr_initialization
         // notice that its scene snapshot is stale, then rebuild the newest one.
         self.scene_geom = scene.clone();
+        let upload_started = std::time::Instant::now();
         self.scene = SceneBuffers::upload(device, scene.clone());
+        super::harvest::record_gpu_upload_ms(upload_started.elapsed().as_secs_f64() * 1000.0);
         // Keep the temporal reprojection state across scene swaps. The depth
         // validation rejects disoccluded pixels; camera cuts still reset history
         // through the explicit camera_jumped path.
