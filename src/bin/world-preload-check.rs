@@ -23,7 +23,10 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
-pub use diag_stub::diagnostics;
+mod diagnostics {
+    pub use crate::diag_stub::diagnostics::*;
+    pub fn session(_line: &str) {}
+}
 // The world-page cache uses the optional codec bridge; this target compiles
 // the SDK-absent fallback on non-Windows CI.
 #[path = "../direct_storage.rs"]
