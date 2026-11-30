@@ -34,7 +34,7 @@ fn remove_marker(operation: &str, path: &std::path::Path) {
         Err(error) => eprintln!(
             "[world handoff] {operation} {} failed: {error}",
             path.display()
-        );
+        ),
     }
 }
 
