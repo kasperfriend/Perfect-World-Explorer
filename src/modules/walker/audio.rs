@@ -509,14 +509,19 @@ impl CharacterAudio {
         };
         #[cfg(windows)]
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Request {
+            if let Err(error) = tx.send(Request {
                 enabled,
                 volume: self.volume,
                 commands,
-            });
+            }) {
+                let message = "Character audio worker disconnected".to_string();
+                eprintln!("[Walker] {message}: {error}");
+                self.worker_error = Some(message);
+                self.status = "Character sound playback stopped: worker disconnected".into();
+            }
         }
         #[cfg(not(windows))]
-        let _ = commands;
+        drop(commands);
     }
 
     pub fn stop(&mut self) {
@@ -705,17 +710,32 @@ fn worker(
                             }
                             Err(error) => {
                                 had_error = true;
-                                let _ = status
-                                    .send(Some(format!("Character sound output error: {error}")));
+                                if status
+                                    .send(Some(format!("Character sound output error: {error}")))
+                                    .is_err()
+                                {
+                                    eprintln!(
+                                        "[Walker] audio status receiver disconnected after output failure; stopping worker"
+                                    );
+                                    return;
+                                }
                             }
                         },
                         Err(error) => {
                             had_error = true;
                             failed.insert(play.label.clone());
-                            let _ = status.send(Some(format!(
-                                "Cannot load character sound {}: {error}",
-                                play.label
-                            )));
+                            if status
+                                .send(Some(format!(
+                                    "Cannot load character sound {}: {error}",
+                                    play.label
+                                )))
+                                .is_err()
+                            {
+                                eprintln!(
+                                    "[Walker] audio status receiver disconnected after asset failure; stopping worker"
+                                );
+                                return;
+                            }
                         }
                     }
                 }
@@ -726,8 +746,9 @@ fn worker(
                 .sink
                 .set_volume((request.volume * playing.gain).clamp(0., 1.));
         }
-        if !had_error {
-            let _ = status.send(None);
+        if !had_error && status.send(None).is_err() {
+            eprintln!("[Walker] audio status receiver disconnected; stopping worker");
+            return;
         }
     }
 }

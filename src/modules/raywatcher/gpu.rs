@@ -4067,9 +4067,14 @@ unsafe impl Send for RaywatcherGpu {}
 fn retire_dxr_async(tracer: super::dxr::DxrTracer) {
     // DxrTracer::drop waits for its native command queue. Keep that wait off
     // the render thread when a scene rebuild, resize or trace failure retires it.
-    let _ = std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("pwe-raywatcher-dxr-retire".to_string())
-        .spawn(move || drop(tracer));
+        .spawn(move || drop(tracer))
+    {
+        eprintln!(
+            "[Raywatcher] could not start asynchronous DXR retirement ({error}); tracer cleanup will occur on this thread"
+        );
+    }
 }
 
 impl RaywatcherGpu {
@@ -5128,7 +5133,11 @@ impl RaywatcherGpu {
                     worker_scene.triangles.len(),
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR scene rebuild result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5172,7 +5181,11 @@ impl RaywatcherGpu {
                     triangle_count,
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR initialization result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5568,9 +5581,13 @@ impl RaywatcherGpu {
             }
         }
 
+        let mut dynamic_update_error = None;
         if requested_hardware {
             if let Some(dxr) = self.dxr.as_mut() {
-                let _ = dxr.update_dynamic_character(walker_rt_verts);
+                if let Err(error) = dxr.update_dynamic_character(walker_rt_verts) {
+                    dynamic_update_error = Some(error);
+                }
+                if dynamic_update_error.is_none() {
                 // Copy the freshly built G-buffer planes into the shared DX12
                 // inputs and submit the wgpu encoder so the world pass +
                 // G-buffer prep complete on the GPU before DXR dispatches.
@@ -5630,6 +5647,23 @@ impl RaywatcherGpu {
                         }
                     }
                 }
+                }
+            }
+        }
+        if let Some(error) = dynamic_update_error {
+            eprintln!(
+                "[Raywatcher] dynamic character BLAS/TLAS update failed ({error}); retiring DXR and falling back to Software"
+            );
+            if let Some(old) = self.dxr.take() {
+                retire_dxr_async(old);
+            }
+            self.dxr_failed = true;
+            if !software_fallback_ready(
+                self.scene.counts.triangles,
+                self.scene.counts.nodes,
+            ) {
+                self.last_traced_hardware = None;
+                return;
             }
         }
 
