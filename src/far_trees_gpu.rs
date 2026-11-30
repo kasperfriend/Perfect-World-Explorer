@@ -492,6 +492,7 @@ fn transform_tree_lod_for_view(
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct TreeInstanceCacheKey {
     source: [u8; 32],
+    species_id: u64,
     position: [u32; 3],
     lod: u8,
     view_direction: [i32; 3],
@@ -500,6 +501,7 @@ struct TreeInstanceCacheKey {
 impl TreeInstanceCacheKey {
     fn new(
         source: [u8; 32],
+        species_id: usize,
         position: [f32; 3],
         lod: usize,
         view_direction: glam::Vec3,
@@ -507,6 +509,7 @@ impl TreeInstanceCacheKey {
         let bucket = |value: f32| (value.clamp(-1.0, 1.0) * 4096.0).round() as i32;
         Self {
             source,
+            species_id: species_id as u64,
             position: position.map(f32::to_bits),
             lod: lod as u8,
             // 1/4096 direction buckets avoid needless cache misses from tiny
@@ -2476,7 +2479,13 @@ pub fn harvest_rt_tree_species_cached(
         };
         let src_tris = &sp.lods[chosen_lod_idx];
         let cache_key =
-            TreeInstanceCacheKey::new(source_fingerprint, pos, chosen_lod_idx, view_direction);
+            TreeInstanceCacheKey::new(
+                source_fingerprint,
+                sp.species_id,
+                pos,
+                chosen_lod_idx,
+                view_direction,
+            );
         if let Some(expanded) = cached_tree_instance(&cache_key) {
             if !append_cached_tree_instance(out, &expanded, cancel) {
                 out.truncate(start_len);
@@ -2579,6 +2588,7 @@ mod raywatcher_tree_tests {
         let mut cache = TreeInstanceCache::default();
         let key = TreeInstanceCacheKey {
             source: [7; 32],
+            species_id: 12,
             position: [1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()],
             lod: 1,
             view_direction: [0, 0, 4096],
