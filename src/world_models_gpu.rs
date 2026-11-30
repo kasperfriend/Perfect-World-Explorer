@@ -271,7 +271,7 @@ fn authored_emissive_rgb(material: [f32; 4], argb: u32) -> glam::Vec3 {
             ((argb >> 16) & 255) as f32 / 255.0,
             ((argb >> 8) & 255) as f32 / 255.0,
             (argb & 255) as f32 / 255.0,
-            1.0,
+            ((argb >> 24) & 255) as f32 / 255.0,
         ];
         crate::model_material::scale_rgba(material, scale)
     };
@@ -2224,6 +2224,9 @@ mod tests {
         assert!((scaled - glam::Vec3::new(0.8, 0.4 * 128.0 / 255.0, 0.2 * 64.0 / 255.0)).length() < 1e-5);
         assert_eq!(authored_emissive_rgb([0.0, 0.0, 0.0, 1.0], u32::MAX), glam::Vec3::ZERO);
         assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], u32::MAX), glam::Vec3::new(0.2, 0.4, 0.6));
+        // ARGB alpha scales the emissive alpha channel independently; it must
+        // not be incorrectly folded into the RGB radiance channels.
+        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], 0x800000ff), glam::Vec3::new(0.0, 0.0, 1.0));
     }
 
     #[test]
