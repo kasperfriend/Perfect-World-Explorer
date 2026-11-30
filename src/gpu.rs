@@ -4357,11 +4357,6 @@ impl Renderer {
         };
         // Once whole-world pages are loaded, ignore `local_pages.len()` so
         // crossing a terrain block boundary does not spam BVH/BLAS rebuilds.
-        let active_pages_len = if self.world_done {
-            self.world_pages.len() as u64
-        } else {
-            self.local_pages.len() as u64
-        };
         // DXR owns acceleration for Hardware scenes. Building a second CPU
         // BVH for the old per-frame Software fallback duplicated an expensive
         // scene build and competed with BLAS/TLAS preparation. Hardware frames
@@ -4372,10 +4367,42 @@ impl Renderer {
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
         let skip_cpu_bvh = hardware_mode && !hardware_failed;
-        let content_hash = (active_pages_len << 16)
-            ^ (self.water_batches.len() as u64)
-            ^ (u64::from(skip_cpu_bvh) << 61)
-            ^ (u64::from(self.world_done) << 62);
+        let tree_lod_scale =
+            self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees);
+        let pages_for_hash = if self.world_done {
+            &self.world_pages[..]
+        } else {
+            &self.local_pages[..]
+        };
+        use sha2::Digest as _;
+        let mut content_hasher = sha2::Sha256::new();
+        content_hasher.update(b"PWE-RAYWATCHER-WORLD-CONTENT-1");
+        content_hasher.update((pages_for_hash.len() as u64).to_le_bytes());
+        for page in pages_for_hash {
+            content_hasher.update(page.rt_fingerprint());
+        }
+        if let Some(space) = map_space {
+            content_hasher.update((space.width as u64).to_le_bytes());
+            content_hasher.update((space.height as u64).to_le_bytes());
+            content_hasher.update(space.spacing.to_bits().to_le_bytes());
+            content_hasher.update(space.heights.source_fingerprint());
+        } else {
+            content_hasher.update(b"no-map-height-source");
+        }
+        content_hasher.update(self.far_trees.rt_species_fingerprint());
+        content_hasher.update(view_distance.to_bits().to_le_bytes());
+        content_hasher.update(tree_lod_scale.to_bits().to_le_bytes());
+        content_hasher.update([u8::from(skip_cpu_bvh), u8::from(self.world_done)]);
+        content_hasher.update((self.water_batches.len() as u64).to_le_bytes());
+        for water in &self.water_batches {
+            for value in water.bounds {
+                content_hasher.update(value.to_bits().to_le_bytes());
+            }
+            content_hasher.update(water.height.to_bits().to_le_bytes());
+        }
+        let content_digest = content_hasher.finalize();
+        let content_hash =
+            u64::from_le_bytes(content_digest[..8].try_into().expect("SHA-256 prefix"));
         let t_rw_frame = std::time::Instant::now();
         // Poll any completed background BVH build without blocking the frame.
         let _ = self.raywatcher_harvest.poll_background_build();
@@ -4573,8 +4600,7 @@ impl Renderer {
                 eye: camera.pos,
                 view_direction: camera.direction(),
                 max_distance: detail_radius.min(640.0),
-                lod_scale: self.detail.tree_lod_scale
-                    * lod_scale(self.detail.scenery_quality, Class::Trees),
+                lod_scale: tree_lod_scale,
                 triangle_budget: 420_000,
             };
             // Diagnostics log is written immediately on toggle-on and every 4s above.

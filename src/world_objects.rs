@@ -1340,6 +1340,34 @@ fn extract_rt_triangles(
 /// scenery still extracts true textured RGB albedo and alpha cutouts for RT.
 type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 
+fn fingerprint_rt_page(
+    triangles: &[RtMeshTriangle],
+    page_min: [f32; 3],
+    page_max: [f32; 3],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"PWE-RT-PAGE-SOURCE-1");
+    for value in page_min.into_iter().chain(page_max) {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    hash.update((triangles.len() as u64).to_le_bytes());
+    for triangle in triangles {
+        for value in triangle.a
+            .into_iter()
+            .chain(triangle.b)
+            .chain(triangle.c)
+            .chain(triangle.normal)
+            .chain(triangle.albedo)
+            .chain([triangle.opacity])
+        {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        hash.update(triangle.alpha_mask.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
 pub struct GpuPage {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
@@ -1354,6 +1382,7 @@ pub struct GpuPage {
     page_has_sdr: bool,
     rt_triangles: Arc<[RtMeshTriangle]>,
     rt_diag: RtPageDiag,
+    rt_fingerprint: [u8; 32],
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -1529,6 +1558,10 @@ impl GpuPage {
         self.rt_diag
     }
 
+    pub fn rt_fingerprint(&self) -> [u8; 32] {
+        self.rt_fingerprint
+    }
+
     pub fn page_bounds(&self) -> ([f32; 3], [f32; 3]) {
         (self.page_min, self.page_max)
     }
@@ -1565,6 +1598,7 @@ impl GpuPage {
                 true,
             )
         };
+        let rt_fingerprint = fingerprint_rt_page(&rt_vec, page.page_min, page.page_max);
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("whole-world object vertices"),
@@ -1590,6 +1624,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
+            rt_fingerprint,
         }
     }
     /// Submits only the placements the recovered EC-BSD flags admit in this

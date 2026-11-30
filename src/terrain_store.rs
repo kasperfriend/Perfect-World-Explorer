@@ -88,7 +88,23 @@ struct Store {
     len: usize,
     width: usize,
     side: usize,
+    source_fingerprint: [u8; 32],
     data: Data,
+}
+
+fn terrain_source_fingerprint(
+    len: usize,
+    width: usize,
+    side: usize,
+    source_digest: &[u8],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"PWE-TERRAIN-SOURCE-1");
+    hash.update((len as u64).to_le_bytes());
+    hash.update((width as u64).to_le_bytes());
+    hash.update((side as u64).to_le_bytes());
+    hash.update(source_digest);
+    hash.finalize().into()
 }
 #[derive(Clone)]
 pub struct Heights(Arc<Store>);
@@ -99,15 +115,24 @@ pub struct Reader {
 }
 impl From<Vec<f32>> for Heights {
     fn from(values: Vec<f32>) -> Self {
+        let source_digest = Sha256::digest(bytemuck::cast_slice(&values));
+        let source_fingerprint =
+            terrain_source_fingerprint(values.len(), values.len(), 1, source_digest.as_slice());
         Self(Arc::new(Store {
             len: values.len(),
             width: values.len(),
             side: 1,
+            source_fingerprint,
             data: Data::Memory(values),
         }))
     }
 }
 impl Heights {
+    /// Stable identity for immutable source heights, computed once at creation.
+    pub fn source_fingerprint(&self) -> [u8; 32] {
+        self.0.source_fingerprint
+    }
+
     pub fn reader(&self) -> Reader {
         Reader {
             store: Arc::clone(&self.0),
@@ -568,10 +593,14 @@ impl Builder {
                 self.width * self.height * 4 >> 20,
                 self.width * self.height * 3 >> 20
             );
+            let source_digest = Sha256::digest(bytemuck::cast_slice(&grid.heights));
+            let source_fingerprint =
+                terrain_source_fingerprint(len, self.width, self.side, source_digest.as_slice());
             let store = Arc::new(Store {
                 len,
                 width: self.width,
                 side: self.side,
+                source_fingerprint,
                 data: Data::Resident(grid),
             });
             return Ok((Heights(Arc::clone(&store)), Normals(store)));
@@ -588,6 +617,12 @@ impl Builder {
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
         let digest = self.hash.clone().finalize();
+        let source_fingerprint = terrain_source_fingerprint(
+            self.width * self.height,
+            self.width,
+            self.side,
+            digest.as_slice(),
+        );
         let name = format!("{:x}.pages", digest);
         let target = self.root.join(name);
         // Never trust existence, timestamps or client filenames as identity.
@@ -652,6 +687,7 @@ impl Builder {
             len: self.width * self.height,
             width: self.width,
             side: self.side,
+            source_fingerprint,
             data: Data::Disk(Mutex::new(Disk {
                 file,
                 path: self.path.clone(),
@@ -931,10 +967,13 @@ pub fn restore(
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let pages = records.len();
+    let source_fingerprint =
+        terrain_source_fingerprint(width * height, width, side, &pages_digest);
     let store = Arc::new(Store {
         len: width * height,
         width,
         side,
+        source_fingerprint,
         data: Data::Disk(Mutex::new(Disk {
             file,
             path: pages_path,

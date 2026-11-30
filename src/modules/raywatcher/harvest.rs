@@ -391,6 +391,7 @@ fn record_background_build_timings(
     real_mesh_proxy_ms: f64,
     bvh_build_ms: f64,
     cpu_total_ms: f64,
+    cache_hit: bool,
 ) {
     let shader_compile_ms = PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -405,7 +406,7 @@ fn record_background_build_timings(
         dxr_blas_tlas_ms: 0.0,
         dxr_pso_compile_ms: 0.0,
         total_ms: cpu_total_ms + shader_compile_ms,
-        cache_hit: false,
+        cache_hit,
     };
     write_build_timing_line(*timings);
 }
@@ -441,6 +442,93 @@ fn harvest_triangle_budgets(
         .min(remaining_after_resident);
     let terrain_budget = remaining_after_resident.saturating_sub(page_budget);
     (terrain_budget, page_budget, proxy_reserve)
+}
+
+fn scene_cache_key(
+    config: HarvestConfig,
+    eye: Vec3,
+    view_forward: Vec3,
+    view_projection: Mat4,
+    view_distance: f32,
+    base_cell: f32,
+    terrain_generation: u64,
+    content_hash: u64,
+    page_tri_budget: usize,
+    tree_harvest: TreeHarvestConfig,
+    skip_cpu_bvh: bool,
+    real_meshes: &[MeshTriangle],
+    instances: &[InstanceProxy],
+    water: &[WaterSurface],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"PWE-RAYWATCHER-SCENE-INPUT-1");
+    for value in [
+        config.radius,
+        config.min_instance_size,
+        config.chunk_size,
+        config.max_distance,
+        eye.x,
+        eye.y,
+        eye.z,
+        view_forward.x,
+        view_forward.y,
+        view_forward.z,
+        view_distance,
+        base_cell,
+        tree_harvest.eye.x,
+        tree_harvest.eye.y,
+        tree_harvest.eye.z,
+        tree_harvest.view_direction.x,
+        tree_harvest.view_direction.y,
+        tree_harvest.view_direction.z,
+        tree_harvest.max_distance,
+        tree_harvest.lod_scale,
+    ] {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    hash.update((config.stride as u64).to_le_bytes());
+    hash.update((config.max_instances as u64).to_le_bytes());
+    hash.update(terrain_generation.to_le_bytes());
+    hash.update(content_hash.to_le_bytes());
+    hash.update((page_tri_budget as u64).to_le_bytes());
+    hash.update((tree_harvest.triangle_budget as u64).to_le_bytes());
+    hash.update([u8::from(skip_cpu_bvh)]);
+    for value in view_projection.to_cols_array() {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+    hash.update((real_meshes.len() as u64).to_le_bytes());
+    for triangle in real_meshes {
+        for value in triangle.a.to_array()
+            .into_iter()
+            .chain(triangle.b.to_array())
+            .chain(triangle.c.to_array())
+            .chain(triangle.normal.to_array())
+            .chain(triangle.albedo)
+            .chain([triangle.roughness, triangle.opacity])
+        {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        hash.update(triangle.alpha_mask.to_le_bytes());
+    }
+    hash.update((instances.len() as u64).to_le_bytes());
+    for instance in instances {
+        for value in instance.centre.to_array()
+            .into_iter()
+            .chain(instance.half.to_array())
+            .chain(instance.albedo)
+            .chain([instance.yaw])
+        {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hash.update((water.len() as u64).to_le_bytes());
+    for surface in water {
+        for value in surface.bounds.into_iter().chain([surface.height]) {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hash.finalize().into()
 }
 
 fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -712,6 +800,55 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                let cache_key = scene_cache_key(
+                    config,
+                    eye,
+                    view_forward,
+                    view_projection,
+                    view_distance,
+                    base_cell,
+                    terrain_generation,
+                    content_hash,
+                    page_tri_budget,
+                    tree_harvest,
+                    skip_cpu_bvh,
+                    &real_meshes,
+                    &instances,
+                    &water,
+                );
+                if let Some(cached_scene) = super::scene_cache::load(&cache_key) {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                    let triangle_count = cached_scene.triangle_count();
+                    let proxy_triangles = cached_scene
+                        .triangles()
+                        .iter()
+                        .filter(|triangle| (triangle.kind() - KIND_PROXY).abs() < 0.25)
+                        .count();
+                    let note = if triangle_count == 0 {
+                        Some("no geometry inside the visible frustum yet".to_string())
+                    } else {
+                        None
+                    };
+                    record_background_build_timings(
+                        build_id, 0.0, 0.0, 0.0, 0.0, elapsed_ms, true,
+                    );
+                    let _ = tx.send(BgBuildResult {
+                        sig,
+                        eye,
+                        far_bucket,
+                        terrain_generation,
+                        content_hash,
+                        config,
+                        scene: std::sync::Arc::new(cached_scene),
+                        triangles: triangle_count,
+                        instances: proxy_triangles / 12,
+                        note,
+                    });
+                    return;
+                }
                 // Boost #18: Pre-allocate triangle/material storage to avoid multi-MB Vec reallocations.
                 let mut triangles = Vec::with_capacity(512_000);
                 let mut materials = Vec::with_capacity(2048);
@@ -913,7 +1050,18 @@ impl Harvester {
                     "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) water_quads={water_quads} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) proxy_tris={proxy_tris} total_tris={total_tris} terrain_sampling_ms={terrain_sampling_ms:.2} real_mesh_proxy_ms={real_mesh_proxy_ms:.2} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                     terrain_lod_tris[0], terrain_lod_tris[1], terrain_lod_tris[2], terrain_lod_tris[3],
                 );
-                record_background_build_timings(build_id, terrain_sampling_ms, tree_harvest_ms, real_mesh_proxy_ms, bvh_ms, total_ms);
+                if let Err(error) = super::scene_cache::store(&cache_key, scene.as_ref()) {
+                    eprintln!("[Raywatcher] could not persist harvested scene: {error}");
+                }
+                record_background_build_timings(
+                    build_id,
+                    terrain_sampling_ms,
+                    tree_harvest_ms,
+                    real_mesh_proxy_ms,
+                    bvh_ms,
+                    total_ms,
+                    false,
+                );
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }

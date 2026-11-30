@@ -39,6 +39,7 @@ pub mod frame;
 pub mod harvest;
 pub mod plan;
 pub mod shade;
+pub mod scene_cache;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shader_cache;

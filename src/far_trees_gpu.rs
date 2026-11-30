@@ -251,6 +251,47 @@ pub struct RtTreeSpecies {
     pub lod_diags: Vec<RtTreeLodDiag>,
 }
 
+fn fingerprint_rt_species(species_list: &[RtTreeSpecies]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"PWE-RT-TREE-SOURCE-1");
+    hash.update((species_list.len() as u64).to_le_bytes());
+    for species in species_list {
+        hash.update((species.species_id as u64).to_le_bytes());
+        hash.update(species.height.to_bits().to_le_bytes());
+        hash.update(species.composite_size.0.to_le_bytes());
+        hash.update(species.composite_size.1.to_le_bytes());
+        hash.update([species.composite_alpha_min, species.composite_alpha_max]);
+        hash.update((species.positions.len() as u64).to_le_bytes());
+        for position in &species.positions {
+            for value in position {
+                hash.update(value.to_bits().to_le_bytes());
+            }
+        }
+        hash.update((species.lods.len() as u64).to_le_bytes());
+        for lod in &species.lods {
+            hash.update((lod.len() as u64).to_le_bytes());
+            for triangle in lod {
+                for value in triangle.a.to_array()
+                    .into_iter()
+                    .chain(triangle.b.to_array())
+                    .chain(triangle.c.to_array())
+                    .chain(triangle.normal.to_array())
+                    .chain(triangle.albedo)
+                    .chain(triangle.leaf_center.to_array())
+                    .chain([triangle.roughness, triangle.opacity, triangle.leaf_rho])
+                {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+                hash.update(triangle.alpha_mask.to_le_bytes());
+            }
+        }
+    }
+    hash.finalize().into()
+}
+
+
+
 /// Sample linear RGB + alpha coverage from an RGBA8 texture at normalized UV.
 ///
 /// Match the far-tree raster sampler's Repeat + Linear filtering at mip 0.
@@ -580,6 +621,7 @@ pub struct FarTrees {
     batches: Vec<Batch>,
     groups: Vec<Group>,
     rt_species: std::sync::Arc<[RtTreeSpecies]>,
+    rt_species_fingerprint: [u8; 32],
     /// Slots in the instance buffer: three level slices per placement.
     capacity: usize,
     last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>)>,
@@ -1634,6 +1676,7 @@ impl FarTrees {
                 "per-batch indirect draws"
             }
         );
+        let rt_species_fingerprint = fingerprint_rt_species(&rt_species);
         Self {
             pipeline,
             bind,
@@ -1644,6 +1687,7 @@ impl FarTrees {
             batches,
             groups,
             rt_species: rt_species.into(),
+            rt_species_fingerprint,
             capacity,
             last_resident_update: None,
             lod_pipeline,
@@ -1671,6 +1715,10 @@ impl FarTrees {
     /// render thread when RT scene construction starts.
     pub fn rt_species_snapshot(&self) -> std::sync::Arc<[RtTreeSpecies]> {
         std::sync::Arc::clone(&self.rt_species)
+    }
+
+    pub fn rt_species_fingerprint(&self) -> [u8; 32] {
+        self.rt_species_fingerprint
     }
 
     /// Harvest runtime-generated SpeedTree LOD geometry (branches, fronds,
