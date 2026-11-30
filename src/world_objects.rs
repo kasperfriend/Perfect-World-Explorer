@@ -171,10 +171,26 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+static NEXT_WORLD_DRAW_LIST_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
 pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
+    generation: u64,
+}
+impl Default for WorldDrawList {
+    fn default() -> Self {
+        Self {
+            cmds: Vec::new(),
+            chunks: Vec::new(),
+            generation: NEXT_WORLD_DRAW_LIST_GENERATION.fetch_add(
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            ),
+        }
+    }
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1417,6 +1433,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 struct GpuCullSlot {
     capacity: usize,
+    generation: u64,
     bounds: wgpu::Buffer,
     args: std::sync::Arc<wgpu::Buffer>,
     params: wgpu::Buffer,
@@ -1501,6 +1518,7 @@ impl GpuCuller {
         &self,
         device: &wgpu::Device,
         capacity: usize,
+        generation: u64,
     ) -> GpuCullSlot {
         let bounds = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("persistent whole-world culling bounds"),
@@ -1531,7 +1549,7 @@ impl GpuCuller {
                 wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
             ],
         }));
-        GpuCullSlot { capacity, bounds, args, params, bind }
+        GpuCullSlot { capacity, generation, bounds, args, params, bind }
     }
 
     pub fn prepare(
@@ -1551,17 +1569,10 @@ impl GpuCuller {
         if workgroups > limits.max_compute_workgroups_per_dimension {
             return None;
         }
-        let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
-            min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
-            max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
-        }).collect();
-        let args: Vec<_> = list.cmds.iter()
-            .map(|cmd| crate::indirect_args::record(cmd.start..cmd.end, 0..1))
-            .collect();
-        let bounds_bytes = bytemuck::cast_slice(&bounds);
-        let args_bytes = bytemuck::cast_slice(&args);
+        let bounds_size = list.cmds.len() * std::mem::size_of::<GpuCullBounds>();
+        let args_size = list.cmds.len() as u64 * crate::indirect_args::DRAW_ARGS;
         let limit = u64::from(limits.max_storage_buffer_binding_size);
-        if bounds_bytes.len() as u64 > limit || args_bytes.len() as u64 > limit {
+        if bounds_size as u64 > limit || args_size > limit {
             return None;
         }
         let params = GpuCullParams {
@@ -1573,15 +1584,22 @@ impl GpuCuller {
             let mut slots = self.slots.lock().ok()?;
             if slot_index >= slots.len() {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                slots.push(self.make_slot(device, capacity));
+                slots.push(self.make_slot(device, capacity, list.generation));
             }
             let slot = &mut slots[slot_index];
-            if slot.capacity < list.cmds.len() {
-                let capacity = list.cmds.len();
-                *slot = self.make_slot(device, capacity);
+            if slot.capacity < list.cmds.len() || slot.generation != list.generation {
+                let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
+                *slot = self.make_slot(device, capacity, list.generation);
+                let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
+                    min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
+                    max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
+                }).collect();
+                let args: Vec<_> = list.cmds.iter()
+                    .map(|cmd| crate::indirect_args::record(cmd.start..cmd.end, 0..1))
+                    .collect();
+                queue.write_buffer(&slot.bounds, 0, bytemuck::cast_slice(&bounds));
+                queue.write_buffer(&slot.args, 0, bytemuck::cast_slice(&args));
             }
-            queue.write_buffer(&slot.bounds, 0, bounds_bytes);
-            queue.write_buffer(&slot.args, 0, args_bytes);
             queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
             (std::sync::Arc::clone(&slot.args), std::sync::Arc::clone(&slot.bind))
         };
