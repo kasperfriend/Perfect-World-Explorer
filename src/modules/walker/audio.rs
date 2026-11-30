@@ -74,11 +74,33 @@ pub fn parse_sound_table(text: &str) -> HashMap<u16, String> {
             }
         };
         let rest = rest.trim();
-        let path = rest
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"').map(|(p, _)| p))
-            .unwrap_or(rest);
-        table.insert(id, path.replace('\\', "/"));
+        let path = if let Some(quoted) = rest.strip_prefix('"') {
+            match quoted.split_once('"') {
+                Some((path, _)) => path,
+                None => {
+                    eprintln!(
+                        "[Walker] configs/sound.txt line {} has an unterminated quoted path: {line:?}",
+                        line_number + 1
+                    );
+                    continue;
+                }
+            }
+        } else {
+            rest
+        };
+        if path.is_empty() {
+            eprintln!(
+                "[Walker] configs/sound.txt line {} has an empty path for event {id}",
+                line_number + 1
+            );
+            continue;
+        }
+        if table.insert(id, path.replace('\\', "/")).is_some() {
+            eprintln!(
+                "[Walker] configs/sound.txt line {} duplicates event id {id}; keeping the last entry",
+                line_number + 1
+            );
+        }
     }
     table
 }
