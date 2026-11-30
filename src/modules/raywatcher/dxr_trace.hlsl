@@ -1518,14 +1518,17 @@ FogVolume integrate_volumetric_fog(
     float density_gradient = max(
         abs(fog_density(probe_position + float3(0.0, 18.0, 0.0)) - probe_density),
         abs(fog_density(probe_position - float3(0.0, 18.0, 0.0)) - probe_density));
-    float3 local_probe = volume_local_light(probe_position, ray_direction, pl_count, seed_base, false, opaque_offset, tri_count);
+    FogLocalLightResult local_probe_result = volume_local_light(
+        probe_position, ray_direction, pl_count, seed_base, false, opaque_offset, tri_count);
+    float3 local_probe = local_probe_result.unshadowed_radiance
+        + local_probe_result.shadowable_radiance * local_probe_result.visibility;
     float local_peak = max(local_probe.r, max(local_probe.g, local_probe.b));
     uint volume_steps = 8u;
     if (probe_density > 0.45 || density_gradient > 0.08) volume_steps = 16u;
     if (probe_density > 0.75 || density_gradient > 0.16 || local_peak > 0.035) volume_steps = 24u;
     if (density_gradient > 0.30 || local_peak > 0.16) volume_steps = 32u;
     float step_length = (march_end - fog_start) / float(volume_steps);
-    float transmittance = 1.0;
+    float3 transmittance = float3(1.0, 1.0, 1.0);
     float3 in_scatter = float3(0.0, 0.0, 0.0);
     float directional_visibility = 1.0;
     float previous_directional_visibility = 1.0;
@@ -1559,7 +1562,7 @@ FogVolume integrate_volumetric_fog(
                     aperture, opaque_offset, tri_count);
             }
             directional_visibility = sampled_directional_visibility;
-            sampled_local_radiance = volume_local_light(
+            FogLocalLightResult local_sample = volume_local_light(
                 sample_position,
                 ray_direction,
                 pl_count,
@@ -1567,6 +1570,8 @@ FogVolume integrate_volumetric_fog(
                 shadows_enabled,
                 opaque_offset,
                 tri_count);
+            sampled_local_radiance = local_sample.unshadowed_radiance
+                + local_sample.shadowable_radiance * local_sample.visibility;
             local_radiance = sampled_local_radiance;
         } else if (step_index > 1u) {
             // Interpolate only between the last two actual expensive evaluations.
@@ -1578,9 +1583,14 @@ FogVolume integrate_volumetric_fog(
         // valley and elevated layers plus optional weather/region modulation.
         float range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
         float sigma_t = base_density * fog_density(sample_position) * range_fade;
-        float segment_transmittance = exp(-sigma_t * step_length);
-        float segment_scattering = (1.0 - segment_transmittance)
-            * clamp(params.fog_scattering.y, 0.05, 1.0);
+        float albedo = clamp(params.fog_scattering.y, 0.0, 1.0);
+        float3 absorption_tint = fog_normalised_absorption_tint(params.fog_absorption_tint.xyz);
+        float sigma_s = max(sigma_t, 0.0) * albedo;
+        float3 sigma_t_rgb = sigma_s.xxx
+            + absorption_tint * (max(sigma_t, 0.0) * (1.0 - albedo));
+        float3 segment_transmittance = exp(-sigma_t_rgb * step_length);
+        float3 segment_scattering = (sigma_s.xxx / max(sigma_t_rgb, 1e-7))
+            * (1.0 - segment_transmittance);
 
         // A broader Mie lobe reduces the artificial halo around the sun/moon.
         // Daylight is restrained while moonlight retains more weight at night.
@@ -1594,18 +1604,18 @@ FogVolume integrate_volumetric_fog(
             + srgb_to_linear(params.fog_colour.xyz) * 0.025
             + sample_sky_env(celestial_dir) * 0.075)
             * clamp(params.fog_scattering.z, 0.0, 2.0);
-        float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0)
-            * clamp(params.fog_scattering.y, 0.05, 1.0) * 0.25;
-        float3 source_radiance = max(ambient + celestial + local_radiance + multiple, float3(0.0, 0.0, 0.0));
-        in_scatter += source_radiance * (transmittance * segment_scattering);
+        float3 first_order_irradiance = max(ambient + celestial + local_radiance, 0.0);
+        float multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
+        float3 source_radiance = first_order_irradiance * (1.0 + multiple_gain);
+        in_scatter += source_radiance * transmittance * segment_scattering;
         transmittance *= segment_transmittance;
-        if (transmittance < 0.015) break;
+        if (luma(transmittance) < 0.015) break;
     }
     float4 raw_result = float4(
         clamp(in_scatter, float3(0.0, 0.0, 0.0), float3(1.8, 1.8, 1.8)),
-        saturate(transmittance));
+        saturate(luma(transmittance)));
     float3 representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
-    float lighting_fingerprint = dot(in_scatter, float3(0.2126, 0.7152, 0.0722)) / max(1.0 - transmittance, 0.025);
+    float lighting_fingerprint = luma(in_scatter) / max(1.0 - luma(transmittance), 0.025);
     float4 filtered = fog_temporal_accumulate(
         raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
     FogVolume result = { filtered.rgb, filtered.aaa };
