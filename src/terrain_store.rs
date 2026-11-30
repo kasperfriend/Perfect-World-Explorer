@@ -967,8 +967,7 @@ pub fn restore(
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let pages = records.len();
-    let source_fingerprint =
-        terrain_source_fingerprint(width * height, width, side, &pages_digest);
+    let source_fingerprint = terrain_source_fingerprint(width * height, width, side, &pages_digest);
     let store = Arc::new(Store {
         len: width * height,
         width,

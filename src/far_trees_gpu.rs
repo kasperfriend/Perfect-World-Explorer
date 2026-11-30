@@ -272,7 +272,9 @@ fn fingerprint_rt_species(species_list: &[RtTreeSpecies]) -> [u8; 32] {
         for lod in &species.lods {
             hash.update((lod.len() as u64).to_le_bytes());
             for triangle in lod {
-                for value in triangle.a.to_array()
+                for value in triangle
+                    .a
+                    .to_array()
                     .into_iter()
                     .chain(triangle.b.to_array())
                     .chain(triangle.c.to_array())
@@ -289,8 +291,6 @@ fn fingerprint_rt_species(species_list: &[RtTreeSpecies]) -> [u8; 32] {
     }
     hash.finalize().into()
 }
-
-
 
 /// Sample linear RGB + alpha coverage from an RGBA8 texture at normalized UV.
 ///
@@ -488,7 +488,6 @@ fn transform_tree_lod_for_view(
     Some(transformed)
 }
 
-
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct TreeInstanceCacheKey {
     source: [u8; 32],
@@ -525,10 +524,7 @@ impl TreeInstanceCacheKey {
 
 #[derive(Default)]
 struct TreeInstanceCache {
-    entries: std::collections::HashMap<
-        TreeInstanceCacheKey,
-        std::sync::Arc<[RtTreeTriangle]>,
-    >,
+    entries: std::collections::HashMap<TreeInstanceCacheKey, std::sync::Arc<[RtTreeTriangle]>>,
     order: std::collections::VecDeque<TreeInstanceCacheKey>,
     triangle_count: usize,
 }
@@ -540,11 +536,7 @@ impl TreeInstanceCache {
         self.entries.get(key).cloned()
     }
 
-    fn insert(
-        &mut self,
-        key: TreeInstanceCacheKey,
-        triangles: std::sync::Arc<[RtTreeTriangle]>,
-    ) {
+    fn insert(&mut self, key: TreeInstanceCacheKey, triangles: std::sync::Arc<[RtTreeTriangle]>) {
         if triangles.is_empty()
             || triangles.len() > Self::MAX_TRIANGLES
             || self.entries.contains_key(&key)
@@ -565,9 +557,8 @@ impl TreeInstanceCache {
     }
 }
 
-static TREE_INSTANCE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<TreeInstanceCache>,
-> = std::sync::OnceLock::new();
+static TREE_INSTANCE_CACHE: std::sync::OnceLock<std::sync::Mutex<TreeInstanceCache>> =
+    std::sync::OnceLock::new();
 
 fn tree_instance_cache() -> &'static std::sync::Mutex<TreeInstanceCache> {
     TREE_INSTANCE_CACHE.get_or_init(|| std::sync::Mutex::new(TreeInstanceCache::default()))
@@ -580,10 +571,7 @@ fn cached_tree_instance(key: &TreeInstanceCacheKey) -> Option<std::sync::Arc<[Rt
         .get(key)
 }
 
-fn store_tree_instance(
-    key: TreeInstanceCacheKey,
-    triangles: std::sync::Arc<[RtTreeTriangle]>,
-) {
+fn store_tree_instance(key: TreeInstanceCacheKey, triangles: std::sync::Arc<[RtTreeTriangle]>) {
     tree_instance_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -2478,14 +2466,13 @@ pub fn harvest_rt_tree_species_cached(
             continue;
         };
         let src_tris = &sp.lods[chosen_lod_idx];
-        let cache_key =
-            TreeInstanceCacheKey::new(
-                source_fingerprint,
-                sp.species_id,
-                pos,
-                chosen_lod_idx,
-                view_direction,
-            );
+        let cache_key = TreeInstanceCacheKey::new(
+            source_fingerprint,
+            sp.species_id,
+            pos,
+            chosen_lod_idx,
+            view_direction,
+        );
         if let Some(expanded) = cached_tree_instance(&cache_key) {
             if !append_cached_tree_instance(out, &expanded, cancel) {
                 out.truncate(start_len);
@@ -2508,17 +2495,11 @@ pub fn harvest_rt_tree_species_cached(
                 src_tris
             };
             let instance_start = out.len();
-            if !append_tree_lod_at(
-                out,
-                local_triangles,
-                glam::Vec3::from_array(pos),
-                cancel,
-            ) {
+            if !append_tree_lod_at(out, local_triangles, glam::Vec3::from_array(pos), cancel) {
                 out.truncate(start_len);
                 return (0, 0, 0);
             }
-            let expanded: std::sync::Arc<[RtTreeTriangle]> =
-                out[instance_start..].to_vec().into();
+            let expanded: std::sync::Arc<[RtTreeTriangle]> = out[instance_start..].to_vec().into();
             store_tree_instance(cache_key, expanded);
         }
         real_instances += 1;
