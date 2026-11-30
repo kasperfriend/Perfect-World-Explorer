@@ -1009,7 +1009,6 @@ impl Harvester {
                     "[Raywatcher] background BVH worker disconnected before returning a result"
                 );
                 None
-                None
             }
         }
     }

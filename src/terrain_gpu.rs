@@ -2233,7 +2233,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             out.slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Poll);
+            device.poll(wgpu::Maintain::Wait);
             rx.recv().unwrap().unwrap();
             let bytes = out.slice(..).get_mapped_range().to_vec();
             out.unmap();
@@ -2278,7 +2278,7 @@ mod tests {
         let empty = fixture.take_window(Some([0, 0, 0, 0]));
         let empty_gpu = upload_masks(&device, &queue, &empty, &[0]).unwrap();
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
-        device.poll(wgpu::Maintain::Poll);
+        device.poll(wgpu::Maintain::Wait);
         assert!(pollster::block_on(device.pop_error_scope()).is_none());
     }
 }
