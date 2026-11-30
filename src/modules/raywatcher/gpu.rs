@@ -8986,8 +8986,14 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("shadow_total_score"));
         assert!(RAY_SHADER.contains("shadow_selected_index"));
         assert!(DXR_SHADER_SOURCE.contains("shadow_selected_index"));
-        assert!(RAY_SHADER.contains("radiance = shadow_selected_radiance"));
-        assert!(DXR_SHADER_SOURCE.contains("radiance = shadow_selected_radiance"));
+        // Two independent importance reservoirs are visibility-tested and averaged;
+        // non-shadowed emitters remain additive instead of being dropped.
+        assert!(RAY_SHADER.contains("shadow_estimate = shadow_estimate + shadow_selected_radiance"));
+        assert!(DXR_SHADER_SOURCE.contains("shadow_estimate += shadow_selected_radiance"));
+        assert!(RAY_SHADER.contains("shadow_selected_radiance_2"));
+        assert!(DXR_SHADER_SOURCE.contains("shadow_selected_radiance_2"));
+        assert!(RAY_SHADER.contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
+        assert!(DXR_SHADER_SOURCE.contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
         assert!(RAY_SHADER.contains("updated_total"));
         assert!(DXR_SHADER_SOURCE.contains("updated_total"));
         assert!(RAY_SHADER.contains("volume_steps = 8u;"));
