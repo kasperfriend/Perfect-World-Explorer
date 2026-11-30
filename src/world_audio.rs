@@ -319,7 +319,10 @@ fn worker(
             match OutputStream::try_default() {
                 Ok(stream) => output = Some(stream),
                 Err(e) => {
-                    if !send_status(&status, Some(format!("World sound output unavailable: {e}"))) {
+                    if !send_status(
+                        &status,
+                        Some(format!("World sound output unavailable: {e}")),
+                    ) {
                         return;
                     }
                     retry_output = Instant::now() + Duration::from_secs(2);
@@ -405,7 +408,10 @@ fn worker(
                         Some(Asset::Loose(path)) => path.display().to_string(),
                         None => format!("placement {}", voice.index),
                     };
-                    if !send_status(&status, Some(format!("Cannot load world sound {label}: {e}"))) {
+                    if !send_status(
+                        &status,
+                        Some(format!("Cannot load world sound {label}: {e}")),
+                    ) {
                         return;
                     }
                     failed.insert(voice.index, e);
