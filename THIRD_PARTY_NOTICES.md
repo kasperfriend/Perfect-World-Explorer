@@ -22,9 +22,20 @@ NRD is **not vendored or integrated** by this branch. No NRD source, binaries,
 shader bytecode or license file is included, and the package verifier and
 Windows packager do not stage NRD. The Raywatcher checkbox added on the branch
 is state/UI plumbing only; it keeps the existing denoiser active and reports
-that the native backend is unavailable. Do not interpret that checkbox as an
-NRD implementation or redistribute NRD until its exact upstream revision,
-MIT license text, build outputs and packaging provenance have been reviewed.
+that the native backend is unavailable.
+
+**License verification (2026-11-30):** the official
+[NVIDIA-RTX/NRD upstream revision
+`5a28bc77a81d47915c87a6e883559926730733ab`](https://github.com/NVIDIA-RTX/NRD/tree/5a28bc77a81d47915c87a6e883559926730733ab)
+contains `LICENSE.txt` titled "NVIDIA RTX SDKs LICENSE", not an MIT license.
+Section 4(e) prohibits using the SDK in a manner that would cause it to become
+subject to an open-source software license; section 2(c) requires distribution
+under terms at least as protective as the NVIDIA license. This is incompatible
+with treating the SDK source as MIT-licensed and vendoring it into this
+GPL-2.0-or-later project under the requested terms. The repository therefore
+does not copy or package NRD. A separately supplied NRD release with verifiable
+MIT terms, or an explicit licensing decision authorizing this distribution,
+is required before implementation and packaging can proceed.
 
 ## How to supply the SDKs
 
