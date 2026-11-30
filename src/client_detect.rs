@@ -923,16 +923,15 @@ fn parse_release_version_bytes(bytes: &[u8]) -> Option<String> {
 fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, String)> {
     let pack_path = find_file(element, "configs.pck")?;
     let mut file = io_probe("opening configs.pck", &pack_path, fs::File::open(&pack_path))?;
-    let name_matches = |entry: &&crate::pck::Entry| {
-        entry
-            .name
-            .replace('\\', "/")
-            .eq_ignore_ascii_case("config/element/version.sw")
-    };
     let mut pck_error = None;
     match crate::pck::directory(&mut file) {
         Ok(entries) => {
-            if let Some(entry) = entries.iter().find(name_matches) {
+            if let Some(entry) = entries.iter().find(|entry| {
+                    entry
+                        .name
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case("config/element/version.sw")
+                }) {
                 let bytes = match crate::pck::read_entry(&mut file, entry) {
                     Ok(bytes) => bytes,
                     Err(error) => {
