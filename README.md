@@ -387,7 +387,15 @@ While pages are ready, the renderer uploads them in bounded batches and reports
 the latest page-upload time while loading plus total enable-to-ready time when
 finished. The default per-frame upload budget is 40 ms (up to 64 pages, with
 one page always allowed); `PW_WORLD_UPLOAD_BUDGET_MS=1..250` trades frame
-responsiveness for faster preload completion. The viewer continues to show the
+responsiveness for faster preload completion. Whole-world baked BMD scenery also has a compute-driven per-command
+frustum culler. It writes indexed-indirect instance counts while preserving
+the frozen native submission order, using multi-draw indirect only when the
+adapter supports it and individual indirect records otherwise. Adapter storage
+limits or an unavailable culling pipeline leave the existing CPU culling path
+in place. This path is implemented but runtime-unverified; Hi-Z occlusion,
+two-phase visibility, meshlet clusters and BMD LOD chains are not included.
+
+The viewer continues to show the
 existing local scenery until every whole-world page is uploaded, to avoid
 partial-scene visual gaps.
 There is no claim of instant rendering or a measured speedup without timing on
