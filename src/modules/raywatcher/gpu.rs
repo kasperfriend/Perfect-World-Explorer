@@ -1858,6 +1858,9 @@ fn fog_build_cluster_light_list(workgroup_id: vec3<u32>) {
         fog_end = params.fog.y;
     }
     let volume_end = min(fog_end, clamp(params.celestial_dir.w, 80.0, 480.0));
+    let range_fade_start = fog_start + (volume_end - fog_start) * 0.70;
+    let range_fade = 1.0 - smoothstep(range_fade_start, volume_end, sample_distance);
+    if (range_fade <= 0.01) { return; }
     let far_log = max(volume_end, fog_start + 1.0);
     let log_ratio = log(far_log / fog_start);
     let z0 = f32(workgroup_id.z) / f32(slices);
