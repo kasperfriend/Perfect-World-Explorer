@@ -1160,12 +1160,12 @@ impl Reader {
     }
 
     /// Consume the next field only when it carries `key`.
-    fn take_if(&mut self, key: &str) -> Option<String> {
+    fn take_if(&mut self, key: &str) -> Result<Option<String>, String> {
         if self.peek() == Some(key) {
-            let (_, value) = self.raw().ok()?;
-            Some(value)
+            let (_, value) = self.raw()?;
+            Ok(Some(value))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -1175,7 +1175,7 @@ impl Reader {
     }
 
     fn optional_number(&mut self, key: &str, default: f32) -> Result<f32, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => float(key, &value),
             None => Ok(default),
         }
@@ -1187,14 +1187,14 @@ impl Reader {
     }
 
     fn optional_integer(&mut self, key: &str, default: i64) -> Result<i64, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => integer(key, &value),
             None => Ok(default),
         }
     }
 
     fn flag(&mut self, key: &str, default: bool) -> Result<bool, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => boolean(key, &value),
             None => Ok(default),
         }
@@ -1350,7 +1350,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // same file runs to 103, so these are ordinary newer roots, not a format
     // this reader must refuse.
     if version >= 89 {
-        if let Some(value) = reader.take_if("IsAngelica3") {
+        if let Some(value) = reader.take_if("IsAngelica3")? {
             if integer("IsAngelica3", &value)? != 0 {
                 return Err("this is an Angelica 3 effect, which is a different container".into());
             }
@@ -1381,7 +1381,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // it is consumed to keep the line order intact but not carried further.
     // The client reads one line here whether or not it is this key, so a root
     // below 84 that carries it would shift every later line: gated, not skipped.
-    let accurate_aabb = match reader.take_if("AccurateAABB") {
+    let accurate_aabb = match reader.take_if("AccurateAABB")? {
         Some(value) => {
             if version < 84 {
                 return Err(format!(
@@ -1422,7 +1422,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // Version 82 adds the shake damping mode, the line that follows the
     // shake-camera block. The affector it selects only shapes the camera
     // shake, so it is consumed and reported rather than modelled here.
-    if let Some(value) = reader.take_if("ShakeDamp") {
+    if let Some(value) = reader.take_if("ShakeDamp")? {
         if version < 82 {
             return Err(format!(
                 "GFX version {version} carries ShakeDamp, which needs 82"
@@ -1509,7 +1509,7 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
         // affector list. No other class reaches this branch.
         generation_sequence = Some(Box::new(keypoint(reader, version)?));
     }
-    if let Some(value) = reader.take_if("AffectorCount") {
+    if let Some(value) = reader.take_if("AffectorCount")? {
         let count = integer("AffectorCount", &value)?;
         if count < 0 || count > 64 {
             return Err(format!("affector count {count} is out of range"));
@@ -1520,7 +1520,7 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
     }
     let start_time = reader.optional_number("StartTime", 0.)?;
     let mut keypoints = Vec::new();
-    if let Some(value) = reader.take_if("KEYPOINTCOUNT") {
+    if let Some(value) = reader.take_if("KEYPOINTCOUNT")? {
         let count = integer("KEYPOINTCOUNT", &value)?;
         if count < 0 || count > 256 {
             return Err(format!("keypoint count {count} is out of range"));
@@ -2466,7 +2466,7 @@ fn control(reader: &mut Reader, version: u32) -> Result<Control, String> {
             // Version 81 appends `AlphaOnly` to the colour-change controller.
             // From 81 on it is always written, so a 90 or 93 root carries it
             // after every ramp; a root below 81 that carries it is damage.
-            let alpha_only = match reader.take_if("AlphaOnly") {
+            let alpha_only = match reader.take_if("AlphaOnly")? {
                 Some(value) => boolean("AlphaOnly", &value)?,
                 None => false,
             };

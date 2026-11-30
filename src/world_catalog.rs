@@ -220,12 +220,18 @@ fn map_id_from_path(raw: &str) -> Option<String> {
     Some(id.to_string())
 }
 fn parse_pair(s: &str) -> Option<(u32, u32)> {
-    let values = s
+    let values = match s
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|p| !p.is_empty())
         .map(str::parse::<u32>)
         .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("[WorldCatalog] invalid map row/column pair {s:?}: {error}");
+            return None;
+        }
+    };
     match values.as_slice() {
         [rows, cols, ..] => Some((*rows, *cols)),
         _ => None,

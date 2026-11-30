@@ -81,7 +81,13 @@ pub(crate) fn identity(
                 return None;
             }
         };
-        let modified = modified.duration_since(UNIX_EPOCH).ok()?;
+        let modified = match modified.duration_since(UNIX_EPOCH) {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!("[WorldPageCache] modification time for {} predates UNIX_EPOCH: {error}", path.display());
+                return None;
+            }
+        };
         hash.update(modified.as_secs().to_le_bytes());
         hash.update(modified.subsec_nanos().to_le_bytes());
     }

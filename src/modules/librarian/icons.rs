@@ -47,13 +47,29 @@ struct IconSheet {
 
 impl IconSheet {
     fn load(assets: &mut LibrarianAssets, stem: &str) -> Option<Self> {
-        let txt_bytes = assets
-            .read_surface(&format!("surfaces/iconset/{stem}.txt"))
-            .ok()?;
-        let dds = assets
-            .read_surface(&format!("surfaces/iconset/{stem}.dds"))
-            .ok()?;
-        Self::from_parts(&txt_bytes, dds)
+        let txt_path = format!("surfaces/iconset/{stem}.txt");
+        let txt_bytes = match assets.read_surface(&txt_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("[Librarian] reading {txt_path} failed: {error}");
+                return None;
+            }
+        };
+        let dds_path = format!("surfaces/iconset/{stem}.dds");
+        let dds = match assets.read_surface(&dds_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("[Librarian] reading {dds_path} failed: {error}");
+                return None;
+            }
+        };
+        match Self::from_parts(&txt_bytes, dds) {
+            Some(sheet) => Some(sheet),
+            None => {
+                eprintln!("[Librarian] icon sheet {stem} has an invalid TXT/DDS header or dimensions");
+                None
+            }
+        }
     }
 
     fn from_parts(txt_bytes: &[u8], dds: Vec<u8>) -> Option<Self> {

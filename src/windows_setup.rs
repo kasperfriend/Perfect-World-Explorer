@@ -116,14 +116,41 @@ pub fn choose_client(owner: Hwnd, initial: Option<&Path>) -> Result<Option<PathB
 /// Case-insensitive file lookup for extracted client folders.
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
+    match fs::metadata(&exact) {
+        Ok(metadata) if metadata.is_file() => return Some(exact),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => eprintln!("[Launcher] inspecting {} failed: {error}", exact.display()),
     }
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => return None,
+        Err(error) => {
+            eprintln!("[Launcher] enumerating {} failed: {error}", dir.display());
+            return None;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("[Launcher] reading an entry in {} failed: {error}", dir.display());
+                continue;
+            }
+        };
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 /// Default scene for callers that do not have a selected map. Prefer the
@@ -134,14 +161,27 @@ fn default_scene_file(element: &Path) -> PathBuf {
     if let Some(path) = find_file(&main_world, "world.ecwld") {
         return path;
     }
-    let mut dirs = fs::read_dir(&maps)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
+    let mut dirs = Vec::new();
+    match fs::read_dir(&maps) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+                        Ok(_) => {}
+                        Err(error) => eprintln!("[Launcher] checking {} failed: {error}", entry.path().display()),
+                    },
+                    Err(error) => eprintln!("[Launcher] reading an entry in {} failed: {error}", maps.display()),
+                }
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => eprintln!("[Launcher] enumerating {} failed: {error}", maps.display()),
+    }
     dirs.sort();
     for dir in dirs {
         let id = dir.file_name().and_then(OsStr::to_str).unwrap_or("world");
