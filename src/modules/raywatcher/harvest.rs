@@ -567,6 +567,29 @@ struct BgBuildResult {
     note: Option<String>,
 }
 
+/// Coarse view sectors avoid rebuilding camera-facing tree/frustum geometry on
+/// every mouse movement while still refreshing the RT scene after a meaningful
+/// yaw or pitch change. Sixteen yaw sectors and eight pitch sectors give a
+/// 22.5-degree cell in each direction.
+pub(crate) fn view_direction_sector(direction: Vec3) -> [u8; 2] {
+    use std::f32::consts::{PI, TAU};
+
+    let direction = direction.normalize_or_zero();
+    if direction.length_squared() < 0.5 {
+        return [0, 0];
+    }
+
+    let yaw = direction.x.atan2(direction.z).rem_euclid(TAU);
+    let pitch = direction.y.clamp(-1.0, 1.0).asin();
+    let yaw_step = TAU / 16.0;
+    let pitch_step = PI / 8.0;
+    let yaw_sector = ((yaw / yaw_step).round() as i32).rem_euclid(16) as u8;
+    let pitch_sector = ((pitch + PI * 0.5) / pitch_step)
+        .round()
+        .clamp(0.0, 8.0) as u8;
+    [yaw_sector, pitch_sector]
+}
+
 /// Partition the hard scene cap before expensive geometry generation. Ten
 /// percent remains available to instance proxies even when terrain is dense;
 /// page meshes receive at most one quarter of the cap, after resident tree
@@ -3937,6 +3960,25 @@ mod tests {
         let next = updated_build_timing_log(&updated, "build=4 ", "build=4 new", 3);
         assert_eq!(next, "build=3 old\nbuild=2 new\nbuild=4 new\n");
         assert_eq!(next.lines().count(), 3);
+    }
+
+    #[test]
+    fn view_direction_sector_is_stable_inside_a_cell_and_changes_at_boundaries() {
+        let direction = |yaw: f32, pitch: f32| {
+            Vec3::new(
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            )
+        };
+        let sector = view_direction_sector(direction(0.0, 0.0));
+        assert_eq!(sector, view_direction_sector(direction(0.08, 0.08)));
+        assert_ne!(sector, view_direction_sector(direction(0.25, 0.0)));
+        assert_ne!(sector, view_direction_sector(direction(0.0, 0.25)));
+        assert_eq!(
+            view_direction_sector(direction(-0.01, 0.0)),
+            view_direction_sector(direction(std::f32::consts::TAU - 0.01, 0.0))
+        );
     }
 
     #[test]

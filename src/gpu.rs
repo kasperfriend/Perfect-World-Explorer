@@ -4395,6 +4395,9 @@ impl Renderer {
         content_hasher.update(view_distance.to_bits().to_le_bytes());
         content_hasher.update(tree_lod_scale.to_bits().to_le_bytes());
         content_hasher.update([u8::from(skip_cpu_bvh), u8::from(self.world_done)]);
+        content_hasher.update(
+            crate::modules::raywatcher::harvest::view_direction_sector(view_forward),
+        );
         content_hasher.update((self.water_batches.len() as u64).to_le_bytes());
         for water in &self.water_batches {
             for value in water.bounds {
