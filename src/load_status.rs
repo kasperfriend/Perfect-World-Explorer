@@ -136,7 +136,9 @@ pub fn dropped(category: Category, reason: impl Into<String>) -> bool {
     let mut list = match REASONS.lock() {
         Ok(list) => list,
         Err(poisoned) => {
-            eprintln!("[LoadStatus] reason list mutex was poisoned; recovering its retained entries");
+            eprintln!(
+                "[LoadStatus] reason list mutex was poisoned; recovering its retained entries"
+            );
             poisoned.into_inner()
         }
     };
