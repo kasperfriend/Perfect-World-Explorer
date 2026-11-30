@@ -1744,6 +1744,9 @@ fn volume_local_light(
 
     if (!shadows_enabled || params.point_light_meta.y <= 0.5 || shadow_total_score <= 0.0
         || luminance(result.shadowable_radiance) <= 1e-6) {
+        let local_strength = clamp(params.fog_light_controls.y, 0.0, 4.0);
+        result.unshadowed_radiance = result.unshadowed_radiance * local_strength;
+        result.shadowable_radiance = result.shadowable_radiance * local_strength;
         return result;
     }
 
@@ -1790,6 +1793,9 @@ fn volume_local_light(
             1.0,
         );
     }
+    let local_strength = clamp(params.fog_light_controls.y, 0.0, 4.0);
+    result.unshadowed_radiance = result.unshadowed_radiance * local_strength;
+    result.shadowable_radiance = result.shadowable_radiance * local_strength;
     return result;
 }
 
@@ -2232,7 +2238,6 @@ fn fog_froxel_integrate(
     let log_ratio = max(log(volume_end / fog_start), 1e-5);
     var transmittance = vec3<f32>(1.0);
     var in_scatter = vec3<f32>(0.0);
-    let albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
     let emission_colour = max(params.fog_emission.xyz, vec3<f32>(0.0));
     let emission_strength = max(params.fog_emission.w, 0.0);
     for (var z = 0u; z < slices; z = z + 1u) {
