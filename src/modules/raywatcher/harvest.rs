@@ -550,6 +550,9 @@ pub struct Harvester {
     /// Cooperative stop flag for the detached builder. Dropping the receiver
     /// alone does not stop its CPU work.
     pending_bg_cancel: Option<std::sync::Arc<AtomicBool>>,
+    pending_bg_key: Option<(u64, u64, u32)>,
+    pending_bg_config: Option<HarvestConfig>,
+    pending_bg_eye: Option<Vec3>,
     last_build_finished: Option<std::time::Instant>,
     /// Signature of the newest streamed-content snapshot being coalesced.
     content_dirty_key: Option<(u64, u64, u32)>,
@@ -566,6 +569,17 @@ pub struct Harvester {
 impl Harvester {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cancel only a worker whose source snapshot has become obsolete.
+    fn cancel_pending_background_build(&mut self) {
+        if let Some(cancel) = self.pending_bg_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_bg = None;
+        self.pending_bg_key = None;
+        self.pending_bg_config = None;
+        self.pending_bg_eye = None;
     }
 
     /// The scene for this frame, rebuilding only when an input moved.
@@ -661,10 +675,16 @@ impl Harvester {
         terrain_generation: u64,
         content_hash: u64,
     ) -> bool {
+        let far_bucket = (view_distance / 128.0).round() as u32;
         if self.cached.is_none() {
+            if self.pending_bg_eye.is_some_and(|pending_eye| {
+                (eye.x - pending_eye.x).hypot(eye.z - pending_eye.z)
+                    >= rebuild_distance_threshold(view_distance)
+            }) {
+                self.cancel_pending_background_build();
+            }
             return true;
         }
-        let far_bucket = (view_distance / 128.0).round() as u32;
         // A deliberate harvest-config change is user-controlled and may take
         // effect immediately. Streamed terrain/pages and far-bucket changes,
         // however, are noisy while the world is still loading: coalesce them
@@ -672,6 +692,9 @@ impl Harvester {
         if self.last_build_config != Some(config) {
             self.content_dirty_key = None;
             self.content_dirty_since = None;
+            if self.pending_bg_config.is_some_and(|pending_config| pending_config != config) {
+                self.cancel_pending_background_build();
+            }
             return true;
         }
         let content_changed = self.last_build_terrain_gen != terrain_generation
@@ -688,7 +711,20 @@ impl Harvester {
             let dirty_since = self
                 .content_dirty_since
                 .get_or_insert_with(std::time::Instant::now);
-            return dirty_since.elapsed() >= std::time::Duration::from_millis(1500);
+            if dirty_since.elapsed() < std::time::Duration::from_millis(1500) {
+                return false;
+            }
+            if self.pending_bg.is_some() {
+                // A worker already building this exact snapshot should finish;
+                // a stale worker is cancelled only after the new snapshot settles.
+                if self.pending_bg_key == Some(dirty_key)
+                    && self.pending_bg_config == Some(config)
+                {
+                    return false;
+                }
+                self.cancel_pending_background_build();
+            }
+            return true;
         }
         self.content_dirty_key = None;
         self.content_dirty_since = None;
@@ -697,13 +733,17 @@ impl Harvester {
                 return false;
             }
         }
-        match self.last_build_eye {
-            Some(last) => {
-                let dist = (eye.x - last.x).hypot(eye.z - last.z);
-                dist >= rebuild_distance_threshold(view_distance)
-            }
+        let threshold = rebuild_distance_threshold(view_distance);
+        let moved = match self.last_build_eye {
+            Some(last) => (eye.x - last.x).hypot(eye.z - last.z) >= threshold,
             None => true,
+        };
+        if moved && self.pending_bg_eye.is_some_and(|pending_eye| {
+            (eye.x - pending_eye.x).hypot(eye.z - pending_eye.z) >= threshold
+        }) {
+            self.cancel_pending_background_build();
         }
+        moved
     }
 
     /// Fast-path cache check for [`Self::scene_frustum`].
@@ -717,7 +757,8 @@ impl Harvester {
         terrain_generation: u64,
         content_hash: u64,
     ) -> Option<std::sync::Arc<SceneGeometry>> {
-        if self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
+        if !self.cached_final
+            || self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
         {
             None
         } else {
@@ -744,6 +785,9 @@ impl Harvester {
                 if result.final_pass {
                     self.pending_bg = None;
                     self.pending_bg_cancel = None;
+                    self.pending_bg_key = None;
+                    self.pending_bg_config = None;
+                    self.pending_bg_eye = None;
                     self.last_build_eye = Some(result.eye);
                     self.last_build_far_bucket = result.far_bucket;
                     self.last_build_terrain_gen = result.terrain_generation;
@@ -763,6 +807,9 @@ impl Harvester {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.pending_bg_key = None;
+                self.pending_bg_config = None;
+                self.pending_bg_eye = None;
                 self.cached_final = false;
                 None
             }
@@ -1238,6 +1285,9 @@ impl Harvester {
         if spawn.is_ok() {
             self.pending_bg = Some(rx);
             self.pending_bg_cancel = Some(cancel);
+            self.pending_bg_key = Some((terrain_generation, content_hash, far_bucket));
+            self.pending_bg_config = Some(config);
+            self.pending_bg_eye = Some(eye);
         } else {
             self.note = Some("could not start the background ray-scene builder".into());
         }
@@ -1395,10 +1445,7 @@ impl Harvester {
         self.last_build_config = None;
         self.content_dirty_key = None;
         self.content_dirty_since = None;
-        if let Some(cancel) = self.pending_bg_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.pending_bg = None;
+        self.cancel_pending_background_build();
         self.last_build_finished = None;
     }
 
@@ -3145,6 +3192,78 @@ mod tests {
             harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 5, 43),
             "an intentional config change remains immediate"
         );
+    }
+
+    #[test]
+    fn stale_background_build_is_cancelled_only_after_content_quiet_window() {
+        let mut harvester = Harvester::new();
+        let config = HarvestConfig::default();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let far_bucket = (1200.0_f32 / 128.0).round() as u32;
+        let sig = frustum_signature(config, eye, Vec3::Z, 1200.0, 1, 1);
+        harvester.cached = Some((
+            sig,
+            std::sync::Arc::new(SceneGeometry::build_triangles_only(Vec::new(), Vec::new())),
+        ));
+        harvester.cached_final = true;
+        harvester.last_build_eye = Some(eye);
+        harvester.last_build_far_bucket = far_bucket;
+        harvester.last_build_terrain_gen = 1;
+        harvester.last_build_content_hash = 1;
+        harvester.last_build_config = Some(config);
+        harvester.last_build_finished =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        harvester.pending_bg = Some(rx);
+        harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
+        harvester.pending_bg_key = Some((1, 1, far_bucket));
+        harvester.pending_bg_config = Some(config);
+        harvester.pending_bg_eye = Some(eye);
+
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 1));
+        assert!(!cancel.load(Ordering::Relaxed), "do not cancel during streaming");
+        harvester.content_dirty_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1501));
+        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 1));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!harvester.is_building_in_background());
+        drop(tx);
+    }
+
+    #[test]
+    fn matching_pending_snapshot_is_not_cancelled_after_quiet_window() {
+        let mut harvester = Harvester::new();
+        let config = HarvestConfig::default();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let far_bucket = (1200.0_f32 / 128.0).round() as u32;
+        let sig = frustum_signature(config, eye, Vec3::Z, 1200.0, 1, 1);
+        harvester.cached = Some((
+            sig,
+            std::sync::Arc::new(SceneGeometry::build_triangles_only(Vec::new(), Vec::new())),
+        ));
+        harvester.cached_final = true;
+        harvester.last_build_eye = Some(eye);
+        harvester.last_build_far_bucket = far_bucket;
+        harvester.last_build_terrain_gen = 1;
+        harvester.last_build_content_hash = 1;
+        harvester.last_build_config = Some(config);
+        harvester.last_build_finished =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        harvester.pending_bg = Some(rx);
+        harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
+        harvester.pending_bg_key = Some((2, 2, far_bucket));
+        harvester.pending_bg_config = Some(config);
+        harvester.pending_bg_eye = Some(eye);
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 2));
+        harvester.content_dirty_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1501));
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 2));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(harvester.is_building_in_background());
+        drop(tx);
     }
 
     #[test]
