@@ -347,10 +347,14 @@ overlap without sharing completion/error state; each calling thread still waits
 for its own request. It does **not** make this client instantly load: scene
 parsing and GPU uploads remain, the PCK content still needs its normal CPU
 processing, and runtime availability is optional. The DirectStorage 1.4 codec
-bridge now exposes the SDK's documented GDeflate CPU `CompressBufferBound`,
+bridge exposes the SDK's documented GDeflate CPU `CompressBufferBound`,
 `CompressBuffer` and `DecompressBuffer` operations through the optional shim.
-This is codec plumbing only: the world-page cache does not yet write GDeflate
-blocks, and no device-backed GPU decompression queue is wired to the renderer.
+The world-page cache now uses a versioned v2 block stream: it compresses each
+4 MiB block with GDeflate when the optional runtime is available and the result
+is smaller, otherwise stores the exact uncompressed block. Each block has a
+SHA-256 checksum and is decoded on demand, keeping warm-load memory bounded.
+The cache remains a CPU decode + ordinary GPU upload path; no device-backed
+DirectStorage GPU decompression queue is wired to the renderer.
 The existing PCK encoding is not changed. No DirectStorage hardware benchmark
 has been run here; no speedup is claimed.
 
@@ -369,7 +373,7 @@ uses integer nearest-neighbor blits instead of per-pixel floating-point
 sampling, and small mip levels avoid repeatedly spawning worker teams. Geometry
 batches default to 2 million vertices (from 1 million) to reduce GPU buffer/page
 bookkeeping; `PW_WORLD_PAGE_VERTICES=1000000..8000000` tunes that tradeoff.
-Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v1/` (or beneath
+Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v2/` (or beneath
 `PW_CACHE_DIR`, resolved relative to the viewer root when it is not absolute) and reused on later runs, including with **All to VRAM** enabled.
 The cache is keyed from the world placements and source archive metadata, has
 per-page checksums, and is published atomically only after a complete build.
