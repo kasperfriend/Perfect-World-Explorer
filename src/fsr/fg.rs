@@ -592,8 +592,7 @@ impl FrameGeneration {
                 super::diag(&format!(
                     "[FSR FG] frame generation context created{}",
                     candidate
-                        .map(|id| format!(" with override 0x{id:x}"))
-                        .unwrap_or_default()
+                        .map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
                 ));
                 fg_created = true;
                 created_override = *candidate;
@@ -602,8 +601,7 @@ impl FrameGeneration {
             super::diag(&format!(
                 "[FSR FG] ffxCreateContext with override {}failed (0x{rc:x}); trying the next provider",
                 candidate
-                    .map(|id| format!("0x{id:x} "))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |id| format!("0x{id:x} "))
             ));
             last_rc = rc;
             fg_context = std::ptr::null_mut();

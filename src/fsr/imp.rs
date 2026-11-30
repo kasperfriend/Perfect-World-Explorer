@@ -1644,8 +1644,7 @@ impl FsrUpscaler {
             super::diag(&format!(
                 "[FSR] ffxCreateContext with override {}failed (0x{rc:x}); trying the next provider",
                 candidate
-                    .map(|id| format!("0x{id:x} "))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |id| format!("0x{id:x} "))
             ));
             last_rc = rc;
             destroy_ffx_context(&loader, &mut context, "failed provider creation cleanup");

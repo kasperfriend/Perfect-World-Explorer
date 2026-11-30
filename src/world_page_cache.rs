@@ -161,10 +161,13 @@ impl Writer {
         let parent = cache_root();
         fs::create_dir_all(&parent)?;
         let final_dir = final_dir(&key);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nonce = match std::time::SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(error) => {
+                eprintln!("[WorldPageCache] system clock is before UNIX_EPOCH; using process id and cache key only: {error}");
+                0
+            }
+        };
         let temp = parent.join(format!(
             "{}.{}.{}.tmp",
             hex(&key),
@@ -291,7 +294,14 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if !self.published {
-            let _ = fs::remove_dir_all(&self.temp);
+            match fs::remove_dir_all(&self.temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "[WorldPageCache] removing temporary cache directory {} failed: {error}",
+                    self.temp.display()
+                ),
+            }
         }
     }
 }
