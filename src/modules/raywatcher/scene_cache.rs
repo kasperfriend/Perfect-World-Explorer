@@ -13,6 +13,7 @@ const MAGIC: &[u8; 8] = b"PWERSC01";
 const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 84;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CACHE_DIR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TRIANGLES: usize = 1_200_000;
 const MAX_MATERIALS: usize = 1_000_000;
 const MAX_NODES: usize = 4_000_000;
@@ -38,6 +39,43 @@ fn hex(bytes: &[u8; 32]) -> String {
 
 fn cache_path(root: &Path, key: &[u8; 32]) -> PathBuf {
     root.join(format!("{}.scene", hex(key)))
+}
+
+fn prune_cache_dir(root: &Path, protected: &Path) {
+    prune_cache_dir_to(root, protected, MAX_CACHE_DIR_BYTES);
+}
+
+fn prune_cache_dir_to(root: &Path, protected: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == protected || path.extension().is_none_or(|extension| extension != "scene") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let size = metadata.len();
+        total_bytes = total_bytes.saturating_add(size);
+        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((modified, size, path));
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, size, path) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
 }
 
 fn write_count(output: &mut Vec<u8>, count: usize) {
@@ -253,6 +291,7 @@ fn store_to(root: &Path, key: &[u8; 32], scene: &SceneGeometry) -> Result<(), St
         let _ = fs::remove_file(&temp);
         return Err(format!("{}: {error}", path.display()));
     }
+    prune_cache_dir(root, &path);
     Ok(())
 }
 
@@ -277,6 +316,26 @@ mod tests {
     fn fixture() -> SceneGeometry {
         let triangle = RayTriangle::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, 0);
         SceneGeometry::build(vec![triangle], vec![RayMaterial::default()])
+    }
+
+    #[test]
+    fn scene_cache_prunes_old_entries_but_keeps_the_new_entry() {
+        let root = temp_dir();
+        let keep = root.join("keep.scene");
+        fs::write(&keep, [1u8; 8]).unwrap();
+        fs::write(root.join("old-a.scene"), [2u8; 8]).unwrap();
+        fs::write(root.join("old-b.scene"), [3u8; 8]).unwrap();
+        prune_cache_dir_to(&root, &keep, 16);
+        let total: u64 = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert!(keep.exists(), "the cache entry being written must survive pruning");
+        assert!(total <= 16, "cache directory must obey its configured budget");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
