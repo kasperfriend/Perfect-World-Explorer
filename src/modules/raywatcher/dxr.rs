@@ -210,7 +210,10 @@ mod imp {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                eprintln!("[Raywatcher] reading DXR PSO cache metadata {} failed: {error}", path.display());
+                eprintln!(
+                    "[Raywatcher] reading DXR PSO cache metadata {} failed: {error}",
+                    path.display()
+                );
                 return None;
             }
         };
@@ -224,7 +227,10 @@ mod imp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!("[Raywatcher] reading DXR PSO cache {} failed: {error}", path.display());
+                eprintln!(
+                    "[Raywatcher] reading DXR PSO cache {} failed: {error}",
+                    path.display()
+                );
                 remove_cache_file(&path, "removing unreadable DXR PSO cache");
                 return None;
             }
