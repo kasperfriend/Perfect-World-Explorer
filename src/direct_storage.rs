@@ -346,11 +346,6 @@ pub(crate) fn gdeflate_compress(_input: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(all(windows, pwe_directstorage)))]
-pub(crate) fn gdeflate_decompress(_input: &[u8], _expected_size: usize) -> Option<Vec<u8>> {
-    None
-}
-
 
 /// Native D3D12 buffer that DirectStorage can write, imported into the same
 /// wgpu device as a COPY_SRC buffer. The D3D12 resource is kept alive because
