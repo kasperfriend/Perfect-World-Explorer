@@ -923,37 +923,65 @@ fn parse_release_version_bytes(bytes: &[u8]) -> Option<String> {
 fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, String)> {
     let pack_path = find_file(element, "configs.pck")?;
     let mut file = io_probe("opening configs.pck", &pack_path, fs::File::open(&pack_path))?;
-    let entries = match crate::pck::directory(&mut file) {
-        Ok(entries) => Some(entries),
-        Err(pck_error) => match crate::angelica_pck::directory(&mut file) {
-            Ok(entries) => Some(entries),
-            Err(angelica_error) => {
-                eprintln!(
-                    "[ClientDetect] reading {} as either package format failed (PCK: {pck_error}; Angelica PCK: {angelica_error})",
-                    pack_path.display()
-                );
-                None
-            }
-        },
-    }?;
-    if let Some(entry) = entries.iter().find(|entry| {
+    let name_matches = |entry: &&crate::pck::Entry| {
         entry
             .name
             .replace('\\', "/")
             .eq_ignore_ascii_case("config/element/version.sw")
-    }) {
-        let bytes = match crate::pck::read_entry(&mut file, entry) {
-            Ok(bytes) => bytes,
-            Err(error) => {
+    };
+    let mut pck_error = None;
+    match crate::pck::directory(&mut file) {
+        Ok(entries) => {
+            if let Some(entry) = entries.iter().find(name_matches) {
+                let bytes = match crate::pck::read_entry(&mut file, entry) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!(
+                            "[ClientDetect] reading config/element/version.sw from {} failed: {error}",
+                            pack_path.display()
+                        );
+                        return None;
+                    }
+                };
+                if let Some(version) = parse_release_version_bytes(&bytes) {
+                    return Some((version, "configs.pck:config/element/version.sw".into()));
+                }
+            }
+        }
+        Err(error) => pck_error = Some(error.to_string()),
+    }
+    match crate::angelica_pck::directory(&mut file) {
+        Ok(entries) => {
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry
+                    .name
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case("config/element/version.sw")
+            }) {
+                let bytes = match crate::pck::read_entry(&mut file, entry) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!(
+                            "[ClientDetect] reading config/element/version.sw from {} failed: {error}",
+                            pack_path.display()
+                        );
+                        return None;
+                    }
+                };
+                if let Some(version) = parse_release_version_bytes(&bytes) {
+                    return Some((version, "configs.pck:config/element/version.sw".into()));
+                }
+            }
+        }
+        Err(error) => {
+            if let Some(pck_error) = pck_error {
                 eprintln!(
-                    "[ClientDetect] reading config/element/version.sw from {} failed: {error}",
+                    "[ClientDetect] reading {} as either package format failed (PCK: {pck_error}; Angelica PCK: {error})",
                     pack_path.display()
                 );
-                return None;
+            } else {
+                eprintln!("[ClientDetect] reading {} as Angelica PCK failed: {error}", pack_path.display());
             }
-        };
-        if let Some(version) = parse_release_version_bytes(&bytes) {
-            return Some((version, "configs.pck:config/element/version.sw".into()));
         }
     }
     None
@@ -961,7 +989,7 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
 
 fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     if let Some(path) = find_file(element, "config/element/version.sw") {
-        if let Ok(bytes) = fs::read(&path) {
+        if let Some(bytes) = io_probe("reading element release marker", &path, fs::read(&path)) {
             if let Some(version) = parse_release_version_bytes(&bytes) {
                 return Some((version, format!("element:{}", path.display())));
             }
@@ -969,7 +997,7 @@ fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     }
     if let Some(parent) = element.parent() {
         if let Some(path) = find_file(parent, "config/element/version.sw") {
-            if let Ok(bytes) = fs::read(&path) {
+            if let Some(bytes) = io_probe("reading parent release marker", &path, fs::read(&path)) {
                 if let Some(version) = parse_release_version_bytes(&bytes) {
                     return Some((version, format!("parent:{}", path.display())));
                 }
