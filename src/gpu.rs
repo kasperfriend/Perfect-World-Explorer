@@ -2844,7 +2844,7 @@ impl Renderer {
             world_culler: match crate::world_objects::GpuCuller::new(&device) {
                 Ok(culler) => Some(culler),
                 Err(error) => {
-                    crate::latency::diag(&format!(
+                    crate::diagnostics::session(&format!(
                         "[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"
                     ));
                     None
