@@ -221,7 +221,42 @@ pub fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> 
     true
 }
 
+/// One independently compressed DirectStorage sidecar block. The CPU page
+/// stream remains authoritative; this metadata only describes an optional GPU
+/// upload mirror and is ignored when any block cannot use GPU decompression.
+#[derive(Clone, Debug)]
+pub(crate) struct GpuPageUploadChunk {
+    pub file_offset: u64,
+    pub stored_size: u32,
+    pub raw_size: u32,
+    pub raw_offset: u64,
+    pub codec: u8,
+    pub checksum: [u8; 32],
+}
+
+/// Tight description of one mip in the sidecar's row-padded atlas payload.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuPageUploadRegion {
+    pub mip_level: u32,
+    pub offset: u64,
+    pub row_pitch: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// GPU upload sidecar location for a CPU-cache page.
+#[derive(Clone, Debug)]
+pub(crate) struct GpuPageUpload {
+    pub path: PathBuf,
+    pub raw_size: u32,
+    pub vertex_bytes: u32,
+    pub index_bytes: u32,
+    pub chunks: Vec<GpuPageUploadChunk>,
+    pub atlas_regions: Vec<GpuPageUploadRegion>,
+}
+
 pub struct Page {
+    pub gpu_upload: Option<GpuPageUpload>,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub atlas: Vec<u8>,
@@ -546,6 +581,7 @@ impl Builder {
     }
     fn page(self, processed: usize) -> Page {
         Page {
+            gpu_upload: None,
             vertices: self.vertices,
             indices: self.indices,
             atlas: self.atlas,
@@ -2537,6 +2573,7 @@ mod page_tests {
             night_diffuse: 0xffff_ffff,
         };
         let page = Page {
+            gpu_upload: None,
             shared_atlas: None,
             vertices: vec![vertex],
             indices: vec![0],
@@ -2565,6 +2602,7 @@ mod page_tests {
     fn a_page_grown_to_its_used_rows_uploads_exactly_its_extent() {
         let rows = SIDE / 8;
         let page = Page {
+            gpu_upload: None,
             shared_atlas: None,
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -2596,6 +2634,7 @@ mod page_tests {
     fn a_short_page_atlas_is_padded_to_its_upload_extent() {
         let rows = 256;
         let page = Page {
+            gpu_upload: None,
             shared_atlas: None,
             vertices: Vec::new(),
             indices: Vec::new(),
