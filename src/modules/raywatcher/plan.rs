@@ -506,7 +506,7 @@ impl Settings {
         self.volumetric_fog_anisotropy =
             finite_or(self.volumetric_fog_anisotropy, 0.35).clamp(-0.2, 0.85);
         self.volumetric_fog_scattering_albedo =
-            finite_or(self.volumetric_fog_scattering_albedo, 0.88).clamp(0.05, 1.0);
+            finite_or(self.volumetric_fog_scattering_albedo, 0.88).clamp(0.0, 1.0);
         self.volumetric_fog_ambient_strength =
             finite_or(self.volumetric_fog_ambient_strength, 0.72).clamp(0.0, 2.0);
         self.volumetric_fog_multiple_scattering =
