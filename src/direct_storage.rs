@@ -399,108 +399,6 @@ pub(crate) fn create_gpu_destination_buffer(
 }
 
 #[cfg(all(windows, pwe_directstorage))]
-pub(crate) fn gpu_decompress_file_to_buffer(
-    file: &std::fs::File,
-    source_offset: u64,
-    compressed_size: u32,
-    destination: &GpuDestinationBuffer,
-    destination_offset: u64,
-    uncompressed_size: u32,
-) -> Result<u32, String> {
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFinalPathNameByHandleW(
-            file: *mut core::ffi::c_void,
-            path: *mut u16,
-            size: u32,
-            flags: u32,
-        ) -> u32;
-    }
-    extern "C" {
-        fn pwe_dstorage_gpu_decompress_file(
-            path: *const u16,
-            destination: *mut core::ffi::c_void,
-            source_offset: u64,
-            source_size: u32,
-            destination_offset: u64,
-            uncompressed_size: u32,
-            support_flags: *mut u32,
-            result_hresult: *mut i32,
-        ) -> i32;
-    }
-
-    if compressed_size == 0 || uncompressed_size == 0 ||
-        destination_offset > destination.buffer.size() ||
-        u64::from(uncompressed_size) > destination.buffer.size() - destination_offset {
-        return Err("DirectStorage GPU decompression range is outside its destination buffer".into());
-    }
-    let handle = file.as_raw_handle();
-    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
-    if needed == 0 || needed > 32767 {
-        return Err("DirectStorage could not resolve the cache file path from its open handle".into());
-    }
-    let mut path = vec![0u16; needed as usize + 1];
-    let written =
-        unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
-    if written == 0 || written as usize >= path.len() {
-        return Err("DirectStorage could not resolve the complete cache file path".into());
-    }
-    path.truncate(written as usize);
-    path.push(0);
-
-    let mut support = 0u32;
-    let mut hr = 0i32;
-    let ok = unsafe {
-        pwe_dstorage_gpu_decompress_file(
-            path.as_ptr(),
-            destination.resource.as_mut_ptr().cast(),
-            source_offset,
-            compressed_size,
-            destination_offset,
-            uncompressed_size,
-            &mut support,
-            &mut hr,
-        )
-    };
-    if ok == 0 {
-        let reason = format!(
-            "DirectStorage GPU GDeflate request failed (support=0x{support:08x}, HRESULT=0x{:08x})",
-            hr as u32
-        );
-        crate::diagnostics::session(&format!("[WorldPageCache] {reason}; using CPU decode/upload"));
-        return Err(reason);
-    }
-    Ok(support)
-}
-
-#[cfg(not(all(windows, pwe_directstorage)))]
-pub(crate) struct GpuDestinationBuffer;
-
-#[cfg(not(all(windows, pwe_directstorage)))]
-pub(crate) fn create_gpu_destination_buffer(
-    _device: &wgpu::Device,
-    _label: &str,
-    _size: u64,
-) -> Result<GpuDestinationBuffer, String> {
-    Err("DirectStorage GPU decompression is unavailable in this build".into())
-}
-
-#[cfg(not(all(windows, pwe_directstorage)))]
-pub(crate) fn gpu_decompress_file_to_buffer(
-    _file: &std::fs::File,
-    _source_offset: u64,
-    _compressed_size: u32,
-    _destination: &GpuDestinationBuffer,
-    _destination_offset: u64,
-    _uncompressed_size: u32,
-) -> Result<u32, String> {
-    Err("DirectStorage GPU decompression is unavailable in this build".into())
-}
-
-
-#[cfg(all(windows, pwe_directstorage))]
 #[repr(C)]
 struct DirectStorageGpuRange {
     source_offset: u64,
@@ -515,7 +413,7 @@ pub(crate) fn gpu_decompress_file_chunks(
     destination: &GpuDestinationBuffer,
     chunks: &[(u64, u32, u64, u32)],
 ) -> Result<u32, String> {
-    use std::os::windows::io::AsRawHandle;
+    use std::{os::windows::io::AsRawHandle, windows::core::Interface};
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -575,7 +473,7 @@ pub(crate) fn gpu_decompress_file_chunks(
     let ok = unsafe {
         pwe_dstorage_gpu_decompress_file_batch(
             path.as_ptr(),
-            destination.resource.as_mut_ptr().cast(),
+            destination.resource.as_raw(),
             ranges.as_ptr(),
             ranges.len() as u32,
             &mut support,
