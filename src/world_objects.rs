@@ -703,10 +703,10 @@ fn allocate_slot_impl(
     page: &mut Builder,
     key: TextureKey,
     tex: &crate::objects::Texture,
-    dedup_stats: Option<&mut AtlasTileDedupStats>,
+    mut dedup_stats: Option<&mut AtlasTileDedupStats>,
 ) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
     if let Some(&slot) = page.slots.get(&key) {
-        if let Some(stats) = dedup_stats {
+        if let Some(stats) = dedup_stats.as_deref_mut() {
             stats.duplicate_tiles += 1;
             stats.rgba_mip_bytes_saved = stats
                 .rgba_mip_bytes_saved
@@ -740,7 +740,7 @@ fn allocate_slot_impl(
             page.deduplicated_tile_bytes = page
                 .deduplicated_tile_bytes
                 .saturating_add(slot.w * slot.h * 4);
-            if let Some(stats) = dedup_stats {
+            if let Some(stats) = dedup_stats.as_deref_mut() {
                 stats.duplicate_tiles += 1;
                 stats.rgba_mip_bytes_saved = stats
                     .rgba_mip_bytes_saved
