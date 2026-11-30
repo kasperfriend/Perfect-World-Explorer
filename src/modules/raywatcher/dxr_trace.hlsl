@@ -746,6 +746,19 @@ float hg_phase(float cos_theta, float g) {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
+float fog_multiple_scattering_gain(float sigma_t, float albedo, float strength) {
+    float optical_depth = max(sigma_t, 0.0) * 96.0;
+    float interaction_probability = 1.0 - exp(-optical_depth);
+    float loop_gain = clamp(clamp(albedo, 0.0, 1.0) * interaction_probability, 0.0, 0.85);
+    return clamp(clamp(strength, 0.0, 1.0) * loop_gain * loop_gain
+        / max(1.0 - loop_gain, 0.15), 0.0, 0.85);
+}
+
+float3 fog_normalised_absorption_tint(float3 tint) {
+    float3 safe = max(tint, 1e-4);
+    return safe / max(luma(safe), 1e-4);
+}
+
 
 
 float fog_soft_point_visibility(
@@ -1265,7 +1278,7 @@ void fog_froxel_inject(uint3 id) {
             aperture, (uint)round(params.fog.w), (uint)params.counts.x);
     }
     uint pl_count = min((uint)round(params.point_light_meta.x), 128u);
-    float3 local = volume_local_light(
+    FogLocalLightResult local_light = volume_local_light(
         position,
         ray_direction,
         pl_count,
@@ -1278,11 +1291,10 @@ void fog_froxel_inject(uint3 id) {
         + srgb_to_linear(params.fog_colour.xyz) * 0.025
         + sky * 0.075) * clamp(params.fog_scattering.z, 0.0, 2.0);
     float3 direct = params.celestial_radiance.xyz * (phase * celestial_strength * sun_visibility);
-    float albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
-    float3 multiple = ambient * clamp(params.fog_scattering.w, 0.0, 1.0) * 0.25;
+    float albedo = clamp(params.fog_scattering.y, 0.0, 1.0);
+    float3 absorption_tint = fog_normalised_absorption_tint(params.fog_absorption_tint.xyz);
     float sigma_s = max(sigma_t, 0.0) * albedo;
-    float3 sigma_a = max(sigma_t, 0.0) * (1.0 - albedo) * clamp(params.fog_absorption_tint.xyz, 0.05, 4.0);
-    float4 current = float4(max(ambient + direct + local + multiple, 0.0), sigma_s);
+    float3 sigma_a = max(sigma_t, 0.0) * (1.0 - albedo) * absorption_tint;
     float4 current_extinction = float4(max(sigma_s.xxx + sigma_a, 0.0), 1.0);
 
     // Reproject the wind-advected density into the previous frustum. Density
@@ -1312,6 +1324,26 @@ void fog_froxel_inject(uint3 id) {
             }
         }
     }
+    // Shadow visibility accumulates separately from medium density and radiance.
+    // Reactive rejection lets newly blocked/visible lights respond immediately.
+    float shadow_delta = abs(local_light.visibility - previous_moments.w);
+    bool shadow_history_valid = history_projected && previous_moments.x > 0.0
+        && previous_moments.w >= 0.0 && previous_moments.w <= 1.0 && shadow_delta < 0.9;
+    float shadow_count = min(previous_moments.x, 63.0);
+    float shadow_weight = shadow_history_valid
+        ? clamp(shadow_count / (shadow_count + 1.0)
+            * (1.0 - smoothstep(0.06, 0.35, shadow_delta)), 0.0, 0.78)
+        : 0.0;
+    float filtered_shadow_visibility = saturate(lerp(
+        local_light.visibility, previous_moments.w, shadow_weight));
+    float3 local = local_light.unshadowed_radiance
+        + local_light.shadowable_radiance * filtered_shadow_visibility;
+    float3 first_order_irradiance = max(ambient + direct + local, 0.0);
+    float multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
+    float3 multiple_scattering = first_order_irradiance * multiple_gain;
+    float4 current = float4(first_order_irradiance + multiple_scattering, sigma_s);
+    float current_luma = luma(current.rgb * current.w);
+
     float density_delta = max(max(abs(previous_extinction.x - current_extinction.x), abs(previous_extinction.y - current_extinction.y)), abs(previous_extinction.z - current_extinction.z))
         / max(max(current_extinction.x, max(current_extinction.y, current_extinction.z)), 0.00015);
     bool density_history_valid = history_projected && previous_extinction.w > 0.0 && density_delta < 0.65;
@@ -1320,7 +1352,6 @@ void fog_froxel_inject(uint3 id) {
         ? clamp(density_count / (density_count + 1.0) * (1.0 - smoothstep(0.08, 0.45, density_delta)), 0.0, 0.94)
         : 0.0;
 
-    float current_luma = luma(current.rgb * current.w);
     float previous_mean = previous_moments.y;
     float previous_variance = max(previous_moments.z - previous_mean * previous_mean, 0.0);
     float light_change = abs(current_luma - previous_mean) / max(previous_mean, 0.025);
@@ -1344,7 +1375,7 @@ void fog_froxel_inject(uint3 id) {
         density_history_valid ? min(density_count + 1.0, 64.0) : 1.0);
     float4 moments = float4(lighting_history_valid ? min(lighting_count + 1.0, 64.0) : 1.0,
         lerp(current_luma, previous_mean, lighting_weight),
-        lerp(current_luma * current_luma, previous_moments.z, lighting_weight), 1.0);
+        lerp(current_luma * current_luma, previous_moments.z, lighting_weight), filtered_shadow_visibility);
     fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), result, result_extinction, moments);
 }
 
@@ -1421,7 +1452,7 @@ FogVolume fog_froxel_integrate(float3 origin, float3 ray_direction, float max_di
             float3 extinction = max(fog_froxel_depth_aware(froxel_xy, z, pixel, true).xyz, 0.0);
             if (max(extinction.r, max(extinction.g, extinction.b)) > 1e-7) {
                 float3 segment_transmittance = exp(-max(extinction, 1e-7) * (segment_end - segment_start));
-                float3 emission_coefficient = emission_colour * (emission_strength * medium.w / albedo);
+                float3 emission_coefficient = emission_colour * (emission_strength * luma(extinction));
                 float3 source = (medium.rgb * medium.w + emission_coefficient) / max(extinction, 1e-6);
                 in_scatter += transmittance * source * (1.0 - segment_transmittance);
                 transmittance *= segment_transmittance;
