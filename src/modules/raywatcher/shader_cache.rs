@@ -225,7 +225,10 @@ pub(super) fn create_shader_module(
         let key = cache_key(source);
         match load(&key) {
             Some(words) => {
-                eprintln!("[Raywatcher] shader cache hit: {label} ({})", cache_path(&key).display());
+                eprintln!(
+                    "[Raywatcher] shader cache hit: {label} ({})",
+                    cache_path(&key).display()
+                );
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
                     source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
@@ -234,7 +237,10 @@ pub(super) fn create_shader_module(
             None => match compile_validated_wgsl_to_spirv(source) {
                 Ok(words) => {
                     store(&key, &words);
-                    eprintln!("[Raywatcher] shader compiled and cached: {label} ({})", cache_path(&key).display());
+                    eprintln!(
+                        "[Raywatcher] shader compiled and cached: {label} ({})",
+                        cache_path(&key).display()
+                    );
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some(label),
                         source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),

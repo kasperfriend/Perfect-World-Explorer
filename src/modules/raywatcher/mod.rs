@@ -38,8 +38,8 @@ pub mod dxr;
 pub mod frame;
 pub mod harvest;
 pub mod plan;
-pub mod shade;
 pub mod scene_cache;
+pub mod shade;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shader_cache;
@@ -731,24 +731,39 @@ impl Raywatcher {
         if timing.build_id != 0 {
             ui.separator();
             ui.heading("Latest scene-build timings");
-            ui.label(egui::RichText::new(format!(
-                "Build #{} | {} | total {:.1} ms",
-                timing.build_id,
-                if timing.cache_hit { "disk cache hit" } else { "harvested" },
-                timing.total_ms
-            )).strong());
+            ui.label(
+                egui::RichText::new(format!(
+                    "Build #{} | {} | total {:.1} ms",
+                    timing.build_id,
+                    if timing.cache_hit {
+                        "disk cache hit"
+                    } else {
+                        "harvested"
+                    },
+                    timing.total_ms
+                ))
+                .strong(),
+            );
             ui.label(egui::RichText::new(format!(
                 "Terrain sampling: {:.2} ms | Tree expansion: {:.2} ms | Real meshes + proxies: {:.2} ms",
                 timing.terrain_sampling_ms, timing.tree_harvest_ms, timing.real_mesh_proxy_ms
             )).small().monospace());
-            ui.label(egui::RichText::new(format!(
-                "Near pass: {:.2} ms | BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms",
-                timing.near_pass_ms, timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms
-            )).small().monospace());
-            ui.label(egui::RichText::new(format!(
-                "DXR BLAS/TLAS: {:.2} ms | DXR PSO: {:.2} ms | DXR resources: {:.2} ms",
-                timing.dxr_blas_tlas_ms, timing.dxr_pso_compile_ms, timing.dxr_resources_ms
-            )).small().monospace());
+            ui.label(
+                egui::RichText::new(format!(
+                    "Near pass: {:.2} ms | BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms",
+                    timing.near_pass_ms, timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms
+                ))
+                .small()
+                .monospace(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "DXR BLAS/TLAS: {:.2} ms | DXR PSO: {:.2} ms | DXR resources: {:.2} ms",
+                    timing.dxr_blas_tlas_ms, timing.dxr_pso_compile_ms, timing.dxr_resources_ms
+                ))
+                .small()
+                .monospace(),
+            );
         }
         if let Some(error) = &self.gpu_init_error {
             ui.colored_label(

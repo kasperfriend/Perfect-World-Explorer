@@ -796,7 +796,8 @@ impl Harvester {
             if self.pending_bg.is_some() {
                 // A worker already building this exact snapshot should finish;
                 // a stale worker is cancelled only after the new snapshot settles.
-                if self.pending_bg_key == Some(dirty_key) && self.pending_bg_config == Some(config) {
+                if self.pending_bg_key == Some(dirty_key) && self.pending_bg_config == Some(config)
+                {
                     return false;
                 }
                 self.cancel_pending_background_build();
@@ -3279,9 +3280,8 @@ mod tests {
         harvester.content_dirty_key = Some((5, 43, far_bucket));
         // Once the quiet window expires, exactly the newest observed keys are
         // eligible for one rebuild; earlier intermediate generations are gone.
-        harvester.content_dirty_since = Some(
-            std::time::Instant::now() - std::time::Duration::from_millis(1501),
-        );
+        harvester.content_dirty_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1501));
         assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 43));
         // Simulate poll_background_build publishing the latest snapshot. The
         // dirty state clears and another rebuild is not immediately requested.
@@ -3350,7 +3350,10 @@ mod tests {
         harvester.pending_bg_eye = Some(eye);
 
         assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 1));
-        assert!(!cancel.load(Ordering::Relaxed), "do not cancel during streaming");
+        assert!(
+            !cancel.load(Ordering::Relaxed),
+            "do not cancel during streaming"
+        );
         harvester.content_dirty_since =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1501));
         assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 1));
@@ -3400,10 +3403,8 @@ mod tests {
         let config = HarvestConfig::default();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let sig = frustum_signature(config, eye, Vec3::Z, 1200.0, 0, 7);
-        let scene = std::sync::Arc::new(SceneGeometry::build_triangles_only(
-            Vec::new(),
-            Vec::new(),
-        ));
+        let scene =
+            std::sync::Arc::new(SceneGeometry::build_triangles_only(Vec::new(), Vec::new()));
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         harvester.pending_bg = Some(rx);
@@ -3481,13 +3482,18 @@ mod tests {
             eye,
             &frustum,
             2048.0,
-            HarvestConfig { max_instances: 128, ..HarvestConfig::default() },
+            HarvestConfig {
+                max_instances: 128,
+                ..HarvestConfig::default()
+            },
             None,
             proxy_budget,
         )
         .expect("proxy harvest");
         assert!(count > 0, "terrain must not consume all proxy capacity");
-        assert!(triangles.iter().any(|triangle| (triangle.kind() - KIND_PROXY).abs() < 0.25));
+        assert!(triangles
+            .iter()
+            .any(|triangle| (triangle.kind() - KIND_PROXY).abs() < 0.25));
         assert!(triangles.len() <= TEST_CAP);
     }
 

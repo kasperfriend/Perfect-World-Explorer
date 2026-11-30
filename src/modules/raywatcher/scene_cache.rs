@@ -1,5 +1,5 @@
 //! Versioned, checksummed persistent cache for harvested Raywatcher scenes.
-use super::bvh::{BvhNode, Bounds, RayMaterial, RayTriangle, SceneGeometry};
+use super::bvh::{Bounds, BvhNode, RayMaterial, RayTriangle, SceneGeometry};
 use glam::Vec3;
 use sha2::{Digest, Sha256};
 use std::{
@@ -53,7 +53,10 @@ fn prune_cache_dir_to(root: &Path, protected: &Path, max_bytes: u64) {
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().map_or(true, |extension| extension != "scene") {
+        if path
+            .extension()
+            .map_or(true, |extension| extension != "scene")
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -335,8 +338,14 @@ mod tests {
             .filter(|metadata| metadata.is_file())
             .map(|metadata| metadata.len())
             .sum();
-        assert!(keep.exists(), "the cache entry being written must survive pruning");
-        assert!(total <= 16, "cache directory must obey its configured budget");
+        assert!(
+            keep.exists(),
+            "the cache entry being written must survive pruning"
+        );
+        assert!(
+            total <= 16,
+            "cache directory must obey its configured budget"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
