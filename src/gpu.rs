@@ -4973,6 +4973,13 @@ impl Renderer {
             angular_radius: settings.sun_radius_degrees.to_radians(),
             intensity: cel_int,
         };
+        let mut local_fog_volumes =
+            [crate::modules::raywatcher::frame::LocalFogVolume::default();
+                crate::modules::raywatcher::frame::MAX_LOCAL_FOG_VOLUMES];
+        let fog_volume_count = settings.volumetric_fog_volumes.len()
+            .min(crate::modules::raywatcher::frame::MAX_LOCAL_FOG_VOLUMES);
+        local_fog_volumes[..fog_volume_count]
+            .copy_from_slice(&settings.volumetric_fog_volumes[..fog_volume_count]);
         let params = FrameParams {
             eye: camera.pos,
             inv_view_projection: matrix.inverse(),
@@ -4988,6 +4995,10 @@ impl Renderer {
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,
+            elapsed_seconds: self.frame.elapsed,
+            delta_seconds: self.frame.logic_delta_ms as f32 * 0.001,
+            fog_volumes: local_fog_volumes,
+            fog_volume_count: fog_volume_count as u32,
         };
         let denoise = crate::modules::raywatcher::denoise::DenoiseConfig {
             iterations: plan.denoise_iterations,
