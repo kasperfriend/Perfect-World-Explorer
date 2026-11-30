@@ -353,8 +353,15 @@ The world-page cache now uses a versioned v2 block stream: it compresses each
 4 MiB block with GDeflate when the optional runtime is available and the result
 is smaller, otherwise stores the exact uncompressed block. Each block has a
 SHA-256 checksum and is decoded on demand, keeping warm-load memory bounded.
-The cache remains a CPU decode + ordinary GPU upload path; no device-backed
-DirectStorage GPU decompression queue is wired to the renderer.
+For eligible pages, the cache also stores a separately checksummed GDeflate
+GPU-upload sidecar containing packed vertex/index data and row-padded atlas
+mips. On Windows with a DirectStorage runtime reporting GPU GDeflate support,
+the renderer submits the page blocks to a same-device D3D12 destination buffer,
+then copies that buffer into wgpu vertex/index buffers and atlas textures.
+Any sidecar validation, device creation, DirectStorage request or wgpu copy
+failure leaves the already-decoded CPU page available and uses the ordinary
+CPU upload path. This path is **Implemented, runtime-unverified**; no hardware
+benchmark has been run and no speedup is claimed.
 The existing PCK encoding is not changed. No DirectStorage hardware benchmark
 has been run here; no speedup is claimed.
 
