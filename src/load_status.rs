@@ -133,11 +133,16 @@ static REASONS: Mutex<Vec<(Category, String)>> = Mutex::new(Vec::new());
 /// caller can log loudly once without spamming a per-record loop.
 pub fn dropped(category: Category, reason: impl Into<String>) -> bool {
     let previous = COUNTS[category.index()].fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut list) = REASONS.lock() {
-        let held = list.iter().filter(|(c, _)| *c == category).count();
-        if held < MAX_REASONS {
-            list.push((category, reason.into()));
+    let mut list = match REASONS.lock() {
+        Ok(list) => list,
+        Err(poisoned) => {
+            eprintln!("[LoadStatus] reason list mutex was poisoned; recovering its retained entries");
+            poisoned.into_inner()
         }
+    };
+    let held = list.iter().filter(|(c, _)| *c == category).count();
+    if held < MAX_REASONS {
+        list.push((category, reason.into()));
     }
     previous == 0
 }
@@ -149,15 +154,17 @@ pub fn dropped_count(category: Category) -> usize {
 
 /// Every reason recorded for `category`, in the order it happened.
 pub fn reasons(category: Category) -> Vec<String> {
-    REASONS
-        .lock()
-        .map(|list| {
-            list.iter()
-                .filter(|(c, _)| *c == category)
-                .map(|(_, r)| r.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    let list = match REASONS.lock() {
+        Ok(list) => list,
+        Err(poisoned) => {
+            eprintln!("[LoadStatus] reason list mutex was poisoned while reading; recovering retained entries");
+            poisoned.into_inner()
+        }
+    };
+    list.iter()
+        .filter(|(c, _)| *c == category)
+        .map(|(_, reason)| reason.clone())
+        .collect()
 }
 
 /// Every category that lost at least one item, with its count and first reason.
