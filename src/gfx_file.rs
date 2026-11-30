@@ -1381,7 +1381,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // it is consumed to keep the line order intact but not carried further.
     // The client reads one line here whether or not it is this key, so a root
     // below 84 that carries it would shift every later line: gated, not skipped.
-    let accurate_aabb = match reader.take_if("AccurateAABB")? {
+    let _accurate_aabb = match reader.take_if("AccurateAABB")? {
         Some(value) => {
             if version < 84 {
                 return Err(format!(
@@ -1392,7 +1392,6 @@ pub fn parse(source: &str) -> Result<Root, String> {
         }
         None => false,
     };
-    let _ = accurate_aabb;
     let shake_cam = clamp_u32(reader.integer("ShakeCam")?);
     let root = Root {
         version,
