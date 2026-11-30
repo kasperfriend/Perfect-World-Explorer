@@ -9074,7 +9074,10 @@ mod persistent_shader_cache_tests {
     #[test]
     fn local_shadow_estimator_is_adaptive_temporal_and_keeps_unshadowed_emitters() {
         for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
-            assert!(source.contains("FogLocalLightResult") || source.contains("struct FogLocalLightResult"));
+            assert!(
+                source.contains("FogLocalLightResult")
+                    || source.contains("struct FogLocalLightResult")
+            );
             assert!(source.contains("shadow_total_score"));
             assert!(source.contains("shadow_selected_radiance_2"));
             assert!(source.contains("shadow_selected_score_2"));
@@ -9092,8 +9095,11 @@ mod persistent_shader_cache_tests {
         assert!(DXR_SHADER_SOURCE.contains("uint budget = clamp(tap_count, 1u, 4u)"));
         assert!(RAY_SHADER.contains("visible_estimate = visible_estimate + estimate * visibility"));
         assert!(DXR_SHADER_SOURCE.contains("visible_estimate += estimate * visibility"));
-        assert!(RAY_SHADER.contains("mix(local_light.visibility, previous_moments.w, shadow_weight)"));
-        assert!(DXR_SHADER_SOURCE.contains("lerp(\n        local_light.visibility, previous_moments.w, shadow_weight)"));
+        assert!(
+            RAY_SHADER.contains("mix(local_light.visibility, previous_moments.w, shadow_weight)")
+        );
+        assert!(DXR_SHADER_SOURCE
+            .contains("lerp(\n        local_light.visibility, previous_moments.w, shadow_weight)"));
     }
 
     #[test]
@@ -9125,7 +9131,8 @@ mod persistent_shader_cache_tests {
         assert!(RAY_SHADER.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
         assert!(DXR_SHADER_SOURCE.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
         assert!(RAY_SHADER.contains("FogVolume(filtered.xyz, clamp(transmittance"));
-        assert!(DXR_SHADER_SOURCE.contains("FogVolume result = { filtered.rgb, saturate(transmittance) }"));
+        assert!(DXR_SHADER_SOURCE
+            .contains("FogVolume result = { filtered.rgb, saturate(transmittance) }"));
     }
 
     #[test]
