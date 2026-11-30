@@ -1642,10 +1642,13 @@ fn volume_local_light(
                     let bitangent = cross(axis, tangent);
                     var area_radiance = vec3<f32>(0.0);
                     var area_score = 0.0;
+                    let rotation = ign(vec2<u32>(seed ^ light_index, 0x51ed270bu), seed ^ 0x68bc21ebu) * 6.283185307;
                     for (var tap = 0u; tap < 4u; tap = tap + 1u) {
-                        let angle = (f32(tap) + ign(vec2<u32>(seed ^ light_index, tap), seed ^ 0x51ed270bu)) * 1.570796327;
+                        // sqrt(r) gives a uniform distribution over the emitter disk.
+                        let sample_radius = source_radius * sqrt((f32(tap) + 0.5) * 0.25);
+                        let angle = f32(tap) * 2.39996323 + rotation;
                         let radial = tangent * cos(angle) + bitangent * sin(angle);
-                        let emitter_position = light_pos_rad.xyz + radial * source_radius * 0.75;
+                        let emitter_position = light_pos_rad.xyz + radial * sample_radius;
                         let sample_to_light = emitter_position - position;
                         let sample_distance = length(sample_to_light);
                         let sample_direction = sample_to_light / max(sample_distance, 1e-4);
