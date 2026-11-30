@@ -304,3 +304,209 @@ pub(crate) fn gdeflate_compress(_input: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn gdeflate_decompress(_input: &[u8], _expected_size: usize) -> Option<Vec<u8>> {
     None
 }
+
+
+/// Native D3D12 buffer that DirectStorage can write, imported into the same
+/// wgpu device as a COPY_SRC buffer. The D3D12 resource is kept alive because
+/// the DirectStorage request and subsequent wgpu copy both address it.
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) struct GpuDestinationBuffer {
+    buffer: wgpu::Buffer,
+    resource: d3d12::Resource,
+}
+
+#[cfg(all(windows, pwe_directstorage))]
+impl GpuDestinationBuffer {
+    pub(crate) fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+}
+
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) fn create_gpu_destination_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+) -> Result<GpuDestinationBuffer, String> {
+    use std::{ffi::c_void, mem};
+    use winapi::{
+        shared::{dxgiformat::DXGI_FORMAT_UNKNOWN, dxgitype::DXGI_SAMPLE_DESC},
+        um::d3d12 as d3d12_ty,
+        Interface,
+    };
+
+    if size == 0 || size > device.limits().max_buffer_size {
+        return Err(format!("DirectStorage destination buffer size {size} is invalid for this device"));
+    }
+
+    // Use the same native device that owns wgpu's DX12 queue. DirectStorage
+    // validates this identity when the queue and destination are created.
+    let (raw_device, _raw_queue) = crate::fsr::raw_dx12(device)?;
+    let desc = d3d12_ty::D3D12_RESOURCE_DESC {
+        Dimension: d3d12_ty::D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: d3d12_ty::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: d3d12_ty::D3D12_RESOURCE_FLAG_NONE,
+    };
+    let heap = d3d12_ty::D3D12_HEAP_PROPERTIES {
+        Type: d3d12_ty::D3D12_HEAP_TYPE_DEFAULT,
+        CPUPageProperty: d3d12_ty::D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        MemoryPoolPreference: d3d12_ty::D3D12_MEMORY_POOL_UNKNOWN,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+    };
+    let mut resource_ptr: *mut d3d12_ty::ID3D12Resource = std::ptr::null_mut();
+    let hr = unsafe {
+        raw_device.CreateCommittedResource(
+            &heap,
+            d3d12_ty::D3D12_HEAP_FLAG_NONE,
+            &desc,
+            d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
+            std::ptr::null(),
+            &d3d12_ty::ID3D12Resource::uuidof(),
+            &mut resource_ptr as *mut *mut d3d12_ty::ID3D12Resource as *mut *mut c_void,
+        )
+    };
+    if hr < 0 || resource_ptr.is_null() {
+        return Err(format!(
+            "DirectStorage destination CreateCommittedResource failed (HRESULT 0x{:08x})",
+            hr as u32
+        ));
+    }
+
+    // Adopt the reference returned by CreateCommittedResource. The HAL wrapper
+    // and the Rust owner each retain a COM reference to the same resource.
+    let resource: d3d12::Resource = unsafe { mem::transmute(resource_ptr) };
+    let hal_buffer = unsafe {
+        device
+            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
+                maybe.map(|_hal_device| {
+                    wgpu_hal::dx12::Device::buffer_from_raw(resource.clone(), size)
+                })
+            })
+            .ok_or_else(|| format!("wgpu device is not DX12 while importing {label}"))?
+            .ok_or_else(|| format!("wgpu device is not DX12 while importing {label}"))?
+    };
+    let buffer = unsafe {
+        device.create_buffer_from_hal::<wgpu_hal::dx12::Api>(
+            hal_buffer,
+            &wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            },
+        )
+    };
+    Ok(GpuDestinationBuffer { buffer, resource })
+}
+
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) fn gpu_decompress_file_to_buffer(
+    file: &std::fs::File,
+    source_offset: u64,
+    compressed_size: u32,
+    destination: &GpuDestinationBuffer,
+    destination_offset: u64,
+    uncompressed_size: u32,
+) -> Result<u32, String> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut core::ffi::c_void,
+            path: *mut u16,
+            size: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    extern "C" {
+        fn pwe_dstorage_gpu_decompress_file(
+            path: *const u16,
+            destination: *mut core::ffi::c_void,
+            source_offset: u64,
+            source_size: u32,
+            destination_offset: u64,
+            uncompressed_size: u32,
+            support_flags: *mut u32,
+            result_hresult: *mut i32,
+        ) -> i32;
+    }
+
+    if compressed_size == 0 || uncompressed_size == 0 ||
+        destination_offset > destination.buffer.size() ||
+        u64::from(uncompressed_size) > destination.buffer.size() - destination_offset {
+        return Err("DirectStorage GPU decompression range is outside its destination buffer".into());
+    }
+    let handle = file.as_raw_handle();
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if needed == 0 || needed > 32767 {
+        return Err("DirectStorage could not resolve the cache file path from its open handle".into());
+    }
+    let mut path = vec![0u16; needed as usize + 1];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
+    if written == 0 || written as usize >= path.len() {
+        return Err("DirectStorage could not resolve the complete cache file path".into());
+    }
+    path.truncate(written as usize);
+    path.push(0);
+
+    let mut support = 0u32;
+    let mut hr = 0i32;
+    let ok = unsafe {
+        pwe_dstorage_gpu_decompress_file(
+            path.as_ptr(),
+            destination.resource.as_mut_ptr().cast(),
+            source_offset,
+            compressed_size,
+            destination_offset,
+            uncompressed_size,
+            &mut support,
+            &mut hr,
+        )
+    };
+    if ok == 0 {
+        let reason = format!(
+            "DirectStorage GPU GDeflate request failed (support=0x{support:08x}, HRESULT=0x{:08x})",
+            hr as u32
+        );
+        crate::diagnostics::session(&format!("[WorldPageCache] {reason}; using CPU decode/upload"));
+        return Err(reason);
+    }
+    Ok(support)
+}
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) struct GpuDestinationBuffer;
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) fn create_gpu_destination_buffer(
+    _device: &wgpu::Device,
+    _label: &str,
+    _size: u64,
+) -> Result<GpuDestinationBuffer, String> {
+    Err("DirectStorage GPU decompression is unavailable in this build".into())
+}
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) fn gpu_decompress_file_to_buffer(
+    _file: &std::fs::File,
+    _source_offset: u64,
+    _compressed_size: u32,
+    _destination: &GpuDestinationBuffer,
+    _destination_offset: u64,
+    _uncompressed_size: u32,
+) -> Result<u32, String> {
+    Err("DirectStorage GPU decompression is unavailable in this build".into())
+}
