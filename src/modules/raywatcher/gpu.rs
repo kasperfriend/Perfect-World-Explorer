@@ -6783,11 +6783,14 @@ impl RaywatcherGpu {
         packed.restir[1] = adaptive_sample_ceiling(plan.samples);
         packed.restir[2] = 4.0;
         packed.restir[3] = (self.frames & 1) as f32;
+        // Froxel lighting is refreshed every other frame. Keep parity tied to
+        // completed froxel updates, not render frames, so skipped frames continue
+        // sampling the most recently written volume instead of stale ping-pong data.
         packed.fog_history_meta = [
             if self.fog_history_enabled { 1.0 } else { 0.0 },
-            (self.frames & 1) as f32,
+            ((self.frames / 2) & 1) as f32,
             MAX_FOG_HISTORY_SAMPLES as f32,
-            0.0,
+            if self.frames & 1 == 0 { 1.0 } else { 0.0 },
         ];
         if has_object_mv {
             packed.effects[1] = (packed.effects[1] as u32 | 2048u32) as f32;
@@ -6912,7 +6915,10 @@ impl RaywatcherGpu {
         }
 
         if !traced_hw {
-            if plan.volumetric_fog && self.fog_froxel_enabled {
+            if plan.volumetric_fog
+                && self.fog_froxel_enabled
+                && packed.fog_history_meta[3] > 0.5
+            {
                 let mut injection_params = packed;
                 injection_params.fog_history_meta[3] = 1.0;
                 queue.write_buffer(
