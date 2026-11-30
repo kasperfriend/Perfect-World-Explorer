@@ -9365,4 +9365,23 @@ mod raywatcher_froxel_optimization_tests {
             assert!(source.contains("fog_froxel_write"));
         }
     }
+
+    #[test]
+    fn depth_aware_fog_reconstruction_has_a_stable_same_surface_fallback() {
+        assert!(RAY_SHADER.contains("fallback_valid"));
+        assert!(RAY_SHADER.contains("fallback_value"));
+        assert!(DXR_SHADER_SOURCE.contains("fallback_valid"));
+        assert!(DXR_SHADER_SOURCE.contains("fallback_value"));
+    }
+
+    #[test]
+    fn render_resolution_changes_recreate_froxels_and_invalidate_history() {
+        let software = include_str!("gpu.rs");
+        let dxr = include_str!("dxr.rs");
+        assert!(software.contains("create_fog_froxel_buffers(device, (w, h))"));
+        assert!(software.contains("self.fog_froxel_buffers = fog_froxel_buffers"));
+        assert!(software.contains("self.prev_view_projection = None"));
+        assert!(dxr.contains("self.fog_froxel_extent = fog_froxel_extent(screen_target)"));
+        assert!(dxr.contains("self.fog_history_valid = false"));
+    }
 }
