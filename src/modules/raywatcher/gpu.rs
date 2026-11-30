@@ -2420,8 +2420,10 @@ fn integrate_volumetric_fog(
             + sample_sky_env(celestial_dir) * 0.075)
             * clamp(params.fog_scattering.z, 0.0, 2.0);
         let first_order_irradiance = max(ambient + celestial + local_radiance, vec3<f32>(0.0));
-        let multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
-        let source_radiance = first_order_irradiance * (1.0 + multiple_gain);
+        let multiple_scattering = fog_multiple_scattering_irradiance(
+            first_order_irradiance, sigma_s, sigma_t_rgb, params.fog_scattering.w,
+        );
+        let source_radiance = first_order_irradiance + multiple_scattering;
         in_scatter = in_scatter + source_radiance * transmittance * segment_scattering;
         transmittance = transmittance * segment_transmittance;
         if (luminance(transmittance) < 0.015) { break; }
@@ -9095,16 +9097,19 @@ mod persistent_shader_cache_tests {
     }
 
     #[test]
-    fn multiple_scattering_uses_local_irradiance_density_and_albedo() {
+    fn multiple_scattering_uses_spectral_local_irradiance_and_bounded_energy_return() {
         for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
-            assert!(source.contains("fog_multiple_scattering_gain"));
+            assert!(source.contains("fog_multiple_scattering_irradiance"));
             assert!(source.contains("interaction_probability"));
-            assert!(source.contains("loop_gain"));
+            assert!(source.contains("channel_albedo"));
             assert!(source.contains("first_order_irradiance"));
             assert!(source.contains("multiple_scattering"));
+            assert!(source.contains("sigma_t_rgb"));
         }
-        assert!(RAY_SHADER.contains("let optical_depth = max(sigma_t, 0.0) * 96.0"));
-        assert!(DXR_SHADER_SOURCE.contains("float optical_depth = max(sigma_t, 0.0) * 96.0"));
+        assert!(RAY_SHADER.contains("luminance(sigma_t_rgb), 0.0) * 48.0"));
+        assert!(DXR_SHADER_SOURCE.contains("luma(sigma_t_rgb), 0.0) * 48.0"));
+        assert!(RAY_SHADER.contains("vec3<f32>(0.48)"));
+        assert!(DXR_SHADER_SOURCE.contains("0.48"));
     }
 
     #[test]
@@ -9115,8 +9120,8 @@ mod persistent_shader_cache_tests {
             assert!(source.contains("segment_transmittance"));
             assert!(source.contains("sigma_s"));
         }
-        assert!(RAY_SHADER.contains("return safe / max(luminance(safe), 1e-4)"));
-        assert!(DXR_SHADER_SOURCE.contains("return safe / max(luma(safe), 1e-4)"));
+        assert!(RAY_SHADER.contains("safe / max(peak, 1e-4)"));
+        assert!(DXR_SHADER_SOURCE.contains("safe / peak"));
         assert!(RAY_SHADER.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
         assert!(DXR_SHADER_SOURCE.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
         assert!(RAY_SHADER.contains("FogVolume(filtered.xyz, clamp(transmittance"));
