@@ -9,11 +9,15 @@ the selected one.
 
 ## World-page GDeflate, GPU culling and NRD status
 
-This branch adds an optional DirectStorage 1.4 GDeflate CPU-codec bridge using
-the public `IDStorageCompressionCodec` API resolved from the runtime DLL. It is
-**codec plumbing only**, not a completed world-page-cache implementation: the
-cache still uses its existing uncompressed format and `world-pages-v1` namespace.
-No GPU destination queue or GPU decompression path is connected.
+The world-page cache now writes a versioned `world-pages-v2` block stream.
+On Windows builds with the optional DirectStorage 1.4 runtime and SDK, blocks
+are GDeflate-compressed when the codec is available and produces a smaller
+payload; otherwise they are stored uncompressed. Blocks are checksummed and
+stream-decoded with a bounded working set. This is CPU compression/decompression
+only: no device-backed DirectStorage GPU destination queue or GPU decompression
+path is connected. The new cache namespace deliberately leaves old v1 data
+untouched; cache failures still invalidate the derived cache and fall back to
+normal world loading.
 
 The existing static scenery visibility path, Hi-Z pyramid and indirect draw
 path are unchanged. There is no compute-driven two-phase culling, SPD-style
