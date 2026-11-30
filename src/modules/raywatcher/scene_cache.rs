@@ -1,5 +1,5 @@
 //! Versioned, checksummed persistent cache for harvested Raywatcher scenes.
-use super::bvh::{Bounds, BvhNode, RayMaterial, RayTriangle, SceneGeometry};
+use super::bvh::{BvhNode, Bounds, RayMaterial, RayTriangle, SceneGeometry};
 use glam::Vec3;
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +18,6 @@ const MAX_TRIANGLES: usize = 1_200_000;
 const MAX_MATERIALS: usize = 1_000_000;
 const MAX_NODES: usize = 4_000_000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 
 pub(crate) fn key_from_input(input: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();

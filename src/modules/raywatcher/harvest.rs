@@ -397,7 +397,8 @@ fn write_build_timing_line(t: BuildTimings) {
         t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
         t.shader_compile_ms, t.pipeline_prewarm_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
         t.dxr_resources_ms, t.total_ms
-    ).expect("writing Raywatcher settings into String is infallible");
+    )
+    .expect("writing Raywatcher build timing into String is infallible");
     let previous = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

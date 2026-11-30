@@ -4,7 +4,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 9 |
+| named | 8 |
 | unreachable | 0 |
 | probe | 44 |
 | fix | 0 |
@@ -49,7 +49,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/scene_cache.rs` | 156 | `ok-question` | **probe** | `let widest_leaf = u32::from_le_bytes(tail[4..8].try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 210 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != VERSION` |
 | `src/modules/raywatcher/scene_cache.rs` | 215 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[44..52].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/scene_cache.rs` | 247 | `let-underscore` | **named** | `let _ = fs::remove_file(&path);` |
 | `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
