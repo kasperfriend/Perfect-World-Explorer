@@ -159,3 +159,60 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read(
     const PweDStorageRange range{offset, size, output};
     return pwe_dstorage_read_batch(path, &range, 1);
 }
+
+
+// GDeflate CPU codec bridge. These methods deliberately use the public
+// DirectStorage 1.4 codec API from dstorage.h rather than private symbols.
+// They provide the deterministic CPU encode/decode fallback used by the
+// derived world-page cache; GPU queue submission is a separate device-backed
+// path and is not implied by the presence of this codec.
+extern "C" __declspec(dllexport) size_t __cdecl pwe_dstorage_gdeflate_bound(
+    size_t uncompressed_size) {
+    IDStorageCompressionCodec* codec = nullptr;
+    if (FAILED(DStorageCreateCompressionCodec(
+            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
+            __uuidof(IDStorageCompressionCodec),
+            reinterpret_cast<void**>(&codec))) || !codec) {
+        return 0;
+    }
+    const size_t bound = codec->CompressBufferBound(uncompressed_size);
+    codec->Release();
+    return bound;
+}
+
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gdeflate_compress(
+    const void* source, size_t source_size, void* destination,
+    size_t destination_capacity, size_t* destination_size) {
+    if (!source || !destination || !destination_size || source_size == 0) return 0;
+    *destination_size = 0;
+    IDStorageCompressionCodec* codec = nullptr;
+    if (FAILED(DStorageCreateCompressionCodec(
+            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
+            __uuidof(IDStorageCompressionCodec),
+            reinterpret_cast<void**>(&codec))) || !codec) {
+        return 0;
+    }
+    const HRESULT hr = codec->CompressBuffer(
+        source, source_size, DSTORAGE_COMPRESSION_DEFAULT,
+        destination, destination_capacity, destination_size);
+    codec->Release();
+    return SUCCEEDED(hr) && *destination_size <= destination_capacity ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gdeflate_decompress(
+    const void* source, size_t source_size, void* destination,
+    size_t destination_capacity, size_t* destination_size) {
+    if (!source || !destination || !destination_size || source_size == 0) return 0;
+    *destination_size = 0;
+    IDStorageCompressionCodec* codec = nullptr;
+    if (FAILED(DStorageCreateCompressionCodec(
+            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
+            __uuidof(IDStorageCompressionCodec),
+            reinterpret_cast<void**>(&codec))) || !codec) {
+        return 0;
+    }
+    const HRESULT hr = codec->DecompressBuffer(
+        source, source_size, destination, destination_capacity, destination_size);
+    codec->Release();
+    return SUCCEEDED(hr) && *destination_size <= destination_capacity ? 1 : 0;
+}
