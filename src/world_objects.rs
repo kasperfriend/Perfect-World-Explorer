@@ -1365,6 +1365,8 @@ type AtlasThumb = Arc<(usize, usize, Vec<u8>)>;
 const GPU_CULL_MIN_COMMANDS: usize = 64;
 static GPU_CULL_LIMIT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static GPU_CULL_CREATE_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
@@ -1526,7 +1528,9 @@ impl GpuCuller {
         device: &wgpu::Device,
         capacity: usize,
         generation: u64,
-    ) -> GpuCullSlot {
+    ) -> Result<GpuCullSlot, String> {
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bounds = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("persistent whole-world culling bounds"),
             size: (capacity * std::mem::size_of::<GpuCullBounds>()) as u64,
@@ -1556,7 +1560,13 @@ impl GpuCuller {
                 wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
             ],
         }));
-        GpuCullSlot { capacity, generation, bounds, args, params, bind }
+        device.poll(wgpu::Maintain::Wait);
+        let validation_error = pollster::block_on(device.pop_error_scope());
+        let memory_error = pollster::block_on(device.pop_error_scope());
+        if let Some(error) = validation_error.or(memory_error) {
+            return Err(format!("GPU culling buffer creation failed: {error}"));
+        }
+        Ok(GpuCullSlot { capacity, generation, bounds, args, params, bind })
     }
 
     pub fn prepare(
@@ -1598,12 +1608,34 @@ impl GpuCuller {
             let mut slots = self.slots.lock().ok()?;
             if slot_index >= slots.len() {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                slots.push(self.make_slot(device, capacity, 0));
+                let slot = match self.make_slot(device, capacity, 0) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        if !GPU_CULL_CREATE_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::diagnostics::session(&format!(
+                                "[WorldCulling] {error}; retaining CPU culling"
+                            ));
+                        }
+                        return None;
+                    }
+                };
+                slots.push(slot);
             }
             let slot = &mut slots[slot_index];
             if slot.capacity < list.cmds.len() || slot.generation != list.generation {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                *slot = self.make_slot(device, capacity, 0);
+                let new_slot = match self.make_slot(device, capacity, 0) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        if !GPU_CULL_CREATE_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::diagnostics::session(&format!(
+                                "[WorldCulling] {error}; retaining CPU culling"
+                            ));
+                        }
+                        return None;
+                    }
+                };
+                *slot = new_slot;
                 let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
                     min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
                     max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
