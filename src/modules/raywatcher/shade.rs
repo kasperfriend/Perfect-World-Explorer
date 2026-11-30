@@ -688,7 +688,8 @@ mod tests {
             samples: 1,
             elapsed_seconds: 0.0,
             delta_seconds: 0.0,
-            fog_volumes: [super::super::frame::LocalFogVolume::default(); super::super::frame::MAX_LOCAL_FOG_VOLUMES],
+            fog_volumes: [super::super::frame::LocalFogVolume::default();
+                super::super::frame::MAX_LOCAL_FOG_VOLUMES],
             fog_volume_count: 0,
         }
     }
