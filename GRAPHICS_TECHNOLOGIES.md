@@ -28,8 +28,8 @@ the instance counts of indexed indirect records; original command and page
 order are retained. It uses multi-draw indirect only when the adapter exposes
 that feature and otherwise submits the same records individually. If pipeline or buffer creation fails, or command buffers exceed adapter
 storage/workgroup limits, the existing CPU culling/draw path remains the
-fallback. This
-path is **Implemented, runtime-unverified**; it is frustum-only, not the
+fallback. Post-submit device-loss/runtime GPU failure recovery is not implemented
+in this partial path. This path is **Implemented, runtime-unverified**; it is frustum-only, not the
 requested two-phase previous-visible-set/Hi-Z occlusion pipeline.
 
 The existing reversed-Z Hi-Z pyramid is unchanged: there is no SPD-style
