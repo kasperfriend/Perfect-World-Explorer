@@ -128,7 +128,12 @@ pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
 
 /// Return the ping-pong parity and refresh decision for asynchronous froxel lighting.
 pub fn fog_froxel_update_state(frame: u32) -> (u32, bool) {
-    ((frame / 2) & 1, frame & 1 == 0)
+    if frame < 4 {
+        (frame & 1, true)
+    } else {
+        let completed_updates = 4 + (frame - 4) / 2;
+        (completed_updates & 1, (frame - 4) & 1 == 0)
+    }
 }
 /// ReSTIR history is only reusable when the host explicitly says this frame
 /// continues the same camera history. Checking only that a previous VP exists
@@ -9345,10 +9350,14 @@ mod raywatcher_froxel_optimization_tests {
     #[test]
     fn asynchronous_froxel_updates_keep_parity_stable_on_skipped_frames() {
         assert_eq!(fog_froxel_update_state(0), (0, true));
-        assert_eq!(fog_froxel_update_state(1), (0, false));
-        assert_eq!(fog_froxel_update_state(2), (1, true));
-        assert_eq!(fog_froxel_update_state(3), (1, false));
+        assert_eq!(fog_froxel_update_state(1), (1, true));
+        assert_eq!(fog_froxel_update_state(2), (0, true));
+        assert_eq!(fog_froxel_update_state(3), (1, true));
         assert_eq!(fog_froxel_update_state(4), (0, true));
+        assert_eq!(fog_froxel_update_state(5), (0, false));
+        assert_eq!(fog_froxel_update_state(6), (1, true));
+        assert_eq!(fog_froxel_update_state(7), (1, false));
+        assert_eq!(fog_froxel_update_state(8), (0, true));
     }
 
     #[test]
