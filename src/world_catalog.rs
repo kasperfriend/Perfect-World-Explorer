@@ -478,7 +478,17 @@ pub fn element_from_map_dir(dir: &Path) -> PathBuf {
 
 fn first_zone_name(dir: &Path) -> Option<String> {
     let path = dir.join("precinct.clt");
-    let bytes = fs::read(&path).ok()?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            crate::load_status::dropped(
+                crate::load_status::Category::ZoneNames,
+                format!("{}: cannot read precinct zone names: {error}", path.display()),
+            );
+            return None;
+        }
+    };
     let text = match decode_client_text(&bytes) {
         Ok(text) => text,
         Err(error) => {
