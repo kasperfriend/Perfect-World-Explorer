@@ -980,6 +980,12 @@ impl TerrainGpu {
             far_bytes as f64 / 1048576.
         )
     }
+    /// Number of spans the far-mesh visibility pass would inspect.
+    /// Used to avoid spawning worker threads when either cull is trivial.
+    pub fn far_span_count(&self) -> usize {
+        self.far.as_ref().map_or(0, |far| far.spans.len())
+    }
+
     /// The far mesh's visible runs into a caller-owned buffer: the draw path
     /// asks for this once per view on every frame.
     pub fn visible_far_runs_into(&self, matrix: glam::Mat4, out: &mut Vec<(u32, u32)>) {

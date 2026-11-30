@@ -254,6 +254,9 @@ mod fg_stub {
             )
         }
 
+        /// Mirrors the Windows DXGI queue wait; the unsupported-platform stub never runs.
+        pub fn wait_for_frame_latency(&self) {}
+
         pub fn compose_view(&self) -> wgpu::TextureView {
             unimplemented!()
         }

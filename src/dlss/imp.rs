@@ -889,6 +889,7 @@ impl DlssUpscaler {
                     .expect("a map for every attempt after the first"),
             };
             write_evaluate_parameters(params, slot, &evaluate, resources);
+            let evaluate_started = std::time::Instant::now();
             result = unsafe {
                 (self.api.evaluate_feature)(
                     list.as_mut_ptr() as *mut c_void,
@@ -897,6 +898,15 @@ impl DlssUpscaler {
                     std::ptr::null(),
                 )
             };
+            let evaluate_ms = evaluate_started.elapsed().as_secs_f64() * 1000.0;
+            if evaluate_ms >= 5.0 {
+                crate::diag!(
+                    TimingFrame,
+                    "[DLSS] EvaluateFeature attempt {} CPU {:.2} ms",
+                    attempt + 1,
+                    evaluate_ms
+                );
+            }
             if crate::dlss::succeeded(result) {
                 if attempt > 0 {
                     crate::dlss::diag(&format!(

@@ -9,11 +9,13 @@
 # borrow reborrow. None of them can make a map draw nothing, which is the
 # failure the audit exists to find. `let _ =` on a *content* read is not
 # allowed here: it would be a Fix.
-
+# `continuation_path` returns None when there is no such continuation, and that
+# is the caller's answer, not a loss: the name is only built after the range
+# check above has already proven `n` is in range. A stem-less path cannot occur
+# because a package rejected every path without a file stem when it opened.
 src/model_dds.rs:192 unreachable bytes past the declared mip chain are ignored on purpose; a short file is refused above, so nothing is lost
 src/gfx_light.rs:366 unreachable the version gate was removed deliberately; `version` is kept only to document what used to gate the layout
 src/direct_storage.rs:195 unreachable the non-DirectStorage build's stub; there is no result to lose when the feature is compiled out
-src/latency.rs:309 unreachable an end-of-frame latency marker's return code is a driver status, not content; no loader category owns it
 src/objects.rs:273 unreachable OnceLock::set: a second logger would be a programming error, and the first is the one used
 src/gfx_file.rs unreachable `accurate_aabb` is intentionally unread: the flag describes a bound this build derives instead code: let _ = accurate_aabb;
 src/gfx_player.rs:1748 unreachable `root_path` is intentionally unread at this call site; the path is carried by the element
@@ -44,15 +46,10 @@ src/world_objects.rs:913 unreachable mpsc invalidate to the UI: a closed receive
 src/world_objects.rs:886 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:933 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/world_objects.rs:1302 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
-src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:539 unreachable an SDK destroy call's status: the context is being torn down
-src/fsr/fg.rs:333 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:416 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/fg.rs:477 unreachable an SDK destroy call's status: the context is being torn down
-src/xess/fg.rs:567 unreachable an SDK marker call's status: a marker is not content
-src/xess/fg.rs:834 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/imp.rs:186 unreachable an SDK destroy call's status: the context is being torn down
 src/xess/xell.rs:197 unreachable an SDK latency-marker call's status: a marker is not content
 src/xess/xell.rs:204 unreachable an SDK destroy call's status: the context is being torn down
@@ -71,8 +68,6 @@ src/weather_gpu.rs:76 unreachable an absent count is the documented default of a
 src/terrain_store.rs:412 unreachable a clock that predates 1970 gives zero nanoseconds; the nonce also carries a counter
 src/terrain_store.rs:631 unreachable a counter default for a fresh store; nothing is read
 src/world_page_cache.rs:147 unreachable a clock that predates 1970 gives zero; the temp name also carries a counter
-src/fsr/fg.rs:568 unreachable an absent SDK option is the documented default value
-src/fsr/fg.rs:578 unreachable an absent SDK option is the documented default value
 src/model_asset.rs:362 unreachable an absent optional field is the documented default of the record
 src/world_audio.rs:108 unreachable an absent optional field is the documented default of the setting
 src/load_status.rs:160 unreachable `reasons` returns Vec; unfit lock gives no reasons, which is the honest empty answer
@@ -85,12 +80,7 @@ src/world_page_cache.rs:275 unreachable a cache eviction unlink; a failure is re
 src/world_page_cache.rs:334 unreachable a cache eviction unlink; a failure is retried on the next write
 src/world_catalog.rs:90 unreachable an absent record set is the documented default: this instance simply has no list entry
 src/grass_random.rs:144 unreachable else-continue over a hash seed selection; every branch produces a seed
-# `continuation_path` returns None when there is no such continuation, and that
-# is the caller's answer, not a loss: the name is only built after the range
-# check above has already proven `n` is in range. A stem-less path cannot occur
-# because a package rejected every path without a file stem when it opened.
 src/pck.rs unreachable caller already range-checked n; the stem exists because Package::open rejects a path without one; code: let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
-
 src/windows_setup.rs:1334 unreachable mpsc ready signal: a closed receiver means the caller stopped waiting
 src/world_handoff.rs:205 unreachable mpsc window-shown signal to the UI: a closed receiver means the window is gone
 src/loading_screen.rs:714 unreachable pre-epoch system clock falls back to zero duration for random seed
@@ -123,3 +113,8 @@ src/gpu.rs unreachable refusing an identical initial day/night pairing leaves th
 src/dlss/loader.rs unreachable OnceLock::set can fail only when another initialisation already won; CORE.get below uses the live core singleton; code: let _ = CORE.set(core);
 src/fsr/imp.rs unreachable this implementation keeps the same queue parameter as the shared FSR constructor but builds the native queue from the DX12 device; code: let _ = queue;
 src/model_draw_gpu.rs:727 unreachable the let-else guard returns when no alpha receiver or indexed mesh is available; there is no drawable alpha mesh in that case
+src/fsr/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = queue;
+src/fsr/fg.rs unreachable an absent SDK option is the documented default value; code: .unwrap_or_default()
+src/xess/fg.rs unreachable an SDK marker call's status: a marker is not content; code: let _ = unsafe {
+src/xess/fg.rs unreachable an SDK destroy call's status: the context is being torn down; code: let _ = unsafe { (loader.destroy_context)(context) };
+src/gpu.rs unreachable async timestamp readback completion is ignored only after its owning profiler has been dropped; no render result is lost; code: let _ = completed.send((index, result.is_ok()));

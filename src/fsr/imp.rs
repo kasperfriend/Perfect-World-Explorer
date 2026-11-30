@@ -10,6 +10,7 @@ use winapi::shared::dxgiformat::{
     DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::winbase::{WAIT_FAILED, WAIT_OBJECT_0};
 
 pub(crate) const FFX_UPSCALER_VERSION: u32 = (4 << 22) | (1 << 12) | 2;
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = 0x00010000;
@@ -1187,24 +1188,20 @@ impl NativeCommandRing {
     pub(crate) fn acquire(&mut self, tag: &str) -> Result<usize, String> {
         let index = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        let slot = &mut self.slots[index];
-        if slot.retired != 0 && self.fence.get_value() < slot.retired {
-            let wait_hr = self
-                .fence
-                .set_event_on_completion(self.fence_event, slot.retired);
-            if wait_hr < 0 {
-                return Err(format!(
-                    "{tag}: ID3D12Fence::SetEventOnCompletion failed (HRESULT 0x{wait_hr:08x})"
-                ));
-            }
-            self.fence_event.wait(5_000);
-            if self.fence.get_value() < slot.retired {
-                return Err(format!(
-                    "{tag}: timed out waiting for D3D12 fence value {}",
-                    slot.retired
-                ));
+        let retired = self.slots[index].retired;
+        if retired != 0 && self.fence.get_value() < retired {
+            let wait_started = std::time::Instant::now();
+            self.wait_for_fence(retired, tag)?;
+            let waited_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+            if waited_ms >= 1.0 {
+                crate::diag!(
+                    TimingFrame,
+                    "{tag} native command ring waited {:.2} ms for fence {retired}",
+                    waited_ms
+                );
             }
         }
+        let slot = &mut self.slots[index];
         slot.allocator.reset();
         let hr = slot
             .list
@@ -1272,23 +1269,69 @@ impl NativeCommandRing {
         slot.retired = self.fence_value;
         let signal_hr = queue.signal(&self.fence, self.fence_value);
         if signal_hr < 0 {
-            eprintln!("[FSR] D3D12 fence signal failed (HRESULT 0x{signal_hr:08x})");
+            return Err(format!(
+                "{tag}: ID3D12CommandQueue::Signal failed (HRESULT 0x{signal_hr:08x})"
+            ));
         }
         Ok(())
     }
 
-    /// Block until every submitted slot has retired (Drop paths only).
+    /// Wait for a fence value, checking the fence itself after every wake.
+    /// The event is auto-reset and may also be signalled by an earlier wait
+    /// that timed out; an event wake is therefore never treated as proof that
+    /// this particular submission has retired.
+    fn wait_for_fence(&self, target: u64, tag: &str) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.fence.get_value() < target {
+            let hr = self.fence.set_event_on_completion(self.fence_event, target);
+            if hr < 0 {
+                return Err(format!(
+                    "{tag}: registering D3D12 fence wait for value {target} failed (HRESULT 0x{hr:08x})"
+                ));
+            }
+
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "{tag}: timed out after 5 s waiting for D3D12 fence value {target} (completed {})",
+                    self.fence.get_value()
+                ));
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let wait_result = self.fence_event.wait(timeout_ms);
+            if wait_result == WAIT_FAILED {
+                return Err(format!(
+                    "{tag}: waiting for D3D12 fence value {target} failed (WAIT_FAILED)"
+                ));
+            }
+            if wait_result != WAIT_OBJECT_0 && self.fence.get_value() < target {
+                return Err(format!(
+                    "{tag}: timed out waiting for D3D12 fence value {target} (completed {})",
+                    self.fence.get_value()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Block until every submitted slot has retired (Drop paths only). Never
+    /// release allocator/list resources while the GPU may still be executing
+    /// them; device removal completes D3D12 fences with UINT64_MAX.
     pub(crate) fn wait_idle(&self) {
-        if self.fence.get_value() >= self.fence_value {
-            return;
+        while self.fence.get_value() < self.fence_value {
+            let hr = self
+                .fence
+                .set_event_on_completion(self.fence_event, self.fence_value);
+            if hr < 0 {
+                eprintln!("[FSR] D3D12 fence wait registration failed (HRESULT 0x{hr:08x}); retrying until completion");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            if self.fence_event.wait(u32::MAX) == WAIT_FAILED {
+                eprintln!("[FSR] D3D12 fence event wait failed; retrying until completion");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        let wait_hr = self
-            .fence
-            .set_event_on_completion(self.fence_event, self.fence_value);
-        if wait_hr < 0 {
-            eprintln!("[FSR] D3D12 fence wait registration failed (HRESULT 0x{wait_hr:08x})");
-        }
-        self.fence_event.wait(5_000);
     }
 }
 
@@ -1843,7 +1886,16 @@ impl FsrUpscaler {
             view_space_to_meters_factor: 1.0,
             flags: FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB,
         };
+        let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.context, &dispatch.header) };
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if dispatch_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[FSR] upscale SDK dispatch CPU {:.2} ms",
+                dispatch_ms
+            );
+        }
         let restore = [
             barrier(
                 &self.natives.color.resource,

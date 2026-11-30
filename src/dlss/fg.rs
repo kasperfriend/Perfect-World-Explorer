@@ -34,12 +34,16 @@
 //!
 //! ## Presenting
 //!
-//! One app frame becomes two presents: the real frame (`Present(1, 0)`, which
-//! paces against vblank) followed by the generated one (`Present(0, 0)`). The
-//! swapchain is created without the frame-latency waitable-object flag for the
-//! same reason the XeSS-FG proxy drops it: with the flag set and a latency of
-//! one the generated frame has nowhere to go, which shows up as a black frame
-//! every second present.
+//! One app frame becomes a group of presents: the real frame followed by
+//! each generated frame, all using `Present(1, 0)` (sync interval 1). Every
+//! generated frame therefore consumes its own VSync interval. The swapchain
+//! keeps DXGI's frame-latency waitable object and caps queued presents at two;
+//! the app waits before starting each rendered frame. This allows a real/frame
+//! pair while keeping CPU run-ahead shallow; larger generated groups are paced
+//! by DXGI back-pressure as queue slots become available. NVIDIA's published
+//! DLSS-G guidance warns that x6 at 60 Hz and above x5 at 75 Hz can accumulate
+//! queued frames and significantly increase input latency. The Graphics
+//! settings now gate x6 on the current monitor refresh.
 
 use super::loader::{NgxApi, NGX_FEATURE_FRAME_GENERATION, NGX_VERSION_API};
 use super::params::NgxParams;
@@ -49,12 +53,18 @@ use crate::fsr::{
     D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
 };
 use glam::Mat4;
+use std::cell::Cell;
 use std::ffi::c_void;
-use winapi::shared::dxgi::{IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::IDXGISwapChain1;
+use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
 use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::handleapi::CloseHandle;
+use winapi::um::synchapi::WaitForSingleObject;
+use winapi::um::winbase::WAIT_OBJECT_0;
+use winapi::um::winnt::HANDLE;
 // Provides `uuidof()` on the COM interfaces.
 use winapi::Interface;
 
@@ -121,6 +131,99 @@ const P_CAMERA_FOV: &str = "DLSSG.CameraFOV";
 const P_CAMERA_ASPECT: &str = "DLSSG.CameraAspectRatio";
 const P_MVEC_DILATED: &str = "DLSSG.MvecDilated";
 
+/// RAII wrapper for the DXGI frame-latency event. DLSS-G is a direct NGX
+/// integration (not Streamline), so this application owns and consumes the
+/// waitable object itself.
+struct FrameLatencyWaitable {
+    handle: Option<HANDLE>,
+    wait_disabled: Cell<bool>,
+}
+
+impl FrameLatencyWaitable {
+    fn new(swapchain: *mut IDXGISwapChain1) -> Self {
+        unsafe {
+            let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
+            let query_hr = (*swapchain).QueryInterface(
+                &IDXGISwapChain2::uuidof(),
+                &mut swapchain2 as *mut *mut IDXGISwapChain2 as *mut *mut c_void,
+            );
+            if query_hr < 0 || swapchain2.is_null() {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] IDXGISwapChain2 query failed (HRESULT 0x{query_hr:08x}); DXGI queue wait unavailable"
+                ));
+                return Self {
+                    handle: None,
+                    wait_disabled: Cell::new(false),
+                };
+            }
+
+            // Two presents can be queued at once: enough for a real/generated
+            // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
+            // are paced by Present back-pressure as the queue drains.
+            let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+            if latency_hr < 0 {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
+                ));
+                (*swapchain2).Release();
+                return Self {
+                    handle: None,
+                    wait_disabled: Cell::new(false),
+                };
+            }
+            let handle = (*swapchain2).GetFrameLatencyWaitableObject();
+            (*swapchain2).Release();
+            if handle.is_null() {
+                crate::dlss::diag(
+                    "[DLSS FG] DXGI returned no frame-latency waitable object; queue wait unavailable",
+                );
+                Self {
+                    handle: None,
+                    wait_disabled: Cell::new(false),
+                }
+            } else {
+                crate::dlss::diag(
+                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
+                );
+                Self {
+                    handle: Some(handle),
+                    wait_disabled: Cell::new(false),
+                }
+            }
+        }
+    }
+
+    fn wait(&self) {
+        let Some(handle) = self.handle else {
+            return;
+        };
+        // A lost/occluded swapchain must not hold the render/UI thread forever
+        // or make every later frame pay another timeout. After one abnormal
+        // wait, disable only this CPU-side wait for the rest of the FG session;
+        // the DXGI queue cap and NGX presenter remain active.
+        if self.wait_disabled.get() {
+            return;
+        }
+        const WAIT_TIMEOUT_MS: u32 = 250;
+        let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
+        if result != WAIT_OBJECT_0 && !self.wait_disabled.replace(true) {
+            crate::dlss::diag(&format!(
+                "[DLSS FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); disabling the app-side wait for this session (DXGI queue cap retained)"
+            ));
+        }
+    }
+}
+
+impl Drop for FrameLatencyWaitable {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
 /// The NGX handle owner plus everything the frame loop needs.
 pub struct DlssFrameGeneration {
     api: NgxApi,
@@ -130,6 +233,8 @@ pub struct DlssFrameGeneration {
     ring: NativeCommandRing,
     /// Our own flip-model swapchain for the window.
     swapchain: *mut IDXGISwapChain1,
+    /// DXGI queue bound; waits before each app-rendered frame.
+    frame_latency_waitable: FrameLatencyWaitable,
     buffer_count: u32,
     /// Frames NGX interpolates per rendered frame (`MultiFrameCount`).
     generated_frames: u32,
@@ -187,7 +292,7 @@ impl DlssFrameGeneration {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -197,7 +302,6 @@ impl DlssFrameGeneration {
         generated_frames: u32,
     ) -> Result<Self, String> {
         let generated_frames = generated_frames.clamp(1, 5);
-        let _ = queue;
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
         let queue_ptr = raw_queue.as_mut_ptr() as *mut c_void;
@@ -221,17 +325,25 @@ impl DlssFrameGeneration {
             display_extent.0.max(1),
             display_extent.1.max(1),
             backbuffer_format,
+            generated_frames + 2,
         )?;
+        if prepared.desc.BufferCount < generated_frames + 2 {
+            unsafe { (*prepared.factory).Release() };
+            return Err(format!(
+                "DXGI only accepted a {}-buffer probe, but DLSS Frame Generation needs at least {} buffers for {} generated frame(s)",
+                prepared.desc.BufferCount,
+                generated_frames + 2,
+                generated_frames
+            ));
+        }
         let factory = prepared.factory;
-        let mut desc = prepared.desc;
+        let desc = prepared.desc;
         let handover = prepared.report;
-        // Two presents per app frame: no waitable object, see the module docs.
-        desc.Flags &= !DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        // One backbuffer for the real frame and one per generated frame, plus
-        // DXGI's spare: a presented group cannot come out of fewer buffers.
-        // This has to be decided before the swapchain is created — the buffer
-        // count is an immutable property of it.
-        desc.BufferCount = desc.BufferCount.max(generated_frames + 2);
+        // The shared descriptor includes DXGI's waitable-object flag. This
+        // direct NGX integration owns the handle and caps the queue at two.
+        // `prepare` already probed this exact buffer count. Do not silently
+        // increase it after the probe: the SDK must receive a description that
+        // DXGI actually accepted.
         let mut fullscreen = prepared.fullscreen;
         crate::dlss::diag(&format!(
             "[DLSS FG] window hand-over: {handover}; proxy swapchain {}x{}, {} buffers, format 0x{:08x}, flags 0x{:x}",
@@ -256,6 +368,7 @@ impl DlssFrameGeneration {
             ));
         }
         let buffer_count = desc.BufferCount.max(2);
+        let frame_latency_waitable = FrameLatencyWaitable::new(swapchain);
 
         // NGX Core (`nvngx.dll`, from the driver) initialises once for the
         // device and loads the vendored `nvngx_dlssg.dll` itself; the snippet is
@@ -302,7 +415,17 @@ impl DlssFrameGeneration {
                 crate::dlss::result_name(result)
             ));
         }
-        let _ = ring.retire(slot_index, &raw_queue, "DLSS FG");
+        if let Err(retire_error) = ring.retire(slot_index, &raw_queue, "DLSS FG") {
+            let release_result = unsafe { (api.release_feature)(handle) };
+            if !crate::dlss::succeeded(release_result) {
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] cleanup after command-ring retire failure also failed ({})",
+                    crate::dlss::result_name(release_result)
+                ));
+            }
+            unsafe { (*swapchain).Release() };
+            return Err(retire_error);
+        }
 
         let compose = unsafe {
             NativeTexture2D::create(
@@ -418,6 +541,7 @@ impl DlssFrameGeneration {
             queue: raw_queue,
             ring,
             swapchain,
+            frame_latency_waitable,
             buffer_count,
             generated_frames,
             display_extent,
@@ -489,6 +613,12 @@ impl DlssFrameGeneration {
     /// Real frames presented (generated ones add another present each).
     pub fn frames_presented(&self) -> u64 {
         self.presents
+    }
+
+    /// Wait until DXGI has presented a frame and freed queue capacity.
+    /// This runs before rendering (including the first frame), not after Present.
+    pub fn wait_for_frame_latency(&self) {
+        self.frame_latency_waitable.wait();
     }
 
     /// No per-frame marker API: DLSS-G is driven entirely by `EvaluateFeature`.
@@ -789,6 +919,7 @@ impl DlssFrameGeneration {
             &self.prev_clip_to_clip as *const _ as *mut c_void,
         );
 
+        let evaluate_started = std::time::Instant::now();
         let mut failure = 0;
         for (step, target) in generated.iter_mut().enumerate() {
             self.params.set_u32(P_MULTI_FRAME_INDEX, step as u32 + 1);
@@ -806,6 +937,15 @@ impl DlssFrameGeneration {
                 failure = result;
                 break;
             }
+        }
+        let evaluate_ms = evaluate_started.elapsed().as_secs_f64() * 1000.0;
+        if evaluate_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[DLSS FG] {} NGX EvaluateFeature calls CPU {:.2} ms",
+                generated.len(),
+                evaluate_ms
+            );
         }
 
         let mut restore = Vec::with_capacity(5 + generated.len());

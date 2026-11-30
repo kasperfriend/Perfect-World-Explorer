@@ -636,9 +636,18 @@ impl XessUpscaler {
             descriptor_heap: std::ptr::null_mut(),
             descriptor_heap_offset: 0,
         };
+        let execute_started = std::time::Instant::now();
         let rc = unsafe {
             (self.loader.execute)(self.loader.context, list.as_mut_ptr() as *mut c_void, &exec)
         };
+        let execute_ms = execute_started.elapsed().as_secs_f64() * 1000.0;
+        if execute_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS] upscale execute CPU {:.2} ms",
+                execute_ms
+            );
+        }
 
         let restore = [
             barrier(

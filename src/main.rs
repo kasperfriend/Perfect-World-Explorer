@@ -1137,7 +1137,7 @@ fn export_height_png(
 // is what made Quality look blurry next to FSR),
 // `xess_sharpness=<0..1>` (the viewer's own RCAS-style pass after XeSS, whose
 // SDK has no sharpening control),
-// `latency=vsync|reflex|xell`, `upscale_sdk_dir=<path>`.
+// `latency=vsync|xell` (legacy `reflex` migrates to `vsync`), `upscale_sdk_dir=<path>`.
 //
 // This logic is intentionally free of GPU and windowing dependencies so it
 // can be unit-tested headless. The provider FFI lives in gpu.rs.
@@ -1188,6 +1188,14 @@ impl GpuFacts {
 
     pub fn is_intel(&self) -> bool {
         self.vendor == VENDOR_INTEL
+    }
+
+    /// Standalone XeLL and Intel-only XeSS Multi Frame Generation require Arc
+    /// hardware with XMX support, not merely an Intel vendor ID. Single-frame
+    /// XeSS-FG also supports non-Intel Direct3D 12 devices with Shader Model 6.4;
+    /// the XeSS SDK validates that capability during context creation.
+    pub fn is_intel_arc(&self) -> bool {
+        self.is_intel() && self.name.to_ascii_lowercase().contains("arc")
     }
 
     /// Heuristic for DLSS Multi Frame Generation (more than one interpolated
@@ -1292,7 +1300,8 @@ pub struct SdkReport {
     /// `libxess.dll` — XeSS Super Resolution (SM 6.4; Intel Arc or DP4a
     /// fallback on other vendors).
     pub xess: bool,
-    /// `libxess_fg.dll` — XeSS 2 Frame Generation.
+    /// `libxess_fg.dll` — XeSS 3 Frame Generation (Intel Arc or compatible
+    /// non-Intel Direct3D 12 GPUs with Shader Model 6.4).
     pub xess_frame_generation: bool,
     /// `libxell.dll` — Intel Xe Low Latency. Mandatory for XeSS Frame
     /// Generation: the proxy swapchain refuses to initialize without it.
@@ -1588,13 +1597,19 @@ impl FrameGenMethod {
 ///   the frame is submitted as late as possible without losing throughput.
 ///   Present stays vsync'd with sync interval 1 — Intel requires exactly that
 ///   while low-latency mode is on — so this is a latency improvement *relative
-///   to VSync*, not a replacement for it.
+///   to VSync*, not a replacement for it. Standalone mode is Intel-Arc-only;
+///   XeSS-FG owns the same required context on supported non-Intel GPUs too.
 ///
-/// XeLL is not tied to XeSS: it works with any upscaler, with frame generation
-/// and with Upscaling Off. The one hard constraint is that XeSS Frame
-/// Generation needs its own XeLL context, and Intel's cross-vendor rule is that
-/// a non-Intel GPU only gets XeLL latency reduction while XeSS-FG is running;
-/// [`support_latency`] and [`latency_owner`] encode both rules.
+/// Standalone XeLL is Intel Arc-only when Frame Generation is Off. XeSS-FG
+/// owns its required XeLL context on Intel and supported non-Intel SM 6.4
+/// devices. FSR/DLSS frame generation are not combined with a separate XeLL
+/// wait. [`support_latency`] and [`latency_owner`] encode these rules.
+///
+/// The former experimental "Reflex" option was removed: it was a fixed-rate
+/// CPU sleep layered on top of VSync, not NVIDIA Reflex/Streamline. Its guessed
+/// 60 Hz period and present-return timing were wrong for high-refresh displays
+/// and multi-present frame-generation groups. Legacy "reflex" settings migrate
+/// to VSync rather than silently retaining that extra wait.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LatencyMode {
     /// Vsync'd present, no latency library (the previous behaviour).
@@ -1603,20 +1618,14 @@ pub enum LatencyMode {
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
     Xell,
-    /// NVIDIA-style low latency without Streamline: the CPU is held back so a
-    /// frame is submitted just before the display is ready for it, instead of a
-    /// frame or two early. Decoupled from frame generation and from the
-    /// upscaler, and it needs no vendor library.
-    Reflex,
 }
 
 impl LatencyMode {
-    pub const ALL: [Self; 3] = [Self::Vsync, Self::Reflex, Self::Xell];
+    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Vsync => "VSync",
-            Self::Reflex => "Reflex (decoupled CPU pacing)",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
         }
     }
@@ -1624,7 +1633,6 @@ impl LatencyMode {
     pub fn token(self) -> &'static str {
         match self {
             Self::Vsync => "vsync",
-            Self::Reflex => "reflex",
             Self::Xell => "xell",
         }
     }
@@ -1632,8 +1640,7 @@ impl LatencyMode {
     /// Persisted spelling; anything else keeps the default instead of guessing.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "vsync" | "vsync (on)" => Some(Self::Vsync),
-            "reflex" | "reflex (decoupled)" => Some(Self::Reflex),
+            "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
             _ => None,
         }
@@ -1648,9 +1655,9 @@ impl LatencyMode {
     /// whenever it changes, so the setting is wired rather than decorative.
     pub fn present_mode(self) -> wgpu::PresentMode {
         match self {
-            // Reflex only moves the CPU wake-up, XeLL needs sync interval 1;
-            // all three latency modes present with vsync.
-            Self::Vsync | Self::Reflex | Self::Xell => wgpu::PresentMode::Fifo,
+            // XeLL requires sync interval 1; ordinary VSync uses the same FIFO
+            // presentation mode without an additional CPU-side wait.
+            Self::Vsync | Self::Xell => wgpu::PresentMode::Fifo,
         }
     }
 }
@@ -1674,9 +1681,6 @@ pub enum LatencyOwner {
 pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> LatencyOwner {
     match mode {
         LatencyMode::Vsync => LatencyOwner::Vsync,
-        // Reflex-style pacing is the viewer's own: no vendor library, and no
-        // interaction with the frame generator's own present queue.
-        LatencyMode::Reflex => LatencyOwner::Independent,
         LatencyMode::Xell => match frame_generation {
             FrameGenMethod::Xess => LatencyOwner::FrameGeneration,
             _ => LatencyOwner::Independent,
@@ -1692,9 +1696,10 @@ pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> Lat
 ///
 /// * DLSS Frame Generation reports `DLSSG.MultiFrameCountMax` from the GPU
 ///   architecture — 1 (2x only) on Ada, up to 5 (6x) on Blackwell.
-/// * XeSS Frame Generation has `xefgSwapChainSetNumInterpolatedFrames` and
-///   reports its own maximum through `xefgSwapChainD3D12GetProperties`; the
-///   viewer asks for the setting and the runtime clamps to what it supports.
+/// * XeSS 3 supports single-frame x2 generation on compatible Intel and
+///   non-Intel GPUs. Multi Frame Generation adds up to three generated
+///   frames (x4) on Intel hardware only; the runtime reports the device maximum
+///   through `xefgSwapChainD3D12GetProperties`.
 /// * FSR Frame Generation interpolates exactly one frame per present
 ///   (`ffxDispatchDescFrameGeneration`), so it is 2x only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1802,25 +1807,107 @@ pub fn multiplier_support(
             if !base.is_available() {
                 return base;
             }
-            Support::Available(
-                "XeSS Frame Generation sets the count through xefgSwapChainSetNumInterpolatedFrames; the runtime clamps to its own maximum (logged)",
-            )
+            if multiplier == FrameMultiplier::X6 {
+                Support::Disabled("XeSS 3 supports up to three generated frames (x4)".to_string())
+            } else if !gpu.is_intel_arc() {
+                Support::Disabled(
+                    "XeSS Multi Frame Generation is Intel-only; supported non-Intel GPUs use single-frame x2 XeSS-FG".to_string(),
+                )
+            } else {
+                Support::Available(
+                    "XeSS 3 Multi Frame Generation; the SDK reports and enforces the device maximum",
+                )
+            }
         }
     }
 }
 
+/// Apply NVIDIA's published DLSS-G/VSync multiplier guidance to the
+/// monitor that currently owns the window. The in-tree NGX path presents each
+/// generated frame at sync interval 1, so a high multiplier can queue several
+/// refreshes per rendered frame. NVIDIA documents x4 as the safe ceiling at
+/// 60 Hz and x5 at 75 Hz. This viewer exposes x2/x3/x4/x6 (not x5), so x6 is
+/// allowed only above 75 Hz. Unknown monitor timing uses the conservative 60 Hz
+/// ceiling rather than guessing that a high-refresh display is attached.
+pub fn multiplier_support_for_refresh(
+    method: FrameGenMethod,
+    multiplier: FrameMultiplier,
+    gpu: &GpuFacts,
+    sdk: &SdkReport,
+    refresh_rate_millihertz: Option<u32>,
+) -> Support {
+    let base = multiplier_support(method, multiplier, gpu, sdk);
+    if !base.is_available() || method != FrameGenMethod::Dlss {
+        return base;
+    }
+
+    let refresh = refresh_rate_millihertz.unwrap_or(60_000);
+    let max_safe_multiplier = if refresh <= 60_000 {
+        4
+    } else if refresh <= 75_000 {
+        5
+    } else {
+        6
+    };
+    if multiplier.multiplier() > max_safe_multiplier {
+        let refresh_description = refresh_rate_millihertz
+            .map(|rate| format!("{:.2} Hz", rate as f32 / 1000.0))
+            .unwrap_or_else(|| "unknown; using the conservative 60 Hz limit".to_string());
+        return Support::Disabled(format!(
+            "NVIDIA's DLSS-G guidance sets x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; this viewer has no x5 preset, so x6 requires a monitor above 75 Hz (display refresh: {refresh_description})"
+        ));
+    }
+    base
+}
+
+/// Choose a safe effective multiplier for persisted settings. Unsupported
+/// cross-vendor XeSS MFG and over-budget DLSS x6 requests fall back to x4 when
+/// that provider/device supports it, otherwise to the universally supported x2.
+pub fn effective_frame_multiplier(
+    method: FrameGenMethod,
+    requested: FrameMultiplier,
+    gpu: &GpuFacts,
+    sdk: &SdkReport,
+    refresh_rate_millihertz: Option<u32>,
+) -> FrameMultiplier {
+    if multiplier_support_for_refresh(method, requested, gpu, sdk, refresh_rate_millihertz)
+        .is_available()
+    {
+        return requested;
+    }
+
+    let x4_is_supported = matches!(method, FrameGenMethod::Dlss | FrameGenMethod::Xess)
+        && multiplier_support(method, FrameMultiplier::X4, gpu, sdk).is_available()
+        && multiplier_support_for_refresh(
+            method,
+            FrameMultiplier::X4,
+            gpu,
+            sdk,
+            refresh_rate_millihertz,
+        )
+        .is_available();
+
+    if x4_is_supported {
+        FrameMultiplier::X4
+    } else {
+        FrameMultiplier::X2
+    }
+}
+
+/// Standalone XeLL is Intel Arc-only. XeSS 3 also supports XeLL on non-Intel
+/// devices, but only as the required part of a supported XeSS-FG session.
+/// FSR/DLSS frame-generation pacing must not be stacked with an independent
+/// wait-based XeLL session.
+fn xell_hardware_supported(gpu: &GpuFacts, frame_generation: FrameGenMethod) -> bool {
+    !gpu.cpu_fallback
+        && if frame_generation == FrameGenMethod::Xess {
+            !gpu.is_intel() || gpu.is_intel_arc()
+        } else {
+            gpu.is_intel_arc()
+        }
+}
+
 /// Hardware + SDK gate for one latency strategy. VSync is always available.
-///
-/// XeLL itself — the library, the per-frame markers, `xellSleep` — loads and
-/// runs on every vendor; only the driver-side latency *reduction* is gated by
-/// Intel. In the XeLL developer guide that reduction on a third-party GPU is
-/// enabled only while XeSS Frame Generation is active ("application must
-/// ensure that XeSS-FG is enabled if running in cross-vendor mode"). The
-/// option therefore stays selectable on NVIDIA/AMD hardware — the user asked
-/// for it, and a session that starts and reports markers is still useful — but
-/// the reason string says plainly what the driver will and will not do, and
-/// the HUD badge reports a failed session if `xellSleep` is refused at
-/// runtime.
 pub fn support_latency(
     mode: LatencyMode,
     frame_generation: FrameGenMethod,
@@ -1829,18 +1916,6 @@ pub fn support_latency(
 ) -> Support {
     match mode {
         LatencyMode::Vsync => Support::Available("vsync'd present, no latency library"),
-        LatencyMode::Reflex => {
-            if gpu.cpu_fallback {
-                Support::Disabled("Requires a real GPU (software adapter detected)".to_string())
-            } else {
-                // No SDK and no vendor check: the pacer only needs a present
-                // cadence to lock onto, so it works on every GPU, with or
-                // without frame generation, and with any upscaler.
-                Support::Available(
-                    "CPU pacing to the present cadence (NVIDIA's Reflex algorithm, no Streamline)",
-                )
-            }
-        }
         LatencyMode::Xell => {
             if !cfg!(windows) {
                 Support::Disabled(
@@ -1849,29 +1924,37 @@ pub fn support_latency(
                 )
             } else if gpu.cpu_fallback {
                 Support::Disabled("Requires a real GPU (software adapter detected)".to_string())
+            } else if matches!(frame_generation, FrameGenMethod::Fsr | FrameGenMethod::Dlss) {
+                Support::Disabled(
+                    "XeLL's additional wait-based latency reduction must not be combined with FSR/DLSS frame-generation pacing; Intel's XeLL guide requires other wait-based limiters to be disabled".to_string(),
+                )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "XeLL requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
+            } else if !xell_hardware_supported(gpu, frame_generation) {
+                Support::Disabled(format!(
+                    "Standalone XeLL requires Intel Arc A-Series or later (detected: {})",
+                    gpu.name
+                ))
+            } else if frame_generation == FrameGenMethod::Xess
+                && (!sdk.xess_frame_generation || !sdk.xell)
+            {
+                Support::Disabled(sdk_reason(
+                    sdk,
+                    "XeSS 3 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
+                ))
             } else if !sdk.xell {
                 Support::Disabled(sdk_reason(sdk, "XeLL SDK (libxell.dll)"))
             } else {
                 match latency_owner(mode, frame_generation) {
                     LatencyOwner::FrameGeneration => Support::Available(
-                        "XeLL runs through XeSS Frame Generation's own context (latency reduction included)",
+                        "XeLL runs through XeSS Frame Generation's required context (Intel or supported non-Intel GPU)",
                     ),
-                    LatencyOwner::Independent => {
-                        if gpu.is_intel() {
-                            Support::Available(
-                                "XeLL found (xellSleep + per-frame markers; present stays vsync'd)",
-                            )
-                        } else {
-                            // Selectable by request: the session still runs and
-                            // reports markers. Intel only turns the sleep hint
-                            // into real latency reduction on a non-Intel GPU
-                            // while XeSS Frame Generation owns the context, and
-                            // the note says so instead of greying the option.
-                            Support::Available(
-                                "XeLL found; on a non-Intel GPU Intel applies its latency reduction only while XeSS Frame Generation is active — the session still runs xellSleep + per-frame markers",
-                            )
-                        }
-                    }
+                    LatencyOwner::Independent => Support::Available(
+                        "XeLL found (xellSleep + per-frame markers; present stays vsync'd)",
+                    ),
                     LatencyOwner::Vsync => Support::Available("vsync'd present"),
                 }
             }
@@ -2009,8 +2092,7 @@ impl Support {
     }
 
     /// The explanation for this option whether it is available or not: a
-    /// disabled reason, or the caveat that comes with an available option
-    /// (XeLL on a non-Intel GPU, for instance).
+    /// disabled reason, or the caveat that comes with an available option.
     pub fn note(&self) -> Option<&str> {
         match self {
             Self::Available(note) if !note.is_empty() => Some(note),
@@ -2212,8 +2294,20 @@ pub fn support_framegen(
             }
         }
         FrameGenMethod::Xess => {
-            if gpu.cpu_fallback {
-                Support::Disabled("Requires an Intel Arc GPU (software adapter detected)".into())
+            if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "XeSS Frame Generation requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
+            } else if gpu.cpu_fallback {
+                Support::Disabled(
+                    "Requires a real Direct3D 12 GPU with Shader Model 6.4 support (software adapter detected)".into(),
+                )
+            } else if gpu.is_intel() && !gpu.is_intel_arc() {
+                Support::Disabled(format!(
+                    "Intel XeSS Frame Generation requires an Intel Arc GPU (detected: {})",
+                    gpu.name
+                ))
             } else if matches!(
                 pairing(upscale, FrameGenMethod::Xess),
                 PairingVerdict::Unsupported(_)
@@ -2224,11 +2318,11 @@ pub fn support_framegen(
             } else if !sdk.xess_frame_generation || !sdk.xell {
                 Support::Disabled(sdk_reason(
                     sdk,
-                    "XeSS 2 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
+                    "XeSS 3 Frame Generation SDK (libxess_fg.dll and libxell.dll)",
                 ))
             } else {
                 Support::Available(
-                    "XeSS 2 Frame Generation SDK found (XeLL latency reduction included)",
+                    "XeSS 3 Frame Generation SDK found; Intel Arc and supported non-Intel SM 6.4 GPUs are eligible (SDK checks device capabilities)",
                 )
             }
         }
@@ -2252,9 +2346,10 @@ impl PairingVerdict {
 }
 
 /// The pairing table. DLSS Frame Generation (Streamline `sl.dlss_g`) and FSR 3
-/// Frame Generation are both documented by their vendors as usable with other
-/// temporal upscalers; XeSS Frame Generation is only documented for use with
-/// XeSS itself. Cross-vendor XeSS pairings are therefore rejected.
+/// Frame Generation are documented for use with other temporal upscalers.
+/// XeSS Frame Generation is documented with XeSS upscaling or native input;
+/// its GPU eligibility is cross-vendor for supported Shader Model 6.4 DX12
+/// devices.
 pub fn pairing(upscale: UpscaleMethod, frame_generation: FrameGenMethod) -> PairingVerdict {
     match frame_generation {
         FrameGenMethod::Off => PairingVerdict::Supported,
@@ -2267,7 +2362,7 @@ pub fn pairing(upscale: UpscaleMethod, frame_generation: FrameGenMethod) -> Pair
             | UpscaleMethod::Fsr2
             | UpscaleMethod::Fsr3
             | UpscaleMethod::Fsr4 => PairingVerdict::Unsupported(
-                "Intel documents XeSS Frame Generation for use with XeSS only",
+                "Intel documents XeSS Frame Generation with XeSS upscaling or native input only",
             ),
         },
     }
@@ -2605,6 +2700,21 @@ mod tests {
     }
 
     #[test]
+    fn intel_arc_detection_requires_vendor_and_arc_name() {
+        assert!(intel_arc_a770().is_intel_arc());
+        assert!(!nvidia_rtx4070().is_intel_arc());
+        assert!(!amd_rx9070().is_intel_arc());
+        let intel_uhd = GpuFacts::from_parts(
+            VENDOR_INTEL,
+            0x1234,
+            "Intel(R) UHD Graphics 770",
+            "dx12",
+            false,
+        );
+        assert!(!intel_uhd.is_intel_arc());
+    }
+
+    #[test]
     fn xess_needs_sdk_available_on_intel_and_elsewhere() {
         assert!(support(UpscaleMethod::Xess, &intel_arc_a770(), &no_sdk())
             .reason()
@@ -2671,13 +2781,22 @@ mod tests {
 
     #[test]
     fn xess_frame_generation_pairing_gate() {
-        let support = support_framegen(
+        // XeSS 3 single-frame FG is cross-vendor on compatible DX12 devices.
+        // Shader Model 6.4 support is confirmed by CreateContext at runtime.
+        assert!(support_framegen(
             FrameGenMethod::Xess,
-            UpscaleMethod::Dlss,
-            &intel_arc_a770(),
-            &full_sdk(),
-        );
-        assert!(support.reason().unwrap().contains("XeSS upscaling"));
+            UpscaleMethod::Xess,
+            &nvidia_rtx4070(),
+            &full_sdk()
+        )
+        .is_available());
+        assert!(support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Off,
+            &amd_rx9070(),
+            &full_sdk()
+        )
+        .is_available());
         assert!(support_framegen(
             FrameGenMethod::Xess,
             UpscaleMethod::Xess,
@@ -2685,6 +2804,73 @@ mod tests {
             &full_sdk()
         )
         .is_available());
+
+        let intel_uhd = GpuFacts::from_parts(
+            VENDOR_INTEL,
+            0x46a8,
+            "Intel UHD Graphics 770",
+            "dx12",
+            false,
+        );
+        let unsupported_intel = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Xess,
+            &intel_uhd,
+            &full_sdk(),
+        );
+        assert!(unsupported_intel.reason().unwrap().contains("Intel Arc"));
+
+        let unsupported_pair = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Dlss,
+            &intel_arc_a770(),
+            &full_sdk(),
+        );
+        assert!(unsupported_pair
+            .reason()
+            .unwrap()
+            .contains("XeSS upscaling or Off"));
+
+        let non_dx12 = GpuFacts::from_parts(
+            VENDOR_NVIDIA,
+            0x2684,
+            "NVIDIA GeForce RTX 4090",
+            "vulkan",
+            false,
+        );
+        let unsupported_backend = support_framegen(
+            FrameGenMethod::Xess,
+            UpscaleMethod::Xess,
+            &non_dx12,
+            &full_sdk(),
+        );
+        assert!(unsupported_backend
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+    }
+
+    #[test]
+    fn xell_hardware_is_available_cross_vendor_only_through_xess_fg() {
+        assert!(xell_hardware_supported(
+            &intel_arc_a770(),
+            FrameGenMethod::Off
+        ));
+        assert!(xell_hardware_supported(
+            &intel_arc_a770(),
+            FrameGenMethod::Xess
+        ));
+        assert!(!xell_hardware_supported(
+            &nvidia_rtx4070(),
+            FrameGenMethod::Off
+        ));
+        assert!(!xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Off));
+        assert!(xell_hardware_supported(
+            &nvidia_rtx4070(),
+            FrameGenMethod::Xess
+        ));
+        assert!(xell_hardware_supported(&amd_rx9070(), FrameGenMethod::Xess));
+        assert!(!xell_hardware_supported(&software(), FrameGenMethod::Xess));
     }
 
     /// The Latency setting: token round-trip, and the owner rule that decides
@@ -2697,7 +2883,7 @@ mod tests {
         for mode in LatencyMode::ALL {
             assert_eq!(LatencyMode::parse(mode.token()), Some(mode));
             assert_eq!(LatencyMode::parse(&mode.token().to_uppercase()), Some(mode));
-            // All three present on the display refresh.
+            // Both strategies retain display-synchronised FIFO presentation.
             assert_eq!(mode.present_mode(), wgpu::PresentMode::Fifo);
         }
         // Unknown spellings keep the default instead of guessing.
@@ -2707,6 +2893,14 @@ mod tests {
         // view_settings tests cover the file format itself).
         assert_eq!(LatencyMode::parse("xell"), Some(LatencyMode::Xell));
         assert_eq!(LatencyMode::parse("vsync"), Some(LatencyMode::Vsync));
+        // Old settings files used the experimental "reflex" token. It was not
+        // NVIDIA Reflex and included an unsafe extra sleep, so migrate it.
+        assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Vsync));
+        assert_eq!(
+            LatencyMode::parse("reflex (decoupled)"),
+            Some(LatencyMode::Vsync)
+        );
+        assert_eq!(LatencyMode::ALL, [LatencyMode::Vsync, LatencyMode::Xell]);
         // VSync never involves XeLL, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
             assert_eq!(latency_owner(LatencyMode::Vsync, fg), LatencyOwner::Vsync);
@@ -2729,8 +2923,8 @@ mod tests {
         );
     }
 
-    /// The gate keeps XeLL selectable on every vendor, and reports the
-    /// cross-vendor caveat instead of greying the option out.
+    /// Standalone XeLL is Arc-only, while XeSS-FG owns XeLL on supported
+    /// non-Intel Direct3D 12 devices as well.
     #[test]
     fn latency_support_gate() {
         assert!(support_latency(
@@ -2771,24 +2965,57 @@ mod tests {
             &full_sdk()
         )
         .is_available());
-        // Non-Intel GPU without XeSS-FG: selectable, with Intel's cross-vendor
-        // caveat spelled out.
+        // Standalone XeLL remains Intel Arc-only; cross-vendor XeLL is
+        // permitted only when its context is owned by XeSS Frame Generation.
         let cross = support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Off,
             &amd_rx7900xtx(),
             &full_sdk(),
         );
-        assert!(cross.is_available());
-        let note = cross.note().unwrap();
-        assert!(note.contains("non-Intel"));
-        assert!(note.contains("XeSS Frame Generation"));
-        // ... but with XeSS-FG selected it is available, through that context.
+        assert!(!cross.is_available());
+        assert!(cross.reason().unwrap().contains("Intel Arc"));
+        // FSR and DLSS FG already own their present pacing. Intel says not to
+        // stack another wait-based reducer on top of them.
+        for frame_generation in [FrameGenMethod::Fsr, FrameGenMethod::Dlss] {
+            let conflict = support_latency(
+                LatencyMode::Xell,
+                frame_generation,
+                &intel_arc_a770(),
+                &full_sdk(),
+            );
+            assert!(!conflict.is_available());
+            assert!(conflict.reason().unwrap().contains("wait-based"));
+        }
+        // XeSS-FG owns XeLL on supported Intel and non-Intel devices.
         assert!(support_latency(
             LatencyMode::Xell,
             FrameGenMethod::Xess,
-            &amd_rx7900xtx(),
+            &intel_arc_a770(),
             &full_sdk()
+        )
+        .is_available());
+        assert!(support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &nvidia_rtx4070(),
+            &full_sdk()
+        )
+        .is_available());
+        assert!(support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &amd_rx9070(),
+            &full_sdk()
+        )
+        .is_available());
+        let mut missing_xess_fg = full_sdk();
+        missing_xess_fg.xess_frame_generation = false;
+        assert!(!support_latency(
+            LatencyMode::Xell,
+            FrameGenMethod::Xess,
+            &intel_arc_a770(),
+            &missing_xess_fg
         )
         .is_available());
     }
@@ -3250,7 +3477,14 @@ mod tests {
         );
         assert!(!fsr.is_available());
         assert!(fsr.reason().unwrap().contains("exactly one frame"));
-        // XeSS is offered and clamped at runtime.
+        // XeSS 3 Multi Frame Generation offers up to x4 on Intel Arc.
+        assert!(multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X3,
+            &intel_arc_a770(),
+            &sdk
+        )
+        .is_available());
         assert!(multiplier_support(
             FrameGenMethod::Xess,
             FrameMultiplier::X4,
@@ -3258,6 +3492,36 @@ mod tests {
             &sdk
         )
         .is_available());
+        assert!(!multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X6,
+            &intel_arc_a770(),
+            &sdk
+        )
+        .is_available());
+
+        // Cross-vendor XeSS-FG supports single-frame x2, not MFG.
+        assert!(multiplier_support(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X2,
+            &nvidia_rtx4070(),
+            &sdk
+        )
+        .is_available());
+        for multiplier in [
+            FrameMultiplier::X3,
+            FrameMultiplier::X4,
+            FrameMultiplier::X6,
+        ] {
+            assert!(
+                !multiplier_support(FrameGenMethod::Xess, multiplier, &nvidia_rtx4070(), &sdk)
+                    .is_available()
+            );
+            assert!(
+                !multiplier_support(FrameGenMethod::Xess, multiplier, &amd_rx9070(), &sdk)
+                    .is_available()
+            );
+        }
         // Without the SDK the underlying generator is unavailable, and that
         // reason wins over the multiplier-specific one.
         let no_xess = multiplier_support(
@@ -3278,33 +3542,132 @@ mod tests {
         .is_available());
     }
 
-    /// Reflex is the viewer's own pacer: independent of the frame generator,
-    /// and available without any vendor library.
     #[test]
-    fn reflex_is_an_independent_latency_owner() {
-        for frame_generation in FrameGenMethod::ALL {
-            assert_eq!(
-                latency_owner(LatencyMode::Reflex, frame_generation),
-                LatencyOwner::Independent
-            );
-            let support = support_latency(
-                LatencyMode::Reflex,
-                frame_generation,
+    fn effective_multiplier_falls_back_to_highest_supported_mode() {
+        let sdk = full_sdk();
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Dlss,
+                FrameMultiplier::X6,
+                &nvidia_rtx5090(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X4
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Xess,
+                FrameMultiplier::X6,
+                &intel_arc_a770(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X4
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Xess,
+                FrameMultiplier::X4,
+                &nvidia_rtx4070(),
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X2
+        );
+        assert_eq!(
+            effective_frame_multiplier(
+                FrameGenMethod::Fsr,
+                FrameMultiplier::X3,
                 &amd_rx9070(),
-                &no_sdk(),
-            );
-            assert!(support.is_available());
-        }
-        assert!(!support_latency(
-            LatencyMode::Reflex,
-            FrameGenMethod::Off,
-            &software(),
-            &no_sdk()
+                &sdk,
+                Some(60_000),
+            ),
+            FrameMultiplier::X2
+        );
+    }
+
+    /// The direct NGX presenter consumes one VSync interval per generated
+    /// frame. Keep the published low-refresh multiplier limits in the runtime
+    /// gate, including the conservative fallback when monitor timing is absent.
+    #[test]
+    fn dlss_multiplier_respects_vsync_refresh_budget() {
+        let sdk = full_sdk();
+        let gpu = nvidia_rtx5090();
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X4,
+            &gpu,
+            &sdk,
+            Some(60_000)
         )
         .is_available());
-        assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Reflex));
-        assert_eq!(LatencyMode::Reflex.token(), "reflex");
-        assert_eq!(LatencyMode::Reflex.present_mode(), wgpu::PresentMode::Fifo);
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(75_000)
+        )
+        .is_available());
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            Some(76_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Dlss,
+            FrameMultiplier::X6,
+            &gpu,
+            &sdk,
+            None
+        )
+        .is_available());
+        // XeSS 3 uses x2 on cross-vendor GPUs and Intel-only MFG up to x4;
+        // DLSS's monitor-refresh cap does not apply to the XeSS proxy swapchain.
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X4,
+            &intel_arc_a770(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X6,
+            &intel_arc_a770(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X2,
+            &nvidia_rtx4070(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
+        assert!(!multiplier_support_for_refresh(
+            FrameGenMethod::Xess,
+            FrameMultiplier::X3,
+            &nvidia_rtx4070(),
+            &sdk,
+            Some(60_000)
+        )
+        .is_available());
     }
 }
 
@@ -3729,7 +4092,7 @@ fn diagnose_framegen(args: &[String]) -> i32 {
     let sdk = probe_sdk(&parsed.sdk_dir);
     println!("SDK probe: {}", sdk.summary());
     println!(
-        "  DLSS FG: {}   FSR FG: {} (loader: {})   XeSS 2 FG: {}   XeLL: {}",
+        "  DLSS FG: {}   FSR FG: {} (loader: {})   XeSS 3 FG: {}   XeLL: {}",
         yes_no(sdk.dlss_frame_generation),
         yes_no(sdk.fsr_frame_generation),
         yes_no(sdk.fsr_loader),
