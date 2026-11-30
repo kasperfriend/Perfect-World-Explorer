@@ -310,6 +310,152 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gpu_decompress_file(
     return SUCCEEDED(hr) ? 1 : 0;
 }
 
+
+struct PweDStorageGpuRange {
+    unsigned long long source_offset;
+    unsigned int source_size;
+    unsigned long long destination_offset;
+    unsigned int uncompressed_size;
+};
+
+// One queue/status completion covers every independently compressed block in
+// the page. Blocks are written to non-overlapping offsets of the same default
+// heap buffer; the caller copies the completed buffer through wgpu afterwards.
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gpu_decompress_file_batch(
+    const wchar_t* path,
+    ID3D12Resource* destination,
+    const PweDStorageGpuRange* ranges,
+    unsigned int count,
+    unsigned int* support_flags,
+    long* result_hresult) {
+    if (support_flags) *support_flags = 0;
+    if (result_hresult) *result_hresult = E_INVALIDARG;
+    if (!path || !destination || !ranges || count == 0 ||
+        count > 64 || !support_flags || !result_hresult) return 0;
+
+    const D3D12_RESOURCE_DESC resource_desc = destination->GetDesc();
+    if (resource_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        *result_hresult = E_INVALIDARG;
+        return 0;
+    }
+    for (unsigned int i = 0; i < count; ++i) {
+        if (ranges[i].source_size == 0 || ranges[i].uncompressed_size == 0 ||
+            ranges[i].destination_offset > resource_desc.Width ||
+            static_cast<unsigned long long>(ranges[i].uncompressed_size) >
+                resource_desc.Width - ranges[i].destination_offset) {
+            *result_hresult = E_INVALIDARG;
+            return 0;
+        }
+    }
+
+    ID3D12Device* device = nullptr;
+    HRESULT hr = destination->GetDevice(__uuidof(ID3D12Device),
+                                        reinterpret_cast<void**>(&device));
+    if (FAILED(hr) || !device) {
+        *result_hresult = FAILED(hr) ? hr : E_NOINTERFACE;
+        return 0;
+    }
+
+    IDStorageFactory* factory = get_factory();
+    if (!factory) {
+        device->Release();
+        *result_hresult = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+
+    DSTORAGE_QUEUE_DESC desc{};
+    desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+    desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+    desc.Name = "Perfect World Explorer world-page GPU GDeflate";
+    desc.Device = device;
+
+    IDStorageQueue2* queue = nullptr;
+    hr = factory->CreateQueue(&desc, __uuidof(IDStorageQueue2),
+                              reinterpret_cast<void**>(&queue));
+    if (FAILED(hr) || !queue) {
+        device->Release();
+        *result_hresult = FAILED(hr) ? hr : E_NOINTERFACE;
+        return 0;
+    }
+
+    const DSTORAGE_COMPRESSION_SUPPORT support =
+        queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE);
+    *support_flags = static_cast<unsigned int>(support);
+    if ((support & (DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED |
+                    DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK)) == 0) {
+        queue->Release();
+        device->Release();
+        *result_hresult = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+
+    IDStorageFile* file = nullptr;
+    hr = factory->OpenFile(path, __uuidof(IDStorageFile),
+                           reinterpret_cast<void**>(&file));
+    if (FAILED(hr) || !file) {
+        queue->Release();
+        device->Release();
+        *result_hresult = FAILED(hr) ? hr : E_FAIL;
+        return 0;
+    }
+
+    IDStorageStatusArray* status = nullptr;
+    hr = factory->CreateStatusArray(1, "PWE GDeflate GPU page status",
+                                   __uuidof(IDStorageStatusArray),
+                                   reinterpret_cast<void**>(&status));
+    if (FAILED(hr) || !status) {
+        file->Release();
+        queue->Release();
+        device->Release();
+        *result_hresult = FAILED(hr) ? hr : E_FAIL;
+        return 0;
+    }
+
+    HANDLE completion = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!completion) {
+        *result_hresult = HRESULT_FROM_WIN32(GetLastError());
+        status->Release();
+        file->Release();
+        queue->Release();
+        device->Release();
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < count; ++i) {
+        DSTORAGE_REQUEST request{};
+        request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        request.Source.File.Source = file;
+        request.Source.File.Offset = ranges[i].source_offset;
+        request.Source.File.Size = ranges[i].source_size;
+        request.Destination.Buffer.Resource = destination;
+        request.Destination.Buffer.Offset = ranges[i].destination_offset;
+        request.Destination.Buffer.Size = ranges[i].uncompressed_size;
+        request.UncompressedSize = ranges[i].uncompressed_size;
+        queue->EnqueueRequest(&request);
+    }
+    queue->EnqueueStatus(status, 0);
+    queue->EnqueueSetEvent(completion);
+    queue->Submit();
+
+    const DWORD wait_result = WaitForSingleObject(completion, INFINITE);
+    if (wait_result == WAIT_OBJECT_0) {
+        hr = status->GetHResult(0);
+    } else {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    *result_hresult = hr;
+
+    CloseHandle(completion);
+    status->Release();
+    file->Release();
+    queue->Release();
+    device->Release();
+    return SUCCEEDED(hr) ? 1 : 0;
+}
+
 // GDeflate CPU codec bridge. These methods deliberately use the public
 // DirectStorage 1.4 codec API from dstorage.h rather than private symbols.
 // They provide the deterministic CPU encode/decode fallback used by the
