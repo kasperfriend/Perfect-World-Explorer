@@ -429,7 +429,7 @@ pub(crate) fn create_gpu_destination_buffer(
         device
             .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
                 maybe.map(|hal_device| {
-                    wgpu_hal::dx12::Device::buffer_from_raw(resource.clone(), size, None)
+                    wgpu_hal::dx12::Device::buffer_from_raw(resource.clone(), size)
                 })
             })
             .ok_or_else(|| format!("wgpu device is not DX12 while importing {label}"))?
@@ -540,6 +540,9 @@ pub(crate) fn gpu_decompress_file_chunks(
     }
     Ok(support)
 }
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) struct GpuDestinationBuffer;
 
 #[cfg(not(all(windows, pwe_directstorage)))]
 pub(crate) fn gpu_decompress_file_chunks(

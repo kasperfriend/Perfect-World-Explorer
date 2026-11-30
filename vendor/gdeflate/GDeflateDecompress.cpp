@@ -76,6 +76,11 @@ namespace GDeflate
     static void TileDecompressionJob(DecompressionContext& context, uint32_t compressorId)
     {
         std::unique_ptr<libdeflate_gdeflate_decompressor> decompressor(libdeflate_alloc_gdeflate_decompressor());
+        if (!decompressor)
+        {
+            context.failed = true;
+            return;
+        }
 
         const uint32_t* tileOffsets = reinterpret_cast<const uint32_t*>(context.inputPtr + sizeof(TileStream));
         const uint8_t* inDataPtr = reinterpret_cast<const uint8_t*>(tileOffsets + context.numItems);
