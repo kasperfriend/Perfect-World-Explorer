@@ -57,6 +57,20 @@ pub(crate) const D3D12_STATE_UNORDERED_ACCESS: u32 =
 pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+pub(crate) const D3D12_STATE_PIXEL_SHADER_RESOURCE: u32 =
+    d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+/// State to which the FFX output must be restored before wgpu composites it.
+/// The imported HAL texture starts UNINITIALIZED/COMMON in wgpu's tracker.
+/// Its first wgpu use transitions it to PIXEL_SHADER_RESOURCE; later composites
+/// keep that state, so native FFX dispatches must preserve the same sequence.
+fn fsr_output_composite_state(frame_index: u64) -> u32 {
+    if frame_index == 0 {
+        D3D12_STATE_COMMON
+    } else {
+        D3D12_STATE_PIXEL_SHADER_RESOURCE
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1930,14 +1944,13 @@ impl FsrUpscaler {
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
-        // The output resource starts in COMMON on frame 0 (the one extra
-        // state D3D12 allows for UAV resources); afterwards the restore
-        // barrier below parks it in PIXEL_COMPUTE_READ.
-        let output_before = if self.frame_index == 0 {
-            D3D12_STATE_COMMON
-        } else {
-            D3D12_STATE_PIXEL_COMPUTE_READ
-        };
+        // Keep the native D3D12 state in lockstep with wgpu's texture tracker.
+        // The imported texture begins in COMMON; the first composite transitions
+        // it to PIXEL_SHADER_RESOURCE, which every later FSR dispatch must use
+        // as its before-state and restore after the UAV write. Using the combined
+        // PIXEL_COMPUTE_READ state here leaves wgpu's fragment-only state stale.
+        let output_composite_state = fsr_output_composite_state(self.frame_index);
+        let output_before = output_composite_state;
         let barriers = [
             barrier(
                 &self.natives.color.resource,
@@ -2069,7 +2082,7 @@ impl FsrUpscaler {
             barrier(
                 &self.natives.output.resource,
                 D3D12_STATE_UNORDERED_ACCESS,
-                D3D12_STATE_PIXEL_COMPUTE_READ,
+                output_composite_state,
             ),
         ];
         list.resource_barrier(&restore);
@@ -2144,5 +2157,29 @@ impl FsrUpscaler {
     /// `true` when this frame is a history reset frame (teleport/cut).
     pub(crate) fn wants_reset(&self) -> bool {
         self.reset_history
+    }
+}
+
+#[cfg(test)]
+mod fsr_output_state_tests {
+    use super::{
+        fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_SHADER_RESOURCE,
+    };
+
+    #[test]
+    fn first_dispatch_restores_the_imported_common_state() {
+        assert_eq!(fsr_output_composite_state(0), D3D12_STATE_COMMON);
+    }
+
+    #[test]
+    fn later_dispatches_restore_the_fragment_sampling_state() {
+        assert_eq!(
+            fsr_output_composite_state(1),
+            D3D12_STATE_PIXEL_SHADER_RESOURCE
+        );
+        assert_eq!(
+            fsr_output_composite_state(u64::MAX),
+            D3D12_STATE_PIXEL_SHADER_RESOURCE
+        );
     }
 }
