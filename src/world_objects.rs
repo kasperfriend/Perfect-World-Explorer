@@ -1904,7 +1904,12 @@ fn try_gpu_cached_page_upload(
 
     // The DirectStorage queue uses the D3D12 device recovered from this same
     // wgpu device. Its status fence/event is complete before wgpu records copies.
-    crate::direct_storage::gpu_decompress_file_chunks(&file, &destination, &ranges)?;
+    let support =
+        crate::direct_storage::gpu_decompress_file_chunks(&file, &destination, &ranges)?;
+    crate::diagnostics::session(&format!(
+        "[WorldPageCache] DirectStorage GPU GDeflate completed {} page blocks (support=0x{support:08x})",
+        ranges.len()
+    ));
 
     device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     device.push_error_scope(wgpu::ErrorFilter::Validation);
