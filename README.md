@@ -369,11 +369,8 @@ has been run here; no speedup is claimed.
 
 The Raywatcher settings UI contains a persisted, default-off NRD request toggle,
 but the NVIDIA NRD backend is not integrated and the existing denoiser remains
-active when the toggle is selected. The official NVIDIA-RTX/NRD revision pinned
-during investigation carries NVIDIA's proprietary RTX SDK license, not an MIT
-license; its source redistribution terms conflict with the requested
-GPL-2.0-or-later source-vendoring arrangement. No NRD SDK files are included.
-See [Graphics technologies](GRAPHICS_TECHNOLOGIES.md#world-page-gdeflate-gpu-culling-and-nrd-status)
+active when the toggle is selected. The pinned NVIDIA-RTX/NRD revision `5a28bc77a81d47915c87a6e883559926730733ab` carries the NVIDIA RTX SDKs License, not MIT. Its source and object-code distribution conditions are recorded in THIRD_PARTY_NOTICES.md; a notice is attribution, not a substitute for complying with the license. No NRD SDK files are included yet.
+  See [Graphics technologies](GRAPHICS_TECHNOLOGIES.md#world-page-gdeflate-gpu-culling-and-nrd-status)
 and [Third-party notices](THIRD_PARTY_NOTICES.md#nvidia-real-time-denoisers-nrd)
 for the exact license finding and remaining implementation gap.
 
