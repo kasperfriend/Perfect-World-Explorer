@@ -42,35 +42,35 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/direct_storage.rs` | 195 | `let-underscore` | **unreachable** | `let _ = (file, ranges);` |
 | `src/dlss/imp.rs` | 415 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/dlss/imp.rs` | 539 | `let-underscore` | **unreachable** | `let _ = ring.retire(slot_index, &raw_queue, "DLSS");` |
-| `src/dlss/loader.rs` | 298 | `let-underscore` | **unreachable** | `let _ = CORE.set(core);` \|` |
-| `src/dlss/loader.rs` | 844 | `ok-question` | **unreachable** | `let name = std::ffi::CString::new(name).ok()?;` \|` |
-| `src/dlss/loader.rs` | 1085 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` \|` |
-| `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` \|` |
-| `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` \|` |
+| `src/dlss/loader.rs` | 298 | `let-underscore` | **unreachable** | `let _ = CORE.set(core);` |
+| `src/dlss/loader.rs` | 844 | `ok-question` | **unreachable** | `let name = std::ffi::CString::new(name).ok()?;` |
+| `src/dlss/loader.rs` | 1085 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1090 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1503 | `ok-question` | **probe** | `let entries = std::fs::read_dir(&dir).ok()?;` |
 | `src/effect_preview.rs` | 764 | `let-underscore` | **named** | `let _ = sender.send(result);` |
-| `src/far_trees_gpu.rs` | 1770 | `let-underscore` | **unreachable** | `let _ = writeln!(` \|` |
-| `src/far_trees_gpu.rs` | 1810 | `let-underscore` | **unreachable** | `let _ = writeln!(` \|` |
-| `src/far_trees_gpu.rs` | 1819 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` \|` |
-| `src/far_trees_gpu.rs` | 1842 | `let-underscore` | **unreachable** | `let _ = writeln!(` \|` |
-| `src/far_trees_gpu.rs` | 1859 | `let-underscore` | **unreachable** | `let _ = writeln!(` \|` |
+| `src/far_trees_gpu.rs` | 1770 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1810 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1819 | `unwrap_or_default` | **unreachable** | `let d0 = sp.lod_diags.first().copied().unwrap_or_default();` |
+| `src/far_trees_gpu.rs` | 1842 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
+| `src/far_trees_gpu.rs` | 1859 | `let-underscore` | **unreachable** | `let _ = writeln!(` |
 | `src/fsr/fg.rs` | 351 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/fg.rs` | 587 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/fg.rs` | 597 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
 | `src/fsr/imp.rs` | 1383 | `let-underscore` | **unreachable** | `let _ = queue;` |
 | `src/fsr/imp.rs` | 1508 | `unwrap_or_default` | **unreachable** | `.unwrap_or_default()` |
-| `src/gfx_effect_gpu.rs` | 629 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` \|` |
-| `src/gfx_effect_gpu.rs` | 833 | `else-continue` | **named** | `else {` \|` |
-| `src/gfx_effect_gpu.rs` | 913 | `else-continue` | **named** | `else {` \|` |
-| `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` \|` |
-| `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` \|` |
-| `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` \|` |
-| `src/gfx_file.rs` | 1624 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1629 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1630 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1643 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1880 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1881 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` \|` |
-| `src/gfx_file.rs` | 1892 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` \|` |
+| `src/gfx_effect_gpu.rs` | 629 | `unwrap_or_default` | **unreachable** | `let mut verts = self.scratch_pool.pop().unwrap_or_default();` |
+| `src/gfx_effect_gpu.rs` | 833 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 913 | `else-continue` | **named** | `else {` |
+| `src/gfx_file.rs` | 1165 | `ok-question` | **probe** | `let (_, value) = self.raw().ok()?;` |
+| `src/gfx_file.rs` | 1395 | `let-underscore` | **unreachable** | `let _ = accurate_aabb;` |
+| `src/gfx_file.rs` | 1476 | `unwrap_or_default` | **unreachable** | `reader.peek().unwrap_or_default()` |
+| `src/gfx_file.rs` | 1624 | `unwrap_or_default` | **unreachable** | `name: lookup.one("Name").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1629 | `unwrap_or_default` | **unreachable** | `texture: lookup.one("TexFile").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1630 | `unwrap_or_default` | **unreachable** | `bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1643 | `unwrap_or_default` | **unreachable** | `dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1880 | `unwrap_or_default` | **unreachable** | `path: lookup.one("ModelPath").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1881 | `unwrap_or_default` | **unreachable** | `action: lookup.one("ModelActName").unwrap_or_default().to_string(),` |
+| `src/gfx_file.rs` | 1892 | `unwrap_or_default` | **unreachable** | `path: lookup.one("Path").unwrap_or_default().to_string(),` |
 | `src/gfx_light.rs` | 366 | `let-underscore` | **unreachable** | `let _ = version;` |
 | `src/gfx_player.rs` | 1748 | `let-underscore` | **unreachable** | `let _ = root_path;` |
 | `src/gfx_player.rs` | 3349 | `else-continue` | **unreachable** | `else {` |
@@ -102,10 +102,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/model_draw_gpu.rs` | 727 | `else-continue` | **unreachable** | `else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 273 | `let-underscore` | **unreachable** | `let _ = MODEL_LOAD_LOGGER.set(logger);` |
-| `src/pck.rs` | 604 | `ok-question` | **probe** | `let len = fs::metadata(path).ok()?.len();` \|` |
-| `src/pck.rs` | 611 | `ok-question` | **probe** | `let file = File::open(&pkx).ok()?;` \|` |
-| `src/pck.rs` | 612 | `ok-question` | **probe** | `let len = file.metadata().ok()?.len();` \|` |
-| `src/pck.rs` | 1033 | `unwrap_or_default` | **unreachable** | `let mut name = self.path.file_stem().unwrap_or_default().to_os_string();` \|` |
+| `src/pck.rs` | 604 | `ok-question` | **probe** | `let len = fs::metadata(path).ok()?.len();` |
+| `src/pck.rs` | 611 | `ok-question` | **probe** | `let file = File::open(&pkx).ok()?;` |
+| `src/pck.rs` | 612 | `ok-question` | **probe** | `let len = file.metadata().ok()?.len();` |
+| `src/pck.rs` | 1033 | `unwrap_or_default` | **unreachable** | `let mut name = self.path.file_stem().unwrap_or_default().to_os_string();` |
 | `src/sky_gpu.rs` | 1598 | `ok-question` | **probe** | `let mut file = File::open(element.join("configs.pck")).ok()?;` |
 | `src/sky_gpu.rs` | 1599 | `ok-question` | **probe** | `let entries = crate::angelica_pck::directory(&mut file).ok()?;` |
 | `src/sky_gpu.rs` | 1606 | `ok-question` | **probe** | `let list_bytes = pck::read_entry(&mut file, list).ok()?;` |
