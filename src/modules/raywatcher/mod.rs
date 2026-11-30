@@ -519,6 +519,40 @@ impl Raywatcher {
                         .text("Volumetric light source radius"));
                     ui.add(egui::Slider::new(&mut settings.volumetric_fog_local_light_strength, 0.0..=4.0)
                         .text("Local-light scattering"));
+                    ui.separator();
+                    ui.label(format!(
+                        "Local fog volumes ({}/{})",
+                        settings.volumetric_fog_volumes.len(),
+                        frame::MAX_LOCAL_FOG_VOLUMES
+                    ));
+                    ui.label("Spherical regions add density independently of the procedural atmosphere.");
+                    let mut remove_volume = None;
+                    for (index, volume) in settings.volumetric_fog_volumes.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("#{index}"));
+                            ui.add(egui::DragValue::new(&mut volume.center.x).speed(1.0).prefix("X "));
+                            ui.add(egui::DragValue::new(&mut volume.center.y).speed(1.0).prefix("Y "));
+                            ui.add(egui::DragValue::new(&mut volume.center.z).speed(1.0).prefix("Z "));
+                            if ui.small_button("Remove").clicked() {
+                                remove_volume = Some(index);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut volume.radius).speed(1.0).range(0.0..=4096.0).prefix("Radius "));
+                            ui.add(egui::DragValue::new(&mut volume.density).speed(0.05).range(0.0..=4.0).prefix("Density "));
+                            ui.add(egui::DragValue::new(&mut volume.edge_softness).speed(0.01).range(0.02..=1.0).prefix("Edge "));
+                        });
+                    }
+                    if let Some(index) = remove_volume {
+                        settings.volumetric_fog_volumes.remove(index);
+                    }
+                    if settings.volumetric_fog_volumes.len() < frame::MAX_LOCAL_FOG_VOLUMES
+                        && ui.button("Add local fog sphere").clicked()
+                    {
+                        settings.volumetric_fog_volumes.push(frame::LocalFogVolume::new(
+                            glam::Vec3::ZERO, 40.0, 0.8, 0.25,
+                        ));
+                    }
                 });
         }
         if changed_effects {
@@ -1396,6 +1430,10 @@ mod tests {
         s.volumetric_fog_emission_strength = 0.8;
         s.volumetric_fog_light_radius_scale = 1.75;
         s.volumetric_fog_local_light_strength = 2.2;
+        s.volumetric_fog_volumes = vec![
+            frame::LocalFogVolume::new(glam::Vec3::new(12.0, 18.0, -6.0), 48.0, 1.25, 0.30),
+            frame::LocalFogVolume::new(glam::Vec3::new(-30.0, 4.0, 22.0), 16.0, 0.55, 0.18),
+        ];
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
