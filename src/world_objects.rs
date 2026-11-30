@@ -1584,12 +1584,12 @@ impl GpuCuller {
             let mut slots = self.slots.lock().ok()?;
             if slot_index >= slots.len() {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                slots.push(self.make_slot(device, capacity, list.generation));
+                slots.push(self.make_slot(device, capacity, 0));
             }
             let slot = &mut slots[slot_index];
             if slot.capacity < list.cmds.len() || slot.generation != list.generation {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                *slot = self.make_slot(device, capacity, list.generation);
+                *slot = self.make_slot(device, capacity, 0);
                 let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
                     min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
                     max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
@@ -1599,6 +1599,7 @@ impl GpuCuller {
                     .collect();
                 queue.write_buffer(&slot.bounds, 0, bytemuck::cast_slice(&bounds));
                 queue.write_buffer(&slot.args, 0, bytemuck::cast_slice(&args));
+                slot.generation = list.generation;
             }
             queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
             (std::sync::Arc::clone(&slot.args), std::sync::Arc::clone(&slot.bind))
