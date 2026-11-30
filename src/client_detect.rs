@@ -1011,7 +1011,10 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
                         return None;
                     }
                 };
-                if let Some(version) = parse_release_version_bytes(&bytes, &format!("{}:config/element/version.sw", pack_path.display())) {
+                if let Some(version) = parse_release_version_bytes(
+                    &bytes,
+                    &format!("{}:config/element/version.sw", pack_path.display()),
+                ) {
                     return Some((version, "configs.pck:config/element/version.sw".into()));
                 }
             }
