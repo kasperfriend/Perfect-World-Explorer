@@ -4,7 +4,7 @@ use flate2::Status;
 use flate2::{Decompress, FlushDecompress};
 /// Platform-neutral view of the DirectStorage telemetry.
 ///
-/// `direct_storage` only exists on Windows, but the in-viewer loading overlay is
+/// DirectStorage is an optional platform bridge; the in-viewer loading overlay is
 /// compiled on every host and still has to print the same readout. This re-export
 /// keeps one call site in the overlay instead of a `cfg` in the middle of the
 /// paint code; on a host without DirectStorage the counters read zero and the
@@ -23,7 +23,7 @@ pub(crate) mod readout {
 
     #[cfg(windows)]
     pub(crate) fn stats() -> Stats {
-        let stats = super::crate::direct_storage::read_stats();
+        let stats = crate::direct_storage::read_stats();
         Stats {
             attempts: stats.attempts,
             successes: stats.successes,
@@ -41,7 +41,7 @@ pub(crate) mod readout {
     /// One sentence describing what DirectStorage is doing right now.
     #[cfg(windows)]
     pub(crate) fn state_line(stats: Stats) -> String {
-        super::crate::direct_storage::state_line(super::crate::direct_storage::ReadStats {
+        crate::direct_storage::state_line(crate::direct_storage::ReadStats {
             attempts: stats.attempts,
             successes: stats.successes,
             fallbacks: stats.fallbacks,
