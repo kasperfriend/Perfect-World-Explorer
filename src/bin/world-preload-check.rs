@@ -24,6 +24,10 @@ mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
 pub use diag_stub::diagnostics;
+// The world-page cache uses the optional codec bridge; this target compiles
+// the SDK-absent fallback on non-Windows CI.
+#[path = "../direct_storage.rs"]
+mod direct_storage;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
