@@ -15,13 +15,35 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 pub fn numeric_pairs(bytes: &[u8]) -> HashMap<u32, u32> {
-    decode(bytes)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-        })
-        .collect()
+    let mut result = HashMap::new();
+    for (line_index, line) in decode(bytes).lines().enumerate() {
+        let mut parts = line.split_whitespace();
+        let Some(raw_id) = parts.next() else {
+            continue;
+        };
+        let Some(raw_value) = parts.next() else {
+            if !line.trim().is_empty() {
+                eprintln!("[Librarian] configs numeric-pair line {} has no value: {line:?}", line_index + 1);
+            }
+            continue;
+        };
+        let id = match raw_id.parse::<u32>() {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("[Librarian] configs numeric-pair line {} has invalid id {raw_id:?}: {error}", line_index + 1);
+                continue;
+            }
+        };
+        let value = match raw_value.parse::<u32>() {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[Librarian] configs numeric-pair line {} has invalid value {raw_value:?}: {error}", line_index + 1);
+                continue;
+            }
+        };
+        result.insert(id, value);
+    }
+    result
 }
 
 pub fn keyed_strings(bytes: &[u8]) -> HashMap<u32, String> {
