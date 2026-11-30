@@ -1340,9 +1340,9 @@ float4 fog_froxel_depth_aware(float2 xy, uint z, uint2 pixel, bool read_extincti
                 if(delta<=max(8.0,center_depth*0.12)) depth_weight=exp(-delta/max(2.0,center_depth*0.035));
             }
             uint index=fog_froxel_cell_index(tap.x,tap.y,z);
-            float4 sample=read_extinction?fog_froxel_read_extinction(index,false):fog_froxel_read(index,false);
+            float4 sample_value=read_extinction?fog_froxel_read_extinction(index,false):fog_froxel_read(index,false);
             float weight=base_weight*depth_weight;
-            sum+=sample*weight;
+            sum+=sample_value*weight;
             total_weight+=weight;
         }
     }
