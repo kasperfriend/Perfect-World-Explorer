@@ -345,7 +345,7 @@ impl BlockReader {
                 })?,
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown world-page block codec")),
         };
-        if Sha256::digest(&decoded).as_slice() != expected_hash {
+        if Sha256::digest(&decoded).as_slice() != &expected_hash[..] {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "world-page block checksum mismatch"));
         }
         self.block = decoded;
