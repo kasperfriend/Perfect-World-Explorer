@@ -498,8 +498,7 @@ impl DirectoryIndex {
                         Err(error)
                             if matches!(
                                 error.kind(),
-                                std::io::ErrorKind::NotFound
-                                    | std::io::ErrorKind::NotADirectory
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                             ) =>
                         {
                             None
