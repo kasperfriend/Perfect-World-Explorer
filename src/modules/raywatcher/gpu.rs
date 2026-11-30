@@ -1594,23 +1594,29 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-// Normalised geometric-return approximation for second and higher scattering
-// orders. Local optical depth controls the probability of another interaction;
-// albedo controls how much of that interaction returns energy to the field.
-fn fog_multiple_scattering_gain(sigma_t: f32, albedo: f32, strength: f32) -> f32 {
-    let optical_depth = max(sigma_t, 0.0) * 96.0;
+// Approximate higher scattering orders by redistributing local first-order
+// irradiance into an isotropic field. Per-channel scattering albedo is derived
+// from sigma_s / (sigma_s + sigma_a), and the return probability grows with
+// local optical depth. The geometric series is bounded below unity, so this
+// cannot create energy through an unconstrained ambient multiplier.
+fn fog_multiple_scattering_irradiance(
+    irradiance: vec3<f32>,
+    sigma_s: f32,
+    sigma_t_rgb: vec3<f32>,
+    strength: f32,
+) -> vec3<f32> {
+    let optical_depth = max(luminance(sigma_t_rgb), 0.0) * 48.0;
     let interaction_probability = 1.0 - exp(-optical_depth);
-    let loop_gain = clamp(clamp(albedo, 0.0, 1.0) * interaction_probability, 0.0, 0.85);
-    return clamp(
-        clamp(strength, 0.0, 1.0) * loop_gain * loop_gain / max(1.0 - loop_gain, 0.15),
-        0.0,
-        0.85,
-    );
+    let channel_albedo = clamp(vec3<f32>(max(sigma_s, 0.0)) / max(sigma_t_rgb, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let loop_gain = min(channel_albedo * interaction_probability * 0.5, vec3<f32>(0.48));
+    let return_fraction = clamp(strength, 0.0, 1.0) * loop_gain * loop_gain / max(vec3<f32>(1.0) - loop_gain, vec3<f32>(0.52));
+    return max(irradiance, vec3<f32>(0.0)) * return_fraction;
 }
 
 fn fog_normalised_absorption_tint(tint: vec3<f32>) -> vec3<f32> {
-    let safe = max(tint, vec3<f32>(1e-4));
-    return safe / max(luminance(safe), 1e-4);
+    let safe = clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0));
+    let peak = max(max(safe.x, safe.y), safe.z);
+    return select(vec3<f32>(1.0), safe / max(peak, 1e-4), peak > 1e-4);
 }
 
 fn volume_local_light(
@@ -2151,8 +2157,9 @@ fn fog_froxel_inject(id: vec3<u32>) {
     let local = local_light.unshadowed_radiance
         + local_light.shadowable_radiance * filtered_shadow_visibility;
     let first_order_irradiance = max(ambient + direct + local, vec3<f32>(0.0));
-    let multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
-    let multiple_scattering = first_order_irradiance * multiple_gain;
+    let multiple_scattering = fog_multiple_scattering_irradiance(
+        first_order_irradiance, sigma_s, current_extinction.xyz, params.fog_scattering.w,
+    );
     let current = vec4<f32>(first_order_irradiance + multiple_scattering, sigma_s);
     let current_luma = luminance(current.xyz * current.w);
 
