@@ -1142,12 +1142,8 @@ fn run(
                     }
                     (target, shared.slot)
                 } else {
-                    let (slot, turned) = allocate_slot_impl(
-                        &mut page,
-                        key,
-                        tex,
-                        Some(&mut tile_dedup_stats),
-                    )?;
+                    let (slot, turned) =
+                        allocate_slot_impl(&mut page, key, tex, Some(&mut tile_dedup_stats))?;
                     if let Some(finished) = turned {
                         atlas_pages += 1;
                         atlas_bytes += atlas_mip_bytes(finished.used_height);

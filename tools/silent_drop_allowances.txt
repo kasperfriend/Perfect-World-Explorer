@@ -43,7 +43,7 @@ src/world_objects.rs:877 unreachable mpsc invalidate to the UI: a closed receive
 src/world_objects.rs:913 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:886 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:933 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:1306 unreachable mpsc done to the UI: a closed receiver means the window is gone
+src/world_objects.rs:1302 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
