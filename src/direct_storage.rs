@@ -259,9 +259,11 @@ pub(crate) fn gdeflate_compress(input: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Decode one GDeflate block; the expected size comes from the page record.
+/// Decode one GDeflate block. Prefer the documented DirectStorage CPU codec
+/// when it is present, then use the bundled Apache/MIT CPU reference decoder.
+/// This second path is deliberately independent of the DirectStorage runtime.
 #[cfg(all(windows, pwe_directstorage))]
-pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+fn gdeflate_decompress_directstorage(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
     use std::ffi::c_void;
     extern "C" {
         fn pwe_dstorage_gdeflate_decompress(
@@ -271,9 +273,6 @@ pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<
             destination_capacity: usize,
             destination_size: *mut usize,
         ) -> i32;
-    }
-    if input.is_empty() || expected_size == 0 {
-        return None;
     }
     let mut output = vec![0u8; expected_size];
     let mut written = 0usize;
@@ -286,13 +285,60 @@ pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<
             &mut written,
         )
     };
-    if ok == 0 || written != expected_size {
-        eprintln!(
-            "[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size"
+    if ok != 0 && written == expected_size {
+        Some(output)
+    } else {
+        crate::diagnostics::session(
+            "[WorldPageCache] DirectStorage CPU GDeflate decode failed; trying bundled CPU decoder",
         );
+        None
+    }
+}
+
+pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    if input.is_empty() || expected_size == 0 {
         return None;
     }
-    Some(output)
+
+    #[cfg(all(windows, pwe_directstorage))]
+    if let Some(decoded) = gdeflate_decompress_directstorage(input, expected_size) {
+        return Some(decoded);
+    }
+
+    #[cfg(pwe_gdeflate_cpu)]
+    {
+        use std::ffi::c_void;
+        extern "C" {
+            fn pwe_gdeflate_reference_decompress(
+                source: *const c_void,
+                source_size: usize,
+                destination: *mut c_void,
+                destination_capacity: usize,
+            ) -> i32;
+        }
+        let mut output = vec![0u8; expected_size];
+        let ok = unsafe {
+            pwe_gdeflate_reference_decompress(
+                input.as_ptr().cast(),
+                input.len(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+            )
+        };
+        if ok != 0 {
+            return Some(output);
+        }
+        crate::diagnostics::session(
+            "[WorldPageCache] bundled CPU GDeflate decoder rejected a block; cache will be invalidated and rebuilt",
+        );
+    }
+
+    #[cfg(not(pwe_gdeflate_cpu))]
+    crate::diagnostics::session(
+        "[WorldPageCache] no CPU GDeflate decoder was built; cache will be invalidated and rebuilt",
+    );
+
+    None
 }
 
 #[cfg(not(all(windows, pwe_directstorage)))]

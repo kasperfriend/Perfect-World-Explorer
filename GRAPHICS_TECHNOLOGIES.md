@@ -13,7 +13,9 @@ The world-page cache now writes a version-2 GDeflate block stream under `cache/w
 On Windows builds with the optional DirectStorage 1.4 runtime and SDK, blocks
 are GDeflate-compressed when the codec is available and produces a smaller
 payload; otherwise they are stored uncompressed. Blocks are checksummed and
-stream-decoded with a bounded working set. This has both a checksummed CPU page stream and an optional
+stream-decoded with a bounded working set. DirectStorage's CPU decoder is
+preferred when present; the bundled portable CPU reference decoder is the
+fallback for compressed blocks on machines without the optional SDK/runtime. This has both a checksummed CPU page stream and an optional
 per-page GDeflate GPU-upload sidecar. The sidecar records compressed block file
 offsets, raw destination offsets, checksums, vertex/index byte lengths and
 row-padded atlas mip regions. On Windows with the optional DirectStorage 1.4

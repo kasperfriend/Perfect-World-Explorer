@@ -71,8 +71,44 @@ fn compile_dxr_shader(manifest_dir: &Path, out: &Path) {
     println!("cargo:rustc-cfg=pwe_dxr_shader");
 }
 
+
+fn compile_portable_gdeflate_decoder(manifest_dir: &Path) {
+    let vendor = manifest_dir.join("vendor/gdeflate");
+    let lib = vendor.join("lib");
+
+    // The bundled CPU decoder is built on every native target. It is independent
+    // of the optional DirectStorage SDK/runtime, so v2 cache blocks remain
+    // readable after moving a cache to a machine without DirectStorage.
+    cc::Build::new()
+        .cpp(true)
+        .file(vendor.join("GDeflateDecompress.cpp"))
+        .file(vendor.join("GDeflateCpuFallback.cpp"))
+        .include(&vendor)
+        .include(&lib)
+        .warnings(false)
+        .flag_if_supported("-std=c++17")
+        .compile("pwe_gdeflate_reference");
+
+    // The GDeflate reference implementation depends only on libdeflate's
+    // decompressor, allocator and CPU-feature detection. Compression stays in
+    // the optional DirectStorage codec path; this keeps the fallback small.
+    cc::Build::new()
+        .file(lib.join("gdeflate_decompress.c"))
+        .file(lib.join("utils.c"))
+        .file(lib.join("x86/cpu_features.c"))
+        .include(&vendor)
+        .include(&lib)
+        .include(vendor.join("common"))
+        .warnings(false)
+        .compile("pwe_libdeflate_gdeflate");
+
+    println!("cargo:rustc-cfg=pwe_gdeflate_cpu");
+    println!("cargo:rerun-if-changed=vendor/gdeflate");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(pwe_directstorage)");
+    println!("cargo:rustc-check-cfg=cfg(pwe_gdeflate_cpu)");
     println!("cargo:rustc-check-cfg=cfg(pwe_dxr_shader)");
     println!("cargo:rerun-if-env-changed=DIRECTSTORAGE_SDK_DIR");
     println!("cargo:rerun-if-env-changed=DXC_PATH");
@@ -80,11 +116,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/modules/raywatcher/dxr_trace.hlsl");
 
     let target = env::var("TARGET").unwrap_or_default();
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    compile_portable_gdeflate_decoder(&manifest_dir);
     if !target.contains("windows-msvc") || !cfg!(target_os = "windows") {
         return;
     }
-    let manifest_dir =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
 
     // Compile the DXR 1.1 RayQuery shader on Windows MSVC hosts so Hardware RT

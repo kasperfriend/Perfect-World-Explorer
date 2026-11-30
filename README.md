@@ -349,6 +349,10 @@ parsing and GPU uploads remain, the PCK content still needs its normal CPU
 processing, and runtime availability is optional. The DirectStorage 1.4 codec
 bridge exposes the SDK's documented GDeflate CPU `CompressBufferBound`,
 `CompressBuffer` and `DecompressBuffer` operations through the optional shim.
+For cache reads, a separately built CPU GDeflate reference decoder is also
+bundled, so compressed v2 blocks remain readable without the optional SDK or
+runtime. The decoder is used when the DirectStorage CPU codec is unavailable or
+rejects a block; SHA-256 validation still happens after decompression.
 The world-page cache now uses a versioned v2 block stream: it compresses each
 4 MiB block with GDeflate when the optional runtime is available and the result
 is smaller, otherwise stores the exact uncompressed block. Each block has a

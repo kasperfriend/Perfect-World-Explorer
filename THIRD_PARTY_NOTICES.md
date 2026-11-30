@@ -279,3 +279,21 @@ print exactly which names were found):
 - The game client, its DLLs, archives, extracted assets and derived caches
   are **not** included in, or redistributable as part of, this project.
 - `Modules/Walker` and `Modules/Populator` are part of this project (GPL-2.0).
+
+
+## Microsoft DirectStorage GDeflate CPU reference decoder
+
+The optional cache CPU fallback vendors the GDeflate CPU reference decoder
+from Microsoft/DirectStorage at commit
+`9352da00f98764ac9f2768e424dacc2cac7cd66d`, under
+`vendor/gdeflate/`. The decoder source is distributed under Apache License
+2.0; the license text and NVIDIA/Microsoft copyright notices are retained in
+`vendor/gdeflate/LICENSE`. The GDeflate reference decoder depends on the
+NVIDIA libdeflate fork pinned by the upstream DirectStorage repository at
+submodule commit `8ba9502fb30d2bf728592d121f0d402e40c8cb05`. Its upstream
+license file is retained as `vendor/gdeflate/libdeflate-COPYING`: libdeflate
+files carry the original MIT license, with the NVIDIA GDeflate modifications
+also carrying Apache-2.0 SPDX notices. The copied source headers retain their
+upstream notices. The project builds only the GDeflate decompression, allocator,
+and CPU-feature source required by this fallback; the optional DirectStorage
+runtime remains a separate path.
