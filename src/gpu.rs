@@ -1536,6 +1536,7 @@ fn build(
             pages.push((
                 packing,
                 crate::world_objects::Page {
+                    gpu_upload: None,
                     shared_atlas: None,
                     vertices: Vec::new(),
                     indices: Vec::new(),
