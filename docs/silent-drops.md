@@ -4,9 +4,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 103 |
+| named | 9 |
 | unreachable | 0 |
-| probe | 41 |
+| probe | 39 |
 | fix | 0 |
 | ? | 0 |
 
@@ -21,7 +21,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 183 | `ok-question` | **probe** | `let word = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);` |
 | `src/client_detect.rs` | 184 | `ok-question` | **probe** | `let timestamp = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);` |
 | `src/client_detect.rs` | 186 | `ok-question` | **probe** | `short: u16::from_le_bytes(bytes.get(0..2)?.try_into().ok()?),` |
-| `src/client_detect.rs` | 995 | `else-continue` | **named** | `} else {` |
 | `src/client_detect.rs` | 1085 | `ok-question` | **probe** | `Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))` |
 | `src/client_detect.rs` | 1088 | `ok-question` | **probe** | `Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))` |
 | `src/client_detect.rs` | 1157 | `ok-question` | **probe** | `blob.get(offset..offset + 2)?.try_into().ok()?,` |
@@ -29,132 +28,37 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1489 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/client_detect.rs` | 1635 | `ok-question` | **probe** | `let declared = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as u64;` |
 | `src/client_detect.rs` | 1763 | `ok-question` | **named** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
-| `src/client_detect.rs` | 1768 | `else-continue` | **named** | `} else {` |
-| `src/diagnostics.rs` | 1948 | `else-continue` | **named** | `} else {` |
 | `src/dlss/loader.rs` | 1096 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1101 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
-| `src/ecmodel.rs` | 428 | `else-continue` | **named** | `} else {` |
-| `src/far_trees_gpu.rs` | 769 | `else-continue` | **named** | `} else {` |
-| `src/far_trees_gpu.rs` | 808 | `else-continue` | **named** | `} else {` |
-| `src/far_trees_gpu.rs` | 819 | `else-continue` | **named** | `} else {` |
-| `src/far_trees_gpu.rs` | 825 | `else-continue` | **named** | `} else {` |
-| `src/fsr/fg.rs` | 696 | `else-continue` | **named** | `} else {` |
-| `src/fsr/fg.rs` | 1203 | `else-continue` | **named** | `} else {` |
-| `src/fsr/fg.rs` | 1295 | `else-continue` | **named** | `} else {` |
-| `src/fsr/imp.rs` | 366 | `else-continue` | **named** | `} else {` |
-| `src/fsr/imp.rs` | 1350 | `else-continue` | **named** | `} else {` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gfx_file.rs` | 2534 | `else-continue` | **named** | `} else {` |
-| `src/gfx_player.rs` | 3348 | `else-continue` | **probe** | `else {` |
-| `src/gfx_player.rs` | 4113 | `else-continue` | **named** | `} else {` |
-| `src/gfx_player.rs` | 4118 | `else-continue` | **named** | `} else {` |
-| `src/gfx_player.rs` | 5574 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 1801 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 1822 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 1847 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2014 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2036 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2088 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2178 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 3449 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 4102 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 5915 | `else-continue` | **probe** | `} else {` |
 | `src/gpu.rs` | 6887 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 8025 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 8737 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 8742 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 8775 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 9590 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 9665 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 9765 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 9814 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 10617 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 10623 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 10684 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 11060 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 11086 | `else-continue` | **named** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
-| `src/launcher_ui.rs` | 216 | `else-continue` | **named** | `} else {` |
-| `src/loading_screen.rs` | 140 | `else-continue` | **named** | `} else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
-| `src/mem_stats.rs` | 361 | `else-continue` | **named** | `} else {` |
-| `src/model_asset.rs` | 445 | `else-continue` | **named** | `} else {` |
-| `src/model_dds.rs` | 85 | `else-continue` | **named** | `} else {` |
-| `src/model_dds.rs` | 107 | `else-continue` | **named** | `} else {` |
-| `src/model_dds.rs` | 146 | `else-continue` | **named** | `} else {` |
-| `src/model_draw_gpu.rs` | 727 | `else-continue` | **probe** | `else {` |
-| `src/model_texture_gpu.rs` | 636 | `else-continue` | **named** | `} else {` |
-| `src/model_texture_gpu.rs` | 643 | `else-continue` | **named** | `} else {` |
-| `src/modules/designer/assembly.rs` | 449 | `else-continue` | **named** | `} else {` |
-| `src/modules/designer/assembly.rs` | 468 | `else-continue` | **named** | `} else {` |
-| `src/modules/designer/assembly.rs` | 1453 | `else-continue` | **named** | `} else {` |
-| `src/modules/designer/face.rs` | 85 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/archive.rs` | 214 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/archive.rs` | 280 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/archive.rs` | 316 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/descriptions.rs` | 12 | `else-continue` | **named** | `} else {` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
 | `src/modules/librarian/icons.rs` | 79 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 80 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
-| `src/modules/librarian/npcs.rs` | 287 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/npcs.rs` | 769 | `else-continue` | **named** | `} else {` |
-| `src/modules/librarian/preview3d.rs` | 59 | `else-continue` | **named** | `} else {` |
-| `src/modules/populator/nameplate.rs` | 176 | `else-continue` | **named** | `} else {` |
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/dxr.rs` | 1743 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/gpu.rs` | 5232 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/gpu.rs` | 5904 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/harvest.rs` | 861 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/reconstruct.rs` | 1046 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/reconstruct.rs` | 1360 | `else-continue` | **named** | `} else {` |
-| `src/modules/raywatcher/shade.rs` | 485 | `else-continue` | **named** | `} else {` |
 | `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
-| `src/modules/raywatcher/shader_cache.rs` | 270 | `else-continue` | **named** | `} else {` |
-| `src/modules/walker/audio.rs` | 88 | `else-continue` | **named** | `} else {` |
-| `src/modules/walker/audio.rs` | 541 | `else-continue` | **named** | `} else {` |
-| `src/modules/walker/audio.rs` | 734 | `else-continue` | **named** | `} else {` |
-| `src/modules/walker/mod.rs` | 384 | `else-continue` | **named** | `} else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
-| `src/music.rs` | 331 | `else-continue` | **named** | `} else {` |
-| `src/pck.rs` | 1340 | `else-continue` | **named** | `} else {` |
-| `src/skin.rs` | 152 | `else-continue` | **named** | `} else {` |
-| `src/sky_gpu.rs` | 852 | `else-continue` | **named** | `} else {` |
-| `src/sky_gpu.rs` | 925 | `else-continue` | **named** | `} else {` |
 | `src/sky_gpu.rs` | 1536 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
-| `src/terrain_gpu.rs` | 1378 | `else-continue` | **named** | `} else {` |
-| `src/terrain_gpu.rs` | 1909 | `else-continue` | **named** | `} else {` |
-| `src/terrain_store.rs` | 641 | `else-continue` | **named** | `} else {` |
 | `src/terrain_store.rs` | 779 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
 | `src/terrain_store.rs` | 786 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
 | `src/terrain_store.rs` | 821 | `ok-question` | **probe** | `.ok()?` |
-| `src/terrain_store.rs` | 974 | `else-continue` | **named** | `else {` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
-| `src/trees.rs` | 492 | `else-continue` | **named** | `} else {` |
-| `src/trees.rs` | 526 | `else-continue` | **named** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
-| `src/water.rs` | 574 | `else-continue` | **named** | `} else {` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
-| `src/windows_setup.rs` | 324 | `else-continue` | **named** | `} else {` |
-| `src/windows_setup.rs` | 429 | `else-continue` | **named** | `} else {` |
-| `src/world_audio.rs` | 250 | `else-continue` | **named** | `} else {` |
 | `src/world_audio.rs` | 339 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
-| `src/world_catalog.rs` | 476 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 543 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
-| `src/world_catalog.rs` | 665 | `else-continue` | **named** | `} else {` |
-| `src/world_catalog.rs` | 775 | `else-continue` | **named** | `} else {` |
-| `src/world_models_gpu.rs` | 564 | `else-continue` | **named** | `} else {` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 839 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 848 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 1784 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 2026 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 2148 | `else-continue` | **named** | `} else {` |
