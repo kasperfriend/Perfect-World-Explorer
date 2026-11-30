@@ -151,6 +151,7 @@ impl Writer {
             temp,
             final_dir,
             pages_file: Some(pages_file),
+            gpu_file: Some(gpu_file),
             pages: 0,
             published: false,
         })
