@@ -44,8 +44,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/harvest.rs` | 392 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/harvest.rs` | 400 | `unwrap_or_default` | **fix** | `let previous = std::fs::read_to_string(&path).unwrap_or_default();` |
+| `src/modules/raywatcher/harvest.rs` | 393 | `let-underscore` | **fix** | `let _ = writeln!(` |
+| `src/modules/raywatcher/harvest.rs` | 401 | `unwrap_or_default` | **fix** | `let previous = std::fs::read_to_string(&path).unwrap_or_default();` |
 | `src/modules/raywatcher/mod.rs` | 855 | `let-underscore` | **fix** | `let _ = writeln!(` |
 | `src/modules/raywatcher/mod.rs` | 860 | `let-underscore` | **fix** | `let _ = writeln!(` |
 | `src/modules/raywatcher/mod.rs` | 865 | `let-underscore` | **fix** | `let _ = writeln!(` |
