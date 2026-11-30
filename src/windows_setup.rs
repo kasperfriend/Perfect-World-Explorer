@@ -489,9 +489,17 @@ pub fn loading_progress(message: String) {
         }
     }
     if let Some(lock) = LOADING_SENDER.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(message);
+        let mut guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("[LoadingWindow] progress sender mutex was poisoned; recovering sender state");
+                poisoned.into_inner()
+            }
+        };
+        if let Some(tx) = guard.as_ref() {
+            if tx.send(message).is_err() {
+                eprintln!("[LoadingWindow] progress receiver disconnected; disabling progress delivery");
+                *guard = None;
             }
         }
     }
@@ -1340,7 +1348,9 @@ impl LoadingWindow {
             );
             if hwnd.is_null() {
                 eprintln!("Loading window: cannot create its window");
-                let _ = ready_tx.send(());
+                if ready_tx.send(()).is_err() {
+                    eprintln!("[LoadingWindow] startup receiver disconnected after window creation failed");
+                }
                 return;
             }
             // The first WM_PAINT the show below queues draws the artwork, so the
@@ -1371,7 +1381,12 @@ impl LoadingWindow {
                 crate::world_handoff::publish_window_handle(hwnd as usize);
             }
 
-            let _ = ready_tx.send(());
+            if ready_tx.send(()).is_err() {
+                eprintln!("[LoadingWindow] startup receiver disconnected; closing the unused loading window");
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                DestroyWindow(hwnd);
+                return;
+            }
 
             let mut samples = std::collections::VecDeque::<f64>::with_capacity(32);
             let mut previous_bytes = 0u64;
@@ -1471,7 +1486,15 @@ impl LoadingWindow {
             }
             DestroyWindow(hwnd);
         });
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("[LoadingWindow] startup did not report ready within 5 seconds");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("[LoadingWindow] startup thread exited before reporting ready");
+            }
+        }
         Self {
             stop,
             thread: Some(thread),
@@ -1487,7 +1510,14 @@ impl Drop for LoadingWindow {
         }
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if let Err(payload) = thread.join() {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                eprintln!("[LoadingWindow] UI thread panicked during shutdown: {detail}");
+            }
         }
         if let Some(mut guard) = lock_loading_state() {
             *guard = None;
