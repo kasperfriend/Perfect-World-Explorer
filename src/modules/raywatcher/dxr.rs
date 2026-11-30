@@ -1830,7 +1830,10 @@ mod imp {
                 // keeping it resident for the tracer lifetime. The dynamic path
                 // recreates a correctly-sized reusable buffer only when needed.
                 if let Some((static_scratch_bytes, static_scratch)) = reusable_scratch.take() {
-                    eprintln!("[MEM] DXR static scratch queued for release bytes={} fence={build_fence}", static_scratch_bytes);
+                    eprintln!(
+                        "[MEM] DXR static scratch queued for release bytes={} fence={build_fence}",
+                        static_scratch_bytes
+                    );
                     staging.push(static_scratch);
                 }
 
