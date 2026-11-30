@@ -1218,6 +1218,8 @@ mod imp {
             let mut cache_rejected = false;
             if cached_pso.is_some() {
                 eprintln!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
+            } else {
+                eprintln!("[Raywatcher] DXR driver PSO cache miss ({cache_key:016x})");
             }
             let mut pso_desc = d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: root_sig,
