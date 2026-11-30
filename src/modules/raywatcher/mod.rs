@@ -495,12 +495,12 @@ impl Raywatcher {
                     ui.checkbox(&mut settings.volumetric_fog_regions, "Regional density variation");
                     ui.add(egui::Slider::new(&mut settings.volumetric_fog_anisotropy, -0.2..=0.85)
                         .text("Scattering anisotropy"));
-                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_scattering_albedo, 0.05..=1.0)
+                    ui.add(egui::Slider::new(&mut settings.volumetric_fog_scattering_albedo, 0.0..=1.0)
                         .text("Scattering albedo"));
                     ui.add(egui::Slider::new(&mut settings.volumetric_fog_ambient_strength, 0.0..=2.0)
                         .text("Sky / ambient scattering"));
                     ui.add(egui::Slider::new(&mut settings.volumetric_fog_multiple_scattering, 0.0..=1.0)
-                        .text("Multiple scattering approximation"));
+                        .text("Density-dependent multiple scattering"));
                     ui.separator();
                     ui.label("Absorption tint (RGB)");
                     for (channel, label) in ["Red", "Green", "Blue"].into_iter().enumerate() {
@@ -1497,7 +1497,7 @@ mod tests {
         assert_eq!(s.volumetric_fog_max_range, 80.0);
         assert_eq!(s.volumetric_fog_wind_speed, 1.0);
         assert_eq!(s.volumetric_fog_anisotropy, 0.85);
-        assert_eq!(s.volumetric_fog_scattering_albedo, 0.05);
+        assert_eq!(s.volumetric_fog_scattering_albedo, 0.0);
         assert_eq!(s.volumetric_fog_ambient_strength, 0.72);
         assert_eq!(s.volumetric_fog_multiple_scattering, 1.0);
         assert_eq!(s.volumetric_fog_absorption_tint, [4.0, 1.0, 1.0]);
