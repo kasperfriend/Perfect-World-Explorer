@@ -9,7 +9,7 @@ the selected one.
 
 ## World-page GDeflate, GPU culling and NRD status
 
-The world-page cache now writes a versioned `world-pages-v2` block stream.
+The world-page cache now writes a version-2 GDeflate block stream under `cache/world-pages-v1`.
 On Windows builds with the optional DirectStorage 1.4 runtime and SDK, blocks
 are GDeflate-compressed when the codec is available and produces a smaller
 payload; otherwise they are stored uncompressed. Blocks are checksummed and
