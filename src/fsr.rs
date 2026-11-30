@@ -14,10 +14,11 @@
 //! * The loader (`amd_fidelityfx_loader_dx12.dll`) is loaded with
 //!   LoadLibraryW/GetProcAddress from the same SDK directory the probe scanned
 //!   (Settings → `upscale_sdk_dir`, `PW_UPSCALER_SDK_DIR`, or `<exe>\sdk\`).
-//!   The provider version is queried with `ffxQueryDescGetVersions` and the
-//!   newest FSR provider is requested with `ffxOverrideVersion`; the provider
-//!   actually selected is logged to stderr. The provider version is never
-//!   hardcoded.
+//!   The provider version is queried with `ffxQueryDescGetVersions`. Automatic
+//!   mode chooses the newest advertised provider; an explicit FSR 2/3/4 choice
+//!   is strict and will not silently fall through to a different major. The
+//!   provider actually selected is logged to stderr. Version ids are queried,
+//!   never hardcoded.
 //! * The dispatch descriptor matches `ffxDispatchDescUpscale` in
 //!   sdk/include/upscalers/ffx_upscale.h (FidelityFX SDK 2.4.0).
 //! * Color is perceptual sRGB and depth is reversed (near→1, far→0), so the

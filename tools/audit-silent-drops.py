@@ -266,6 +266,9 @@ def main():
                                 file=sys.stderr,
                             )
                             break
+                    print("BEGIN GENERATED SILENT-DROP REPORT", file=sys.stderr)
+                    print(text, end="", file=sys.stderr)
+                    print("END GENERATED SILENT-DROP REPORT", file=sys.stderr)
                     else:
                         if len(expected_lines) != len(actual_lines):
                             print(
