@@ -1275,6 +1275,11 @@ void fog_froxel_inject(uint3 id) {
     float base_density = clamp(0.9 / reference_span, 0.00015, 0.008)
         * clamp(params.fog_controls.x, 0.1, 3.0);
     float sigma_t = base_density * fog_density(position) * range_fade;
+    // Avoid all shadow and local-light work for effectively empty medium cells.
+    if (sigma_t <= max(base_density * 0.015, 1e-7)) {
+        fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), 0.0, 0.0, 0.0);
+        return;
+    }
 
     float3 raw_celestial = params.celestial_dir.xyz;
     float celestial_len2 = dot(raw_celestial, raw_celestial);
@@ -1409,6 +1414,9 @@ float4 fog_froxel_depth_aware(float2 xy, uint z, uint2 pixel, bool read_extincti
     float center_depth=src_gbuf_pos.Load(int3(pixel,0)).w;
     float total_weight=0.0;
     float4 sum=0.0;
+    float4 fallback_value=0.0;
+    float fallback_delta=3.402823e38;
+    bool fallback_valid=false;
     [unroll] for(uint oy=0u;oy<2u;++oy){
         [unroll] for(uint ox=0u;ox<2u;++ox){
             uint2 tap=uint2(ox==1u?p1.x:p0.x,oy==1u?p1.y:p0.y);
@@ -1424,12 +1432,20 @@ float4 fog_froxel_depth_aware(float2 xy, uint z, uint2 pixel, bool read_extincti
             }
             uint index=fog_froxel_cell_index(tap.x,tap.y,z);
             float4 sample_value=read_extinction?fog_froxel_read_extinction(index,false):fog_froxel_read(index,false);
+            bool same_depth_class=(center_depth<=0.0 && tap_depth<=0.0)
+                || (center_depth>0.0 && tap_depth>0.0);
+            float depth_delta=abs(center_depth-tap_depth);
+            if(same_depth_class && depth_delta<fallback_delta){
+                fallback_delta=depth_delta;
+                fallback_value=sample_value;
+                fallback_valid=true;
+            }
             float weight=base_weight*depth_weight;
             sum+=sample_value*weight;
             total_weight+=weight;
         }
     }
-    return total_weight>1e-5?sum/total_weight:0.0;
+    return total_weight>1e-5?sum/total_weight:(fallback_valid?fallback_value:0.0);
 }
 
 FogVolume fog_froxel_integrate(float3 origin, float3 ray_direction, float max_distance, uint2 pixel) {
