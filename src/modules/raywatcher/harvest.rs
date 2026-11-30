@@ -306,6 +306,23 @@ pub fn latest_build_timings() -> BuildTimings {
     *LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn begin_background_build_timings(build_id: u64) {
+    let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    *timings = BuildTimings {
+        build_id,
+        ..BuildTimings::default()
+    };
+    write_build_timing_line(*timings);
+}
+
+fn record_near_pass_ms(build_id: u64, ms: f64) {
+    update_latest_build_timings(|timings| {
+        if timings.build_id == build_id {
+            timings.near_pass_ms = ms;
+        }
+    });
+}
+
 fn write_build_timing_line(t: BuildTimings) {
     use std::fmt::Write as _;
     let dir = crate::diagnostics::dir().unwrap_or_else(crate::diagnostics::default_log_dir);
@@ -411,6 +428,14 @@ fn record_background_build_timings(
 ) {
     let shader_compile_ms = PENDING_SHADER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1000.0;
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = *timings;
+    let same_build = previous.build_id == build_id;
+    let gpu_upload_ms = if same_build { previous.gpu_upload_ms } else { 0.0 };
+    let shader_compile_ms = shader_compile_ms
+        + if same_build { previous.shader_compile_ms } else { 0.0 };
+    let dxr_blas_tlas_ms = if same_build { previous.dxr_blas_tlas_ms } else { 0.0 };
+    let dxr_pso_compile_ms = if same_build { previous.dxr_pso_compile_ms } else { 0.0 };
+    let dxr_resources_ms = if same_build { previous.dxr_resources_ms } else { 0.0 };
     *timings = BuildTimings {
         build_id,
         near_pass_ms,
@@ -418,12 +443,14 @@ fn record_background_build_timings(
         tree_harvest_ms,
         real_mesh_proxy_ms,
         bvh_build_ms,
-        gpu_upload_ms: 0.0,
+        gpu_upload_ms,
         shader_compile_ms,
-        dxr_blas_tlas_ms: 0.0,
-        dxr_pso_compile_ms: 0.0,
-        dxr_resources_ms: 0.0,
-        total_ms: near_pass_ms + cpu_total_ms + shader_compile_ms,
+        dxr_blas_tlas_ms,
+        dxr_pso_compile_ms,
+        dxr_resources_ms,
+        total_ms: near_pass_ms + cpu_total_ms + gpu_upload_ms
+            + shader_compile_ms + dxr_blas_tlas_ms + dxr_pso_compile_ms
+            + dxr_resources_ms,
         cache_hit,
     };
     write_build_timing_line(*timings);
@@ -897,6 +924,7 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                begin_background_build_timings(build_id);
                 let cache_key = scene_cache_key(
                     config,
                     eye,
@@ -1051,6 +1079,7 @@ impl Harvester {
                 };
                 if worker_cancel.load(Ordering::Relaxed) { return; }
                 let near_pass_ms = near_started.elapsed().as_secs_f64() * 1000.0;
+                record_near_pass_ms(build_id, near_pass_ms);
                 eprintln!(
                     "[Raywatcher] near_pass: radius={near_radius:.0}u tree_instances={near_tree_instances} tree_tris={near_tree_count} page_tris={near_page_added} terrain_lod=[{},{},{},{}] total_tris={} build_ms={near_pass_ms:.2}",
                     near_terrain_lod[0], near_terrain_lod[1], near_terrain_lod[2],
