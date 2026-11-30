@@ -470,8 +470,11 @@ impl Harvester {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
-                self.note = Some("Background BVH worker disconnected before returning its scene".into());
-                eprintln!("[Raywatcher] background BVH worker disconnected before returning a result");
+                self.note =
+                    Some("Background BVH worker disconnected before returning its scene".into());
+                eprintln!(
+                    "[Raywatcher] background BVH worker disconnected before returning a result"
+                );
                 None
             }
         }
