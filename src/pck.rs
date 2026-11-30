@@ -601,15 +601,35 @@ impl std::fmt::Debug for Layout {
 /// Only a `.pck` that reaches the split point can have one, so a stray `.pkx`
 /// next to a small pack is never mounted.
 pub fn open_continuation(path: &Path) -> Option<(File, u64)> {
-    let len = fs::metadata(path).ok()?.len();
+    let len = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[PCK] reading {} metadata failed: {error}", path.display());
+            return None;
+        }
+    };
     if len != MAX_FILE_PACKAGE {
         return None;
     }
     let mut name = path.file_stem()?.to_os_string();
     name.push(".pkx");
     let pkx = path.with_file_name(name);
-    let file = File::open(&pkx).ok()?;
-    let len = file.metadata().ok()?.len();
+    let file = match File::open(&pkx) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[PCK] opening split continuation {} failed: {error}", pkx.display());
+            return None;
+        }
+    };
+    let len = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            eprintln!("[PCK] reading split continuation {} metadata failed: {error}", pkx.display());
+            return None;
+        }
+    };
     Some((file, len))
 }
 

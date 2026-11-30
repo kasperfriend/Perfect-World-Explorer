@@ -219,7 +219,16 @@ fn encode(value: bool) -> &'static [u8] {
 }
 
 fn load_low_memory() -> Option<bool> {
-    decode(&fs::read(settings_file()?).ok()?)
+    let path = settings_file()?;
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[Settings] reading {} failed: {error}", path.display());
+            return None;
+        }
+    };
+    decode(&raw)
 }
 
 fn save_low_memory(value: bool) -> Result<(), String> {

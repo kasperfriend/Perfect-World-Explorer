@@ -1540,7 +1540,15 @@ fn settings_file() -> Option<PathBuf> {
     Some(path)
 }
 fn remembered() -> Option<PathBuf> {
-    let data = fs::read(settings_file()?).ok()?;
+    let path = settings_file()?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[Launcher] reading remembered client path {} failed: {error}", path.display());
+            return None;
+        }
+    };
     if data.is_empty() || data.len() > 65536 || data.len() % 2 != 0 {
         return None;
     }

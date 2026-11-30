@@ -181,8 +181,24 @@ impl NameFont {
 
 /// Read `Configs\fonts.txt` out of the client and parse it.
 fn read_font_table(element: &Path) -> Option<(String, f32)> {
-    let mut archive = Archive::open(&element.join("configs.pck")).ok()?;
-    let bytes = archive.read("configs/fonts.txt").ok()?;
+    let path = element.join("configs.pck");
+    if !path.is_file() {
+        return None;
+    }
+    let mut archive = match Archive::open(&path) {
+        Ok(archive) => archive,
+        Err(error) => {
+            eprintln!("[Populator] opening font archive {} failed: {error:?}", path.display());
+            return None;
+        }
+    };
+    let bytes = match archive.read("configs/fonts.txt") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[Populator] reading configs/fonts.txt from {} failed: {error:?}", path.display());
+            return None;
+        }
+    };
     parse_font_table(&decode_utf16(&bytes))
 }
 
