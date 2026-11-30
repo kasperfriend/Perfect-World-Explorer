@@ -852,90 +852,90 @@ impl Raywatcher {
         writeln!(out, "debug_view={}", self.settings.debug_view.token())
             .expect("writing Raywatcher settings into String is infallible");
         let effects = self.settings.effects;
-        let _ = writeln!(
+        writeln!(
             out,
             "volumetric_fog={}",
             u8::from(self.settings.volumetric_fog)
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_half_resolution={}",
             u8::from(self.settings.volumetric_fog_half_resolution)
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_density={}",
             self.settings.volumetric_fog_density
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_max_range={}",
             self.settings.volumetric_fog_max_range
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_wind_speed={}",
             self.settings.volumetric_fog_wind_speed
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_weather={}",
             u8::from(self.settings.volumetric_fog_weather)
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_regions={}",
             u8::from(self.settings.volumetric_fog_regions)
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_anisotropy={}",
             self.settings.volumetric_fog_anisotropy
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_scattering_albedo={}",
             self.settings.volumetric_fog_scattering_albedo
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_ambient_strength={}",
             self.settings.volumetric_fog_ambient_strength
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_multiple_scattering={}",
             self.settings.volumetric_fog_multiple_scattering
-        );
+        ).expect("writing Raywatcher settings into String is infallible");
         for (axis, value) in ["r", "g", "b"]
             .into_iter()
             .zip(self.settings.volumetric_fog_absorption_tint)
         {
-            let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");
+            writeln!(out, "volumetric_fog_absorption_{axis}={value}").expect("writing Raywatcher settings into String is infallible");
         }
         for (axis, value) in ["r", "g", "b"]
             .into_iter()
             .zip(self.settings.volumetric_fog_emission_colour)
         {
-            let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");
+            writeln!(out, "volumetric_fog_emission_{axis}={value}").expect("writing Raywatcher settings into String is infallible");
         }
-        let _ = writeln!(
+        writeln!(
             out,
             "volumetric_fog_emission_strength={}",
             self.settings.volumetric_fog_emission_strength
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_light_radius_scale={}",
             self.settings.volumetric_fog_light_radius_scale
-        );
-        let _ = writeln!(
+        ).expect("writing Raywatcher settings into String is infallible");
+        writeln!(
             out,
             "volumetric_fog_local_light_strength={}",
             self.settings.volumetric_fog_local_light_strength
-        );
+        ).expect("writing Raywatcher settings into String is infallible");
         for (index, volume) in self.settings.volumetric_fog_volumes.iter().enumerate() {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "volumetric_fog_volume_{index}={},{},{},{},{},{}",
                 volume.center.x,
@@ -944,7 +944,7 @@ impl Raywatcher {
                 volume.radius,
                 volume.density,
                 volume.edge_softness
-            );
+            ).expect("writing Raywatcher settings into String is infallible");
         }
         for (name, on) in [
             ("shadows", effects.shadows),

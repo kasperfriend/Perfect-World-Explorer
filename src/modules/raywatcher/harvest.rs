@@ -390,15 +390,25 @@ fn write_build_timing_line(t: BuildTimings) {
     }
     let path = dir.join("raywatcher-builds.log");
     let mut line = String::new();
-    let _ = writeln!(
+    writeln!(
         line,
         "build={} cache_hit={} cpu_build_ms={:.2} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} pipeline_prewarm_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
         t.build_id, t.cache_hit, t.cpu_build_ms, t.near_pass_ms, t.terrain_sampling_ms, t.tree_harvest_ms,
         t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
         t.shader_compile_ms, t.pipeline_prewarm_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
         t.dxr_resources_ms, t.total_ms
-    );
-    let previous = std::fs::read_to_string(&path).unwrap_or_default();
+    ).expect("writing Raywatcher settings into String is infallible");
+    let previous = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            eprintln!(
+                "[Raywatcher] cannot read timing log {}: {error}",
+                path.display()
+            );
+            return;
+        }
+    };
     let prefix = format!("build={} ", t.build_id);
     let contents = updated_build_timing_log(
         &previous,

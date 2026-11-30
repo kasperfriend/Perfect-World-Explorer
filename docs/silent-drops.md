@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 9 |
 | unreachable | 0 |
 | probe | 44 |
-| fix | 22 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -44,34 +44,12 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/harvest.rs` | 393 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/harvest.rs` | 401 | `unwrap_or_default` | **fix** | `let previous = std::fs::read_to_string(&path).unwrap_or_default();` |
-| `src/modules/raywatcher/mod.rs` | 855 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 860 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 865 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 870 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 875 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 880 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 885 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 890 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 895 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 900 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 905 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 914 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_absorption_{axis}={value}");` |
-| `src/modules/raywatcher/mod.rs` | 920 | `let-underscore` | **fix** | `let _ = writeln!(out, "volumetric_fog_emission_{axis}={value}");` |
-| `src/modules/raywatcher/mod.rs` | 922 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 927 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 932 | `let-underscore` | **fix** | `let _ = writeln!(` |
-| `src/modules/raywatcher/mod.rs` | 938 | `let-underscore` | **fix** | `let _ = writeln!(` |
 | `src/modules/raywatcher/scene_cache.rs` | 109 | `ok-question` | **probe** | `let raw = u64::from_le_bytes(bytes.get(*offset..end)?.try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 155 | `ok-question` | **probe** | `let depth = u32::from_le_bytes(tail[..4].try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 156 | `ok-question` | **probe** | `let widest_leaf = u32::from_le_bytes(tail[4..8].try_into().ok()?);` |
 | `src/modules/raywatcher/scene_cache.rs` | 210 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != VERSION` |
 | `src/modules/raywatcher/scene_cache.rs` | 215 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[44..52].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/scene_cache.rs` | 240 | `let-underscore` | **fix** | `let _ = fs::remove_file(&path);` |
 | `src/modules/raywatcher/scene_cache.rs` | 247 | `let-underscore` | **named** | `let _ = fs::remove_file(&path);` |
-| `src/modules/raywatcher/scene_cache.rs` | 289 | `let-underscore` | **fix** | `let _ = fs::remove_file(&temp);` |
-| `src/modules/raywatcher/scene_cache.rs` | 296 | `let-underscore` | **fix** | `let _ = fs::remove_file(&temp);` |
 | `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |

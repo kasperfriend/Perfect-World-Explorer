@@ -19,6 +19,18 @@ const MAX_MATERIALS: usize = 1_000_000;
 const MAX_NODES: usize = 4_000_000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn remove_cache_file_with_diagnostic(path: &Path, purpose: &str) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "[Raywatcher] cannot remove {purpose} {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+
 pub(crate) fn key_from_input(input: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"PWE-RAYWATCHER-SCENE-CACHE-KEY");
@@ -234,21 +246,41 @@ fn load_from(root: &Path, key: &[u8; 32]) -> Option<SceneGeometry> {
     let path = cache_path(root, key);
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "[Raywatcher] cannot inspect scene cache {}: {error}",
+                path.display()
+            );
+            return None;
+        }
     };
     if metadata.len() > MAX_FILE_BYTES || metadata.len() < HEADER_BYTES as u64 {
-        let _ = fs::remove_file(&path);
+        eprintln!(
+            "[Raywatcher] discarded scene cache with invalid size {} ({} bytes)",
+            path.display(),
+            metadata.len()
+        );
+        remove_cache_file_with_diagnostic(&path, "invalid scene cache");
         return None;
     }
-    let scene = fs::read(&path)
-        .ok()
-        .and_then(|bytes| decode_file(key, &bytes));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "[Raywatcher] cannot read scene cache {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let scene = decode_file(key, &bytes);
     if scene.is_none() {
-        let _ = fs::remove_file(&path);
         eprintln!(
             "[Raywatcher] discarded invalid scene cache {}",
             path.display()
         );
+        remove_cache_file_with_diagnostic(&path, "invalid scene cache");
     } else {
         eprintln!("[Raywatcher] scene cache hit {}", path.display());
     }
@@ -286,14 +318,14 @@ fn store_to(root: &Path, key: &[u8; 32], scene: &SceneGeometry) -> Result<(), St
         match fs::rename(&temp, &path) {
             Ok(()) => Ok(()),
             Err(_) if path.is_file() => {
-                let _ = fs::remove_file(&temp);
+                remove_cache_file_with_diagnostic(&temp, "temporary scene cache");
                 Ok(())
             }
             Err(error) => Err(error),
         }
     })();
     if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
+        remove_cache_file_with_diagnostic(&temp, "failed temporary scene cache");
         return Err(format!("{}: {error}", path.display()));
     }
     prune_cache_dir(root, &path);
