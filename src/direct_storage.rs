@@ -214,7 +214,6 @@ mod tests {
     }
 }
 
-
 /// Compress a byte block with the vendored DirectStorage GDeflate CPU codec.
 /// A missing result means the optional SDK/runtime is unavailable or rejected
 /// the data; callers must retain their existing cache representation.
@@ -251,7 +250,9 @@ pub(crate) fn gdeflate_compress(input: &[u8]) -> Option<Vec<u8>> {
         )
     };
     if ok == 0 || written == 0 || written > output.len() {
-        eprintln!("[DirectStorage] GDeflate CPU compression failed; retaining uncompressed cache block");
+        eprintln!(
+            "[DirectStorage] GDeflate CPU compression failed; retaining uncompressed cache block"
+        );
         return None;
     }
     output.truncate(written);
@@ -286,7 +287,9 @@ pub(crate) fn gdeflate_decompress(input: &[u8], expected_size: usize) -> Option<
         )
     };
     if ok == 0 || written != expected_size {
-        eprintln!("[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size");
+        eprintln!(
+            "[DirectStorage] GDeflate CPU decompression failed or returned an unexpected size"
+        );
         return None;
     }
     Some(output)
