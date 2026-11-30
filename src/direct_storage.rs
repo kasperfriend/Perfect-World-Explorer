@@ -417,7 +417,6 @@ pub(crate) fn gpu_decompress_file_chunks(
     chunks: &[(u64, u32, u64, u32)],
 ) -> Result<u32, String> {
     use std::os::windows::io::AsRawHandle;
-    use windows::core::Interface;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -477,7 +476,7 @@ pub(crate) fn gpu_decompress_file_chunks(
     let ok = unsafe {
         pwe_dstorage_gpu_decompress_file_batch(
             path.as_ptr(),
-            destination.resource.as_raw(),
+            destination.resource.as_mut_ptr().cast(),
             ranges.as_ptr(),
             ranges.len() as u32,
             &mut support,
