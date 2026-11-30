@@ -1621,8 +1621,9 @@ FogVolume integrate_volumetric_fog(
             + sample_sky_env(celestial_dir) * 0.075)
             * clamp(params.fog_scattering.z, 0.0, 2.0);
         float3 first_order_irradiance = max(ambient + celestial + local_radiance, 0.0);
-        float multiple_gain = fog_multiple_scattering_gain(sigma_t, albedo, params.fog_scattering.w);
-        float3 source_radiance = first_order_irradiance * (1.0 + multiple_gain);
+        float3 multiple_scattering = fog_multiple_scattering_irradiance(
+            first_order_irradiance, sigma_s, sigma_t_rgb, params.fog_scattering.w);
+        float3 source_radiance = first_order_irradiance + multiple_scattering;
         in_scatter += source_radiance * transmittance * segment_scattering;
         transmittance *= segment_transmittance;
         if (luma(transmittance) < 0.015) break;
