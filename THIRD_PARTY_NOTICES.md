@@ -18,24 +18,34 @@ it, not this page, is authoritative for your copy.
 
 ## NVIDIA Real-time Denoisers (NRD)
 
-NRD is **not vendored or integrated** by this branch. No NRD source, binaries,
-shader bytecode or license file is included, and the package verifier and
-Windows packager do not stage NRD. The Raywatcher checkbox added on the branch
-is state/UI plumbing only; it keeps the existing denoiser active and reports
-that the native backend is unavailable.
+**Pinned upstream:** NVIDIA-RTX/NRD, tag `v4.18.1`
+(repository: https://github.com/NVIDIA-RTX/NRD). The NRD API and shader
+permutations must be treated as version-specific; do not silently track
+`master`. This pin is the integration target for REBLUR specular and SIGMA
+shadow denoising. REBLUR diffuse is not enabled unless Raywatcher is changed
+to output a separate noisy diffuse-radiance signal.
 
-**License verification (2026-11-30):** the official
-[NVIDIA-RTX/NRD upstream revision
-`5a28bc77a81d47915c87a6e883559926730733ab`](https://github.com/NVIDIA-RTX/NRD/tree/5a28bc77a81d47915c87a6e883559926730733ab)
-contains `LICENSE.txt` titled "NVIDIA RTX SDKs LICENSE", not an MIT license.
-Section 4(e) prohibits using the SDK in a manner that would cause it to become
-subject to an open-source software license; section 2(c) requires distribution
-under terms at least as protective as the NVIDIA license. This is incompatible
-with treating the SDK source as MIT-licensed and vendoring it into this
-GPL-2.0-or-later project under the requested terms. The repository therefore
-does not copy or package NRD. A separately supplied NRD release with verifiable
-MIT terms, or an explicit licensing decision authorizing this distribution,
-is required before implementation and packaging can proceed.
+**License:** NVIDIA RTX SDKs License, supplied by upstream as
+`LICENSE.txt` (not MIT). Copyright remains with NVIDIA Corporation and its
+licensors. The license grants use of the SDK and distribution of incorporated
+object-code materials subject to its distribution requirements; source-code
+modifications/derivatives must carry NVIDIA's required notice:
+"This software contains source code provided by NVIDIA Corporation."
+The license also contains restrictions on standalone redistribution,
+sublicensing, open-source relicensing, and downstream terms. Keep the
+upstream license text unmodified beside any SDK files, preserve all copyright
+notices, and do not describe NRD as MIT or relicense its files under GPL.
+The project must keep the NRD SDK as a separately identified third-party
+component and ensure any packaging/distribution route complies with the
+upstream terms; this notice is attribution, not a substitute for accepting or
+complying with the license.
+
+**Integration status:** the Raywatcher toggle and settings persistence are
+present, but the native DX12 NRD backend is not complete. No NRD SDK source,
+compiled library, or shader bytecode is currently included or staged. The
+toggle therefore remains a safe no-op with the existing denoiser retained.
+The pinned release is the target for the remaining implementation; it is not
+claimed as integrated or runtime-verified.
 
 ## How to supply the SDKs
 
