@@ -66,7 +66,9 @@ impl IconSheet {
         match Self::from_parts(&txt_bytes, dds, stem) {
             Some(sheet) => Some(sheet),
             None => {
-                eprintln!("[Librarian] icon sheet {stem} has an invalid TXT/DDS header or dimensions");
+                eprintln!(
+                    "[Librarian] icon sheet {stem} has an invalid TXT/DDS header or dimensions"
+                );
                 None
             }
         }
