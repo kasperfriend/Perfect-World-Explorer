@@ -108,12 +108,9 @@ def generate(src):
                 raise SystemExit(
                     "%s: ALL is %s but the enum declares %s" % (name, listed, declared)
                 )
-            # Same set in a different order is allowed and is noted, not fixed:
-            # `LatencyMode::ALL` is `[Vsync, Reflex, Xell]` while the enum
-            # declares `Vsync, Xell, Reflex`, which is a deliberate grouping in
-            # main.rs (Reflex beside the other decoupled option). The stub keeps
-            # declaration order, so a UI row order in the real binary cannot be
-            # mistaken for the persisted format.
+            # Same set in a different order is allowed: ALL controls UI
+            # iteration order, while declaration order remains the stub's
+            # stable representation of the persisted enum variants.
         default = next((v for v, d in vs if d), vs[0][0])
         tokens = arms(impl, "token")
         labels = arms(impl, "label")
