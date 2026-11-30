@@ -997,7 +997,6 @@ impl Harvester {
         // 2. Proxies are added after terrain so the far end of the scene
         //    cannot starve them; their exact remaining budget is computed below.
         let before_proxy = triangles.len();
-        let proxy_tris = 0usize;
 
         // 3. Phase 1: Water sheets are excluded from the occluder BVH so they
         //    never cast phantom shadows/AO or wedges on dry ground.
@@ -1008,7 +1007,7 @@ impl Harvester {
         //    `far`.
         let mut terrain_lod_tris = [0usize; 4];
         if let Some(ground_fn) = ground {
-            terrain_lod_tris = push_terrain_frustum(
+            terrain_lod_tris = push_terrain_frustum_cancellable(
                 &mut triangles,
                 &mut materials,
                 eye,
@@ -1018,7 +1017,9 @@ impl Harvester {
                 config,
                 ground_fn,
                 MAX_SCENE_TRIANGLES.saturating_sub(triangles.len()).saturating_sub(direct_proxy_reserve),
-            );
+                None,
+            )
+            .unwrap_or([0; 4]);
         }
         self.instances = push_instances_chunked(
             &mut triangles, &mut materials, instances, eye, &frustum, far, config,
