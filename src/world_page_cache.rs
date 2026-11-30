@@ -16,6 +16,17 @@ const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
 const FORMAT: u64 = 12;
 const MAX_CACHED_PAGES: usize = 100_000;
+
+fn cache_io<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("[WorldPageCache] {operation} {} failed: {error}", path.display());
+            None
+        }
+    }
+}
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
 const MAX_CACHED_PLACEMENTS: usize = 10_000_000;
@@ -50,7 +61,7 @@ pub(crate) fn identity(
     {
         return None;
     }
-    let root = element.canonicalize().ok()?;
+    let root = cache_io("canonicalizing world root", element, element.canonicalize())?;
     let mut hash = Sha256::new();
     hash.update(b"PWWORLD-FINAL-PAGES-V1");
     hash.update(FORMAT.to_le_bytes());
@@ -59,10 +70,18 @@ pub(crate) fn identity(
     hash.update(root.to_string_lossy().as_bytes());
     hash.update((vertex_limit as u64).to_le_bytes());
     for name in ["litmodels.pck", "building.pck"] {
-        let metadata = fs::metadata(root.join(name)).ok()?;
+        let path = root.join(name);
+        let metadata = cache_io("reading source metadata", &path, fs::metadata(&path))?;
         hash.update(name.as_bytes());
         hash.update(metadata.len().to_le_bytes());
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                eprintln!("[WorldPageCache] reading modification time for {} failed: {error}", path.display());
+                return None;
+            }
+        };
+        let modified = modified.duration_since(UNIX_EPOCH).ok()?;
         hash.update(modified.as_secs().to_le_bytes());
         hash.update(modified.subsec_nanos().to_le_bytes());
     }
@@ -290,7 +309,8 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn open(key: &[u8; 32]) -> Option<Self> {
         let dir = final_dir(key);
-        let bytes = fs::read(dir.join("manifest.bin")).ok()?;
+        let manifest = dir.join("manifest.bin");
+        let bytes = cache_io("reading cache manifest", &manifest, fs::read(&manifest))?;
         if bytes.len() != 8 + 32 + 8 * 6 + 32 || &bytes[..8] != CACHE_MAGIC {
             return None;
         }
@@ -314,7 +334,8 @@ impl Reader {
         if atlas_pages > pages {
             return None;
         }
-        let pages_file = File::open(dir.join("pages.bin")).ok()?;
+        let pages_path = dir.join("pages.bin");
+        let pages_file = cache_io("opening cached page data", &pages_path, File::open(&pages_path))?;
         Some(Self {
             dir,
             pages_file: Some(pages_file),
