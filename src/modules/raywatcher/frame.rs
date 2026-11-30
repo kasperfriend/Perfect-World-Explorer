@@ -384,9 +384,21 @@ pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
 /// average optical depth.
 pub fn normalise_absorption_tint(tint: Vec3) -> Vec3 {
     let safe = Vec3::new(
-        if tint.x.is_finite() { tint.x.max(1e-4) } else { 1.0 },
-        if tint.y.is_finite() { tint.y.max(1e-4) } else { 1.0 },
-        if tint.z.is_finite() { tint.z.max(1e-4) } else { 1.0 },
+        if tint.x.is_finite() {
+            tint.x.max(1e-4)
+        } else {
+            1.0
+        },
+        if tint.y.is_finite() {
+            tint.y.max(1e-4)
+        } else {
+            1.0
+        },
+        if tint.z.is_finite() {
+            tint.z.max(1e-4)
+        } else {
+            1.0
+        },
     );
     let luminance = safe.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-4);
     safe / luminance
@@ -401,7 +413,11 @@ pub fn volumetric_extinction_coefficients(
     scattering_albedo: f32,
     absorption_tint: Vec3,
 ) -> (f32, Vec3) {
-    let extinction = if sigma_t.is_finite() { sigma_t.max(0.0) } else { 0.0 };
+    let extinction = if sigma_t.is_finite() {
+        sigma_t.max(0.0)
+    } else {
+        0.0
+    };
     let albedo = if scattering_albedo.is_finite() {
         scattering_albedo.clamp(0.0, 1.0)
     } else {
@@ -427,7 +443,11 @@ pub fn volumetric_multiple_scattering_gain(
     } else {
         0.0
     };
-    let control = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+    let control = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let optical_depth = extinction * 96.0;
     let interaction_probability = 1.0 - (-optical_depth).exp();
     let loop_gain = (albedo * interaction_probability).clamp(0.0, 0.85);
@@ -1601,8 +1621,7 @@ mod tests {
         assert!((sigma_s - 0.14).abs() < 1e-6);
         assert!((mean - 0.2).abs() < 1e-5);
         assert!(sigma_t_rgb.min_element() >= sigma_s - 1e-6);
-        let (zero_scatter, absorbing) =
-            volumetric_extinction_coefficients(0.2, 0.0, Vec3::ONE);
+        let (zero_scatter, absorbing) = volumetric_extinction_coefficients(0.2, 0.0, Vec3::ONE);
         assert_eq!(zero_scatter, 0.0);
         assert!((absorbing - Vec3::splat(0.2)).length() < 1e-6);
         let (all_scatter, no_absorption) =
