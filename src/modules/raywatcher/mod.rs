@@ -751,8 +751,8 @@ impl Raywatcher {
             )).small().monospace());
             ui.label(
                 egui::RichText::new(format!(
-                    "Near pass: {:.2} ms | BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms",
-                    timing.near_pass_ms, timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms
+                    "Near pass: {:.2} ms | BVH: {:.2} ms | GPU upload: {:.2} ms | Shader modules: {:.2} ms | Pipeline prewarm: {:.2} ms",
+                    timing.near_pass_ms, timing.bvh_build_ms, timing.gpu_upload_ms, timing.shader_compile_ms, timing.pipeline_prewarm_ms
                 ))
                 .small()
                 .monospace(),

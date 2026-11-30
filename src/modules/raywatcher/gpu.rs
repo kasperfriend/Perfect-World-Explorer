@@ -4655,6 +4655,7 @@ pub(crate) struct Pipelines {
 
 impl Pipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let started = std::time::Instant::now();
         // Naga's SPIR-V output is a cache optimization, not a requirement for
         // Raywatcher. Some adapters/backends accept the WGSL path but reject
         // otherwise valid SPIR-V modules or their generated pipelines. Keep
@@ -4663,7 +4664,7 @@ impl Pipelines {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cached = Self::build(device, true);
         device.poll(wgpu::Maintain::Wait);
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        let pipelines = if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             eprintln!(
                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
             );
@@ -4678,7 +4679,9 @@ impl Pipelines {
             fallback
         } else {
             cached
-        }
+        };
+        super::harvest::record_pipeline_prewarm_ms(started.elapsed().as_secs_f64() * 1000.0);
+        pipelines
     }
 
     pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {

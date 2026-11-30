@@ -281,6 +281,9 @@ pub struct BuildTimings {
     pub bvh_build_ms: f64,
     pub gpu_upload_ms: f64,
     pub shader_compile_ms: f64,
+    /// Complete device-specific wgpu pipeline prewarm, including validation.
+    /// This overlaps shader-module creation and is reported separately.
+    pub pipeline_prewarm_ms: f64,
     pub dxr_blas_tlas_ms: f64,
     pub dxr_pso_compile_ms: f64,
     pub dxr_resources_ms: f64,
@@ -298,6 +301,7 @@ static LAST_BUILD_TIMINGS: Mutex<BuildTimings> = Mutex::new(BuildTimings {
     bvh_build_ms: 0.0,
     gpu_upload_ms: 0.0,
     shader_compile_ms: 0.0,
+    pipeline_prewarm_ms: 0.0,
     dxr_blas_tlas_ms: 0.0,
     dxr_pso_compile_ms: 0.0,
     dxr_resources_ms: 0.0,
@@ -319,12 +323,22 @@ fn shader_time_carried_into_new_build(previous: &BuildTimings) -> f64 {
     }
 }
 
+fn pipeline_prewarm_time_carried_into_new_build(previous: &BuildTimings) -> f64 {
+    if previous.build_id == 0 {
+        previous.pipeline_prewarm_ms
+    } else {
+        0.0
+    }
+}
+
 fn begin_background_build_timings(build_id: u64) {
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     let prewarmed_shader_ms = shader_time_carried_into_new_build(&timings);
+    let prewarmed_pipeline_ms = pipeline_prewarm_time_carried_into_new_build(&timings);
     *timings = BuildTimings {
         build_id,
         shader_compile_ms: prewarmed_shader_ms,
+        pipeline_prewarm_ms: prewarmed_pipeline_ms,
         ..BuildTimings::default()
     };
     write_build_timing_line(*timings);
@@ -377,10 +391,10 @@ fn write_build_timing_line(t: BuildTimings) {
     let mut line = String::new();
     let _ = writeln!(
         line,
-        "build={} cache_hit={} cpu_build_ms={:.2} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
+        "build={} cache_hit={} cpu_build_ms={:.2} near_pass_ms={:.2} terrain_sampling_ms={:.2} tree_harvest_ms={:.2} real_mesh_proxy_ms={:.2} bvh_build_ms={:.2} gpu_upload_ms={:.2} shader_compile_ms={:.2} pipeline_prewarm_ms={:.2} dxr_blas_tlas_ms={:.2} dxr_pso_compile_ms={:.2} dxr_resources_ms={:.2} total_ms={:.2}",
         t.build_id, t.cache_hit, t.cpu_build_ms, t.near_pass_ms, t.terrain_sampling_ms, t.tree_harvest_ms,
         t.real_mesh_proxy_ms, t.bvh_build_ms, t.gpu_upload_ms,
-        t.shader_compile_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
+        t.shader_compile_ms, t.pipeline_prewarm_ms, t.dxr_blas_tlas_ms, t.dxr_pso_compile_ms,
         t.dxr_resources_ms, t.total_ms
     );
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
@@ -438,6 +452,20 @@ pub(super) fn record_shader_compile_ms(ms: f64) {
     }
 }
 
+/// Called after device-specific wgpu pipelines have been created and validated.
+/// This is reported separately from module creation because it includes that
+/// nested phase and overlaps the CPU scene worker.
+pub(super) fn record_pipeline_prewarm_ms(ms: f64) {
+    if !ms.is_finite() || ms <= 0.0 {
+        return;
+    }
+    let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    timings.pipeline_prewarm_ms += ms;
+    if timings.build_id != 0 {
+        write_build_timing_line(*timings);
+    }
+}
+
 /// Called after the immutable scene buffers have been uploaded to wgpu.
 pub(super) fn record_gpu_upload_ms(ms: f64) {
     if ms.is_finite() && ms >= 0.0 {
@@ -484,6 +512,11 @@ fn record_background_build_timings(
     } else {
         0.0
     };
+    let pipeline_prewarm_ms = if same_build {
+        previous.pipeline_prewarm_ms
+    } else {
+        0.0
+    };
     let dxr_blas_tlas_ms = if same_build {
         previous.dxr_blas_tlas_ms
     } else {
@@ -509,6 +542,7 @@ fn record_background_build_timings(
         bvh_build_ms,
         gpu_upload_ms,
         shader_compile_ms,
+        pipeline_prewarm_ms,
         dxr_blas_tlas_ms,
         dxr_pso_compile_ms,
         dxr_resources_ms,
@@ -3864,6 +3898,22 @@ mod tests {
             ..BuildTimings::default()
         };
         assert_eq!(shader_time_carried_into_new_build(&later), 0.0);
+    }
+
+    #[test]
+    fn pipeline_prewarm_time_is_carried_into_only_the_first_scene_build() {
+        let prewarmed = BuildTimings {
+            pipeline_prewarm_ms: 80.0,
+            ..BuildTimings::default()
+        };
+        assert_eq!(pipeline_prewarm_time_carried_into_new_build(&prewarmed), 80.0);
+
+        let later = BuildTimings {
+            build_id: 2,
+            pipeline_prewarm_ms: 80.0,
+            ..BuildTimings::default()
+        };
+        assert_eq!(pipeline_prewarm_time_carried_into_new_build(&later), 0.0);
     }
 
     #[test]
