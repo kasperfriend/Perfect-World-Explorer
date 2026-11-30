@@ -930,7 +930,12 @@ FogLocalLightResult volume_local_light(
     }
 
     if (!shadows_enabled || params.point_light_meta.y <= 0.5 || shadow_total_score <= 0.0
-        || luma(result.shadowable_radiance) <= 1e-6) return result;
+        || luma(result.shadowable_radiance) <= 1e-6) {
+        float local_strength = clamp(params.fog_light_controls.y, 0.0, 4.0);
+        result.unshadowed_radiance *= local_strength;
+        result.shadowable_radiance *= local_strength;
+        return result;
+    }
 
     float3 visible_estimate = 0.0;
     float3 unoccluded_estimate = 0.0;
@@ -971,6 +976,9 @@ FogLocalLightResult volume_local_light(
     if (samples > 0.0 && luma(unoccluded_estimate) > 1e-6) {
         result.visibility = saturate(luma(visible_estimate) / max(luma(unoccluded_estimate), 1e-6));
     }
+    float local_strength = clamp(params.fog_light_controls.y, 0.0, 4.0);
+    result.unshadowed_radiance *= local_strength;
+    result.shadowable_radiance *= local_strength;
     return result;
 }
 
@@ -1438,7 +1446,6 @@ FogVolume fog_froxel_integrate(float3 origin, float3 ray_direction, float max_di
     float log_ratio = max(log(volume_end / fog_start), 1e-5);
     float3 transmittance = float3(1.0, 1.0, 1.0);
     float3 in_scatter = float3(0.0, 0.0, 0.0);
-    float albedo = clamp(params.fog_scattering.y, 0.05, 1.0);
     float3 emission_colour = max(params.fog_emission.xyz, 0.0);
     float emission_strength = max(params.fog_emission.w, 0.0);
     [loop]
