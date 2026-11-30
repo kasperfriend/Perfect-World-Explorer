@@ -346,10 +346,13 @@ into system memory. Independent loader threads use separate queues so reads can
 overlap without sharing completion/error state; each calling thread still waits
 for its own request. It does **not** make this client instantly load: scene
 parsing and GPU uploads remain, the PCK content still needs its normal CPU
-processing, and runtime availability is optional. GPU GDeflate acceleration is
-not applicable to the client's existing PCK encoding. No DirectStorage hardware
-benchmark has been run here; use the normal build unless you have the
-SDK/runtime and can measure on the target machine.
+processing, and runtime availability is optional. The DirectStorage 1.4 codec
+bridge now exposes the SDK's documented GDeflate CPU `CompressBufferBound`,
+`CompressBuffer` and `DecompressBuffer` operations through the optional shim.
+This is codec plumbing only: the world-page cache does not yet write GDeflate
+blocks, and no device-backed GPU decompression queue is wired to the renderer.
+The existing PCK encoding is not changed. No DirectStorage hardware benchmark
+has been run here; no speedup is claimed.
 
 ### Raywatcher shader cache
 
