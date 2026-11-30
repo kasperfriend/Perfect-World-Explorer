@@ -2862,7 +2862,7 @@ mod gpu_culler_tests {
             let instances = u32::from_le_bytes(
                 mapped[offset..offset + 4].try_into().expect("instance count bytes"),
             );
-            assert_eq!(instances, u32::from(index < 32), "command {index}");
+            assert_eq!(instances, if index < 32 { 1 } else { 0 }, "command {index}");
         }
         drop(mapped);
         readback.unmap();
