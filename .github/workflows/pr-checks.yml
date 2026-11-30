@@ -897,6 +897,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Test and lint cluster builder
         run: |
           cargo test --locked --manifest-path tools/cluster-build/Cargo.toml

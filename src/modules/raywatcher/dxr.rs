@@ -1247,6 +1247,8 @@ mod imp {
                 albedo: [0.5, 0.5, 0.5, 1.0],
                 surface: [0.8, 0.0, 0.0, 0.0],
             }];
+            // Cluster LOD is raster-only. Keep BLAS input on the existing full-detail
+            // SceneGeometry triangles; RT must never reference evictable LOD buffers.
             let raw_tris: &[RayTriangle] = if scene.triangles.is_empty() {
                 &dummy_tri
             } else {
