@@ -263,6 +263,21 @@ fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
+fn authored_emissive_rgb(material: [f32; 4], argb: u32) -> glam::Vec3 {
+    let scaled = if argb == u32::MAX {
+        material
+    } else {
+        let scale = [
+            ((argb >> 16) & 255) as f32 / 255.0,
+            ((argb >> 8) & 255) as f32 / 255.0,
+            (argb & 255) as f32 / 255.0,
+            1.0,
+        ];
+        crate::model_material::scale_rgba(material, scale)
+    };
+    glam::Vec3::new(scaled[0], scaled[1], scaled[2]).max(glam::Vec3::ZERO)
+}
+
 pub struct World {
     assets: Assets,
     keep_unbounded: bool,
@@ -1275,6 +1290,112 @@ impl World {
     pub fn dynamic_lights(&self) -> &[DynamicLight] {
         self.grid.dynamic_lights()
     }
+
+    /// Point/area lights derived only from authored SKI emissive material
+    /// coefficients on visible, currently posed world-model meshes. Vertex
+    /// colour, diffuse texture brightness and mesh size affect neither colour
+    /// nor intensity; geometry supplies only the emitter bounds and normal.
+    pub fn emissive_material_lights(
+        &self,
+        eye: glam::Vec3,
+        far: f32,
+    ) -> Vec<crate::modules::raywatcher::frame::PointLight> {
+        use crate::modules::raywatcher::frame::PointLight;
+        let mut candidates: Vec<(f32, PointLight)> = Vec::new();
+        let max_far = if far.is_finite() { far.max(0.0) } else { 0.0 };
+        for (instance, slot) in self.assets.instances.iter().zip(&self.slots) {
+            if !slot.visible || slot.draw.is_none() {
+                continue;
+            }
+            let Some(Ok(posed)) = slot.posed.as_ref() else {
+                continue;
+            };
+            let Some(asset) = self.assets.assets.get(instance.asset) else {
+                continue;
+            };
+            let model_settings = asset.descriptor.render_settings();
+            for posed_mesh in &posed.meshes {
+                let key = (posed_mesh.skin, posed_mesh.mesh);
+                if asset.hidden_meshes.contains(&key) || asset.face_shaders.contains_key(&key) {
+                    continue;
+                }
+                let Some(skin) = asset.skins.get(posed_mesh.skin) else {
+                    continue;
+                };
+                let Some(mesh) = skin.data.meshes.get(posed_mesh.mesh) else {
+                    continue;
+                };
+                let Some(material) = usize::try_from(mesh.material)
+                    .ok()
+                    .and_then(|index| skin.data.materials.get(index))
+                else {
+                    continue;
+                };
+                let authored_color =
+                    asset.mesh_color(posed_mesh.skin, posed_mesh.mesh, model_settings.original_color);
+                let emission = authored_emissive_rgb(material.emissive, authored_color);
+                let peak = emission.max_element();
+                if !peak.is_finite() || peak <= 1e-4 || mesh.indices.is_empty() {
+                    continue;
+                }
+
+                // Posed vertices are already in world space. Ignore vertices
+                // whose malformed source weights caused their triangle to be
+                // discarded by the native-equivalent retained draw path.
+                let mut min = glam::Vec3::splat(f32::INFINITY);
+                let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+                let mut normal_sum = glam::Vec3::ZERO;
+                let mut vertex_count = 0u32;
+                for (source, vertex) in mesh.vertices.iter().zip(&posed_mesh.vertices) {
+                    if crate::model_asset::has_nonfinite_weights(source) {
+                        continue;
+                    }
+                    let position = glam::Vec3::from_array(vertex.position);
+                    let normal = glam::Vec3::from_array(vertex.normal);
+                    if !position.is_finite() || !normal.is_finite() {
+                        continue;
+                    }
+                    min = min.min(position);
+                    max = max.max(position);
+                    normal_sum += normal.normalize_or_zero();
+                    vertex_count += 1;
+                }
+                if vertex_count == 0 || !min.is_finite() || !max.is_finite() {
+                    continue;
+                }
+                let center = (min + max) * 0.5;
+                let extent = (max - min).length();
+                if !center.is_finite() || !extent.is_finite() || extent <= 1e-3 {
+                    continue;
+                }
+                let radius = (extent * 2.2).clamp(8.0, 48.0);
+                if center.distance_squared(eye) > (max_far + radius).powi(2) {
+                    continue;
+                }
+                let source_radius = (extent * 0.08).clamp(0.5, 4.0);
+                let direction = normal_sum.normalize_or_zero();
+                let direction = if direction.length_squared() > 0.5 {
+                    direction
+                } else {
+                    glam::Vec3::Y
+                };
+                // Store the exact scaled emissive coefficient as colour ×
+                // intensity; no geometry/size/night boost is applied.
+                let light = PointLight::area(
+                    center,
+                    direction,
+                    radius,
+                    source_radius,
+                    emission / peak,
+                    peak,
+                );
+                candidates.push((center.distance_squared(eye), light));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.truncate(48);
+        candidates.into_iter().map(|(_, light)| light).collect()
+    }
     pub fn effect_quad_count(&self) -> usize {
         self.effect_quads.len()
     }
@@ -2081,6 +2202,15 @@ mod tests {
         assert_eq!(attenuation_target(0., ground, [9000., 0., 9000.]), 1.);
         assert_eq!(attenuation_target(60., ground, [159.9, 200., -4000.]), 1.);
         assert_eq!(attenuation_target(60., ground, [160.1, 200., -4000.]), 0.);
+    }
+
+    #[test]
+    fn emissive_light_extraction_uses_only_the_authored_scaled_material() {
+        let raw = [0.8, 0.4, 0.2, 1.0];
+        let scaled = authored_emissive_rgb(raw, 0xffff8040);
+        assert!((scaled - glam::Vec3::new(0.8, 0.4 * 128.0 / 255.0, 0.2 * 64.0 / 255.0)).length() < 1e-5);
+        assert_eq!(authored_emissive_rgb([0.0, 0.0, 0.0, 1.0], u32::MAX), glam::Vec3::ZERO);
+        assert_eq!(authored_emissive_rgb([0.2, 0.4, 0.6, 1.0], u32::MAX), glam::Vec3::new(0.2, 0.4, 0.6));
     }
 
     #[test]
