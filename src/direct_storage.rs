@@ -328,12 +328,11 @@ pub(crate) fn create_gpu_destination_buffer(
     label: &str,
     size: u64,
 ) -> Result<GpuDestinationBuffer, String> {
-    use windows::{
-        core::Interface,
-        Win32::Graphics::{
-            Direct3D12 as d3d12_ty,
-            Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
-        },
+    use std::{ffi::c_void, mem};
+    use winapi::{
+        shared::{dxgiformat::DXGI_FORMAT_UNKNOWN, dxgitype::DXGI_SAMPLE_DESC},
+        um::d3d12 as d3d12_ty,
+        Interface,
     };
 
     if size == 0 || size > device.limits().max_buffer_size {
@@ -360,19 +359,23 @@ pub(crate) fn create_gpu_destination_buffer(
         CreationNodeMask: 1,
         VisibleNodeMask: 1,
     };
-    let mut resource = None;
-    unsafe {
-        raw_device.CreateCommittedResource(
-            &heap,
-            d3d12_ty::D3D12_HEAP_FLAG_NONE,
-            &desc,
-            d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut resource,
-        )
+    let mut resource_ptr: *mut d3d12_ty::ID3D12Resource = std::ptr::null_mut();
+    let hr = raw_device.CreateCommittedResource(
+        &heap,
+        d3d12_ty::D3D12_HEAP_FLAG_NONE,
+        &desc,
+        d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
+        std::ptr::null(),
+        &d3d12_ty::ID3D12Resource::uuidof(),
+        &mut resource_ptr as *mut *mut d3d12_ty::ID3D12Resource as *mut *mut c_void,
+    );
+    if hr < 0 || resource_ptr.is_null() {
+        return Err(format!(
+            "DirectStorage destination CreateCommittedResource failed (HRESULT 0x{:08x})",
+            hr as u32
+        ));
     }
-    .map_err(|error| format!("DirectStorage destination CreateCommittedResource failed: {error}"))?;
-    let resource = resource.ok_or_else(|| "DirectStorage destination creation returned no resource".to_string())?;
+    let resource: d3d12::Resource = unsafe { mem::transmute(resource_ptr) };
 
     let hal_buffer = unsafe {
         device
