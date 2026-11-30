@@ -25,3 +25,38 @@ Therefore this branch does not add a guessed PipelineCacheDescriptor, does not b
 - src/modules/raywatcher/scene_cache.rs: persistent geometry/BVH cache.
 
 A normal wgpu render/compute pipeline is still device-bound and rebuilt when the device is recreated. That remaining work is reported as a limitation, not misrepresented as cached.
+
+## Scene identity, storage limits and tree reuse
+
+The harvested-scene key includes the immutable terrain-source fingerprint, per-page ray-geometry fingerprints, the loaded tree-species fingerprint, water geometry, harvest configuration, camera/frustum inputs, LOD scale and the active CPU-BVH/DXR mode. The cache stores the triangle/material arrays, BVH nodes and order, bounds and build metadata. Each file has a format version, key and SHA-256 payload checksum; invalid files are deleted and rebuilt.
+
+- One scene-cache file is limited to 512 MiB.
+- The scene-cache directory is pruned oldest-first to a 2 GiB total budget, while protecting the entry currently being written.
+- The in-process tree-instance cache retains at most 300,000 expanded triangles. Its key includes tree source fingerprint, species ID, placement, chosen LOD and a tightly quantized billboard view direction.
+- A disk scene-cache hit skips harvesting and BVH construction. The tree instance cache additionally reuses expanded world-space tree geometry when a later camera-driven scene build selects the same placement and LOD.
+
+## Startup order and progressive scene availability
+
+Raster-first behavior is retained:
+
+1. The normal raster world pass runs first.
+2. Raster terms are not suppressed until RasterOverrides::for_plan_when_ready sees a complete RT frame.
+3. raywatcher_record runs after the world pass; if no scene is ready, it returns without replacing the raster image.
+4. On a scene-cache miss, the background harvester publishes a bounded near-camera scene first (up to 512 world units), then continues with the complete far scene. The near result is explicitly marked partial and cannot satisfy a complete-scene cache lookup. The final result replaces it.
+5. If the worker is cancelled or disconnects after the near pass, that partial scene is not accepted as a completed build; the next frame schedules a replacement.
+
+A cache hit publishes the complete scene directly and skips the two harvest passes.
+
+## Rebuild and cancellation policy
+
+Content snapshots are coalesced for 1.5 seconds. Every distinct terrain/content/far-distance signature restarts that quiet window. A pending worker for the same newest snapshot is allowed to finish; a worker for an older snapshot is cancelled only after the newer snapshot is stable. Explicit configuration changes and sufficiently large camera jumps can cancel an obsolete worker immediately. Ordinary streamed page changes do not repeatedly cancel and restart CPU work.
+
+## Upload waits and diagnostics
+
+The world-terrain startup upload path submits bounded batches and calls Maintain::Poll instead of waiting for GPU completion on the render thread. Queue ordering keeps later draws behind the uploads, while completed staging resources can retire as the device progresses. The two Maintain::Wait calls remaining in the terrain upload file are test readbacks. Other waits elsewhere are scoped to asynchronous pipeline validation, swapchain handover, SDK initialization or explicit readback; they are not the main-thread terrain startup flush removed here.
+
+Raywatcher build timing is always written to the diagnostics log raywatcher-builds.log; it does not require an environment variable. The snapshot includes near-pass time, terrain sampling, tree harvesting, real-mesh proxy work, BVH build, GPU upload, shader-module creation, DXR BLAS/TLAS, DXR PSO creation, DXR resource setup and total time. DXR resource timing is correlated with the scene build even when the near scene initializes the GPU before the far pass finishes.
+
+## Validation boundary
+
+CI can validate compilation, tests and the Windows DX12 build. It cannot provide RTX 3080 cold/warm startup measurements. Those require running this branch on the target GPU with an empty scene cache (cold) and then the same world/settings again (warm); no hardware timings are fabricated here.
