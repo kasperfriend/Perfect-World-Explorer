@@ -733,13 +733,14 @@ impl Raywatcher {
             ui.heading("Latest scene-build timings");
             ui.label(
                 egui::RichText::new(format!(
-                    "Build #{} | {} | total {:.1} ms",
+                    "Build #{} | {} | CPU worker {:.1} ms | aggregate work {:.1} ms",
                     timing.build_id,
                     if timing.cache_hit {
                         "disk cache hit"
                     } else {
                         "harvested"
                     },
+                    timing.cpu_build_ms,
                     timing.total_ms
                 ))
                 .strong(),
