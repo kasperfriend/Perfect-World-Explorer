@@ -1623,13 +1623,28 @@ impl GpuCuller {
         };
         let slot_index = self.next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (args_buffer, bind) = {
-            let mut slots = self.slots.lock().ok()?;
+            let mut slots = match self.slots.lock() {
+                Ok(slots) => slots,
+                Err(_) => {
+                    if !GPU_CULL_CREATE_FALLBACK_LOGGED
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        crate::diagnostics::session(
+                            "[WorldCulling] persistent slot lock poisoned; retaining CPU culling",
+                        );
+                    }
+                    return None;
+                }
+            };
+            let mut upload_static_data = false;
             if slot_index >= slots.len() {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                let slot = match self.make_slot(device, capacity, 0) {
+                let slot = match self.make_slot(device, capacity, list.generation) {
                     Ok(slot) => slot,
                     Err(error) => {
-                        if !GPU_CULL_CREATE_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        if !GPU_CULL_CREATE_FALLBACK_LOGGED
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
                             crate::diagnostics::session(&format!(
                                 "[WorldCulling] {error}; retaining CPU culling"
                             ));
@@ -1638,14 +1653,17 @@ impl GpuCuller {
                     }
                 };
                 slots.push(slot);
+                upload_static_data = true;
             }
             let slot = &mut slots[slot_index];
             if slot.capacity < list.cmds.len() || slot.generation != list.generation {
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                let new_slot = match self.make_slot(device, capacity, 0) {
+                let new_slot = match self.make_slot(device, capacity, list.generation) {
                     Ok(slot) => slot,
                     Err(error) => {
-                        if !GPU_CULL_CREATE_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        if !GPU_CULL_CREATE_FALLBACK_LOGGED
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
                             crate::diagnostics::session(&format!(
                                 "[WorldCulling] {error}; retaining CPU culling"
                             ));
@@ -1654,19 +1672,31 @@ impl GpuCuller {
                     }
                 };
                 *slot = new_slot;
-                let bounds: Vec<GpuCullBounds> = list.cmds.iter().map(|cmd| GpuCullBounds {
-                    min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
-                    max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
-                }).collect();
-                let args: Vec<_> = list.cmds.iter()
+                upload_static_data = true;
+            }
+            let slot = &mut slots[slot_index];
+            if upload_static_data {
+                let bounds: Vec<GpuCullBounds> = list
+                    .cmds
+                    .iter()
+                    .map(|cmd| GpuCullBounds {
+                        min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
+                        max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
+                    })
+                    .collect();
+                let args: Vec<_> = list
+                    .cmds
+                    .iter()
                     .map(|cmd| crate::indirect_args::record(cmd.start..cmd.end, 0..1))
                     .collect();
                 queue.write_buffer(&slot.bounds, 0, bytemuck::cast_slice(&bounds));
                 queue.write_buffer(&slot.args, 0, bytemuck::cast_slice(&args));
-                slot.generation = list.generation;
             }
             queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
-            (std::sync::Arc::clone(&slot.args), std::sync::Arc::clone(&slot.bind))
+            (
+                std::sync::Arc::clone(&slot.args),
+                std::sync::Arc::clone(&slot.bind),
+            )
         };
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
