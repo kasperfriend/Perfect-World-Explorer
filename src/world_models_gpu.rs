@@ -278,6 +278,19 @@ fn authored_emissive_rgb(material: [f32; 4], argb: u32) -> glam::Vec3 {
     glam::Vec3::new(scaled[0], scaled[1], scaled[2]).max(glam::Vec3::ZERO)
 }
 
+/// Renderer-independent description of a world-model emissive surface.
+/// Keeping this out of Raywatcher lets the standalone model/asset tools share
+/// the world-model GPU module without depending on the viewer's lighting stack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldModelEmissiveLight {
+    pub position: glam::Vec3,
+    pub direction: glam::Vec3,
+    pub radius: f32,
+    pub source_radius: f32,
+    pub colour: glam::Vec3,
+    pub intensity: f32,
+}
+
 pub struct World {
     assets: Assets,
     keep_unbounded: bool,
@@ -1299,9 +1312,8 @@ impl World {
         &self,
         eye: glam::Vec3,
         far: f32,
-    ) -> Vec<crate::modules::raywatcher::frame::PointLight> {
-        use crate::modules::raywatcher::frame::PointLight;
-        let mut candidates: Vec<(f32, PointLight)> = Vec::new();
+    ) -> Vec<WorldModelEmissiveLight> {
+        let mut candidates: Vec<(f32, WorldModelEmissiveLight)> = Vec::new();
         let max_far = if far.is_finite() { far.max(0.0) } else { 0.0 };
         for (instance, slot) in self.assets.instances.iter().zip(&self.slots) {
             if !slot.visible || slot.draw.is_none() {
@@ -1382,14 +1394,14 @@ impl World {
                 };
                 // Store the exact scaled emissive coefficient as colour ×
                 // intensity; no geometry/size/night boost is applied.
-                let light = PointLight::area(
-                    center,
+                let light = WorldModelEmissiveLight {
+                    position: center,
                     direction,
                     radius,
                     source_radius,
-                    emission / peak,
-                    peak,
-                );
+                    colour: emission / peak,
+                    intensity: peak,
+                };
                 candidates.push((center.distance_squared(eye), light));
             }
         }
