@@ -413,7 +413,8 @@ pub(crate) fn gpu_decompress_file_chunks(
     destination: &GpuDestinationBuffer,
     chunks: &[(u64, u32, u64, u32)],
 ) -> Result<u32, String> {
-    use std::{os::windows::io::AsRawHandle, windows::core::Interface};
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::Interface;
 
     #[link(name = "kernel32")]
     extern "system" {
