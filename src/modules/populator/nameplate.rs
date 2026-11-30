@@ -188,14 +188,20 @@ fn read_font_table(element: &Path) -> Option<(String, f32)> {
     let mut archive = match Archive::open(&path) {
         Ok(archive) => archive,
         Err(error) => {
-            eprintln!("[Populator] opening font archive {} failed: {error:?}", path.display());
+            eprintln!(
+                "[Populator] opening font archive {} failed: {error:?}",
+                path.display()
+            );
             return None;
         }
     };
     let bytes = match archive.read("configs/fonts.txt") {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("[Populator] reading configs/fonts.txt from {} failed: {error:?}", path.display());
+            eprintln!(
+                "[Populator] reading configs/fonts.txt from {} failed: {error:?}",
+                path.display()
+            );
             return None;
         }
     };
@@ -215,7 +221,10 @@ fn parse_font_table(text: &str) -> Option<(String, f32)> {
         let rest = parts.next()?;
         let mut tokens = rest.split_whitespace();
         let Some(raw_size) = tokens.next() else {
-            eprintln!("[Populator] configs/fonts.txt line {} has no font size", index + 1);
+            eprintln!(
+                "[Populator] configs/fonts.txt line {} has no font size",
+                index + 1
+            );
             return None;
         };
         let size = match raw_size.parse::<f32>() {
