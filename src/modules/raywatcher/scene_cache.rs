@@ -19,17 +19,6 @@ const MAX_MATERIALS: usize = 1_000_000;
 const MAX_NODES: usize = 4_000_000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn remove_cache_file_with_diagnostic(path: &Path, purpose: &str) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!(
-            "[Raywatcher] cannot remove {purpose} {}: {error}",
-            path.display()
-        ),
-    }
-}
-
 
 pub(crate) fn key_from_input(input: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -330,6 +319,17 @@ fn store_to(root: &Path, key: &[u8; 32], scene: &SceneGeometry) -> Result<(), St
     }
     prune_cache_dir(root, &path);
     Ok(())
+}
+
+fn remove_cache_file_with_diagnostic(path: &Path, purpose: &str) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "[Raywatcher] cannot remove {purpose} {}: {error}",
+            path.display()
+        ),
+    }
 }
 
 #[cfg(test)]
