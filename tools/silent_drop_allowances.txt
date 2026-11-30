@@ -37,9 +37,9 @@ src/world_handoff.rs:236 unreachable child.wait after kill; the exit status of a
 src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver means the window is gone
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
-src/world_objects.rs:877 unreachable mpsc error to the UI: a closed receiver means the window is gone
+src/world_objects.rs:847 unreachable mpsc error to the UI: a closed receiver means the window is gone
 src/world_objects.rs:923 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:847 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
+src/world_objects.rs:877 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:913 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:886 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
 src/world_objects.rs:933 unreachable mpsc done to the UI: a closed receiver means the window is gone
