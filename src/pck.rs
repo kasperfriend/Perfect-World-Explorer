@@ -619,14 +619,20 @@ pub fn open_continuation(path: &Path) -> Option<(File, u64)> {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("[PCK] opening split continuation {} failed: {error}", pkx.display());
+            eprintln!(
+                "[PCK] opening split continuation {} failed: {error}",
+                pkx.display()
+            );
             return None;
         }
     };
     let len = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(error) => {
-            eprintln!("[PCK] reading split continuation {} metadata failed: {error}", pkx.display());
+            eprintln!(
+                "[PCK] reading split continuation {} metadata failed: {error}",
+                pkx.display()
+            );
             return None;
         }
     };
@@ -1027,7 +1033,9 @@ impl Package {
                 };
                 let len = file
                     .metadata()
-                    .map_err(|error| format!("reading {} metadata failed: {error}", next.display()))?
+                    .map_err(|error| {
+                        format!("reading {} metadata failed: {error}", next.display())
+                    })?
                     .len();
                 lengths.push(len);
                 continuations.push((file, len));
