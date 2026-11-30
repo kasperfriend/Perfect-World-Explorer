@@ -6,6 +6,7 @@
 #include <string>
 
 using DStorageGetFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+using DStorageCreateCompressionCodecFn = HRESULT(WINAPI*)(DSTORAGE_COMPRESSION_FORMAT, UINT32, REFIID, void**);
 
 namespace {
 SRWLOCK g_factory_lock = SRWLOCK_INIT;
@@ -54,6 +55,20 @@ IDStorageFactory* get_factory() {
     IDStorageFactory* factory = ready ? g_factory : nullptr;
     ReleaseSRWLockExclusive(&g_factory_lock);
     return factory;
+}
+
+IDStorageCompressionCodec* create_gdeflate_codec() {
+    if (!get_factory() || !g_runtime) return nullptr;
+    auto createCodec = reinterpret_cast<DStorageCreateCompressionCodecFn>(
+        GetProcAddress(g_runtime, "DStorageCreateCompressionCodec"));
+    if (!createCodec) return nullptr;
+    IDStorageCompressionCodec* codec = nullptr;
+    if (FAILED(createCodec(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
+                           __uuidof(IDStorageCompressionCodec),
+                           reinterpret_cast<void**>(&codec)))) {
+        return nullptr;
+    }
+    return codec;
 }
 
 // Each calling thread owns its own queue. This keeps request completion/error
@@ -168,13 +183,8 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read(
 // path and is not implied by the presence of this codec.
 extern "C" __declspec(dllexport) size_t __cdecl pwe_dstorage_gdeflate_bound(
     size_t uncompressed_size) {
-    IDStorageCompressionCodec* codec = nullptr;
-    if (FAILED(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
-            __uuidof(IDStorageCompressionCodec),
-            reinterpret_cast<void**>(&codec))) || !codec) {
-        return 0;
-    }
+    IDStorageCompressionCodec* codec = create_gdeflate_codec();
+    if (!codec) return 0;
     const size_t bound = codec->CompressBufferBound(uncompressed_size);
     codec->Release();
     return bound;
@@ -185,13 +195,8 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gdeflate_compress(
     size_t destination_capacity, size_t* destination_size) {
     if (!source || !destination || !destination_size || source_size == 0) return 0;
     *destination_size = 0;
-    IDStorageCompressionCodec* codec = nullptr;
-    if (FAILED(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
-            __uuidof(IDStorageCompressionCodec),
-            reinterpret_cast<void**>(&codec))) || !codec) {
-        return 0;
-    }
+    IDStorageCompressionCodec* codec = create_gdeflate_codec();
+    if (!codec) return 0;
     const HRESULT hr = codec->CompressBuffer(
         source, source_size, DSTORAGE_COMPRESSION_DEFAULT,
         destination, destination_capacity, destination_size);
@@ -204,13 +209,8 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gdeflate_decompress(
     size_t destination_capacity, size_t* destination_size) {
     if (!source || !destination || !destination_size || source_size == 0) return 0;
     *destination_size = 0;
-    IDStorageCompressionCodec* codec = nullptr;
-    if (FAILED(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, 0,
-            __uuidof(IDStorageCompressionCodec),
-            reinterpret_cast<void**>(&codec))) || !codec) {
-        return 0;
-    }
+    IDStorageCompressionCodec* codec = create_gdeflate_codec();
+    if (!codec) return 0;
     const HRESULT hr = codec->DecompressBuffer(
         source, source_size, destination, destination_capacity, destination_size);
     codec->Release();
