@@ -4973,10 +4973,11 @@ impl Renderer {
             angular_radius: settings.sun_radius_degrees.to_radians(),
             intensity: cel_int,
         };
-        let mut local_fog_volumes =
-            [crate::modules::raywatcher::frame::LocalFogVolume::default();
-                crate::modules::raywatcher::frame::MAX_LOCAL_FOG_VOLUMES];
-        let fog_volume_count = settings.volumetric_fog_volumes.len()
+        let mut local_fog_volumes = [crate::modules::raywatcher::frame::LocalFogVolume::default();
+            crate::modules::raywatcher::frame::MAX_LOCAL_FOG_VOLUMES];
+        let fog_volume_count = settings
+            .volumetric_fog_volumes
+            .len()
             .min(crate::modules::raywatcher::frame::MAX_LOCAL_FOG_VOLUMES);
         local_fog_volumes[..fog_volume_count]
             .copy_from_slice(&settings.volumetric_fog_volumes[..fog_volume_count]);
@@ -5216,20 +5217,24 @@ impl Renderer {
                                     let step = (mesh.vertices.len() / 24).max(1);
                                     let mut idx = 0usize;
                                     while idx < mesh.vertices.len() {
-                                        let point = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                        let point =
+                                            glam::Vec3::from_array(mesh.vertices[idx].position);
                                         vmin = vmin.min(point);
                                         vmax = vmax.max(point);
                                         idx += step;
                                     }
                                     let center = (vmin + vmax) * 0.5;
                                     let extent = (vmax - vmin).length().clamp(1.0, 28.0);
-                                    let emissive = mesh.material.map(|material| {
-                                        glam::Vec3::new(
-                                            material.emissive[0].max(0.0),
-                                            material.emissive[1].max(0.0),
-                                            material.emissive[2].max(0.0),
-                                        )
-                                    }).unwrap_or(glam::Vec3::ZERO);
+                                    let emissive = mesh
+                                        .material
+                                        .map(|material| {
+                                            glam::Vec3::new(
+                                                material.emissive[0].max(0.0),
+                                                material.emissive[1].max(0.0),
+                                                material.emissive[2].max(0.0),
+                                            )
+                                        })
+                                        .unwrap_or(glam::Vec3::ZERO);
                                     (center, extent, q.color, mesh.texture.as_str(), emissive)
                                 } else {
                                     let p0 = glam::Vec3::from_array(q.positions[0]);
@@ -5242,20 +5247,39 @@ impl Renderer {
                                     let p2 = glam::Vec3::from_array(q.positions[2]);
                                     let p3 = glam::Vec3::from_array(q.positions[3]);
                                     let center = (p0 + p1 + p2 + p3) * 0.25;
-                                    let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                    let extent =
+                                        p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
                                     let rgba = if let Some(colors) = q.vertex_colors {
                                         [
-                                            (colors[0][0] + colors[1][0] + colors[2][0] + colors[3][0]) * 0.25,
-                                            (colors[0][1] + colors[1][1] + colors[2][1] + colors[3][1]) * 0.25,
-                                            (colors[0][2] + colors[1][2] + colors[2][2] + colors[3][2]) * 0.25,
-                                            (colors[0][3] + colors[1][3] + colors[2][3] + colors[3][3]) * 0.25,
+                                            (colors[0][0]
+                                                + colors[1][0]
+                                                + colors[2][0]
+                                                + colors[3][0])
+                                                * 0.25,
+                                            (colors[0][1]
+                                                + colors[1][1]
+                                                + colors[2][1]
+                                                + colors[3][1])
+                                                * 0.25,
+                                            (colors[0][2]
+                                                + colors[1][2]
+                                                + colors[2][2]
+                                                + colors[3][2])
+                                                * 0.25,
+                                            (colors[0][3]
+                                                + colors[1][3]
+                                                + colors[2][3]
+                                                + colors[3][3])
+                                                * 0.25,
                                         ]
                                     } else {
                                         q.color
                                     };
                                     (center, extent, rgba, q.texture.as_str(), glam::Vec3::ZERO)
                                 };
-                            if !center.is_finite() || center.distance_squared(camera.pos) > max_eff_d_sq {
+                            if !center.is_finite()
+                                || center.distance_squared(camera.pos) > max_eff_d_sq
+                            {
                                 continue;
                             }
                             let is_mesh = q.mesh.is_some();
@@ -5267,12 +5291,14 @@ impl Renderer {
                             if !is_mesh && alpha < (if is_additive { 0.02 } else { 0.03 }) {
                                 continue;
                             }
-                            let raw_texture = glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
-                            let texture_rgb = if raw_texture.x.max(raw_texture.y).max(raw_texture.z) < 0.05 {
-                                glam::Vec3::ONE
-                            } else {
-                                raw_texture
-                            };
+                            let raw_texture =
+                                glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
+                            let texture_rgb =
+                                if raw_texture.x.max(raw_texture.y).max(raw_texture.z) < 0.05 {
+                                    glam::Vec3::ONE
+                                } else {
+                                    raw_texture
+                                };
                             let vertex_rgb = glam::Vec3::new(
                                 vert_rgba[0].max(0.0),
                                 vert_rgba[1].max(0.0),
@@ -5310,8 +5336,8 @@ impl Renderer {
                             ((extent * 4.0).round() as i32).hash(&mut hasher);
                             let source_key = hasher.finish();
                             let size_boost = (1.0 + extent * 0.03).min(1.45);
-                            let intensity = ((1.60 + peak * 2.00) * size_boost * night_boost)
-                                .clamp(1.60, 5.0);
+                            let intensity =
+                                ((1.60 + peak * 2.00) * size_boost * night_boost).clamp(1.60, 5.0);
                             let shape = if is_mesh {
                                 crate::modules::raywatcher::frame::VolumetricLightShape::Emissive
                             } else {
@@ -5368,18 +5394,27 @@ impl Renderer {
                                     match cached.shape {
                                         VolumetricLightShape::Emissive => {
                                             let mut light = PointLight::emissive(
-                                                cached.pos, cached.radius, source_radius,
-                                                cached.colour, cached.intensity,
+                                                cached.pos,
+                                                cached.radius,
+                                                source_radius,
+                                                cached.colour,
+                                                cached.intensity,
                                             );
                                             light.casts_shadow = true;
                                             light
                                         }
                                         VolumetricLightShape::Particle => PointLight::particle(
-                                            cached.pos, cached.radius, source_radius,
-                                            cached.colour, cached.intensity,
+                                            cached.pos,
+                                            cached.radius,
+                                            source_radius,
+                                            cached.colour,
+                                            cached.intensity,
                                         ),
                                         _ => PointLight::point(
-                                            cached.pos, cached.radius, cached.colour, cached.intensity,
+                                            cached.pos,
+                                            cached.radius,
+                                            cached.colour,
+                                            cached.intensity,
                                         ),
                                     }
                                 }))
