@@ -4579,10 +4579,13 @@ impl Renderer {
                 })
                 .collect();
             candidate_pages.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            // Queue ALL candidate pages within `detail_radius`: atlas pages span
-            // large regions, and `harvest.rs` distance-culls individual triangles
-            // on the background worker so nearby big buildings on later pages are
-            // never dropped when earlier pages are dense.
+            // Candidate pages are already nearest-first. Publish the nearby pages
+            // in pass one, then let the worker continue through the remaining set.
+            let near_page_radius = detail_radius.min(512.0);
+            let near_page_count = candidate_pages
+                .iter()
+                .take_while(|(distance_sq, _)| *distance_sq <= near_page_radius * near_page_radius)
+                .count();
             for (_, idx) in candidate_pages {
                 let page = &pages_slice[idx];
                 let tris = page.rt_triangles();
@@ -4635,6 +4638,7 @@ impl Renderer {
                 content_hash,
                 ground_box,
                 page_tris,
+                near_page_count,
                 REAL_MESH_TRI_BUDGET,
                 real_meshes,
                 proxies,

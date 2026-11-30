@@ -420,6 +420,7 @@ struct BgBuildResult {
     config: HarvestConfig,
     scene: std::sync::Arc<SceneGeometry>,
     triangles: usize,
+    final_pass: bool,
     instances: usize,
     note: Option<String>,
 }
@@ -539,6 +540,7 @@ fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
 #[derive(Default)]
 pub struct Harvester {
     cached: Option<(Signature, std::sync::Arc<SceneGeometry>)>,
+    cached_final: bool,
     last_build_eye: Option<Vec3>,
     last_build_far_bucket: u32,
     last_build_terrain_gen: u64,
@@ -592,6 +594,9 @@ impl Harvester {
             instances: hash_instances(instances, eye, config),
             terrain: terrain_generation,
         };
+        if !self.cached_final {
+            return None;
+        }
         let (cached, scene) = self.cached.as_ref()?;
         if *cached == signature {
             Some(scene.clone())
@@ -618,9 +623,11 @@ impl Harvester {
             instances: hash_instances(instances, eye, config),
             terrain: terrain.map(|t| t.generation).unwrap_or(0),
         };
-        if let Some((cached, scene)) = &self.cached {
-            if *cached == signature {
-                return scene.clone();
+        if self.cached_final {
+            if let Some((cached, scene)) = &self.cached {
+                if *cached == signature {
+                    return scene.clone();
+                }
             }
         }
         let mut triangles = Vec::new();
@@ -639,6 +646,7 @@ impl Harvester {
         self.triangles = triangles.len();
         let scene = std::sync::Arc::new(SceneGeometry::build(triangles, materials));
         self.cached = Some((signature, scene.clone()));
+        self.cached_final = true;
         scene
     }
 
@@ -728,30 +736,34 @@ impl Harvester {
         let rx = self.pending_bg.as_ref()?;
         match rx.try_recv() {
             Ok(result) => {
-                self.pending_bg = None;
-                self.pending_bg_cancel = None;
                 self.triangles = result.triangles;
                 self.instances = result.instances;
                 self.note = result.note;
-                self.last_build_eye = Some(result.eye);
-                self.last_build_far_bucket = result.far_bucket;
-                self.last_build_terrain_gen = result.terrain_generation;
-                self.last_build_content_hash = result.content_hash;
-                self.last_build_config = Some(result.config);
-                self.last_build_finished = Some(std::time::Instant::now());
-                if self.content_dirty_key
-                    == Some((result.terrain_generation, result.content_hash, result.far_bucket))
-                {
-                    self.content_dirty_key = None;
-                    self.content_dirty_since = None;
-                }
                 self.cached = Some((result.sig, result.scene.clone()));
+                self.cached_final = result.final_pass;
+                if result.final_pass {
+                    self.pending_bg = None;
+                    self.pending_bg_cancel = None;
+                    self.last_build_eye = Some(result.eye);
+                    self.last_build_far_bucket = result.far_bucket;
+                    self.last_build_terrain_gen = result.terrain_generation;
+                    self.last_build_content_hash = result.content_hash;
+                    self.last_build_config = Some(result.config);
+                    self.last_build_finished = Some(std::time::Instant::now());
+                    if self.content_dirty_key
+                        == Some((result.terrain_generation, result.content_hash, result.far_bucket))
+                    {
+                        self.content_dirty_key = None;
+                        self.content_dirty_since = None;
+                    }
+                }
                 Some(result.scene)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.cached_final = false;
                 None
             }
         }
@@ -773,6 +785,7 @@ impl Harvester {
         content_hash: u64,
         ground: Option<Box<dyn Fn(f32, f32) -> f32 + Send>>,
         page_tris: Vec<std::sync::Arc<[crate::world_objects::RtMeshTriangle]>>,
+        near_page_count: usize,
         page_tri_budget: usize,
         mut real_meshes: Vec<MeshTriangle>,
         instances: Vec<InstanceProxy>,
@@ -808,7 +821,8 @@ impl Harvester {
         let water_quads = 0usize;
 
         let build_id = NEXT_BUILD_ID.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // One slot for the near pass and one for the complete far pass.
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = std::sync::Arc::clone(&cancel);
         let spawn = std::thread::Builder::new()
@@ -861,11 +875,130 @@ impl Harvester {
                         config,
                         scene: std::sync::Arc::new(cached_scene),
                         triangles: triangle_count,
+                        final_pass: true,
                         instances: proxy_triangles / 12,
                         note,
                     });
                     return;
                 }
+                // Publish a compact near-camera scene before the full far pass.
+                let near_started = std::time::Instant::now();
+                let near_radius = far.min(tree_harvest.max_distance).min(512.0).max(128.0);
+                let near_radius_sq = near_radius * near_radius;
+                let mut near_triangles = Vec::with_capacity(180_000);
+                let mut near_materials = Vec::with_capacity(512);
+                let mut near_meshes: Vec<MeshTriangle> = real_meshes
+                    .iter()
+                    .filter(|triangle| {
+                        let centre = (triangle.a + triangle.b + triangle.c) / 3.0;
+                        centre.distance_squared(eye) <= near_radius_sq
+                    })
+                    .take(120_000)
+                    .cloned()
+                    .collect();
+                let near_tree_budget = tree_harvest.triangle_budget.min(120_000);
+                let mut near_tree_tris = Vec::with_capacity(near_tree_budget.min(32_768));
+                let (near_tree_instances, near_tree_count, _) =
+                    crate::far_trees_gpu::harvest_rt_tree_species_cancellable(
+                        tree_species.as_ref(),
+                        tree_harvest.eye,
+                        tree_harvest.view_direction,
+                        near_radius,
+                        tree_harvest.lod_scale,
+                        near_tree_budget,
+                        &mut near_tree_tris,
+                        Some(worker_cancel.as_ref()),
+                    );
+                if worker_cancel.load(Ordering::Relaxed) { return; }
+                near_meshes.reserve(near_tree_tris.len());
+                for triangle in near_tree_tris {
+                    near_meshes.push(MeshTriangle {
+                        a: triangle.a, b: triangle.b, c: triangle.c,
+                        normal: triangle.normal, albedo: triangle.albedo,
+                        roughness: triangle.roughness, opacity: triangle.opacity,
+                        alpha_mask: triangle.alpha_mask,
+                    });
+                }
+                let near_page_budget = page_tri_budget.min(150_000);
+                let mut near_page_added = 0usize;
+                let near_min_x = eye.x - near_radius;
+                let near_max_x = eye.x + near_radius;
+                let near_min_z = eye.z - near_radius;
+                let near_max_z = eye.z + near_radius;
+                for tris in page_tris.iter().take(near_page_count) {
+                    if worker_cancel.load(Ordering::Relaxed) || near_page_added >= near_page_budget {
+                        break;
+                    }
+                    for triangle in tris.iter() {
+                        if near_page_added >= near_page_budget { break; }
+                        let max_x = triangle.a[0].max(triangle.b[0]).max(triangle.c[0]);
+                        let min_x = triangle.a[0].min(triangle.b[0]).min(triangle.c[0]);
+                        let max_z = triangle.a[2].max(triangle.b[2]).max(triangle.c[2]);
+                        let min_z = triangle.a[2].min(triangle.b[2]).min(triangle.c[2]);
+                        if max_x < near_min_x || min_x > near_max_x
+                            || max_z < near_min_z || min_z > near_max_z { continue; }
+                        near_meshes.push(MeshTriangle {
+                            a: Vec3::from_array(triangle.a),
+                            b: Vec3::from_array(triangle.b),
+                            c: Vec3::from_array(triangle.c),
+                            normal: Vec3::from_array(triangle.normal),
+                            albedo: triangle.albedo,
+                            roughness: 0.72,
+                            opacity: triangle.opacity,
+                            alpha_mask: triangle.alpha_mask,
+                        });
+                        near_page_added += 1;
+                    }
+                }
+                if worker_cancel.load(Ordering::Relaxed) { return; }
+                if !push_real_meshes_cancellable(
+                    &mut near_triangles, &mut near_materials, &near_meshes,
+                    Some(worker_cancel.as_ref()),
+                ) { return; }
+                let mut near_terrain_lod = [0usize; 4];
+                if let Some(ground_fn) = ground.as_ref() {
+                    let Some(lod) = push_terrain_frustum_cancellable(
+                        &mut near_triangles, &mut near_materials, eye, &frustum,
+                        near_radius, base_cell.max(0.5), config, ground_fn.as_ref(),
+                        180_000, Some(worker_cancel.as_ref()),
+                    ) else { return; };
+                    near_terrain_lod = lod;
+                }
+                let Some(near_instance_count) = push_instances_chunked_cancellable(
+                    &mut near_triangles, &mut near_materials, &instances, eye, &frustum,
+                    near_radius, config, Some(worker_cancel.as_ref()),
+                    MAX_SCENE_TRIANGLES / 20,
+                ) else { return; };
+                if worker_cancel.load(Ordering::Relaxed) { return; }
+                let near_triangle_count = near_triangles.len();
+                let near_note = if near_triangle_count == 0 {
+                    Some("no geometry inside the near frustum yet".to_string())
+                } else { None };
+                let near_scene = if skip_cpu_bvh {
+                    SceneGeometry::build_triangles_only(near_triangles, near_materials)
+                } else {
+                    let Some(scene) = SceneGeometry::build_cancellable(
+                        near_triangles, near_materials, worker_cancel.as_ref(),
+                    ) else { return; };
+                    scene
+                };
+                if worker_cancel.load(Ordering::Relaxed) { return; }
+                eprintln!(
+                    "[Raywatcher] near_pass: radius={near_radius:.0}u tree_instances={near_tree_instances} tree_tris={near_tree_count} page_tris={near_page_added} terrain_lod=[{},{},{},{}] total_tris={} build_ms={:.2}",
+                    near_terrain_lod[0], near_terrain_lod[1], near_terrain_lod[2],
+                    near_terrain_lod[3], near_triangle_count,
+                    near_started.elapsed().as_secs_f64() * 1000.0,
+                );
+                if tx.send(BgBuildResult {
+                    sig, eye, far_bucket, terrain_generation, content_hash, config,
+                    scene: std::sync::Arc::new(near_scene),
+                    triangles: near_triangle_count,
+                    final_pass: false,
+                    instances: near_instance_count,
+                    note: near_note,
+                }).is_err() { return; }
+                if worker_cancel.load(Ordering::Relaxed) { return; }
+
                 // Boost #18: Pre-allocate triangle/material storage to avoid multi-MB Vec reallocations.
                 let mut triangles = Vec::with_capacity(512_000);
                 let mut materials = Vec::with_capacity(2048);
@@ -1091,6 +1224,7 @@ impl Harvester {
                     config,
                     scene,
                     triangles: total_tris,
+                    final_pass: true,
                     instances: instance_count,
                     note,
                 });
@@ -1243,12 +1377,14 @@ impl Harvester {
         self.last_build_content_hash = content_hash;
         self.last_build_config = Some(config);
         self.cached = Some((sig, scene.clone()));
+        self.cached_final = true;
         scene
     }
 
     /// Forget the cache, so the next [`Self::scene`] rebuilds.
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.cached_final = false;
         self.last_build_eye = None;
         self.last_build_config = None;
         self.content_dirty_key = None;
