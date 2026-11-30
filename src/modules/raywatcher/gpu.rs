@@ -2069,6 +2069,18 @@ fn fog_froxel_inject(id: vec3<u32>) {
     let base_density = clamp(0.9 / reference_span, 0.00015, 0.008)
         * clamp(params.fog_controls.x, 0.1, 3.0);
     let sigma_t = base_density * fog_density(position) * range_fade;
+    // At the outer fade and in near-vacuum noise cells, lighting cannot
+    // contribute visibly. Write a deterministic empty record before touching
+    // the sun visibility estimator or traversing the point-light BVH.
+    if (sigma_t <= max(base_density * 0.015, 1e-7)) {
+        fog_froxel_write(
+            fog_froxel_cell_index(id.x, id.y, id.z),
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+            vec4<f32>(0.0),
+        );
+        return;
+    }
 
     let raw_celestial = params.celestial_dir.xyz;
     let celestial_len2 = dot(raw_celestial, raw_celestial);
@@ -2202,6 +2214,9 @@ fn fog_froxel_depth_aware(xy: vec2<f32>, z: u32, pixel: vec2<u32>, read_extincti
     let center_depth = textureLoad(src_gbuf_pos,vec2<i32>(pixel),0).w;
     var total_weight = 0.0;
     var sum = vec4<f32>(0.0);
+    var fallback_value = vec4<f32>(0.0);
+    var fallback_delta = 3.402823e38;
+    var fallback_valid = false;
     for(var oy=0u;oy<2u;oy=oy+1u){
         for(var ox=0u;ox<2u;ox=ox+1u){
             let tap=vec2<u32>(select(p0.x,p1.x,ox==1u),select(p0.y,p1.y,oy==1u));
@@ -2217,12 +2232,22 @@ fn fog_froxel_depth_aware(xy: vec2<f32>, z: u32, pixel: vec2<u32>, read_extincti
             }
             let index=fog_froxel_cell_index(tap.x,tap.y,z);
             let sample_value=select(fog_froxel_read(index,false),fog_froxel_read_extinction(index,false),read_extinction);
+            let same_depth_class = (center_depth <= 0.0 && tap_depth <= 0.0)
+                || (center_depth > 0.0 && tap_depth > 0.0);
+            let depth_delta = abs(center_depth - tap_depth);
+            if (same_depth_class && depth_delta < fallback_delta) {
+                fallback_delta = depth_delta;
+                fallback_value = sample_value;
+                fallback_valid = true;
+            }
             let weight=base_weight*depth_weight;
             sum=sum+sample_value*weight;
             total_weight=total_weight+weight;
         }
     }
-    if(total_weight<=1e-5){return vec4<f32>(0.0);}
+    if(total_weight<=1e-5){
+        return select(vec4<f32>(0.0), fallback_value, fallback_valid);
+    }
     return sum/total_weight;
 }
 
