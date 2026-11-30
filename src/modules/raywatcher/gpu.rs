@@ -2423,7 +2423,9 @@ fn integrate_volumetric_fog(
     let representative_position = origin + ray_direction * ((fog_start + march_end) * 0.5);
     let lighting_fingerprint = luminance(in_scatter) / max(1.0 - luminance(transmittance), 0.025);
     let filtered = fog_temporal_accumulate(raw_result, representative_position, max_distance, lighting_fingerprint, pixel);
-    return FogVolume(filtered.xyz, vec3<f32>(filtered.w));
+    // The fallback history stores scalar opacity, but spectral absorption must
+    // retain the current RGB transmittance rather than turning it back to grey.
+    return FogVolume(filtered.xyz, clamp(transmittance, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
 fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, pl_count: u32) -> vec3<f32> {
