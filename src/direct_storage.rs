@@ -510,3 +510,112 @@ pub(crate) fn gpu_decompress_file_to_buffer(
 ) -> Result<u32, String> {
     Err("DirectStorage GPU decompression is unavailable in this build".into())
 }
+
+
+#[cfg(all(windows, pwe_directstorage))]
+#[repr(C)]
+struct DirectStorageGpuRange {
+    source_offset: u64,
+    source_size: u32,
+    destination_offset: u64,
+    uncompressed_size: u32,
+}
+
+#[cfg(all(windows, pwe_directstorage))]
+pub(crate) fn gpu_decompress_file_chunks(
+    file: &std::fs::File,
+    destination: &GpuDestinationBuffer,
+    chunks: &[(u64, u32, u64, u32)],
+) -> Result<u32, String> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: *mut core::ffi::c_void,
+            path: *mut u16,
+            size: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    extern "C" {
+        fn pwe_dstorage_gpu_decompress_file_batch(
+            path: *const u16,
+            destination: *mut core::ffi::c_void,
+            ranges: *const DirectStorageGpuRange,
+            count: u32,
+            support_flags: *mut u32,
+            result_hresult: *mut i32,
+        ) -> i32;
+    }
+
+    if chunks.is_empty() || chunks.len() > 64 {
+        return Err("DirectStorage GPU page batch must contain between 1 and 64 blocks".into());
+    }
+    let destination_size = destination.buffer.size();
+    let mut ranges = Vec::with_capacity(chunks.len());
+    for &(source_offset, source_size, destination_offset, uncompressed_size) in chunks {
+        if source_size == 0 || uncompressed_size == 0
+            || destination_offset > destination_size
+            || u64::from(uncompressed_size) > destination_size - destination_offset {
+            return Err("DirectStorage GPU page block exceeds its destination buffer".into());
+        }
+        ranges.push(DirectStorageGpuRange {
+            source_offset,
+            source_size,
+            destination_offset,
+            uncompressed_size,
+        });
+    }
+
+    let handle = file.as_raw_handle();
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if needed == 0 || needed > 32767 {
+        return Err("DirectStorage could not resolve the cache file path from its open handle".into());
+    }
+    let mut path = vec![0u16; needed as usize + 1];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
+    if written == 0 || written as usize >= path.len() {
+        return Err("DirectStorage could not resolve the complete cache file path".into());
+    }
+    path.truncate(written as usize);
+    path.push(0);
+
+    let mut support = 0u32;
+    let mut hr = 0i32;
+    let ok = unsafe {
+        pwe_dstorage_gpu_decompress_file_batch(
+            path.as_ptr(),
+            destination.resource.as_mut_ptr().cast(),
+            ranges.as_ptr(),
+            ranges.len() as u32,
+            &mut support,
+            &mut hr,
+        )
+    };
+    if ok == 0 {
+        let reason = format!(
+            "DirectStorage GPU GDeflate page batch failed (support=0x{support:08x}, HRESULT=0x{:08x})",
+            hr as u32
+        );
+        crate::diagnostics::session(&format!(
+            "[WorldPageCache] {reason}; using the checksummed CPU page upload"
+        ));
+        return Err(reason);
+    }
+    crate::diagnostics::session(&format!(
+        "[WorldPageCache] DirectStorage GPU GDeflate completed {} page blocks (support=0x{support:08x})",
+        ranges.len()
+    ));
+    Ok(support)
+}
+
+#[cfg(not(all(windows, pwe_directstorage)))]
+pub(crate) fn gpu_decompress_file_chunks(
+    _file: &std::fs::File,
+    _destination: &GpuDestinationBuffer,
+    _chunks: &[(u64, u32, u64, u32)],
+) -> Result<u32, String> {
+    Err("DirectStorage GPU decompression is unavailable in this build".into())
+}
