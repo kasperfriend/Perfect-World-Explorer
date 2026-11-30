@@ -408,15 +408,17 @@ pub(crate) fn create_gpu_destination_buffer(
         VisibleNodeMask: 1,
     };
     let mut resource_ptr: *mut d3d12_ty::ID3D12Resource = std::ptr::null_mut();
-    let hr = raw_device.CreateCommittedResource(
-        &heap,
-        d3d12_ty::D3D12_HEAP_FLAG_NONE,
-        &desc,
-        d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
-        std::ptr::null(),
-        &d3d12_ty::ID3D12Resource::uuidof(),
-        &mut resource_ptr as *mut *mut d3d12_ty::ID3D12Resource as *mut *mut c_void,
-    );
+    let hr = unsafe {
+        raw_device.CreateCommittedResource(
+            &heap,
+            d3d12_ty::D3D12_HEAP_FLAG_NONE,
+            &desc,
+            d3d12_ty::D3D12_RESOURCE_STATE_COMMON,
+            std::ptr::null(),
+            &d3d12_ty::ID3D12Resource::uuidof(),
+            &mut resource_ptr as *mut *mut d3d12_ty::ID3D12Resource as *mut *mut c_void,
+        )
+    };
     if hr < 0 || resource_ptr.is_null() {
         return Err(format!(
             "DirectStorage destination CreateCommittedResource failed (HRESULT 0x{:08x})",
