@@ -9059,36 +9059,57 @@ mod persistent_shader_cache_tests {
     const DXR_SHADER_SOURCE: &str = include_str!("dxr_trace.hlsl");
 
     #[test]
-    fn volumetric_fog_accumulates_all_local_lights_with_bounded_shadow_rays() {
-        assert!(RAY_SHADER.contains("all_radiance = all_radiance + contribution"));
-        assert!(DXR_SHADER_SOURCE.contains("all_radiance += contribution"));
-        assert!(RAY_SHADER.contains("shadow_total_score"));
-        assert!(DXR_SHADER_SOURCE.contains("shadow_total_score"));
-        assert!(RAY_SHADER.contains("shadow_selected_index"));
-        assert!(DXR_SHADER_SOURCE.contains("shadow_selected_index"));
-        // Two independent importance reservoirs are visibility-tested and averaged;
-        // non-shadowed emitters remain additive instead of being dropped.
-        assert!(RAY_SHADER.contains("shadow_estimate = shadow_estimate + shadow_selected_radiance"));
-        assert!(DXR_SHADER_SOURCE.contains("shadow_estimate += shadow_selected_radiance"));
-        assert!(RAY_SHADER.contains("shadow_selected_radiance_2"));
-        assert!(DXR_SHADER_SOURCE.contains("shadow_selected_radiance_2"));
-        assert!(RAY_SHADER
-            .contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
-        assert!(DXR_SHADER_SOURCE
-            .contains("radiance = unshadowed_radiance + shadow_estimate / shadow_samples"));
-        assert!(RAY_SHADER.contains("updated_total"));
-        assert!(DXR_SHADER_SOURCE.contains("updated_total"));
-        assert!(RAY_SHADER.contains("volume_steps = 8u;"));
-        assert!(RAY_SHADER.contains("volume_steps = 16u;"));
-        assert!(RAY_SHADER.contains("volume_steps = 24u;"));
-        assert!(RAY_SHADER.contains("volume_steps = 32u;"));
-        assert!(RAY_SHADER.contains("mix(previous_local_radiance, sampled_local_radiance, 0.75)"));
-        assert!(DXR_SHADER_SOURCE
-            .contains("lerp(previous_local_radiance, sampled_local_radiance, 0.75)"));
-        assert!(DXR_SHADER_SOURCE.contains("volume_steps = 8u;"));
-        assert!(DXR_SHADER_SOURCE.contains("volume_steps = 32u;"));
-        assert!(RAY_SHADER.contains("transmittance < 0.015"));
-        assert!(DXR_SHADER_SOURCE.contains("transmittance < 0.015"));
+    fn local_shadow_estimator_is_adaptive_temporal_and_keeps_unshadowed_emitters() {
+        for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
+            assert!(source.contains("FogLocalLightResult") || source.contains("struct FogLocalLightResult"));
+            assert!(source.contains("shadow_total_score"));
+            assert!(source.contains("shadow_selected_radiance_2"));
+            assert!(source.contains("shadow_selected_score_2"));
+            assert!(source.contains("probability > 0.20"));
+            assert!(source.contains("probability > 0.05"));
+            assert!(source.contains("tap_budget"));
+            assert!(source.contains("unshadowed_radiance"));
+            assert!(source.contains("shadowable_radiance"));
+            assert!(source.contains("filtered_shadow_visibility"));
+            assert!(source.contains("previous_moments.w"));
+            assert!(source.contains("shadow_history_valid"));
+            assert!(source.contains("local_strength"));
+        }
+        assert!(RAY_SHADER.contains("let budget = clamp(tap_count, 1u, 4u)"));
+        assert!(DXR_SHADER_SOURCE.contains("uint budget = clamp(tap_count, 1u, 4u)"));
+        assert!(RAY_SHADER.contains("visible_estimate = visible_estimate + estimate * visibility"));
+        assert!(DXR_SHADER_SOURCE.contains("visible_estimate += estimate * visibility"));
+        assert!(RAY_SHADER.contains("mix(local_light.visibility, previous_moments.w, shadow_weight)"));
+        assert!(DXR_SHADER_SOURCE.contains("lerp(\n        local_light.visibility, previous_moments.w, shadow_weight)"));
+    }
+
+    #[test]
+    fn multiple_scattering_uses_local_irradiance_density_and_albedo() {
+        for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
+            assert!(source.contains("fog_multiple_scattering_gain"));
+            assert!(source.contains("interaction_probability"));
+            assert!(source.contains("loop_gain"));
+            assert!(source.contains("first_order_irradiance"));
+            assert!(source.contains("multiple_scattering"));
+        }
+        assert!(RAY_SHADER.contains("let optical_depth = max(sigma_t, 0.0) * 96.0"));
+        assert!(DXR_SHADER_SOURCE.contains("float optical_depth = max(sigma_t, 0.0) * 96.0"));
+    }
+
+    #[test]
+    fn coloured_attenuation_is_normalised_and_energy_conserving() {
+        for source in [RAY_SHADER, DXR_SHADER_SOURCE] {
+            assert!(source.contains("fog_normalised_absorption_tint"));
+            assert!(source.contains("sigma_t_rgb"));
+            assert!(source.contains("segment_transmittance"));
+            assert!(source.contains("sigma_s"));
+        }
+        assert!(RAY_SHADER.contains("return safe / max(luminance(safe), 1e-4)"));
+        assert!(DXR_SHADER_SOURCE.contains("return safe / max(luma(safe), 1e-4)"));
+        assert!(RAY_SHADER.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
+        assert!(DXR_SHADER_SOURCE.contains("clamp(params.fog_scattering.y, 0.0, 1.0)"));
+        assert!(RAY_SHADER.contains("FogVolume(filtered.xyz, clamp(transmittance"));
+        assert!(DXR_SHADER_SOURCE.contains("FogVolume result = { filtered.rgb, saturate(transmittance) }"));
     }
 
     #[test]
