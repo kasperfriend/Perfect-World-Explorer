@@ -318,7 +318,7 @@ impl Raywatcher {
     ///
     /// This is the only place a [`Plan`] is created, so the renderer, the
     /// pass and the tab cannot disagree about what is happening.
-    pub fn plan(&self, render_extent: (u32, u32), history_valid: bool) -> Plan {
+    pub fn plan(&self, render_extent: (u32, u32), _history_valid: bool) -> Plan {
         let mode = self.effective_mode();
         let mut effective = self.settings.clone();
         effective.mode = mode;
@@ -329,7 +329,6 @@ impl Raywatcher {
         // parameters (`history_valid`), not by changing what the plan asks for,
         // so switching a provider on or off never also moves the render
         // extent underneath the upscaler.
-        let _ = history_valid;
         Plan::decide(&effective, render_extent, self.hardware_rays, |provider| {
             availability.get(provider)
         })
