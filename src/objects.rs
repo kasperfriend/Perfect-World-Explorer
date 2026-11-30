@@ -271,7 +271,9 @@ pub const DEFAULT_TEX_BUDGET_MIB: usize = 16;
 static MODEL_LOAD_LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 pub fn set_model_load_logger(logger: fn(&str, &str)) {
     if MODEL_LOAD_LOGGER.set(logger).is_err() {
-        eprintln!("[Objects] model-load logger was already installed; keeping the original callback");
+        eprintln!(
+            "[Objects] model-load logger was already installed; keeping the original callback"
+        );
     }
 }
 /// Process-wide "All to VRAM" switch. `Objects` instances read it when their
