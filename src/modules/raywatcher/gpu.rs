@@ -125,6 +125,11 @@ pub fn fog_froxel_extent(render_extent: (u32, u32)) -> (u32, u32, u32) {
         FOG_FROXEL_SLICES,
     )
 }
+
+/// Return the ping-pong parity and refresh decision for asynchronous froxel lighting.
+pub fn fog_froxel_update_state(frame: u32) -> (u32, bool) {
+    ((frame / 2) & 1, frame & 1 == 0)
+}
 /// ReSTIR history is only reusable when the host explicitly says this frame
 /// continues the same camera history. Checking only that a previous VP exists
 /// lets reservoirs survive camera cuts even though the denoiser correctly resets.
@@ -6874,14 +6879,13 @@ impl RaywatcherGpu {
         packed.restir[1] = adaptive_sample_ceiling(plan.samples);
         packed.restir[2] = 4.0;
         packed.restir[3] = (self.frames & 1) as f32;
-        // Froxel lighting is refreshed every other frame. Keep parity tied to
-        // completed froxel updates, not render frames, so skipped frames continue
-        // sampling the most recently written volume instead of stale ping-pong data.
+        // Froxel parity advances only on frames that refresh the volume.
+        let (froxel_parity, update_froxels) = fog_froxel_update_state(self.frames);
         packed.fog_history_meta = [
             if self.fog_history_enabled { 1.0 } else { 0.0 },
-            ((self.frames / 2) & 1) as f32,
+            froxel_parity as f32,
             MAX_FOG_HISTORY_SAMPLES as f32,
-            if self.frames & 1 == 0 { 1.0 } else { 0.0 },
+            if update_froxels { 1.0 } else { 0.0 },
         ];
         if has_object_mv {
             packed.effects[1] = (packed.effects[1] as u32 | 2048u32) as f32;
