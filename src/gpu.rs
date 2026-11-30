@@ -11017,6 +11017,7 @@ mod world_stream_tests {
 
     fn page(used_height: usize, vertices: usize, indices: usize) -> crate::world_objects::Page {
         crate::world_objects::Page {
+            gpu_upload: None,
             shared_atlas: None,
             vertices: (0..vertices)
                 .map(|i| Vertex {
