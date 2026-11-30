@@ -58,7 +58,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
-| `src/world_audio.rs` | 339 | `else-continue` | **named** | `} else {` |
+| `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
-| `src/world_catalog.rs` | 543 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
+| `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
