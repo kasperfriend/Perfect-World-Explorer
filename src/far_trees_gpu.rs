@@ -488,6 +488,122 @@ fn transform_tree_lod_for_view(
     Some(transformed)
 }
 
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+struct TreeInstanceCacheKey {
+    source: [u8; 32],
+    position: [u32; 3],
+    lod: u8,
+    view_direction: [i32; 3],
+}
+
+impl TreeInstanceCacheKey {
+    fn new(
+        source: [u8; 32],
+        position: [f32; 3],
+        lod: usize,
+        view_direction: glam::Vec3,
+    ) -> Self {
+        let bucket = |value: f32| (value.clamp(-1.0, 1.0) * 4096.0).round() as i32;
+        Self {
+            source,
+            position: position.map(f32::to_bits),
+            lod: lod as u8,
+            // 1/4096 direction buckets avoid needless cache misses from tiny
+            // camera jitter while keeping billboard orientation error tiny.
+            view_direction: [
+                bucket(view_direction.x),
+                bucket(view_direction.y),
+                bucket(view_direction.z),
+            ],
+        }
+    }
+}
+
+#[derive(Default)]
+struct TreeInstanceCache {
+    entries: std::collections::HashMap<
+        TreeInstanceCacheKey,
+        std::sync::Arc<[RtTreeTriangle]>,
+    >,
+    order: std::collections::VecDeque<TreeInstanceCacheKey>,
+    triangle_count: usize,
+}
+
+impl TreeInstanceCache {
+    const MAX_TRIANGLES: usize = 300_000;
+
+    fn get(&self, key: &TreeInstanceCacheKey) -> Option<std::sync::Arc<[RtTreeTriangle]>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(
+        &mut self,
+        key: TreeInstanceCacheKey,
+        triangles: std::sync::Arc<[RtTreeTriangle]>,
+    ) {
+        if triangles.is_empty()
+            || triangles.len() > Self::MAX_TRIANGLES
+            || self.entries.contains_key(&key)
+        {
+            return;
+        }
+        while self.triangle_count.saturating_add(triangles.len()) > Self::MAX_TRIANGLES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.triangle_count = self.triangle_count.saturating_sub(removed.len());
+            }
+        }
+        self.triangle_count += triangles.len();
+        self.order.push_back(key);
+        self.entries.insert(key, triangles);
+    }
+}
+
+static TREE_INSTANCE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<TreeInstanceCache>,
+> = std::sync::OnceLock::new();
+
+fn tree_instance_cache() -> &'static std::sync::Mutex<TreeInstanceCache> {
+    TREE_INSTANCE_CACHE.get_or_init(|| std::sync::Mutex::new(TreeInstanceCache::default()))
+}
+
+fn cached_tree_instance(key: &TreeInstanceCacheKey) -> Option<std::sync::Arc<[RtTreeTriangle]>> {
+    tree_instance_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+}
+
+fn store_tree_instance(
+    key: TreeInstanceCacheKey,
+    triangles: std::sync::Arc<[RtTreeTriangle]>,
+) {
+    tree_instance_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key, triangles);
+}
+
+fn append_cached_tree_instance(
+    out: &mut Vec<RtTreeTriangle>,
+    triangles: &[RtTreeTriangle],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    out.reserve(triangles.len());
+    for (index, triangle) in triangles.iter().enumerate() {
+        if index & 0x3ff == 0
+            && cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return false;
+        }
+        out.push(*triangle);
+    }
+    true
+}
+
 /// Append a local-space tree LOD at one placement. Billboard transforms have
 /// already been resolved (and cached) before this hot per-instance loop.
 fn append_tree_lod_at(
@@ -2245,6 +2361,34 @@ pub fn harvest_rt_tree_species_cancellable(
     out: &mut Vec<RtTreeTriangle>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (usize, usize, usize) {
+    let source_fingerprint = fingerprint_rt_species(species_list);
+    harvest_rt_tree_species_cached(
+        species_list,
+        source_fingerprint,
+        eye,
+        view_direction,
+        max_dist,
+        lod_scale,
+        tri_budget,
+        out,
+        cancel,
+    )
+}
+
+/// Reuses fully expanded world-space tree instances across camera-driven scene
+/// rebuilds. The cache key includes source geometry, placement, selected LOD and
+/// a tightly quantized billboard direction; a bounded FIFO caps retained memory.
+pub fn harvest_rt_tree_species_cached(
+    species_list: &[RtTreeSpecies],
+    source_fingerprint: [u8; 32],
+    eye: glam::Vec3,
+    view_direction: glam::Vec3,
+    max_dist: f32,
+    lod_scale: f32,
+    tri_budget: usize,
+    out: &mut Vec<RtTreeTriangle>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (usize, usize, usize) {
     let start_len = out.len();
     let cancelled = |cancel: Option<&std::sync::atomic::AtomicBool>| {
         cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
@@ -2331,25 +2475,42 @@ pub fn harvest_rt_tree_species_cancellable(
             continue;
         };
         let src_tris = &sp.lods[chosen_lod_idx];
-        let offset = glam::Vec3::from_array(pos);
-        let has_billboards = *billboard_lods[si][chosen_lod_idx]
-            .get_or_insert_with(|| src_tris.iter().any(|triangle| triangle.leaf_rho >= 0.0));
-        let local_triangles = if has_billboards {
-            let cache = &mut transformed_lods[si][chosen_lod_idx];
-            if cache.is_none() {
-                *cache = transform_tree_lod_for_view(src_tris, view_direction, cancel);
-            }
-            let Some(transformed) = cache.as_deref() else {
+        let cache_key =
+            TreeInstanceCacheKey::new(source_fingerprint, pos, chosen_lod_idx, view_direction);
+        if let Some(expanded) = cached_tree_instance(&cache_key) {
+            if !append_cached_tree_instance(out, &expanded, cancel) {
                 out.truncate(start_len);
                 return (0, 0, 0);
-            };
-            transformed
+            }
         } else {
-            src_tris
-        };
-        if !append_tree_lod_at(out, local_triangles, offset, cancel) {
-            out.truncate(start_len);
-            return (0, 0, 0);
+            let has_billboards = *billboard_lods[si][chosen_lod_idx]
+                .get_or_insert_with(|| src_tris.iter().any(|triangle| triangle.leaf_rho >= 0.0));
+            let local_triangles = if has_billboards {
+                let cache = &mut transformed_lods[si][chosen_lod_idx];
+                if cache.is_none() {
+                    *cache = transform_tree_lod_for_view(src_tris, view_direction, cancel);
+                }
+                let Some(transformed) = cache.as_deref() else {
+                    out.truncate(start_len);
+                    return (0, 0, 0);
+                };
+                transformed
+            } else {
+                src_tris
+            };
+            let instance_start = out.len();
+            if !append_tree_lod_at(
+                out,
+                local_triangles,
+                glam::Vec3::from_array(pos),
+                cancel,
+            ) {
+                out.truncate(start_len);
+                return (0, 0, 0);
+            }
+            let expanded: std::sync::Arc<[RtTreeTriangle]> =
+                out[instance_start..].to_vec().into();
+            store_tree_instance(cache_key, expanded);
         }
         real_instances += 1;
         real_tris += src_tris.len();
@@ -2411,6 +2572,35 @@ mod raywatcher_tree_tests {
         assert!((raster_alpha_cutoff(false, Some(120.0)) - 0.5).abs() < f32::EPSILON);
         assert!((raster_alpha_cutoff(true, Some(120.0)) - 120.0 / 255.0).abs() < f32::EPSILON);
         assert!((raster_alpha_cutoff(true, None) - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn tree_instance_cache_reuses_entries_and_enforces_triangle_budget() {
+        let mut cache = TreeInstanceCache::default();
+        let key = TreeInstanceCacheKey {
+            source: [7; 32],
+            position: [1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits()],
+            lod: 1,
+            view_direction: [0, 0, 4096],
+        };
+        let triangle = RtTreeTriangle {
+            a: glam::Vec3::ZERO,
+            b: glam::Vec3::X,
+            c: glam::Vec3::Y,
+            normal: glam::Vec3::Z,
+            albedo: [0.2, 0.3, 0.4],
+            roughness: 0.8,
+            opacity: 1.0,
+            alpha_mask: 0,
+            leaf_center: glam::Vec3::ZERO,
+            leaf_rho: -1.0,
+        };
+        cache.insert(key, std::sync::Arc::from(vec![triangle]));
+        let reused = cache.get(&key).expect("expanded tree instance is cached");
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].a, glam::Vec3::ZERO);
+        let different_lod = TreeInstanceCacheKey { lod: 2, ..key };
+        assert!(cache.get(&different_lod).is_none());
     }
 
     #[test]

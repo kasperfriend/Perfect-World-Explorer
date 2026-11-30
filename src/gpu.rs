@@ -4607,6 +4607,7 @@ impl Renderer {
                 max_distance: detail_radius.min(640.0),
                 lod_scale: tree_lod_scale,
                 triangle_budget: 420_000,
+                source_fingerprint: self.far_trees.rt_species_fingerprint(),
             };
             // Diagnostics log is written immediately on toggle-on and every 4s above.
 

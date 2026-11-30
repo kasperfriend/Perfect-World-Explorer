@@ -90,6 +90,7 @@ pub struct TreeHarvestConfig {
     pub max_distance: f32,
     pub lod_scale: f32,
     pub triangle_budget: usize,
+    pub source_fingerprint: [u8; 32],
 }
 
 /// Camera view frustum (six inward-pointing half-space planes) extracted from a
@@ -494,6 +495,7 @@ fn scene_cache_key(
     hash.update(content_hash.to_le_bytes());
     hash.update((page_tri_budget as u64).to_le_bytes());
     hash.update((tree_harvest.triangle_budget as u64).to_le_bytes());
+    hash.update(tree_harvest.source_fingerprint);
     hash.update([u8::from(skip_cpu_bvh)]);
     for value in view_projection.to_cols_array() {
         hash.update(value.to_bits().to_le_bytes());
@@ -946,8 +948,9 @@ impl Harvester {
                 let near_tree_budget = tree_harvest.triangle_budget.min(120_000);
                 let mut near_tree_tris = Vec::with_capacity(near_tree_budget.min(32_768));
                 let (near_tree_instances, near_tree_count, _) =
-                    crate::far_trees_gpu::harvest_rt_tree_species_cancellable(
+                    crate::far_trees_gpu::harvest_rt_tree_species_cached(
                         tree_species.as_ref(),
+                        tree_harvest.source_fingerprint,
                         tree_harvest.eye,
                         tree_harvest.view_direction,
                         near_radius,
@@ -1065,8 +1068,9 @@ impl Harvester {
                 let tree_started = std::time::Instant::now();
                 let mut tree_tris = Vec::with_capacity(tree_harvest.triangle_budget.min(65_536));
                 let (real_tree_instances, real_tree_tris, tree_budget_skips) =
-                    crate::far_trees_gpu::harvest_rt_tree_species_cancellable(
+                    crate::far_trees_gpu::harvest_rt_tree_species_cached(
                         tree_species.as_ref(),
+                        tree_harvest.source_fingerprint,
                         tree_harvest.eye,
                         tree_harvest.view_direction,
                         tree_harvest.max_distance,
