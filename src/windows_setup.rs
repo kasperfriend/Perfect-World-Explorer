@@ -132,7 +132,10 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) => return None,
+            ) =>
+        {
+            return None
+        }
         Err(error) => {
             eprintln!("[Launcher] enumerating {} failed: {error}", dir.display());
             return None;
@@ -142,11 +145,18 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                eprintln!("[Launcher] reading an entry in {} failed: {error}", dir.display());
+                eprintln!(
+                    "[Launcher] reading an entry in {} failed: {error}",
+                    dir.display()
+                );
                 continue;
             }
         };
-        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
             return Some(entry.path());
         }
     }
@@ -169,9 +179,15 @@ fn default_scene_file(element: &Path) -> PathBuf {
                     Ok(entry) => match entry.file_type() {
                         Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
                         Ok(_) => {}
-                        Err(error) => eprintln!("[Launcher] checking {} failed: {error}", entry.path().display()),
+                        Err(error) => eprintln!(
+                            "[Launcher] checking {} failed: {error}",
+                            entry.path().display()
+                        ),
                     },
-                    Err(error) => eprintln!("[Launcher] reading an entry in {} failed: {error}", maps.display()),
+                    Err(error) => eprintln!(
+                        "[Launcher] reading an entry in {} failed: {error}",
+                        maps.display()
+                    ),
                 }
             }
         }
@@ -492,13 +508,17 @@ pub fn loading_progress(message: String) {
         let mut guard = match lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
-                eprintln!("[LoadingWindow] progress sender mutex was poisoned; recovering sender state");
+                eprintln!(
+                    "[LoadingWindow] progress sender mutex was poisoned; recovering sender state"
+                );
                 poisoned.into_inner()
             }
         };
         if let Some(tx) = guard.as_ref() {
             if tx.send(message).is_err() {
-                eprintln!("[LoadingWindow] progress receiver disconnected; disabling progress delivery");
+                eprintln!(
+                    "[LoadingWindow] progress receiver disconnected; disabling progress delivery"
+                );
                 *guard = None;
             }
         }
@@ -1626,7 +1646,10 @@ fn remembered() -> Option<PathBuf> {
         Ok(data) => data,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("[Launcher] reading remembered client path {} failed: {error}", path.display());
+            eprintln!(
+                "[Launcher] reading remembered client path {} failed: {error}",
+                path.display()
+            );
             return None;
         }
     };
