@@ -356,6 +356,8 @@ pub struct Settings {
     pub volumetric_fog_light_radius_scale: f32,
     /// Scales local point/spot/area/effect-light scattering contribution.
     pub volumetric_fog_local_light_strength: f32,
+    /// Independently authored spherical fog regions, also persisted in settings.ini.
+    pub volumetric_fog_volumes: Vec<super::frame::LocalFogVolume>,
     /// Indirect ray bounces for diffuse transport. `0` means "no diffuse
     /// transport at all", which is a legal way to see direct light only.
     pub bounces: u32,
@@ -446,6 +448,7 @@ impl Default for Settings {
             volumetric_fog_emission_strength: 0.0,
             volumetric_fog_light_radius_scale: 1.0,
             volumetric_fog_local_light_strength: 1.0,
+            volumetric_fog_volumes: Vec::new(),
             bounces: 2,
             samples: 1,
             denoise_iterations: 2,
@@ -520,6 +523,11 @@ impl Settings {
             finite_or(self.volumetric_fog_light_radius_scale, 1.0).clamp(0.25, 4.0);
         self.volumetric_fog_local_light_strength =
             finite_or(self.volumetric_fog_local_light_strength, 1.0).clamp(0.0, 4.0);
+        self.volumetric_fog_volumes.truncate(super::frame::MAX_LOCAL_FOG_VOLUMES);
+        for volume in &mut self.volumetric_fog_volumes {
+            volume.sanitise();
+        }
+        self.volumetric_fog_volumes.retain(|volume| volume.radius > 0.0 && volume.density > 0.0);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
     }
