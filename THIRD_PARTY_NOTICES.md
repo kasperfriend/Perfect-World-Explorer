@@ -16,6 +16,16 @@ build environment. When you download an SDK you get whatever version the
 vendor serves; check the license file that comes **inside** your download —
 it, not this page, is authoritative for your copy.
 
+## NVIDIA Real-time Denoisers (NRD)
+
+NRD is **not vendored or integrated** by this branch. No NRD source, binaries,
+shader bytecode or license file is included, and the package verifier and
+Windows packager do not stage NRD. The Raywatcher checkbox added on the branch
+is state/UI plumbing only; it keeps the existing denoiser active and reports
+that the native backend is unavailable. Do not interpret that checkbox as an
+NRD implementation or redistribute NRD until its exact upstream revision,
+MIT license text, build outputs and packaging provenance have been reviewed.
+
 ## How to supply the SDKs
 
 1. Obtain the SDK from the vendor (links below) and accept its license.
