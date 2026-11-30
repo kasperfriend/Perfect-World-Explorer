@@ -959,7 +959,8 @@ impl Inner {
         if let Some(file) = self.file(channel) {
             match file.write_all(rendered.as_bytes()) {
                 Ok(()) => self.written[index] += rendered.len() as u64,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!("[diagnostics] writing {} log failed: {error}", channel.key());
                     self.files[index] = None;
                 }
             }
@@ -978,24 +979,40 @@ impl Inner {
         let index = channel.index();
         if self.files[index].is_none() {
             let dir = self.dir.clone()?;
-            std::fs::create_dir_all(&dir).ok()?;
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                eprintln!("[diagnostics] creating log folder {} failed: {error}", dir.display());
+                return None;
+            }
             let path = dir.join(format!("{}.log", channel.key()));
             if self.written[index] > MAX_FILE_BYTES {
-                let _ = std::fs::rename(&path, dir.join(format!("{}.log.1", channel.key())));
+                match std::fs::rename(&path, dir.join(format!("{}.log.1", channel.key()))) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => eprintln!("[diagnostics] rotating {} log failed: {error}", channel.key()),
+                }
                 self.written[index] = 0;
             }
-            let mut file = OpenOptions::new()
+            let mut file = match OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
-                .ok()?;
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    eprintln!("[diagnostics] opening {} log {} failed: {error}", channel.key(), path.display());
+                    return None;
+                }
+            };
             let header = format!(
                 "# {} -- {}\n# {}\n",
                 channel.key(),
                 self.session,
                 channel.label()
             );
-            file.write_all(header.as_bytes()).ok()?;
+            if let Err(error) = file.write_all(header.as_bytes()) {
+                eprintln!("[diagnostics] writing {} log header failed: {error}", channel.key());
+                return None;
+            }
             self.written[index] += header.len() as u64;
             self.files[index] = Some(file);
         }
@@ -1131,18 +1148,26 @@ pub fn session(text: impl AsRef<str>) {
     let Some(dir) = dir() else {
         return;
     };
-    std::fs::create_dir_all(&dir).ok();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("[diagnostics] creating session log folder {} failed: {error}", dir.display());
+        return;
+    }
     let stamp = {
         let inner = registry().lock().unwrap_or_else(|e| e.into_inner());
         inner.started.elapsed().as_secs_f32()
     };
     let line = format!("[{stamp:8.3}] {}\n", text.as_ref());
-    if let Ok(mut file) = OpenOptions::new()
+    match OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("session.log"))
     {
-        let _ = file.write_all(line.as_bytes());
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(line.as_bytes()) {
+                eprintln!("[diagnostics] writing session.log failed: {error}");
+            }
+        }
+        Err(error) => eprintln!("[diagnostics] opening session.log failed: {error}"),
     }
 }
 
@@ -1662,13 +1687,25 @@ pub fn suppressed(channel: Channel) -> u64 {
 pub fn clear() {
     let mut inner = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = inner.dir.clone() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("log") {
-                    let _ = std::fs::remove_file(&path);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) == Some("log") {
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => {}
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(error) => eprintln!("[diagnostics] removing log {} failed: {error}", path.display()),
+                                }
+                            }
+                        }
+                        Err(error) => eprintln!("[diagnostics] enumerating log folder {} failed: {error}", dir.display()),
+                    }
                 }
             }
+            Err(error) => eprintln!("[diagnostics] reading log folder {} failed: {error}", dir.display()),
         }
     }
     inner.files.iter_mut().for_each(|f| *f = None);
