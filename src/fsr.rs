@@ -320,7 +320,10 @@ mod provider_selection_tests {
         let fsr_2 = version(2, 3, 0);
         let fsr_3_1 = version(3, 1, 2);
         let fsr_4 = version(4, 0, 1);
-        assert_eq!(choose_version_for_major(&[0, fsr_2, fsr_3_1, fsr_4], 0), Some(fsr_4));
+        assert_eq!(
+            choose_version_for_major(&[0, fsr_2, fsr_3_1, fsr_4], 0),
+            Some(fsr_4)
+        );
         assert_eq!(choose_version_for_major(&[0], 0), None);
     }
 
