@@ -706,6 +706,12 @@ fn allocate_slot_impl(
     dedup_stats: Option<&mut AtlasTileDedupStats>,
 ) -> Result<(crate::texture_atlas::Slot, Option<Builder>), String> {
     if let Some(&slot) = page.slots.get(&key) {
+        if let Some(stats) = dedup_stats {
+            stats.duplicate_tiles += 1;
+            stats.rgba_mip_bytes_saved = stats
+                .rgba_mip_bytes_saved
+                .saturating_add(atlas_tile_mip_bytes(slot.w, slot.h));
+        }
         return Ok((slot, None));
     }
     // Below 512px a later mip's BC block could straddle the slot edge. Large
@@ -1104,6 +1110,12 @@ fn run(
                     }
                 }
                 let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
+                    // The atlas pixels already live on the earlier source page;
+                    // this placement adds geometry but no second atlas tile.
+                    tile_dedup_stats.duplicate_tiles += 1;
+                    tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
+                        .rgba_mip_bytes_saved
+                        .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
                     let target = shared_geometry
                         .entry(shared.source)
                         .or_insert_with(|| Builder::shared(shared.source, shared.height));
