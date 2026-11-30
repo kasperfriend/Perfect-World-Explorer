@@ -4697,10 +4697,13 @@ impl Pipelines {
             if use_spirv_cache {
                 super::shader_cache::create_shader_module(device, label, source)
             } else {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let started = std::time::Instant::now();
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
+                });
+                super::harvest::record_shader_compile_ms(started.elapsed().as_secs_f64() * 1000.0);
+                module
             }
         };
         let gbuf_prep_module = create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);

@@ -341,6 +341,7 @@ fn begin_background_build_timings(build_id: u64) {
         pipeline_prewarm_ms: prewarmed_pipeline_ms,
         ..BuildTimings::default()
     };
+    timings.total_ms = aggregate_build_work_ms(&timings);
     write_build_timing_line(*timings);
 }
 
@@ -416,9 +417,12 @@ fn write_build_timing_line(t: BuildTimings) {
 /// Aggregate worker and device work once. Near-pass time is nested in the
 /// worker elapsed time and must not be added as an independent phase.
 fn aggregate_build_work_ms(timings: &BuildTimings) -> f64 {
+    // Shader-module creation is a nested phase inside pipeline prewarm.
+    // Count the encompassing prewarm once while still reporting shader time
+    // independently for cache-hit/miss diagnostics.
     timings.cpu_build_ms
+        + timings.pipeline_prewarm_ms
         + timings.gpu_upload_ms
-        + timings.shader_compile_ms
         + timings.dxr_blas_tlas_ms
         + timings.dxr_pso_compile_ms
         + timings.dxr_resources_ms
@@ -462,6 +466,7 @@ pub(super) fn record_pipeline_prewarm_ms(ms: f64) {
     let mut timings = LAST_BUILD_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     timings.pipeline_prewarm_ms += ms;
     if timings.build_id != 0 {
+        timings.total_ms = aggregate_build_work_ms(&timings);
         write_build_timing_line(*timings);
     }
 }
@@ -2751,6 +2756,21 @@ pub(crate) fn sample_terrain_tris_height(tris: &[RayTriangle], x: f32, z: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_timing_counts_pipeline_prewarm_once_not_nested_shader_time() {
+        let timings = BuildTimings {
+            cpu_build_ms: 10.0,
+            gpu_upload_ms: 5.0,
+            shader_compile_ms: 2.0,
+            pipeline_prewarm_ms: 4.0,
+            dxr_blas_tlas_ms: 1.0,
+            dxr_pso_compile_ms: 2.0,
+            dxr_resources_ms: 3.0,
+            ..BuildTimings::default()
+        };
+        assert_eq!(aggregate_build_work_ms(&timings), 25.0);
+    }
 
     #[test]
     fn scene_cache_identity_uses_all_256_content_fingerprint_bits() {
