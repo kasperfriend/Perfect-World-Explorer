@@ -143,6 +143,31 @@ def branch_contains_continue(lines, index):
     return False
 
 
+def raw_string_line_mask(lines):
+    """Mark Rust raw-string lines so embedded WGSL is not parsed as Rust.
+
+    Several GPU shaders live in r#"..."# literals. Their if/else and
+    continue statements are shader control flow, not loader fall-through.
+    """
+    mask = []
+    closing = None
+    for line in lines:
+        if closing is not None:
+            mask.append(True)
+            if closing in line:
+                closing = None
+            continue
+        match = re.search(r'r(#+)?"', line)
+        if match is None:
+            mask.append(False)
+            continue
+        mask.append(True)
+        closing = '"' + (match.group(1) or "")
+        if closing in line[match.end():]:
+            closing = None
+    return mask
+
+
 def classify(
     path, lineno, kind, line, context, allowances, enclosing_returns_option=False, by_code=None, source_lines=None
 ):
@@ -168,7 +193,7 @@ def classify(
     window = "\n".join(context)
     logs = re.search(
         r"eprintln!|println!|crate::diag!|diag_keyed!|log::(?:warn|error|info)|"
-        r"off_reason|drop_reason|record_drop|load_status::dropped|"
+        r"off_reason|drop_reason|record_drop|load_status::dropped|send_status\s*\(|"
         r"format!\(\s*\"[^\"]*(?:unsupported|missing|cannot|failed|invalid|skipped)",
         window,
     )
@@ -189,6 +214,14 @@ def classify(
             return None
         # These loops intentionally reject out-of-radius effect/grass candidates.
         if _rel in ("src/gpu.rs", "src/grass_random.rs"):
+            return "probe"
+        # Texture resolution walks every mounted archive until a matching
+        # tag/index pair is found; continuing to the next mount is the search.
+        if _rel == "src/texture_resolution.rs" and "self.mounts.iter()" in window:
+            return "probe"
+        # [DefEnv] also contains settings owned by other subsystems. These
+        # entries are not sky-image candidates; keep scanning for sky_image01..03.
+        if _rel == "src/sky_gpu.rs" and "sky_image01" in window:
             return "probe"
         # World-object visibility filtering increments a per-view counter before
         # continuing, so the skipped placement is accounted for.
@@ -221,14 +254,21 @@ def main():
     unclassified = []
     for path in rust_sources():
         lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
+        raw_string_mask = raw_string_line_mask(lines)
         stop = test_module_start(lines)
         limit = stop if stop is not None else len(lines)
         for i in range(limit):
+            if raw_string_mask[i]:
+                continue
             line = lines[i]
             for kind, rx, _desc in PATTERNS:
                 if not rx.search(line):
                     continue
-                context = lines[max(0, i - 4) : min(limit, i + 6)]
+                # Else branches may send their diagnostic through a helper
+                # several lines into the nested match (for example audio sink
+                # creation); include that complete local branch context.
+                context_end = i + 18 if kind == "else-continue" else i + 6
+                context = lines[max(0, i - 4) : min(limit, context_end)]
                 sig = enclosing_fn(lines, i) if kind == "ok-question" else ""
                 enclosing_returns_option = bool(
                     re.search(r"->\s*Option\s*<", sig)
