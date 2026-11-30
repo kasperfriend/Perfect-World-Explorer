@@ -274,7 +274,10 @@ impl Drop for DlssFrameGeneration {
         if !self.handle.is_null() {
             let result = unsafe { (self.api.release_feature)(self.handle) };
             if !crate::dlss::succeeded(result) {
-                crate::dlss::diag(&format!("[DLSS FG] releasing frame-generation feature failed ({})", crate::dlss::result_name(result)));
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] releasing frame-generation feature failed ({})",
+                    crate::dlss::result_name(result)
+                ));
             }
             self.handle = std::ptr::null_mut();
         }
