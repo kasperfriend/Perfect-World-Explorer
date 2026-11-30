@@ -2977,10 +2977,11 @@ mod tests {
         assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 44));
         let changed_since = harvester.content_dirty_since.unwrap();
         assert!(changed_since > previous_since);
-        assert_eq!(
-            harvester.content_dirty_key,
-            Some((5, 44, (1200.0_f32 / 128.0).round() as u32))
-        );
+        let far_bucket = (1200.0_f32 / 128.0).round() as u32;
+        assert_eq!(harvester.content_dirty_key, Some((5, 44, far_bucket)));
+        // Simulate a build for the earlier snapshot still running while newer
+        // content arrived; its old quiet window must not carry into this key.
+        harvester.content_dirty_key = Some((5, 43, far_bucket));
         // Once the quiet window expires, exactly the newest observed keys are
         // eligible for one rebuild; earlier intermediate generations are gone.
         harvester.content_dirty_since = Some(
