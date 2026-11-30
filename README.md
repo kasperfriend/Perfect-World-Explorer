@@ -428,6 +428,26 @@ full content hash to avoid a multi-gigabyte scan on every launch. If a client
 archive is replaced while preserving both metadata values, delete the derived
 world-page cache to force a rebuild.
 
+### Cluster LOD (experimental)
+
+Settings → Graphics exposes two opt-in controls:
+
+- **Distant scenery LOD (faster, same look)** enables cluster-based simplification
+  for static distant scenery. It is off by default and is intended to take effect
+  when the world is next loaded. Pages without generated cluster data must keep
+  using the full-detail scenery path.
+- **Compressed LOD vertices (saves memory, slight precision loss)** is enabled
+  only while the first checkbox is checked. It is intended to store cluster
+  positions as 16-bit values relative to each cluster's bounds and normals as
+  signed normalized 8-bit values. It is off by default.
+
+**Implementation status of this branch:** the offline cluster builder, settings,
+CPU selection reference and WGSL selection shader are present, but GPU page-cache
+loading, selection dispatch, indirect scenery draws, eviction/streaming, vertex
+quantization and image-comparison verification are not yet connected. The
+existing full-detail renderer and full-detail ray-tracing geometry remain the
+active paths. This is not yet an owner-smoke-test build.
+
 ### RAM-first lossless terrain cache
 
 The viewer now writes validated terrain heights/normals directly into
