@@ -531,8 +531,7 @@ fn local_moments(current: &ColourField, depth: &Field, x: u32, y: u32) -> (Vec3,
             let sample_depth = depth.get(sx as u32, sy as u32);
             let both_finite = centre_depth.is_finite() && sample_depth.is_finite();
             if both_finite {
-                let relative =
-                    (centre_depth - sample_depth).abs() / centre_depth.max(1e-3);
+                let relative = (centre_depth - sample_depth).abs() / centre_depth.max(1e-3);
                 if relative > 0.1 {
                     continue;
                 }
@@ -634,12 +633,7 @@ pub fn atrous(
 }
 
 /// One à-trous pass over a scalar field (the moments).
-pub fn atrous_scalar(
-    src: &Field,
-    frame: &Frame,
-    step: i32,
-    config: &DenoiseConfig,
-) -> Field {
+pub fn atrous_scalar(src: &Field, frame: &Frame, step: i32, config: &DenoiseConfig) -> Field {
     let (w, h) = (src.w, src.h);
     let mut out = src.clone();
     for y in 0..h {
@@ -679,11 +673,7 @@ pub fn atrous_scalar(
 
 /// A small fixed-radius pass over a scalar field, used for the AO and hit-distance
 /// channels where a full wavelet chain is overkill.
-pub fn filter_scalar(
-    src: &Field,
-    frame: &Frame,
-    config: &DenoiseConfig,
-) -> Field {
+pub fn filter_scalar(src: &Field, frame: &Frame, config: &DenoiseConfig) -> Field {
     let mut out = atrous_scalar(src, frame, 1, config);
     out = atrous_scalar(&out, frame, 2, config);
     out
