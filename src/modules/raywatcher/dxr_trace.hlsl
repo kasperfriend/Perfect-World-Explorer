@@ -1358,7 +1358,11 @@ void fog_froxel_inject(uint3 id) {
     float sigma_t = base_density * fog_density(position) * range_fade;
     // Avoid all shadow and local-light work for effectively empty medium cells.
     if (sigma_t <= max(base_density * 0.015, 1e-7)) {
-        fog_froxel_write(fog_froxel_cell_index(id.x, id.y, id.z), 0.0, 0.0, 0.0);
+        fog_froxel_write(
+            fog_froxel_cell_index(id.x, id.y, id.z),
+            float4(0.0, 0.0, 0.0, 0.0),
+            float4(0.0, 0.0, 0.0, 0.0),
+            float4(0.0, 0.0, 0.0, 0.0));
         return;
     }
 
