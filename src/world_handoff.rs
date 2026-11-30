@@ -31,7 +31,10 @@ fn remove_marker(operation: &str, path: &std::path::Path) {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("[world handoff] {operation} {} failed: {error}", path.display()),
+        Err(error) => eprintln!(
+            "[world handoff] {operation} {} failed: {error}",
+            path.display()
+        );
     }
 }
 
@@ -162,7 +165,10 @@ impl Files {
             focus: root.join(format!("{stem}.focus")),
             hwnd: root.join(format!("{stem}.hwnd")),
         };
-        report_io("initialize focus marker", fs::write(&files.focus, b"focused"));
+        report_io(
+            "initialize focus marker",
+            fs::write(&files.focus, b"focused"),
+        );
         for (label, path) in [
             ("remove stale HWND marker", &files.hwnd),
             ("remove stale ready marker", &files.ready),
@@ -193,7 +199,10 @@ impl Files {
             Ok(status) => status == b"focused",
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
-                eprintln!("[world handoff] reading focus marker {} failed: {error}", self.focus.display());
+                eprintln!(
+                    "[world handoff] reading focus marker {} failed: {error}",
+                    self.focus.display()
+                );
                 false
             }
         }
@@ -204,17 +213,26 @@ impl Files {
             Ok(value) => match value.trim().parse::<u64>() {
                 Ok(hwnd) if hwnd != 0 => Some(hwnd),
                 Ok(_) => {
-                    eprintln!("[world handoff] HWND marker {} contains a null handle", self.hwnd.display());
+                    eprintln!(
+                        "[world handoff] HWND marker {} contains a null handle",
+                        self.hwnd.display()
+                    );
                     None
                 }
                 Err(error) => {
-                    eprintln!("[world handoff] parsing HWND marker {} failed: {error}", self.hwnd.display());
+                    eprintln!(
+                        "[world handoff] parsing HWND marker {} failed: {error}",
+                        self.hwnd.display()
+                    );
                     None
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                eprintln!("[world handoff] reading HWND marker {} failed: {error}", self.hwnd.display());
+                eprintln!(
+                    "[world handoff] reading HWND marker {} failed: {error}",
+                    self.hwnd.display()
+                );
                 None
             }
         }
@@ -351,7 +369,10 @@ pub fn is_handoff_child() -> bool {
 /// the old foreground process reads this file and may activate that HWND.
 pub fn publish_window_handle(hwnd: usize) {
     if let Some(path) = std::env::var_os(HWND_ENV).map(PathBuf::from) {
-        report_io("publish replacement HWND", fs::write(&path, hwnd.to_string()));
+        report_io(
+            "publish replacement HWND",
+            fs::write(&path, hwnd.to_string()),
+        );
     }
 }
 
@@ -359,7 +380,10 @@ pub fn publish_window_handle(hwnd: usize) {
 /// overlay. A short direct write avoids a second IPC service or pipe lifetime.
 pub fn publish_progress(message: &str) {
     if let Some(path) = std::env::var_os(STATUS_ENV).map(PathBuf::from) {
-        report_io("publish loading progress", fs::write(&path, message.as_bytes()));
+        report_io(
+            "publish loading progress",
+            fs::write(&path, message.as_bytes()),
+        );
     }
 }
 
@@ -367,7 +391,10 @@ pub fn publish_progress(message: &str) {
 /// this status as a failure even if the child has not exited yet.
 pub fn publish_failure(reason: &str) {
     if let Some(path) = std::env::var_os(STATUS_ENV).map(PathBuf::from) {
-        report_io("publish child failure", fs::write(&path, format!("{FAILED_PREFIX}{reason}")));
+        report_io(
+            "publish child failure",
+            fs::write(&path, format!("{FAILED_PREFIX}{reason}")),
+        );
     }
 }
 
