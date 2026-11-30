@@ -327,6 +327,31 @@ fn record_near_pass_ms(build_id: u64, ms: f64) {
     });
 }
 
+const MAX_BUILD_TIMING_LOG_ENTRIES: usize = 256;
+
+/// Replace the current build's row and retain only the newest diagnostic rows.
+/// Phase updates rewrite the active row, so one slow startup cannot grow this
+/// file without bound over the lifetime of the application.
+fn updated_build_timing_log(
+    previous: &str,
+    current_prefix: &str,
+    current_line: &str,
+    max_entries: usize,
+) -> String {
+    let keep = max_entries.max(1).saturating_sub(1);
+    let mut entries: Vec<&str> = previous
+        .lines()
+        .filter(|entry| !entry.starts_with(current_prefix))
+        .collect();
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
+    }
+    entries.push(current_line.trim_end());
+    let mut output = entries.join("\n");
+    output.push('\n');
+    output
+}
+
 fn write_build_timing_line(t: BuildTimings) {
     use std::fmt::Write as _;
     let dir = crate::diagnostics::dir().unwrap_or_else(crate::diagnostics::default_log_dir);
@@ -349,16 +374,12 @@ fn write_build_timing_line(t: BuildTimings) {
     );
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
     let prefix = format!("build={} ", t.build_id);
-    let mut contents = previous
-        .lines()
-        .filter(|existing| !existing.starts_with(&prefix))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !contents.is_empty() {
-        contents.push('\n');
-    }
-    contents.push_str(line.trim_end());
-    contents.push('\n');
+    let contents = updated_build_timing_log(
+        &previous,
+        &prefix,
+        &line,
+        MAX_BUILD_TIMING_LOG_ENTRIES,
+    );
     if let Err(error) = std::fs::write(&path, contents) {
         eprintln!(
             "[Raywatcher] cannot write timing log {}: {error}",
@@ -3765,6 +3786,17 @@ mod tests {
             harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&cancel));
         }
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn build_timing_log_replaces_rows_and_keeps_a_bounded_recent_history() {
+        let previous = "build=1 old\nbuild=2 old\nbuild=3 old\n";
+        let updated = updated_build_timing_log(previous, "build=2 ", "build=2 new", 3);
+        assert_eq!(updated, "build=1 old\nbuild=3 old\nbuild=2 new\n");
+
+        let next = updated_build_timing_log(&updated, "build=4 ", "build=4 new", 3);
+        assert_eq!(next, "build=3 old\nbuild=2 new\nbuild=4 new\n");
+        assert_eq!(next.lines().count(), 3);
     }
 
     #[test]
