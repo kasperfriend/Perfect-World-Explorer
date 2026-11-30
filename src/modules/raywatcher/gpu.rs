@@ -1606,6 +1606,7 @@ fn volume_local_light(
     var shadow_selected_radiance_2 = vec3<f32>(0.0);
     var shadow_selected_source_radius_2 = 0.0;
     var all_radiance = vec3<f32>(0.0);
+    var unshadowed_radiance = vec3<f32>(0.0);
 
     loop {
         if (stack_len == 0u) { break; }
@@ -1698,6 +1699,8 @@ fn volume_local_light(
                         shadow_selected_source_radius_2 = source_radius;
                     }
                     shadow_total_score = updated_total;
+                } else {
+                    unshadowed_radiance = unshadowed_radiance + contribution;
                 }
             }
         } else {
@@ -1714,27 +1717,35 @@ fn volume_local_light(
     if (shadows_enabled && params.point_light_meta.y > 0.5 && shadow_total_score > 0.0) {
         var shadow_estimate = vec3<f32>(0.0);
         var shadow_samples = 0.0;
-        if (shadow_selected_index != 0xffffffffu && shadow_selected_distance > 0.8) {
-            let penumbra = clamp(shadow_selected_distance * 0.0012
-                + shadow_selected_source_radius / max(shadow_selected_distance, 1.0), 0.006, 0.12);
-            let visibility = fog_soft_point_visibility(
-                position, shadow_selected_direction, shadow_selected_distance,
-                seed ^ (shadow_selected_index * 0x9e3779b9u), penumbra);
+        if (shadow_selected_index != 0xffffffffu) {
+            var visibility = 1.0;
+            if (shadow_selected_distance > 0.8) {
+                let penumbra = clamp(shadow_selected_distance * 0.0012
+                    + shadow_selected_source_radius / max(shadow_selected_distance, 1.0), 0.006, 0.12);
+                visibility = fog_soft_point_visibility(
+                    position, shadow_selected_direction, shadow_selected_distance,
+                    seed ^ (shadow_selected_index * 0x9e3779b9u), penumbra);
+            }
             shadow_estimate = shadow_estimate + shadow_selected_radiance
                 * (shadow_total_score / max(shadow_selected_score, 1e-5)) * visibility;
             shadow_samples = shadow_samples + 1.0;
         }
-        if (shadow_selected_index_2 != 0xffffffffu && shadow_selected_distance_2 > 0.8) {
-            let penumbra = clamp(shadow_selected_distance_2 * 0.0012
-                + shadow_selected_source_radius_2 / max(shadow_selected_distance_2, 1.0), 0.006, 0.12);
-            let visibility = fog_soft_point_visibility(
-                position, shadow_selected_direction_2, shadow_selected_distance_2,
-                seed ^ (shadow_selected_index_2 * 0x85ebca6bu) ^ 0xc2b2ae35u, penumbra);
+        if (shadow_selected_index_2 != 0xffffffffu) {
+            var visibility = 1.0;
+            if (shadow_selected_distance_2 > 0.8) {
+                let penumbra = clamp(shadow_selected_distance_2 * 0.0012
+                    + shadow_selected_source_radius_2 / max(shadow_selected_distance_2, 1.0), 0.006, 0.12);
+                visibility = fog_soft_point_visibility(
+                    position, shadow_selected_direction_2, shadow_selected_distance_2,
+                    seed ^ (shadow_selected_index_2 * 0x85ebca6bu) ^ 0xc2b2ae35u, penumbra);
+            }
             shadow_estimate = shadow_estimate + shadow_selected_radiance_2
                 * (shadow_total_score / max(shadow_selected_score_2, 1e-5)) * visibility;
             shadow_samples = shadow_samples + 1.0;
         }
-        if (shadow_samples > 0.0) { radiance = shadow_estimate / shadow_samples; }
+        if (shadow_samples > 0.0) {
+            radiance = unshadowed_radiance + shadow_estimate / shadow_samples;
+        }
     }
     let peak = max(radiance.x, max(radiance.y, radiance.z));
     return max(radiance, vec3<f32>(0.0))
