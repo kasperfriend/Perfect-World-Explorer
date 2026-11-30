@@ -462,11 +462,11 @@ impl TerrainGpu {
                 native_n[group] += 1;
                 tex_map.push(index | ((group as u32 + 3) << 28));
                 crate::terrain_upload::upload(queue, &native_textures[group], &img.source, index)?;
-                // A submit bounds upload staging; a wait every eight sources
-                // also caps in-flight allocations on shared-memory adapters.
+                // Submit each batch and poll non-blockingly. Queue ordering keeps
+                // later world draws behind these uploads without stalling startup.
                 if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
                     queue.submit(std::iter::empty());
-                    device.poll(wgpu::Maintain::Wait);
+                    device.poll(wgpu::Maintain::Poll);
                 }
                 continue;
             }
@@ -537,11 +537,11 @@ impl TerrainGpu {
                 };
                 side = next;
             }
-            // wgpu keeps write_texture staging alive until submission. Bound
-            // peak memory even when maximum-quality terrain uses 1024px images.
+            // Submit each decoded image batch and let completed uploads retire
+            // while the CPU prepares the next images; never wait for the GPU here.
             if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
                 queue.submit(std::iter::empty());
-                device.poll(wgpu::Maintain::Wait);
+                device.poll(wgpu::Maintain::Poll);
             }
         }
         let masks = upload_masks(device, queue, m, &tex_map)?;
@@ -1138,11 +1138,11 @@ fn upload_masks(
             } else {
                 if layer_id / per_page != page_id {
                     upload_page(&page, page_id);
-                    // Prevent queued 16 MiB mask pages from accumulating
-                    // alongside decoded terrain images and lightmaps.
+                    // Submit mask pages in small batches; the nonblocking poll
+                    // advances copies without serializing CPU terrain decoding.
                     if page_id % 2 == 1 {
                         queue.submit(std::iter::empty());
-                        device.poll(wgpu::Maintain::Wait);
+                        device.poll(wgpu::Maintain::Poll);
                     }
                     page.fill(0);
                     page_id += 1;
@@ -1174,7 +1174,7 @@ fn upload_masks(
     }
     upload_page(&page, page_id);
     queue.submit(std::iter::empty());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::Maintain::Poll);
     drop(page);
     let area_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("terrain areas"),
@@ -1466,11 +1466,10 @@ fn load_lightmaps(
                 }
             }
         }
-        // write_texture staging belongs to wgpu until the next submission.
-        // Wait periodically to cap temporary upload memory on slower GPUs.
+        // Submit lightmap batches and poll without waiting for GPU completion.
         if si % 4 == 3 || si + 1 == t.subterrain_names.len() {
             queue.submit(std::iter::empty());
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::Maintain::Poll);
         }
     }
     // An unbound area still owns an atlas slot, so fill it with a neutral tile
@@ -1513,7 +1512,7 @@ fn load_lightmaps(
             }
         }
         queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::Maintain::Poll);
     }
     eprintln!(
         "Loaded {} terrain lightmap areas ({} with authored night maps, {} day-only, {} unbound) at {}px ({})",

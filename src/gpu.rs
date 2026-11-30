@@ -2526,12 +2526,14 @@ impl Renderer {
             &reflected_uniform,
         )?;
         // Material masks and DDS buffers are no longer needed once uploaded.
-        // Flush staging before adding native-size scenery pages to cap peak memory.
+        // Submit the final terrain batch and allow completed copies to retire
+        // without blocking the initial world setup. Later scenery uploads are
+        // ordered on the same queue behind these texture writes.
         drop(terrain_upload);
         t.materials.release_gpu_source();
         t.heights.trim();
         queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::Maintain::Poll);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world WGSL"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
