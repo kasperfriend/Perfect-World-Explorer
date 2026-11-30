@@ -7450,7 +7450,7 @@ mod reflection_sampling_regression_tests {
             2,
             "constructor and resize must sample the shared output allocation for the trace"
         );
-        assert!(!GPU_SOURCE.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture"));
+        assert!(!production_source.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture"));
         let trace = GPU_SOURCE
             .find("label: Some(\"raywatcher trace\"),\n                timestamp_writes: None,")
             .expect("trace dispatch");
