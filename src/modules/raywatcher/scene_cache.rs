@@ -53,7 +53,7 @@ fn prune_cache_dir_to(root: &Path, protected: &Path, max_bytes: u64) {
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == protected || path.extension().is_none_or(|extension| extension != "scene") {
+        if path.extension().map_or(true, |extension| extension != "scene") {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -64,8 +64,10 @@ fn prune_cache_dir_to(root: &Path, protected: &Path, max_bytes: u64) {
         }
         let size = metadata.len();
         total_bytes = total_bytes.saturating_add(size);
-        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-        files.push((modified, size, path));
+        if path != protected {
+            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+            files.push((modified, size, path));
+        }
     }
     files.sort_by_key(|(modified, _, _)| *modified);
     for (_, size, path) in files {
