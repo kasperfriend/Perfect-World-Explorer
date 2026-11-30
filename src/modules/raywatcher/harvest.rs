@@ -458,6 +458,8 @@ pub struct Harvester {
     /// alone does not stop its CPU work.
     pending_bg_cancel: Option<std::sync::Arc<AtomicBool>>,
     last_build_finished: Option<std::time::Instant>,
+    /// Start of the current coalescing window for streamed content changes.
+    content_dirty_since: Option<std::time::Instant>,
     /// Why the last build was refused or clipped, for the tab.
     pub note: Option<String>,
     /// Triangles in the last build.
@@ -551,7 +553,7 @@ impl Harvester {
     /// (`>= max(256, 0.25 * view_distance)` horizontal camera travel) or world
     /// content/config changes.
     pub fn needs_frustum_rebuild(
-        &self,
+        &mut self,
         config: HarvestConfig,
         eye: Vec3,
         view_distance: f32,
@@ -562,16 +564,22 @@ impl Harvester {
             return true;
         }
         let far_bucket = (view_distance / 128.0).round() as u32;
-        // World/config changes are correctness invalidations, not camera-motion
-        // churn. Never hide newly streamed pages or terrain behind the movement
-        // cooldown; only apply hysteresis after the content keys match.
-        if self.last_build_config != Some(config)
-            || self.last_build_terrain_gen != terrain_generation
-            || self.last_build_content_hash != content_hash
-            || self.last_build_far_bucket != far_bucket
-        {
+        // A deliberate harvest-config change is user-controlled and may take
+        // effect immediately. Streamed terrain/pages and far-bucket changes,
+        // however, are noisy while the world is still loading: coalesce them
+        // into one rebuild using the newest snapshot after the quiet window.
+        if self.last_build_config != Some(config) {
+            self.content_dirty_since = None;
             return true;
         }
+        let content_changed = self.last_build_terrain_gen != terrain_generation
+            || self.last_build_content_hash != content_hash
+            || self.last_build_far_bucket != far_bucket;
+        if content_changed {
+            let dirty_since = self.content_dirty_since.get_or_insert_with(std::time::Instant::now);
+            return dirty_since.elapsed() >= std::time::Duration::from_millis(1500);
+        }
+        self.content_dirty_since = None;
         if let Some(t) = self.last_build_finished {
             if t.elapsed() < std::time::Duration::from_millis(1500) {
                 return false;
@@ -589,7 +597,7 @@ impl Harvester {
     /// Fast-path cache check for [`Self::scene_frustum`].
     #[allow(clippy::too_many_arguments)]
     pub fn cached_if_unchanged_frustum(
-        &self,
+        &mut self,
         config: HarvestConfig,
         eye: Vec3,
         _view_forward: Vec3,
@@ -2739,7 +2747,7 @@ mod tests {
     }
 
     #[test]
-    fn content_changes_bypass_camera_rebuild_cooldown() {
+    fn content_changes_coalesce_until_the_quiet_window_expires() {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::Z;
@@ -2748,30 +2756,41 @@ mod tests {
         let ground = |_x: f32, _z: f32| 0.0;
         let config = HarvestConfig::default();
         let _ = harvester.scene_frustum(
-            config,
-            eye,
-            forward,
-            vp,
-            1200.0,
-            2.0,
-            1,
-            42,
-            Some(&ground),
-            &[],
-            &[],
-            &[],
+            config, eye, forward, vp, 1200.0, 2.0, 1, 42,
+            Some(&ground), &[], &[], &[],
         );
-        // Simulate a just-completed background build. Camera-only movement is
-        // throttled, but streamed content/terrain changes must rebuild now.
+        // The original build just finished. Multiple streamed-generation and
+        // content-hash bumps during loading share one 1.5 s quiet window.
         harvester.last_build_finished = Some(std::time::Instant::now());
-        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 43));
+        for generation in 2..=5 {
+            assert!(
+                !harvester.needs_frustum_rebuild(config, eye, 1200.0, generation, 42),
+                "generation {generation} must be coalesced while the window is active"
+            );
+        }
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 43));
+        assert_eq!(harvester.content_dirty_since, harvester.content_dirty_since);
+        // Once the quiet window expires, exactly the newest observed keys are
+        // eligible for one rebuild; earlier intermediate generations are gone.
+        harvester.content_dirty_since = Some(
+            std::time::Instant::now() - std::time::Duration::from_millis(1501),
+        );
+        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 43));
+        // Simulate poll_background_build publishing the latest snapshot. The
+        // dirty state clears and another rebuild is not immediately requested.
+        harvester.last_build_terrain_gen = 5;
+        harvester.last_build_content_hash = 43;
+        harvester.last_build_far_bucket = (1200.0_f32 / 128.0).round() as u32;
+        harvester.last_build_finished = Some(std::time::Instant::now());
+        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 5, 43));
         let changed_config = HarvestConfig {
             radius: config.radius + 1.0,
             ..config
         };
-        assert!(harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 1, 42));
+        assert!(
+            harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 5, 43),
+            "an intentional config change remains immediate"
+        );
     }
 
     #[test]
