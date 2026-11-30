@@ -898,6 +898,7 @@ impl AmbiencePlayer {
             last_volume: -1.,
             last_check: Instant::now() - std::time::Duration::from_secs(2),
             status,
+            worker_error: None,
             #[cfg(windows)]
             tx,
             #[cfg(windows)]

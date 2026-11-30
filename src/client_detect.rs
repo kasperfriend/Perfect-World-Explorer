@@ -904,20 +904,34 @@ fn resource_game_version(exe: &ExecutableInfo) -> Option<String> {
         })
 }
 
-fn parse_release_version_bytes(bytes: &[u8]) -> Option<String> {
+fn parse_release_version_bytes(bytes: &[u8], source: &str) -> Option<String> {
     // A release marker is a few bytes of text. Anything larger is a different
     // file wearing the name, and reading it into a label would be noise.
     if bytes.len() > 4096 {
+        eprintln!(
+            "[ClientDetect] release marker {source} is {} bytes (maximum 4096); ignoring it",
+            bytes.len()
+        );
         return None;
     }
-    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let text = match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("[ClientDetect] release marker {source} is not valid UTF-8: {error}");
+            return None;
+        }
+    };
     let text = text
         .trim()
         .trim_matches('\u{feff}')
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    (!text.is_empty()).then_some(text)
+    if text.is_empty() {
+        eprintln!("[ClientDetect] release marker {source} is empty");
+        return None;
+    }
+    Some(text)
 }
 
 fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, String)> {
@@ -942,7 +956,7 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
                         return None;
                     }
                 };
-                if let Some(version) = parse_release_version_bytes(&bytes) {
+                if let Some(version) = parse_release_version_bytes(&bytes, &format!("{}:config/element/version.sw", pack_path.display())) {
                     return Some((version, "configs.pck:config/element/version.sw".into()));
                 }
             }
@@ -967,7 +981,7 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
                         return None;
                     }
                 };
-                if let Some(version) = parse_release_version_bytes(&bytes) {
+                if let Some(version) = parse_release_version_bytes(&bytes, &format!("{}:config/element/version.sw", pack_path.display())) {
                     return Some((version, "configs.pck:config/element/version.sw".into()));
                 }
             }
@@ -989,7 +1003,7 @@ fn read_release_version_from_configs_pck(element: &Path) -> Option<(String, Stri
 fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     if let Some(path) = find_file(element, "config/element/version.sw") {
         if let Some(bytes) = io_probe("reading element release marker", &path, fs::read(&path)) {
-            if let Some(version) = parse_release_version_bytes(&bytes) {
+            if let Some(version) = parse_release_version_bytes(&bytes, &path.display().to_string()) {
                 return Some((version, format!("element:{}", path.display())));
             }
         }
@@ -997,7 +1011,7 @@ fn release_version_with_source(element: &Path) -> Option<(String, String)> {
     if let Some(parent) = element.parent() {
         if let Some(path) = find_file(parent, "config/element/version.sw") {
             if let Some(bytes) = io_probe("reading parent release marker", &path, fs::read(&path)) {
-                if let Some(version) = parse_release_version_bytes(&bytes) {
+                if let Some(version) = parse_release_version_bytes(&bytes, &path.display().to_string()) {
                     return Some((version, format!("parent:{}", path.display())));
                 }
             }
@@ -1157,7 +1171,15 @@ fn version_utf16_at(blob: &[u8], start: usize, end: usize) -> Option<(String, us
         }
         units.push(unit);
     }
-    String::from_utf16(&units).ok().map(|text| (text, pos))
+    match String::from_utf16(&units) {
+        Ok(text) => Some((text, pos)),
+        Err(error) => {
+            eprintln!(
+                "[ClientDetect] malformed UTF-16 in VS_VERSIONINFO string at bytes {start}..{pos}: {error}"
+            );
+            None
+        }
+    }
 }
 
 fn version_node_at(blob: &[u8], pos: usize, end: usize) -> Option<VersionNode> {

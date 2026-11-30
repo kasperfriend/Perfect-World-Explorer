@@ -35,7 +35,7 @@ PATTERNS = [
     ("ok-map", re.compile(r"\.ok\(\)\s*\.\s*(?:map|and_then)\s*\("), "error becomes absence before mapping"),
     ("filter-map-result-ok", re.compile(r"\.filter_map\(Result::ok\)"), "iterator errors discarded"),
     ("let-underscore", re.compile(r"(?<![A-Za-z0-9_])let _ = (?!=)"), "result discarded"),
-    ("else-continue", re.compile(r"\belse \{\s*$"), "branch falls through"),
+    ("else-continue", re.compile(r"^\s*(?:\}\s*)?else \{\s*$"), "branch falls through"),
 ]
 
 # Files that are not loaders on a player's path.
@@ -168,30 +168,28 @@ def classify(
             return "fix"
         return None
     if kind == "else-continue":
+        # This pattern only matches a plain `else { ` branch, not Rust's
+        # `let PATTERN = value else { ... }` guard. Inspect the branch body,
+        # not preceding statements, before calling it a dropped loop item.
+        branch = "\\n".join(context[4:])
+        if "continue;" not in branch:
+            return None
         # Populator deliberately scans multiple donor clips. An incomplete or
         # incompatible animation clip is rejected, then the next candidate is
         # tested; the outer operation keeps searching instead of losing a
-        # loaded record. These are candidate probes, not dropped loader output.
-        if (
-            _rel == "src/modules/populator/mod.rs"
-            and "continue;" in "\\n".join(context[:8])
-        ):
+        # loaded record.
+        if _rel == "src/modules/populator/mod.rs":
             return "probe"
         if (
             _rel == "src/grass_random.rs"
             and "find(|&cell|" in window
-            and "continue;" in window
         ):
             return "probe"
-        # `else { continue; }` only loses a value inside a loop that produces
-        # one. Outside such a loop the next line decides nothing.
-        if "continue;" not in "\n".join(context[:4]):
-            return None
-        return "fix" if not logs else "named"
+        return "named" if logs else "fix"
     if kind == "ok-question":
         # An Option return type is not proof that dropping an I/O error is safe.
         # Only pure, bounds-checked parsing conversions count as candidate probes.
-        parse_context = "\\n".join(context)
+        parse_context = "\n".join(context)
         pure_parse = re.search(
             r"\.try_into\(\)\.ok\(\)\?|"
             r"\.parse::<[^>]+>\(\)\.ok\(\)\?|"

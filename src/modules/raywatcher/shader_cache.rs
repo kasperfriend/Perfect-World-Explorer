@@ -58,7 +58,14 @@ fn encode(key: &[u8; 32], words: &[u32]) -> Option<Vec<u8>> {
     if words.first().copied() != Some(SPIRV_MAGIC) || payload_bytes > MAX_SPIRV_BYTES {
         return None;
     }
-    let word_count = u32::try_from(words.len()).ok()?;
+    if words.len() > u32::MAX as usize {
+        eprintln!(
+            "[Raywatcher shader cache] refusing {} SPIR-V words: the file header stores a u32 word count",
+            words.len()
+        );
+        return None;
+    }
+    let word_count = words.len() as u32;
     let mut bytes = Vec::with_capacity(HEADER_BYTES + payload_bytes);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
