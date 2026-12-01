@@ -14,7 +14,7 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE2";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG002";
-const FORMAT: u64 = 14;
+const FORMAT: u64 = 15;
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
@@ -55,7 +55,7 @@ pub(crate) fn identity(
     }
     let root = element.canonicalize().ok()?;
     let mut hash = Sha256::new();
-    hash.update(b"PWWORLD-FINAL-PAGES-V2");
+    hash.update(b"PWWORLD-FINAL-PAGES-V3");
     hash.update(FORMAT.to_le_bytes());
     hash.update((std::mem::size_of::<crate::gpu::Vertex>() as u64).to_le_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
@@ -92,7 +92,7 @@ pub(crate) fn identity(
 }
 
 fn cache_root() -> PathBuf {
-    crate::app_paths::cache_root().join("world-pages-v1")
+    crate::app_paths::cache_root().join("world-pages-v2")
 }
 fn final_dir(key: &[u8; 32]) -> PathBuf {
     cache_root().join(hex(key))
