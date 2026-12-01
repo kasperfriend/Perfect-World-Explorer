@@ -282,7 +282,6 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     build_bmd_meshlet_lods(&positions, &attributes, &mesh.indices, mode)
 }
 
-
 /// Append meshlet LODs as contiguous per-mesh ranges. Meshlets are an offline
 /// clustering format here, not individual GPU workgroups/draw records.
 pub(crate) fn append_meshlet_lods(
@@ -295,7 +294,11 @@ pub(crate) fn append_meshlet_lods(
     for cluster in clusters {
         page_indices.extend(cluster.lod0.iter().map(|&index| base_vertex + index));
     }
-    let lod0 = LodRange { start: lod0_start, end: page_indices.len() as u32, geometric_error: 0.0 };
+    let lod0 = LodRange {
+        start: lod0_start,
+        end: page_indices.len() as u32,
+        geometric_error: 0.0,
+    };
 
     let has_lod1 = clusters.iter().any(|cluster| {
         cluster.lod1.as_ref().is_some_and(|(indices, error)| {
@@ -315,7 +318,11 @@ pub(crate) fn append_meshlet_lods(
                 page_indices.extend(cluster.lod0.iter().map(|&index| base_vertex + index));
             }
         }
-        LodRange { start, end: page_indices.len() as u32, geometric_error: error_bound }
+        LodRange {
+            start,
+            end: page_indices.len() as u32,
+            geometric_error: error_bound,
+        }
     } else {
         lod0
     };
@@ -329,11 +336,17 @@ pub(crate) fn append_meshlet_lods(
         let start = page_indices.len() as u32;
         let mut error_bound = 0.0f32;
         for cluster in clusters {
-            let candidate = cluster.lod2.as_ref().filter(|(indices, error)| {
-                !indices.is_empty() && error.is_finite() && *error >= 0.0
-            }).or_else(|| cluster.lod1.as_ref().filter(|(indices, error)| {
-                !indices.is_empty() && error.is_finite() && *error >= 0.0
-            }));
+            let candidate = cluster
+                .lod2
+                .as_ref()
+                .filter(|(indices, error)| {
+                    !indices.is_empty() && error.is_finite() && *error >= 0.0
+                })
+                .or_else(|| {
+                    cluster.lod1.as_ref().filter(|(indices, error)| {
+                        !indices.is_empty() && error.is_finite() && *error >= 0.0
+                    })
+                });
             if let Some((indices, error)) = candidate {
                 page_indices.extend(indices.iter().map(|&index| base_vertex + index));
                 error_bound = error_bound.max(*error * transform_scale);
