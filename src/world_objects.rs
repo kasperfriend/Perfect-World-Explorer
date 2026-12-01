@@ -1594,7 +1594,9 @@ fn run(
         },
         world_draw_cmds,
     };
-    let _ = tx.send(done);
+    if tx.send(done).is_err() {
+        return Ok(());
+    }
     // The remaining task is only disk-cache publication. Release the decoded
     // archive/resolver, placement metadata and meshlet working sets before
     // spending CPU on compression so the renderer does not compete with
