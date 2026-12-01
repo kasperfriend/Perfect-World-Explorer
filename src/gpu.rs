@@ -2097,8 +2097,8 @@ struct Renderer {
     model_scene: std::sync::Arc<crate::scene::Scene>,
     /// Previous-frame main-view reversed-Z hierarchy, rebuilt after opaque world draws.
     world_hiz: Option<crate::hiz::Pyramid>,
-    /// Diagnostic opt-out: PW_WORLD_HIZ=0 keeps frustum/LOD culling but skips
-    /// the previous-frame depth pyramid and its per-frame compute work.
+    /// Whether the persisted World settings request previous-frame Hi-Z occlusion.
+    /// The pyramid is allocated at startup, so changing the setting requires restart.
     world_hiz_enabled: bool,
     world_hiz_valid: std::cell::Cell<bool>,
     /// Actual depth/render target extent used for projected-pixel LOD selection.
@@ -2373,17 +2373,6 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
     out
 }
 
-fn world_hiz_enabled_from_env() -> bool {
-    std::env::var("PW_WORLD_HIZ")
-        .map(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-        .unwrap_or(true)
-}
-
 /// Reallocate every size-dependent world render target at the *scaled* render
 /// resolution. The scene depth, water/refraction targets and post chain must
 /// all share one extent: they are combined as attachments in the same render
@@ -2453,6 +2442,7 @@ impl Renderer {
         mut m: MeshData,
         t: &mut Terrain,
         vegetation_authored_mips: bool,
+        world_hiz_enabled: bool,
     ) -> Result<Self, String> {
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
@@ -2945,7 +2935,6 @@ impl Renderer {
         // (`sky_id_day = 0`, `sky_id_night = 1` for this build) after the
         // `sky.lst` rows have been loaded. The machine starts on the day set;
         // the first frame's phase drives the native swap.
-        let world_hiz_enabled = world_hiz_enabled_from_env();
         let world_hiz = if world_hiz_enabled {
             match crate::hiz::Pyramid::new_half_resolution(&device, w, h) {
                 Ok(pyramid) => Some(pyramid),
@@ -2955,7 +2944,7 @@ impl Renderer {
                 }
             }
         } else {
-            crate::diagnostics::session("[WorldCulling] Hi-Z disabled by PW_WORLD_HIZ=0; GPU frustum/LOD culling remains enabled");
+            crate::diagnostics::session("[WorldCulling] Hi-Z disabled in Settings; GPU frustum/LOD culling remains enabled");
             None
         };
         let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
@@ -7779,8 +7768,7 @@ pub fn run(
     // The axial card rule is read by the player, not by this loop, so it has to
     // be published before the first effect is built as well as on every change.
     crate::gfx_player::set_shaft_mode(settings.effect_shaft);
-    let vegetation_authored_mips = settings.vegetation_authored_mips
-        || std::env::var_os("PW_VEGETATION_AUTHORED_MIPS").is_some();
+    let vegetation_authored_mips = settings.vegetation_authored_mips;
     let mut residency = crate::terrain_residency::Residency::default();
     // Nothing is uploaded yet, so the first build always materialises the atlas.
     // The whole-world preload has not started either, so the local scenery is
@@ -7804,6 +7792,7 @@ pub fn run(
         m,
         &mut t,
         vegetation_authored_mips,
+        settings.world_hiz_culling,
     )?;
     // Resolution scaling: the world renders into an offscreen target at a
     // scaled extent and is bilinearly blitted to the full-size composition
@@ -8041,11 +8030,7 @@ pub fn run(
     let mut world_status = String::from("Off");
     let mut world_last_log_at = std::time::Instant::now();
     let mut world_last_logged_pages = 0usize;
-    let world_upload_budget_ms = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.clamp(1, 250))
-        .unwrap_or(40);
+    let mut active_world_build_options: Option<crate::world_objects::WorldBuildOptions> = None;
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
     let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
@@ -9027,28 +9012,34 @@ pub fn run(
                     if settings.fullscreen!=fullscreen_applied {window.set_fullscreen(if settings.fullscreen{Some(Fullscreen::Borderless(window.current_monitor()))}else{None});fullscreen_applied=settings.fullscreen;}
 
                     let want_world=settings.whole_world && !settings.detail.terrain_cutoff && !renderer.detail.terrain_cutoff;
-                    if want_world != world_enabled {
+                    let build_options = crate::world_objects::WorldBuildOptions {
+                        max_page_vertices: settings.world_page_vertices,
+                        meshopt_lods: settings.world_meshopt_lods,
+                        gpu_cache_upload: settings.world_gpu_cache_upload,
+                    };
+                    let build_options_changed = world_enabled
+                        && active_world_build_options != Some(build_options);
+                    if want_world != world_enabled || (want_world && build_options_changed) {
                         world_enabled=want_world;
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
                         world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;renderer.world_hiz_valid.set(false);
                         if world_enabled {
+                         active_world_build_options = Some(build_options);
                          let (tx, rx) = std::sync::mpsc::sync_channel(
                              if crate::objects::unbounded_textures() { 8 } else { 2 },
                          );
                          let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let c=cancel.clone();let root=whole_element.clone();let ornaments=whole_ornaments.clone();
-                            std::thread::Builder::new().name("whole-world-objects".into()).spawn(move ||crate::world_objects::build(root,ornaments,tx,c)).expect("world preload thread");
-                            world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
-                        } else {world_started_at=None;world_status=String::from("Off");}
+                            std::thread::Builder::new().name("whole-world-objects".into()).spawn(move ||crate::world_objects::build(root,ornaments,tx,c,build_options)).expect("world preload thread");
+                            world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;
+                            world_status=if build_options_changed { String::from("Rebuilding world with updated loading settings...") } else { String::from("Loading world objects...") };
+                        } else {active_world_build_options=None;world_started_at=None;world_status=String::from("Off");}
                     }
                 if let Some(rx) = &world_rx {
-                    // Favor completing the explicitly requested whole-world
-                    // preload, but retain a frame-time ceiling so uploads cannot
-                    // monopolize the event loop indefinitely. Raise this via
-                    // PW_WORLD_UPLOAD_BUDGET_MS on machines willing to trade
-                    // frame pacing for faster scenery readiness.
+                    // The persisted World setting trades frame pacing for faster
+                    // scenery readiness; at least one page is still admitted each frame.
                     let upload_deadline = std::time::Instant::now()
-                        + std::time::Duration::from_millis(world_upload_budget_ms);
+                        + std::time::Duration::from_millis(settings.world_upload_budget_ms as u64);
                     let mut uploaded_this_frame = 0usize;
                     while uploaded_this_frame < 64
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
@@ -10649,7 +10640,7 @@ pub fn preview(
     )?;
     let (width, height) = (960u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = Renderer::new(device, queue, fmt, width, height, mesh, &mut t, false)?;
+    let mut renderer = Renderer::new(device, queue, fmt, width, height, mesh, &mut t, false, true)?;
     if std::env::var_os("PW_PREVIEW_WORLD_TEST").is_some() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let root = t.element.clone();
@@ -10660,6 +10651,7 @@ pub fn preview(
                 ornaments,
                 tx,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                crate::world_objects::WorldBuildOptions::default(),
             )
         });
         for msg in rx {
