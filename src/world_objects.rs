@@ -96,7 +96,9 @@ pub(crate) fn build_bmd_meshlet_lods(
         || attributes.iter().flatten().any(|value| !value.is_finite())
         || indices.is_empty()
         || indices.len() % 3 != 0
-        || indices.iter().any(|&index| index as usize >= positions.len())
+        || indices
+            .iter()
+            .any(|&index| index as usize >= positions.len())
     {
         return None;
     }
@@ -108,7 +110,8 @@ pub(crate) fn build_bmd_meshlet_lods(
         bytemuck::cast_slice(positions),
         std::mem::size_of::<[f32; 3]>(),
         0,
-    ).ok()?;
+    )
+    .ok()?;
     let meshlets = match mode {
         MeshOptimizationMode::OpaqueStatic | MeshOptimizationMode::AlphaCutoutStatic => {
             meshopt::clusterize::build_meshlets(indices, &adapter, 64, 124, 0.0)
@@ -120,14 +123,23 @@ pub(crate) fn build_bmd_meshlet_lods(
     }
     let mut output = Vec::with_capacity(meshlets.len());
     for meshlet in meshlets.iter() {
-        if meshlet.vertices.is_empty() || meshlet.triangles.is_empty()
+        if meshlet.vertices.is_empty()
+            || meshlet.triangles.is_empty()
             || meshlet.triangles.len() % 3 != 0
-            || meshlet.triangles.iter().any(|&index| index as usize >= meshlet.vertices.len())
+            || meshlet
+                .triangles
+                .iter()
+                .any(|&index| index as usize >= meshlet.vertices.len())
         {
             return None;
         }
-        let local_indices: Vec<u32> = meshlet.triangles.iter().map(|&index| u32::from(index)).collect();
-        let cluster_positions: Vec<[f32; 3]> = meshlet.vertices
+        let local_indices: Vec<u32> = meshlet
+            .triangles
+            .iter()
+            .map(|&index| u32::from(index))
+            .collect();
+        let cluster_positions: Vec<[f32; 3]> = meshlet
+            .vertices
             .iter()
             .map(|&index| positions[index as usize])
             .collect();
@@ -135,7 +147,8 @@ pub(crate) fn build_bmd_meshlet_lods(
         // meshes. Attribute values contain the transformed normal plus all
         // four packed day/night diffuse channels; cutout meshes do not enter
         // the simplifier at all.
-        let cluster_attributes: Vec<[f32; 13]> = meshlet.vertices
+        let cluster_attributes: Vec<[f32; 13]> = meshlet
+            .vertices
             .iter()
             .map(|&index| attributes[index as usize])
             .collect();
@@ -153,7 +166,8 @@ pub(crate) fn build_bmd_meshlet_lods(
         }
         let diagonal = ((maximum[0] - minimum[0]).powi(2)
             + (maximum[1] - minimum[1]).powi(2)
-            + (maximum[2] - minimum[2]).powi(2)).sqrt();
+            + (maximum[2] - minimum[2]).powi(2))
+        .sqrt();
         let simplify_lod = |fraction: f32, allowed_error: f32| {
             if !mode.supports_simplification() || local_indices.len() < 12 {
                 return None;
@@ -196,12 +210,14 @@ pub(crate) fn build_bmd_meshlet_lods(
             if !world_error.is_finite() {
                 return None;
             }
-            let mapped = simplified.into_iter()
+            let mapped = simplified
+                .into_iter()
                 .map(|local| meshlet.vertices[local as usize])
                 .collect();
             Some((mapped, world_error))
         };
-        let lod0 = local_indices.iter()
+        let lod0 = local_indices
+            .iter()
             .map(|&local| meshlet.vertices[local as usize])
             .collect();
         output.push(MeshletLodData {
@@ -417,25 +433,36 @@ fn projected_geometric_error_pixels(
         max_abs_clip_y = max_abs_clip_y.max(clip.y.abs());
     }
     let row_x = glam::Vec3::new(
-        view_projection.x_axis.x, view_projection.y_axis.x, view_projection.z_axis.x
-    ).length();
+        view_projection.x_axis.x,
+        view_projection.y_axis.x,
+        view_projection.z_axis.x,
+    )
+    .length();
     let row_y = glam::Vec3::new(
-        view_projection.x_axis.y, view_projection.y_axis.y, view_projection.z_axis.y
-    ).length();
+        view_projection.x_axis.y,
+        view_projection.y_axis.y,
+        view_projection.z_axis.y,
+    )
+    .length();
     let row_w = glam::Vec3::new(
-        view_projection.x_axis.w, view_projection.y_axis.w, view_projection.z_axis.w
-    ).length();
+        view_projection.x_axis.w,
+        view_projection.y_axis.w,
+        view_projection.z_axis.w,
+    )
+    .length();
     let inverse_w = 1.0 / nearest_w;
-    let ndc_x_per_world = row_x * inverse_w
-        + max_abs_clip_x * row_w * inverse_w * inverse_w;
-    let ndc_y_per_world = row_y * inverse_w
-        + max_abs_clip_y * row_w * inverse_w * inverse_w;
+    let ndc_x_per_world = row_x * inverse_w + max_abs_clip_x * row_w * inverse_w * inverse_w;
+    let ndc_y_per_world = row_y * inverse_w + max_abs_clip_y * row_w * inverse_w * inverse_w;
     // Frobenius norm upper-bounds the largest singular value of the 2x3
     // projection Jacobian, so this does not underestimate off-axis error.
     let pixel_x = ndc_x_per_world * render_extent.0 as f32 * 0.5;
     let pixel_y = ndc_y_per_world * render_extent.1 as f32 * 0.5;
     let pixels = error * (pixel_x * pixel_x + pixel_y * pixel_y).sqrt();
-    if pixels.is_finite() && pixels >= 0.0 { pixels } else { f32::INFINITY }
+    if pixels.is_finite() && pixels >= 0.0 {
+        pixels
+    } else {
+        f32::INFINITY
+    }
 }
 
 fn selected_lod_range(
@@ -445,13 +472,21 @@ fn selected_lod_range(
 ) -> (u32, u32) {
     if (cmd.lod2.start != cmd.start || cmd.lod2.end != cmd.end)
         && projected_geometric_error_pixels(
-            cmd.lod2.geometric_error, cmd.min, cmd.max, view_projection, render_extent
+            cmd.lod2.geometric_error,
+            cmd.min,
+            cmd.max,
+            view_projection,
+            render_extent,
         ) <= 1.0
     {
         (cmd.lod2.start, cmd.lod2.end)
     } else if (cmd.lod1.start != cmd.start || cmd.lod1.end != cmd.end)
         && projected_geometric_error_pixels(
-            cmd.lod1.geometric_error, cmd.min, cmd.max, view_projection, render_extent
+            cmd.lod1.geometric_error,
+            cmd.min,
+            cmd.max,
+            view_projection,
+            render_extent,
         ) <= 1.0
     {
         (cmd.lod1.start, cmd.lod1.end)
@@ -1237,19 +1272,19 @@ fn run(
                     world_positions.push(pos.to_array());
                     let normal =
                         (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]).normalize_or_zero();
-                    let unpack = |packed: u32| [
-                        (packed & 0xff) as f32 / 255.0,
-                        ((packed >> 8) & 0xff) as f32 / 255.0,
-                        ((packed >> 16) & 0xff) as f32 / 255.0,
-                        ((packed >> 24) & 0xff) as f32 / 255.0,
-                    ];
+                    let unpack = |packed: u32| {
+                        [
+                            (packed & 0xff) as f32 / 255.0,
+                            ((packed >> 8) & 0xff) as f32 / 255.0,
+                            ((packed >> 16) & 0xff) as f32 / 255.0,
+                            ((packed >> 24) & 0xff) as f32 / 255.0,
+                        ]
+                    };
                     let day = unpack(v.day_diffuse);
                     let night = unpack(v.night_diffuse);
                     world_attributes.push([
-                        normal.x, normal.y, normal.z,
-                        v.uv[0], v.uv[1],
-                        day[0], day[1], day[2], day[3],
-                        night[0], night[1], night[2], night[3],
+                        normal.x, normal.y, normal.z, v.uv[0], v.uv[1], day[0], day[1], day[2],
+                        day[3], night[0], night[1], night[2], night[3],
                     ]);
                     page.vertices.push(Vertex {
                         pos: pos.to_array(),
@@ -1268,7 +1303,10 @@ fn run(
                 // order; alpha-cutout meshlets keep their complete silhouettes.
                 let optimization = MeshOptimizationMode::from_baked_kind(kind);
                 let clusters = build_bmd_meshlet_lods(
-                    &world_positions, &world_attributes, &mesh.indices, optimization
+                    &world_positions,
+                    &world_attributes,
+                    &mesh.indices,
+                    optimization,
                 );
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
                 if let Some(clusters) = clusters.filter(|clusters| {
@@ -1277,27 +1315,34 @@ fn run(
                     for (cluster_index, cluster) in clusters.into_iter().enumerate() {
                         let order = base_order | cluster_index as u64;
                         let start = page.indices.len() as u32;
-                        page.indices.extend(cluster.lod0.iter().map(|&index| base + index));
+                        page.indices
+                            .extend(cluster.lod0.iter().map(|&index| base + index));
                         let end = page.indices.len() as u32;
                         if end <= start {
                             continue;
                         }
-                        let lod0 = LodRange { start, end, geometric_error: 0.0 };
+                        let lod0 = LodRange {
+                            start,
+                            end,
+                            geometric_error: 0.0,
+                        };
                         let mut lod1 = lod0;
                         if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
                             !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                             let lod_start = page.indices.len() as u32;
-                            page.indices.extend(indices.iter().map(|&index| base + index));
+                            page.indices
+                                .extend(indices.iter().map(|&index| base + index));
                             lod1 = LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
                                 geometric_error: error,
                             };
                         }
-                        let lod2 = if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error >= 0.0
-                        }) {
+                        let lod2 = if let Some((indices, error)) =
+                            cluster.lod2.filter(|(indices, error)| {
+                                !indices.is_empty() && error.is_finite() && *error >= 0.0
+                            }) {
                             let lod_start = page.indices.len() as u32;
                             page.indices.extend(indices.iter().map(|&index| base + index));
                             LodRange {
@@ -1324,7 +1369,11 @@ fn run(
                     page.indices.extend(mesh.indices.iter().map(|&n| base + n));
                     let range_end = page.indices.len() as u32;
                     if range_end > range_start {
-                        let lod0 = LodRange { start: range_start, end: range_end, geometric_error: 0.0 };
+                        let lod0 = LodRange {
+                            start: range_start,
+                            end: range_end,
+                            geometric_error: 0.0,
+                        };
                         page.placements.push(PlacementRange {
                             start: range_start,
                             end: range_end,
@@ -2065,7 +2114,11 @@ impl GpuCuller {
         } else {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("disabled Hi-Z culler fallback"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -2267,7 +2320,17 @@ impl GpuCuller {
         list: &WorldDrawList,
         frustum: &[[f32; 4]; 6],
     ) -> Option<GpuCullBatch> {
-        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None, None)
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            glam::Mat4::IDENTITY,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn prepare_at_slot(
@@ -2280,7 +2343,15 @@ impl GpuCuller {
         slot: usize,
     ) -> Option<GpuCullBatch> {
         self.prepare_internal(
-            device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None, Some(slot)
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            glam::Mat4::IDENTITY,
+            None,
+            None,
+            Some(slot),
         )
     }
 
@@ -2296,8 +2367,15 @@ impl GpuCuller {
     ) -> Option<GpuCullBatch> {
         let extent = pyramid.source_extent();
         self.prepare_internal(
-            device, queue, encoder, list, frustum, view_projection,
-            Some(pyramid), Some(extent), None
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            view_projection,
+            Some(pyramid),
+            Some(extent),
+            None,
         )
     }
 
@@ -2314,8 +2392,15 @@ impl GpuCuller {
     ) -> Option<GpuCullBatch> {
         let extent = pyramid.source_extent();
         self.prepare_internal(
-            device, queue, encoder, list, frustum, view_projection,
-            Some(pyramid), Some(extent), Some(slot)
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            view_projection,
+            Some(pyramid),
+            Some(extent),
+            Some(slot),
         )
     }
 
@@ -2330,8 +2415,15 @@ impl GpuCuller {
         render_extent: (u32, u32),
     ) -> Option<GpuCullBatch> {
         self.prepare_internal(
-            device, queue, encoder, list, frustum, view_projection,
-            None, Some(render_extent), None
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            view_projection,
+            None,
+            Some(render_extent),
+            None,
         )
     }
 
@@ -2347,8 +2439,15 @@ impl GpuCuller {
         slot: usize,
     ) -> Option<GpuCullBatch> {
         self.prepare_internal(
-            device, queue, encoder, list, frustum, view_projection,
-            None, Some(render_extent), Some(slot)
+            device,
+            queue,
+            encoder,
+            list,
+            frustum,
+            view_projection,
+            None,
+            Some(render_extent),
+            Some(slot),
         )
     }
 
@@ -2405,7 +2504,8 @@ impl GpuCuller {
             mips,
         };
         let slot_index = fixed_slot.unwrap_or_else(|| {
-            self.next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            self.next_slot
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         });
         let (args_buffer, bind) = {
             let mut slots = match self.slots.lock() {
@@ -2652,13 +2752,14 @@ fn try_gpu_cached_page_upload(
     let memory_error = pollster::block_on(device.pop_error_scope());
     let destination = destination_result?;
     if let Some(error) = validation_error.or(memory_error) {
-        return Err(format!("wgpu could not import the DirectStorage buffer: {error}"));
+        return Err(format!(
+            "wgpu could not import the DirectStorage buffer: {error}"
+        ));
     }
 
     // The DirectStorage queue uses the D3D12 device recovered from this same
     // wgpu device. Its status fence/event is complete before wgpu records copies.
-    let support =
-        crate::direct_storage::gpu_decompress_file_chunks(&file, &destination, &ranges)?;
+    let support = crate::direct_storage::gpu_decompress_file_chunks(&file, &destination, &ranges)?;
     crate::diagnostics::session(&format!(
         "[WorldPageCache] DirectStorage GPU GDeflate completed {} page blocks (support=0x{support:08x})",
         ranges.len()
@@ -2864,15 +2965,7 @@ impl GpuPage {
             Arc::new((SIDE, page.used_height, page.atlas.clone()))
         };
         if let Some((vertex, index)) = gpu_buffers {
-            Self::geometry_with_buffers(
-                device,
-                page,
-                normal,
-                reflected,
-                atlas_thumb,
-                vertex,
-                index,
-            )
+            Self::geometry_with_buffers(device, page, normal, reflected, atlas_thumb, vertex, index)
         } else {
             Self::geometry(device, page, normal, reflected, atlas_thumb)
         }
@@ -3182,7 +3275,14 @@ impl GpuPage {
         sdr_only: bool,
     ) {
         Self::draw_world_culled_with_lod(
-            pages, list, pass, reflected, frustum, sdr_only, glam::Mat4::IDENTITY, (0, 0)
+            pages,
+            list,
+            pass,
+            reflected,
+            frustum,
+            sdr_only,
+            glam::Mat4::IDENTITY,
+            (0, 0),
         );
     }
 
@@ -3362,8 +3462,16 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                     page: page_idx,
                     start: 0,
                     end: page.count,
-                    lod1: LodRange { start: 0, end: page.count, geometric_error: 0.0 },
-                    lod2: LodRange { start: 0, end: page.count, geometric_error: 0.0 },
+                    lod1: LodRange {
+                        start: 0,
+                        end: page.count,
+                        geometric_error: 0.0,
+                    },
+                    lod2: LodRange {
+                        start: 0,
+                        end: page.count,
+                        geometric_error: 0.0,
+                    },
                     min: page.page_min,
                     max: page.page_max,
                     has_sdr: page.page_has_sdr,
@@ -3642,8 +3750,16 @@ mod page_tests {
         PlacementRange {
             start,
             end,
-            lod1: LodRange { start, end, geometric_error: 0.0 },
-            lod2: LodRange { start, end, geometric_error: 0.0 },
+            lod1: LodRange {
+                start,
+                end,
+                geometric_error: 0.0,
+            },
+            lod2: LodRange {
+                start,
+                end,
+                geometric_error: 0.0,
+            },
             export_id: 0,
             order,
             visibility: Visibility { reflect, refract },
@@ -3930,7 +4046,21 @@ mod gpu_culler_tests {
         for y in 0..width {
             for x in 0..width {
                 positions.push([x as f32, y as f32, 0.0]);
-                attributes.push([0.0, 0.0, 1.0, x as f32 / width as f32, y as f32 / width as f32, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0]);
+                attributes.push([
+                    0.0,
+                    0.0,
+                    1.0,
+                    x as f32 / width as f32,
+                    y as f32 / width as f32,
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0,
+                    0.5,
+                    0.5,
+                    0.5,
+                    1.0,
+                ]);
             }
         }
         let mut indices = Vec::new();
