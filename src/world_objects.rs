@@ -3840,11 +3840,11 @@ mod gpu_culler_tests {
         assert!(opaque.iter().all(|meshlet| {
             meshlet.lod0.len() % 3 == 0
                 && meshlet.lod0.iter().all(|&index| index < positions.len() as u32)
-                && meshlet.lod1.as_ref().is_none_or(|(lod, error)| {
+                && meshlet.lod1.as_ref().map_or(true, |(lod, error)| {
                     lod.len() >= 3 && lod.len() < meshlet.lod0.len()
                         && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
                 })
-                && meshlet.lod2.as_ref().is_none_or(|(lod, error)| {
+                && meshlet.lod2.as_ref().map_or(true, |(lod, error)| {
                     lod.len() >= 3 && lod.len() < meshlet.lod0.len()
                         && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
                 })
