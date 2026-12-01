@@ -54,9 +54,11 @@ used as occluders.
 - Persistent visibility history is indexed by stable view identity rather
   than the ordinal order in which optional passes happen to execute. Separate
   slots are assigned to main, underwater refraction, above-water refraction,
-  reflection, and map views. A newly frustum-visible placement is drawn for
-  one grace frame; current Hi-Z is then evaluated every frame. Previously
-  occluded state is never treated as current occlusion evidence.
+  reflection, and map views. History is tri-state: outside/not-yet-seen,
+  drawn, or in-frustum-but-occluded. A newly frustum-visible placement is
+  drawn for one grace frame; then an occluded placement stays hidden while
+  current Hi-Z is retested each frame. It therefore does not flicker between
+  grace draws and culls, and disocclusion is detected immediately.
 - GPU compute/indirect submission is used for lists with at least 64 commands
   and within adapter buffer/workgroup limits. Smaller lists, buffer/pipeline
   creation failures, and unsupported limits retain the CPU frustum/LOD path.
