@@ -3959,7 +3959,11 @@ mod gpu_culler_tests {
             start: 0,
             end: 3,
             lod1: LodRange { start: 3, end: 6, geometric_error: 0.004 },
-            lod2: LodRange { start: 6, end: 9, geometric_error: 0.002 },
+            lod2: LodRange {
+                start: 6,
+                end: 9,
+                geometric_error: 1.0 / (500.0f32 * 500.0 + 500.0 * 500.0).sqrt(),
+            },
             min: [-0.5, -0.5, -0.5],
             max: [0.5, 0.5, 0.5],
             has_sdr: false,
@@ -3967,7 +3971,7 @@ mod gpu_culler_tests {
         assert_eq!(
             selected_lod_range(&cmd, glam::Mat4::IDENTITY, (1000, 1000)),
             (6, 9),
-            "0.002 world units projects to exactly one pixel at 1000 px height"
+            "the exact projected-error boundary selects LOD2 at 1000x1000"
         );
         assert_eq!(
             selected_lod_range(&cmd, glam::Mat4::IDENTITY, (2000, 2000)),
