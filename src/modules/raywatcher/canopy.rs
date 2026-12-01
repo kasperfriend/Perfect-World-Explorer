@@ -1521,7 +1521,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             && source_pixel.x < f32(rw) && source_pixel.y < f32(rh);
         if in_bounds && !motion_reprojection_rejected(displacement.x, displacement.y) {
             let old_pixel = clamp(
-                vec2<i32>(source_pixel / vec2<f32>(rw, rh) * vec2<f32>(f32(fw), f32(fh))),
+                vec2<i32>(source_pixel / vec2<f32>(f32(rw), f32(rh)) * vec2<f32>(f32(fw), f32(fh))),
                 vec2<i32>(0),
                 vec2<i32>(i32(fw) - 1, i32(fh) - 1)
             );
