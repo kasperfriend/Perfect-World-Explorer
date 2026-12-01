@@ -149,7 +149,7 @@ struct BucketKey {
 struct TextureEntry {
     // The view keeps the texture alive for the bind groups that reference it.
     #[allow(dead_code)]
-    texture: wgpu::Texture,
+    texture: model_texture_gpu::TrackedTexture,
     view: wgpu::TextureView,
     /// Dominant linear emissive RGB extracted once at load time for RT effect lighting.
     emissive_color: [f32; 3],
@@ -158,7 +158,7 @@ struct TextureEntry {
 struct Bucket {
     pipeline: PipelineKey,
     binding: wgpu::BindGroup,
-    buffer: wgpu::Buffer,
+    buffer: crate::mem_stats::TrackedGpuBuffer,
     /// Vertices the buffer holds; the CPU side is refilled every frame.
     capacity: usize,
     /// Whether `binding` points at the placeholder rather than the real
@@ -180,7 +180,7 @@ pub struct Draw {
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     textures: HashMap<String, TextureEntry>,
     buckets: HashMap<BucketKey, Bucket>,
-    uniform: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
     /// Stand-in used when an element's texture will not load.
@@ -321,23 +321,26 @@ impl Draw {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("GFX effect frame constants"),
-            contents: bytemuck::bytes_of(&Params {
-                matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                clip_plane: [0.; 4],
-                camera: [0.; 4],
-                light: [0.; 4],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
-                water_fog: [0.; 4],
-                eye: [0.; 4],
-                mv_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                prev_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                mv_size: [0.; 4],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GFX effect frame constants"),
+                contents: bytemuck::bytes_of(&Params {
+                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    clip_plane: [0.; 4],
+                    camera: [0.; 4],
+                    light: [0.; 4],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    water_fog: [0.; 4],
+                    eye: [0.; 4],
+                    mv_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    prev_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    mv_size: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+            crate::mem_stats::Category::Other,
+        );
         let binding_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GFX effect binding layout"),
             entries: &[
@@ -427,6 +430,11 @@ impl Draw {
                     height: 1,
                     depth_or_array_layers: 1,
                 },
+            );
+            let texture = model_texture_gpu::TrackedTexture::track(
+                texture,
+                4,
+                "native GFX effect placeholder",
             );
             let view = texture.create_view(&Default::default());
             TextureEntry {
@@ -618,7 +626,13 @@ impl Draw {
                 match self.scratch_index.get(&key) {
                     Some(position) => *position,
                     None => {
-                        let mut verts = self.scratch_pool.pop().unwrap_or_default();
+                        // An empty scratch pool is an allocation miss, not a failed
+                        // load. State that fallback explicitly rather than using
+                        // Default to hide any other value loss.
+                        let mut verts = match self.scratch_pool.pop() {
+                            Some(verts) => verts,
+                            None => Vec::new(),
+                        };
                         verts.clear();
                         self.scratch_index.insert(key.clone(), groups.len());
                         groups.push((key, verts));
@@ -753,12 +767,15 @@ impl Draw {
             if !self.buckets.contains_key(key) {
                 let binding = self.binding_for(device, entry, key.tile);
                 let capacity = vertices.len().next_power_of_two();
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("GFX effect quad batch"),
-                    size: (capacity * std::mem::size_of::<Vertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GFX effect quad batch"),
+                        size: (capacity * std::mem::size_of::<Vertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
                 self.buckets.insert(
                     key.clone(),
                     Bucket {
@@ -787,12 +804,15 @@ impl Draw {
             };
             if vertices.len() > bucket.capacity {
                 bucket.capacity = vertices.len().next_power_of_two();
-                bucket.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("GFX effect quad batch"),
-                    size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("GFX effect quad batch"),
+                        size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
             }
             queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
             self.order.push((key.clone(), vertices.len() as u32));
@@ -962,6 +982,29 @@ impl Draw {
             3=>Float32x4,4=>Float32x3,5=>Float32,
             6=>Float32x4
         ];
+        let targets = if key.motion {
+            vec![
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rg16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ]
+        } else {
+            vec![Some(wgpu::ColorTargetState {
+                format: self.device_format,
+                blend: Some(wgpu::BlendState {
+                    color: component,
+                    alpha: component,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })]
+        };
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -979,24 +1022,7 @@ impl Draw {
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
                     entry_point: if key.motion { "cover" } else { "fs" },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        // The motion twin writes the attachment the shared pass
-                        // reads, which is half-float and never the scene colour.
-                        format: if key.motion {
-                            wgpu::TextureFormat::Rgba16Float
-                        } else {
-                            self.device_format
-                        },
-                        blend: if key.motion {
-                            None
-                        } else {
-                            Some(wgpu::BlendState {
-                                color: component,
-                                alpha: component,
-                            })
-                        },
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &targets,
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1101,7 +1127,11 @@ struct Output {
 // drawn there, and it owns it with the motion of its own surface -- the camera
 // reprojection of the world position the vertex stage carried -- instead of the
 // motion of whatever wall lies behind it.
-@fragment fn cover(v:Output)->@location(0) vec4<f32> {
+struct MotionCoverageOut {
+ @location(0) motion:vec2<f32>,
+ @location(1) coverage:f32,
+};
+@fragment fn cover(v:Output)->MotionCoverageOut {
  if dot(vec4<f32>(v.world,1.),p.clip_plane)<0. {discard;}
  if clamp(textureSample(image,image_sampler,v.uv).a*v.color.a,0.,1.)<0.5 {discard;}
  let cur=p.mv_matrix*vec4<f32>(v.world,1.);
@@ -1109,7 +1139,10 @@ struct Output {
  // In render pixels with y down, `current + motion = previous`, the same
  // convention the shared pass writes for everything else.
  let motion=(prev.xy/prev.w-cur.xy/cur.w)*vec2<f32>(0.5*p.mv_size.x,-0.5*p.mv_size.y);
- return vec4<f32>(motion,1.,0.);
+ var result:MotionCoverageOut;
+ result.motion=motion;
+ result.coverage=1.;
+ return result;
 }
 "#;
 
@@ -1231,7 +1264,7 @@ mod tests {
         device: wgpu::Device,
         queue: wgpu::Queue,
         target: wgpu::Texture,
-        readback: wgpu::Buffer,
+        readback: crate::mem_stats::TrackedGpuBuffer,
     }
 
     fn harness() -> Option<Harness> {
@@ -1262,12 +1295,15 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effect readback"),
-            size: 256 * 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("effect readback"),
+                size: 256 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Some(Harness {
             device,
             queue,
@@ -1407,6 +1443,9 @@ mod tests {
         // wrong way at twice the camera's speed.
         assert!(WGSL.matches("@fragment fn cover(").count() == 1);
         assert!(WGSL.matches("<0.5 {discard;}").count() == 1);
+        assert!(WGSL.contains("struct MotionCoverageOut"));
+        assert!(WGSL.contains("@location(0) motion:vec2<f32>"));
+        assert!(WGSL.contains("@location(1) coverage:f32"));
         let motion =
             "let motion=(prev.xy/prev.w-cur.xy/cur.w)*vec2<f32>(0.5*p.mv_size.x,-0.5*p.mv_size.y);";
         assert!(WGSL.matches(motion).count() == 1);
@@ -1425,7 +1464,7 @@ mod tests {
         harness: &Harness,
         quads: &[EffectQuad],
         current_vp: [[f32; 4]; 4],
-    ) -> ([u8; 8], f32) {
+    ) -> ([u8; 4], u8, f32) {
         let png = grey_png();
         let mut read = |_: &str| Ok(png.clone());
         draw.update(
@@ -1445,12 +1484,22 @@ mod tests {
             depth_or_array_layers: 1,
         };
         let motion = harness.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("effect motion attachment"),
+            label: Some("effect RG16 motion attachment"),
             size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let coverage = harness.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("effect R8 coverage attachment"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -1465,10 +1514,17 @@ mod tests {
             view_formats: &[],
         });
         let motion_view = motion.create_view(&Default::default());
+        let coverage_view = coverage.create_view(&Default::default());
         let depth_view = depth.create_view(&Default::default());
         let colour = harness.target.create_view(&Default::default());
         let pixels = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let coverage_readback = harness.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effect coverage readback"),
             size: 256,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1480,9 +1536,6 @@ mod tests {
             mapped_at_creation: false,
         });
         let mut encoder = harness.device.create_command_encoder(&Default::default());
-        // The colour pass first, as in the renderer: its own pass, its own
-        // attachments, and it leaves depth untouched because a quad slot has no
-        // Z-write.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("effect colour test pass"),
@@ -1507,19 +1560,27 @@ mod tests {
             });
             draw.draw(&mut pass);
         }
-        // Then the motion pass, which is a pass of its own in the renderer too:
-        // the attachment it targets is not the scene colour.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("effect motion test pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &motion_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &motion_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -1533,40 +1594,29 @@ mod tests {
             });
             draw.draw_motion(&harness.queue, &mut pass, current_vp, (4, 4));
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: &motion,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &pixels,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(4),
+        for (texture, buffer, aspect) in [
+            (&motion, &pixels, wgpu::TextureAspect::All),
+            (&coverage, &coverage_readback, wgpu::TextureAspect::All),
+            (&depth, &depths, wgpu::TextureAspect::DepthOnly),
+        ] {
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect,
                 },
-            },
-            size,
-        );
-        encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
-                texture: &depth,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::ImageCopyBuffer {
-                buffer: &depths,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(4),
+                wgpu::ImageCopyBuffer {
+                    buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(4),
+                    },
                 },
-            },
-            size,
-        );
+                size,
+            );
+        }
         harness.queue.submit(Some(encoder.finish()));
         let read = |buffer: &wgpu::Buffer| {
             let slice = buffer.slice(..);
@@ -1581,14 +1631,10 @@ mod tests {
             bytes
         };
         let pixel = read(&pixels);
+        let coverage = read(&coverage_readback)[0];
         let depth = read(&depths);
         let value = f32::from_le_bytes([depth[0], depth[1], depth[2], depth[3]]);
-        (
-            [
-                pixel[0], pixel[1], pixel[2], pixel[3], pixel[4], pixel[5], pixel[6], pixel[7],
-            ],
-            value,
-        )
+        ([pixel[0], pixel[1], pixel[2], pixel[3]], coverage, value)
     }
 
     /// A blended sheet may not write depth, so the motion pass is the only thing
@@ -1613,41 +1659,40 @@ mod tests {
             )),
         )
         .unwrap();
-        // Frame one: an opaque sheet, no camera motion yet, so the packet is
-        // owned (z == 1.0, half float 0x3c00) with a zero vector.
-        let (still, depth) = covered_motion(
+        // Frame one: opaque sheet, zero motion and a separate R8 coverage bit.
+        let (still, still_coverage, depth) = covered_motion(
             &mut draw,
             &harness,
             &[quad("a.png", 5, 6, 0, true, [1., 1., 1., 1.])],
             glam::Mat4::IDENTITY.to_cols_array_2d(),
         );
         // Owned, and the vector is zero because the camera has not moved.
-        assert!([still[4], still[5]] == [0x00, 0x3c]);
-        assert!(still[..4].iter().all(|byte| *byte == 0));
-        assert!(still[6..].iter().all(|byte| *byte == 0));
+        assert!(still.iter().all(|byte| *byte == 0));
+        assert_eq!(still_coverage, 255);
         // And the pass recorded no surface: the depth buffer is still the clear.
         assert!(depth == 0.0);
         // Frame two: the same sheet, and a camera that moved one world unit along
         // x. The vector is previous minus current in pixels, so it is non-zero and
         // the sheet still owns the pixel.
-        let (moved, depth) = covered_motion(
+        let (moved, moved_coverage, depth) = covered_motion(
             &mut draw,
             &harness,
             &[quad("a.png", 5, 6, 0, true, [1., 1., 1., 1.])],
             glam::Mat4::from_translation(glam::Vec3::new(1., 0., 0.)).to_cols_array_2d(),
         );
-        assert!([moved[4], moved[5]] == [0x00, 0x3c]);
-        assert!(moved[..4].iter().any(|byte| *byte != 0));
+        assert_eq!(moved_coverage, 255);
+        assert!(moved.iter().any(|byte| *byte != 0));
         assert!(depth == 0.0);
         // Frame three: the same sheet at 20% opacity does not dominate the pixel,
         // so it claims nothing at all -- no vector and no surface.
-        let (faint, depth) = covered_motion(
+        let (faint, faint_coverage, depth) = covered_motion(
             &mut draw,
             &harness,
             &[quad("a.png", 5, 6, 0, true, [1., 1., 1., 0.2])],
             glam::Mat4::IDENTITY.to_cols_array_2d(),
         );
         assert!(faint.iter().all(|byte| *byte == 0));
+        assert_eq!(faint_coverage, 0);
         assert!(depth == 0.0);
     }
 

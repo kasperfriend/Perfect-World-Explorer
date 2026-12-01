@@ -340,7 +340,7 @@ fn finish_element(
 /// GFX graph and resolve active parent transforms. Unknown light paths fail.
 pub fn parse(text: &str) -> Result<Vec<Definition>, String> {
     let mut lines = text.lines();
-    let version: u32 = number(
+    let _version: u32 = number(
         lines
             .next()
             .and_then(|l| l.strip_prefix("MOXTVersion: "))
@@ -363,7 +363,6 @@ pub fn parse(text: &str) -> Result<Vec<Definition>, String> {
     // `unsupported` error and only buildable owners reach the player, the cap
     // was not merely dropping light glow, it was dropping the geometry of every
     // root that also happened to carry a point light.
-    let _ = version;
     let mut expected = None;
     let mut elements = 0;
     let mut current = None;

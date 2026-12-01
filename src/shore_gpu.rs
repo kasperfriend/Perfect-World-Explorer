@@ -251,9 +251,10 @@ mod fog_contract_tests {
 pub struct ShoreGpu {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    uniform: crate::mem_stats::TrackedGpuBuffer,
+    vertices: crate::mem_stats::TrackedGpuBuffer,
+    indices: crate::mem_stats::TrackedGpuBuffer,
+    _texture: crate::mem_stats::TrackedGpuTexture,
     count: u32,
 }
 impl ShoreGpu {
@@ -290,20 +291,23 @@ impl ShoreGpu {
         idx: Vec<u32>,
     ) -> Self {
         let (w, h) = images[0].dimensions();
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("client shoreline wave texture"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: images.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let tex = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("client shoreline wave texture"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: images.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         for (level, image) in images.iter().enumerate() {
             let (mw, mh) = image.dimensions();
             queue.write_texture(
@@ -326,19 +330,22 @@ impl ShoreGpu {
                 },
             );
         }
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shoreline uniforms"),
-            contents: bytemuck::bytes_of(&Uniform {
-                matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                eye_night: [0.; 4],
-                offsets: [0.; 4],
-                flags: [0.; 4],
-                bounds: [0.; 4],
-                fog_range: [0.; 4],
-                fog_color: [0.; 4],
+        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shoreline uniforms"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    eye_night: [0.; 4],
+                    offsets: [0.; 4],
+                    flags: [0.; 4],
+                    bounds: [0.; 4],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+            crate::mem_stats::Category::Other,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             // Client 0x7cb0ca sets U=WRAP (1), V=CLAMP (3)
             // for all three shoreline texture stages.
@@ -446,22 +453,29 @@ impl ShoreGpu {
             multisample: Default::default(),
             multiview: None,
         });
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shoreline vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("shoreline indices"),
-            contents: bytemuck::cast_slice(&idx),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let vertices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shoreline vertices"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let indices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shoreline indices"),
+                contents: bytemuck::cast_slice(&idx),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             pipeline,
             bind,
             uniform,
             vertices,
             indices,
+            _texture: tex,
             count: idx.len() as u32,
         }
     }

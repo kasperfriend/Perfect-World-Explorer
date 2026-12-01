@@ -334,13 +334,13 @@ impl ModelAsset {
             .skin_model_path
             .rsplit_once('/')
             .map(|p| p.0.to_string());
-        let references: Vec<(String, String)> = if !load_skins {
+        let references: Vec<(String, Option<String>)> = if !load_skins {
             Vec::new()
         } else if descriptor.additional_skins.is_empty() {
             model
                 .skins
                 .iter()
-                .map(|r| (relative(&descriptor.skin_model_path, r), String::new()))
+                .map(|r| (relative(&descriptor.skin_model_path, r), None))
                 .collect()
         } else {
             descriptor
@@ -359,7 +359,7 @@ impl ModelAsset {
                     // the remaining family variants are found.
                     let leaf = full.rsplit('/').next().unwrap_or(full.as_str());
                     let beside = smd_dir.as_ref().map(|d| format!("{d}/{leaf}"));
-                    (primary, beside.unwrap_or_default())
+                    (primary, beside)
                 })
                 .collect()
         };
@@ -381,7 +381,11 @@ impl ModelAsset {
                 Err(first) => {
                     // Try the same name relative to the `.smd`, then the
                     // skin-less `amd` sibling folder, and only then give up.
-                    let candidates = [smd_fallback.clone(), without_variant_suffix(&path)];
+                    let mut candidates = Vec::with_capacity(2);
+                    if let Some(smd_fallback) = smd_fallback {
+                        candidates.push(smd_fallback.clone());
+                    }
+                    candidates.push(without_variant_suffix(&path));
                     let mut parsed = None;
                     for candidate in candidates
                         .iter()

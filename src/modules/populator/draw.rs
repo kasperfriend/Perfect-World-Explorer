@@ -8,12 +8,14 @@ use crate::{
     model_asset::{ModelAsset, PosedMesh},
     model_draw_gpu, model_texture_gpu,
 };
+use sha2::Digest;
 use std::{collections::HashMap, sync::Arc};
 
 pub struct Renderer {
     sampler: wgpu::Sampler,
     receivers: model_draw_gpu::ReceiverCache,
-    textures: HashMap<String, (Arc<wgpu::Texture>, bool)>,
+    textures: HashMap<String, (Arc<model_texture_gpu::TrackedTexture>, bool)>,
+    content_textures: HashMap<[u8; 32], (std::sync::Weak<model_texture_gpu::TrackedTexture>, bool)>,
 }
 
 impl Renderer {
@@ -31,6 +33,7 @@ impl Renderer {
             sampler,
             receivers: model_draw_gpu::ReceiverCache::default(),
             textures: HashMap::new(),
+            content_textures: HashMap::new(),
         }
     }
 
@@ -55,6 +58,7 @@ impl Renderer {
             sampler,
             receivers,
             textures,
+            content_textures,
         } = self;
         model_draw_gpu::Draw::with_textures(
             device,
@@ -78,6 +82,13 @@ impl Renderer {
                 let mut failures = Vec::new();
                 let mut uploaded = None;
                 for bytes in candidates {
+                    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                    if let Some((cached, alpha)) = content_textures.get(&digest) {
+                        if let Some(texture) = cached.upgrade() {
+                            uploaded = Some((texture, *alpha));
+                            break;
+                        }
+                    }
                     match model_texture_gpu::upload_with_alpha(
                         device,
                         queue,
@@ -85,6 +96,8 @@ impl Renderer {
                         model_texture_gpu::UploadMode::Auto,
                     ) {
                         Ok((texture, alpha)) => {
+                            let texture = Arc::new(texture);
+                            content_textures.insert(digest, (Arc::downgrade(&texture), alpha));
                             uploaded = Some((texture, alpha));
                             break;
                         }
@@ -98,7 +111,7 @@ impl Renderer {
                         format!("{path}: {}", failures.join("; "))
                     }
                 })?;
-                let entry = (Arc::new(texture), alpha);
+                let entry = (texture, alpha);
                 textures.insert(path.to_owned(), entry.clone());
                 Ok(entry)
             },
@@ -107,5 +120,6 @@ impl Renderer {
 
     pub fn forget_textures(&mut self) {
         self.textures.clear();
+        self.content_textures.clear();
     }
 }

@@ -33,7 +33,13 @@ pub fn spt_tag(bytes: &[u8]) -> Option<String> {
     if end == 0 {
         return None;
     }
-    std::str::from_utf8(&rest[..end]).ok().map(str::to_owned)
+    match std::str::from_utf8(&rest[..end]) {
+        Ok(tag) => Some(tag.to_owned()),
+        Err(error) => {
+            eprintln!("[SpeedTree] SPT version tag is not valid UTF-8: {error}");
+            None
+        }
+    }
 }
 
 /// The tag a SpeedTreeRT DLL embeds, e.g. `"2_"`.

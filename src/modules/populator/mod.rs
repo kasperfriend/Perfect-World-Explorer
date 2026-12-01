@@ -206,8 +206,7 @@ pub trait FloorSource {
     /// True when the box a placement occupies already overlaps building
     /// geometry, i.e. that NPC was authored inside a wall. Sources that cannot
     /// answer keep every placement where the files put it.
-    fn solid_at(&self, feet: Vec3, extents: Vec3) -> bool {
-        let _ = (feet, extents);
+    fn solid_at(&self, _feet: Vec3, _extents: Vec3) -> bool {
         false
     }
     /// Client-authored water surface at this horizontal point, if its mask

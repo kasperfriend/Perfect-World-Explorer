@@ -94,10 +94,16 @@ impl FlightActionSet {
         let no_combined = &[];
         match mode {
             FlightMode::Wing => {
-                let stem = std::path::Path::new(model_path)
+                let stem = match std::path::Path::new(model_path)
                     .file_stem()
                     .and_then(|name| name.to_str())
-                    .unwrap_or_default();
+                {
+                    Some(stem) => stem,
+                    None => {
+                        eprintln!("[Walker] flight model path {model_path:?} has no usable file stem; trying generic action names");
+                        ""
+                    }
+                };
                 let prefixes = &[stem, ""];
                 Self {
                     takeoff: find_prefixed(

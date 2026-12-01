@@ -100,6 +100,26 @@ pub(crate) fn migrate_legacy_viewer_directory(name: &str, destination: &Path) ->
     migrate_legacy_directory(&source, destination)
 }
 
+pub(crate) fn remove_dir_all_best_effort(path: &Path, operation: &str) {
+    if let Err(error) = fs::remove_dir_all(path) {
+        eprintln!(
+            "Could not clean up {} while {operation}: {error}",
+            path.display()
+        );
+    }
+}
+
+pub(crate) fn remove_file_best_effort(path: &Path, operation: &str) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            eprintln!(
+                "Could not remove {} while {operation}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 pub(crate) fn migrate_legacy_directory(source: &Path, destination: &Path) -> io::Result<bool> {
     if destination.exists() || !source.is_dir() {
         return Ok(false);
@@ -115,27 +135,27 @@ pub(crate) fn migrate_legacy_directory(source: &Path, destination: &Path) -> io:
 
     let leaf = destination
         .file_name()
-        .unwrap_or_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name"))?
         .to_string_lossy();
     let staging = parent.join(format!(".{leaf}.migrating-{}", std::process::id()));
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
     if let Err(error) = copy_directory(source, &staging) {
-        let _ = fs::remove_dir_all(&staging);
+        remove_dir_all_best_effort(&staging, "abandoning a failed staged copy");
         return Err(error);
     }
     match fs::rename(&staging, destination) {
         Ok(()) => {
-            let _ = fs::remove_dir_all(source);
+            remove_dir_all_best_effort(source, "finishing the legacy directory migration");
             Ok(true)
         }
         Err(_error) if destination.exists() => {
-            let _ = fs::remove_dir_all(&staging);
+            remove_dir_all_best_effort(&staging, "discarding a duplicate staged copy");
             Ok(false)
         }
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
+            remove_dir_all_best_effort(&staging, "handling a failed staging rename");
             Err(error)
         }
     }
@@ -171,21 +191,21 @@ fn move_file_if_missing(source: &Path, destination: &Path) -> io::Result<bool> {
 
     let leaf = destination
         .file_name()
-        .unwrap_or_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name"))?
         .to_string_lossy();
     let staging = parent.join(format!(".{leaf}.migrating-{}.tmp", std::process::id()));
     fs::copy(source, &staging)?;
     match fs::rename(&staging, destination) {
         Ok(()) => {
-            let _ = fs::remove_file(source);
+            remove_file_best_effort(source, "finishing the legacy file migration");
             Ok(true)
         }
         Err(_error) if destination.exists() => {
-            let _ = fs::remove_file(&staging);
+            remove_file_best_effort(&staging, "discarding or abandoning staged file");
             Ok(false)
         }
         Err(error) => {
-            let _ = fs::remove_file(&staging);
+            remove_file_best_effort(&staging, "handling a failed staging rename");
             Err(error)
         }
     }

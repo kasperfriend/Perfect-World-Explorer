@@ -116,14 +116,51 @@ pub fn choose_client(owner: Hwnd, initial: Option<&Path>) -> Result<Option<PathB
 /// Case-insensitive file lookup for extracted client folders.
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
+    match fs::metadata(&exact) {
+        Ok(metadata) if metadata.is_file() => return Some(exact),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => eprintln!("[Launcher] inspecting {} failed: {error}", exact.display()),
     }
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None
+        }
+        Err(error) => {
+            eprintln!("[Launcher] enumerating {} failed: {error}", dir.display());
+            return None;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!(
+                    "[Launcher] reading an entry in {} failed: {error}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 /// Default scene for callers that do not have a selected map. Prefer the
@@ -134,14 +171,33 @@ fn default_scene_file(element: &Path) -> PathBuf {
     if let Some(path) = find_file(&main_world, "world.ecwld") {
         return path;
     }
-    let mut dirs = fs::read_dir(&maps)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
+    let mut dirs = Vec::new();
+    match fs::read_dir(&maps) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "[Launcher] checking {} failed: {error}",
+                            entry.path().display()
+                        ),
+                    },
+                    Err(error) => eprintln!(
+                        "[Launcher] reading an entry in {} failed: {error}",
+                        maps.display()
+                    ),
+                }
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => eprintln!("[Launcher] enumerating {} failed: {error}", maps.display()),
+    }
     dirs.sort();
     for dir in dirs {
         let id = dir.file_name().and_then(OsStr::to_str).unwrap_or("world");
@@ -449,9 +505,21 @@ pub fn loading_progress(message: String) {
         }
     }
     if let Some(lock) = LOADING_SENDER.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(message);
+        let mut guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!(
+                    "[LoadingWindow] progress sender mutex was poisoned; recovering sender state"
+                );
+                poisoned.into_inner()
+            }
+        };
+        if let Some(tx) = guard.as_ref() {
+            if tx.send(message).is_err() {
+                eprintln!(
+                    "[LoadingWindow] progress receiver disconnected; disabling progress delivery"
+                );
+                *guard = None;
             }
         }
     }
@@ -1300,7 +1368,9 @@ impl LoadingWindow {
             );
             if hwnd.is_null() {
                 eprintln!("Loading window: cannot create its window");
-                let _ = ready_tx.send(());
+                if ready_tx.send(()).is_err() {
+                    eprintln!("[LoadingWindow] startup receiver disconnected after window creation failed");
+                }
                 return;
             }
             // The first WM_PAINT the show below queues draws the artwork, so the
@@ -1331,7 +1401,12 @@ impl LoadingWindow {
                 crate::world_handoff::publish_window_handle(hwnd as usize);
             }
 
-            let _ = ready_tx.send(());
+            if ready_tx.send(()).is_err() {
+                eprintln!("[LoadingWindow] startup receiver disconnected; closing the unused loading window");
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                DestroyWindow(hwnd);
+                return;
+            }
 
             let mut samples = std::collections::VecDeque::<f64>::with_capacity(32);
             let mut previous_bytes = 0u64;
@@ -1344,13 +1419,24 @@ impl LoadingWindow {
                     DispatchMessageW(&msg);
                 }
                 let mut changed = false;
-                while let Ok(text) = status_rx.try_recv() {
-                    if let Some(mut guard) = lock_loading_state() {
-                        if let Some(state) = guard.as_mut() {
-                            state.status = text;
+                loop {
+                    match status_rx.try_recv() {
+                        Ok(text) => {
+                            if let Some(mut guard) = lock_loading_state() {
+                                if let Some(state) = guard.as_mut() {
+                                    state.status = text;
+                                }
+                            }
+                            changed = true;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[LoadingWindow] progress status channel disconnected before shutdown");
+                            }
+                            break;
                         }
                     }
-                    changed = true;
                 }
                 let now = std::time::Instant::now();
                 let stats = crate::pck::direct_storage::read_stats();
@@ -1431,7 +1517,15 @@ impl LoadingWindow {
             }
             DestroyWindow(hwnd);
         });
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("[LoadingWindow] startup did not report ready within 5 seconds");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("[LoadingWindow] startup thread exited before reporting ready");
+            }
+        }
         Self {
             stop,
             thread: Some(thread),
@@ -1447,7 +1541,14 @@ impl Drop for LoadingWindow {
         }
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if let Err(payload) = thread.join() {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                eprintln!("[LoadingWindow] UI thread panicked during shutdown: {detail}");
+            }
         }
         if let Some(mut guard) = lock_loading_state() {
             *guard = None;
@@ -1540,7 +1641,18 @@ fn settings_file() -> Option<PathBuf> {
     Some(path)
 }
 fn remembered() -> Option<PathBuf> {
-    let data = fs::read(settings_file()?).ok()?;
+    let path = settings_file()?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "[Launcher] reading remembered client path {} failed: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
     if data.is_empty() || data.len() > 65536 || data.len() % 2 != 0 {
         return None;
     }

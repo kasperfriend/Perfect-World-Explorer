@@ -590,8 +590,7 @@ impl Walker {
         let commands = self
             .character
             .as_mut()
-            .map(|character| character.take_sound_commands())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |character| character.take_sound_commands());
         let movement = if active && enabled {
             self.movement_sound()
         } else {

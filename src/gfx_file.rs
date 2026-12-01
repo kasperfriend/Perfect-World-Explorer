@@ -1160,12 +1160,12 @@ impl Reader {
     }
 
     /// Consume the next field only when it carries `key`.
-    fn take_if(&mut self, key: &str) -> Option<String> {
+    fn take_if(&mut self, key: &str) -> Result<Option<String>, String> {
         if self.peek() == Some(key) {
-            let (_, value) = self.raw().ok()?;
-            Some(value)
+            let (_, value) = self.raw()?;
+            Ok(Some(value))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -1175,7 +1175,7 @@ impl Reader {
     }
 
     fn optional_number(&mut self, key: &str, default: f32) -> Result<f32, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => float(key, &value),
             None => Ok(default),
         }
@@ -1187,14 +1187,14 @@ impl Reader {
     }
 
     fn optional_integer(&mut self, key: &str, default: i64) -> Result<i64, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => integer(key, &value),
             None => Ok(default),
         }
     }
 
     fn flag(&mut self, key: &str, default: bool) -> Result<bool, String> {
-        match self.take_if(key) {
+        match self.take_if(key)? {
             Some(value) => boolean(key, &value),
             None => Ok(default),
         }
@@ -1350,7 +1350,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // same file runs to 103, so these are ordinary newer roots, not a format
     // this reader must refuse.
     if version >= 89 {
-        if let Some(value) = reader.take_if("IsAngelica3") {
+        if let Some(value) = reader.take_if("IsAngelica3")? {
             if integer("IsAngelica3", &value)? != 0 {
                 return Err("this is an Angelica 3 effect, which is a different container".into());
             }
@@ -1381,7 +1381,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // it is consumed to keep the line order intact but not carried further.
     // The client reads one line here whether or not it is this key, so a root
     // below 84 that carries it would shift every later line: gated, not skipped.
-    let accurate_aabb = match reader.take_if("AccurateAABB") {
+    let _accurate_aabb = match reader.take_if("AccurateAABB")? {
         Some(value) => {
             if version < 84 {
                 return Err(format!(
@@ -1392,7 +1392,6 @@ pub fn parse(source: &str) -> Result<Root, String> {
         }
         None => false,
     };
-    let _ = accurate_aabb;
     let shake_cam = clamp_u32(reader.integer("ShakeCam")?);
     let root = Root {
         version,
@@ -1422,7 +1421,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
     // Version 82 adds the shake damping mode, the line that follows the
     // shake-camera block. The affector it selects only shapes the camera
     // shake, so it is consumed and reported rather than modelled here.
-    if let Some(value) = reader.take_if("ShakeDamp") {
+    if let Some(value) = reader.take_if("ShakeDamp")? {
         if version < 82 {
             return Err(format!(
                 "GFX version {version} carries ShakeDamp, which needs 82"
@@ -1473,7 +1472,7 @@ pub fn parse(source: &str) -> Result<Root, String> {
         return Err(format!(
             "GFX line {}: trailing {:?} after the last element",
             reader.line(),
-            reader.peek().unwrap_or_default()
+            reader.peek().unwrap_or("<end of file>")
         ));
     }
     Ok(root)
@@ -1509,7 +1508,7 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
         // affector list. No other class reaches this branch.
         generation_sequence = Some(Box::new(keypoint(reader, version)?));
     }
-    if let Some(value) = reader.take_if("AffectorCount") {
+    if let Some(value) = reader.take_if("AffectorCount")? {
         let count = integer("AffectorCount", &value)?;
         if count < 0 || count > 64 {
             return Err(format!("affector count {count} is out of range"));
@@ -1520,7 +1519,7 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
     }
     let start_time = reader.optional_number("StartTime", 0.)?;
     let mut keypoints = Vec::new();
-    if let Some(value) = reader.take_if("KEYPOINTCOUNT") {
+    if let Some(value) = reader.take_if("KEYPOINTCOUNT")? {
         let count = integer("KEYPOINTCOUNT", &value)?;
         if count < 0 || count > 256 {
             return Err(format!("keypoint count {count} is out of range"));
@@ -1561,8 +1560,8 @@ fn element(reader: &mut Reader, id: u32, version: u32) -> Result<Element, String
 /// root that carries them at a lower version is damage, not a layout to guess.
 fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, String> {
     let lookup = Lookup::new(fields);
-    let path = lookup.one("ShaderFile").unwrap_or_default();
-    let texture = lookup.one("ShaderTex").unwrap_or_default();
+    let path = lookup.one("ShaderFile");
+    let texture = lookup.one("ShaderTex");
     let declared = lookup
         .one("PSConstCount")
         .map(|value| integer("PSConstCount", value))
@@ -1577,7 +1576,10 @@ fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, S
             "PSConstCount is {declared} but {indices} PSConstIndex lines follow"
         ));
     }
-    if path.is_empty() && texture.is_empty() && declared == 0 {
+    if path.as_deref().is_none_or(str::is_empty)
+        && texture.as_deref().is_none_or(str::is_empty)
+        && declared == 0
+    {
         return Ok(None);
     }
     if version < 91 {
@@ -1585,6 +1587,12 @@ fn pixel_shader(fields: &[Field], version: u32) -> Result<Option<PixelShader>, S
             "GFX version {version} carries a pixel-shader block, which needs 91"
         ));
     }
+    let path = path
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "pixel-shader block is missing ShaderFile".to_string())?;
+    let texture = texture
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "pixel-shader block is missing ShaderTex".to_string())?;
     Ok(Some(PixelShader {
         path: path.to_string(),
         texture: texture.to_string(),
@@ -1611,14 +1619,17 @@ fn common(fields: &[Field], id: u32, version: u32) -> Result<Common, String> {
         origin[index] = float("OrgPt", value)?;
     }
     let shader = pixel_shader(fields, version)?;
+    // These client GFX string keys are optional. An absent key means an empty
+    // name/path or an intentionally unbound element; Lookup::one only checks
+    // key presence and cannot hide a parsing or I/O error.
     let common = Common {
-        name: lookup.one("Name").unwrap_or_default().to_string(),
+        name: lookup.one("Name").unwrap_or("").to_string(),
         source_blend: clamp_u32(lookup.integer("SrcBlend", 5)?),
         destination_blend: clamp_u32(lookup.integer("DestBlend", 2)?),
         repeat_count: lookup.integer("RepeatCount", 1)? as i32,
         repeat_delay: lookup.number("RepeatDelay", 0.)?,
-        texture: lookup.one("TexFile").unwrap_or_default().to_string(),
-        bind_element: lookup.one("BindEle").unwrap_or_default().to_string(),
+        texture: lookup.one("TexFile").unwrap_or("").to_string(),
+        bind_element: lookup.one("BindEle").unwrap_or("").to_string(),
         depth_test: lookup.flag("ZEnable", false)?,
         match_ground: lookup.flag("MatchGrnd", false)?,
         ground_height: if version >= 57 {
@@ -1631,7 +1642,7 @@ fn common(fields: &[Field], id: u32, version: u32) -> Result<Common, String> {
         tex_interval: clamp_u32(lookup.integer("TexInterval", 0)?),
         priority: lookup.integer("Priority", 0)? as i32,
         is_dummy: lookup.flag("IsDummy", false)?,
-        dummy_element: lookup.one("DummyEle").unwrap_or_default().to_string(),
+        dummy_element: lookup.one("DummyEle").unwrap_or("").to_string(),
         warp: lookup.flag("Warp", false)?,
         tile_mode: clamp_u32(lookup.integer("TileMode", 0)?),
         tex_speed,
@@ -1868,8 +1879,8 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             },
         }),
         160 => Spec::Model(ModelRef {
-            path: lookup.one("ModelPath").unwrap_or_default().to_string(),
-            action: lookup.one("ModelActName").unwrap_or_default().to_string(),
+            path: lookup.one("ModelPath").unwrap_or("").to_string(),
+            action: lookup.one("ModelActName").unwrap_or("").to_string(),
             loops: lookup.integer("Loops", 1)? as i32,
             alpha_compare: lookup.flag("AlphaCmp", false)?,
             // `A3DGFXModel`'s constructor starts at `m_bZWriteEnable(false)` and
@@ -1880,7 +1891,7 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             use_3d_camera: lookup.flag("Use3DCam", false)?,
         }),
         170 => Spec::Sound(SoundRef {
-            path: lookup.one("Path").unwrap_or_default().to_string(),
+            path: lookup.one("Path").unwrap_or("").to_string(),
             paths: {
                 // `PathNum` is the count the client reads at version 88 or
                 // later and then consumes exactly that many `Path` rows
@@ -2457,7 +2468,7 @@ fn control(reader: &mut Reader, version: u32) -> Result<Control, String> {
             // Version 81 appends `AlphaOnly` to the colour-change controller.
             // From 81 on it is always written, so a 90 or 93 root carries it
             // after every ramp; a root below 81 that carries it is damage.
-            let alpha_only = match reader.take_if("AlphaOnly") {
+            let alpha_only = match reader.take_if("AlphaOnly")? {
                 Some(value) => boolean("AlphaOnly", &value)?,
                 None => false,
             };

@@ -493,7 +493,13 @@ fn material_of(scene: &SceneGeometry, triangle: u32) -> RayMaterial {
         .get(triangle as usize)
         .map(|tri| tri.material() as usize)
         .unwrap_or(0);
-    scene.materials().get(index).copied().unwrap_or_default()
+    match scene.materials().get(index).copied() {
+        Some(material) => material,
+        None => {
+            eprintln!("[Raywatcher] triangle {triangle} references missing material index {index}; using neutral fallback");
+            RayMaterial::default()
+        }
+    }
 }
 
 fn point_of(scene: &SceneGeometry, hit: &Hit) -> Vec3 {

@@ -1,5 +1,7 @@
 //! Synthetic GPU regression: identical LOD snapshots must not flicker or double-darken.
 #![allow(dead_code)]
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 // `water.rs`, `far_trees_gpu.rs` and the grass loader report through
 // `crate::diag!`; a `#[path]` module set is its own crate root, so the stub
 // supplies it. See `support/diag_stub.rs`.

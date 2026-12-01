@@ -428,7 +428,7 @@ pub struct RestirReservoir {
 fn create_restir_reservoir_buffer(
     device: &wgpu::Device,
     extent: (u32, u32),
-) -> (wgpu::Buffer, bool) {
+) -> (crate::mem_stats::TrackedGpuBuffer, bool) {
     let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
     let required = pixels
         .saturating_mul(2)
@@ -439,12 +439,15 @@ fn create_restir_reservoir_buffer(
     // Keep a harmless non-zero descriptor bound when this adapter cannot fit
     // the full two-frame history. The shader guards all reservoir accesses.
     let size = if enabled { required } else { 64 };
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("raywatcher ReSTIR GI reservoirs"),
-        size: size.max(64),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raywatcher ReSTIR GI reservoirs"),
+            size: size.max(64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        crate::mem_stats::Category::Other,
+    );
     (buffer, enabled)
 }
 
@@ -2610,6 +2613,7 @@ struct Params {
 @group(0) @binding(2) var src_guide: texture_2d<f32>;
 @group(0) @binding(3) var src_reflection: texture_2d<f32>;
 @group(0) @binding(4) var src_motion: texture_2d<f32>;
+@group(0) @binding(11) var src_motion_coverage: texture_2d<f32>;
 @group(0) @binding(5) var src_depth: texture_depth_2d;
 // History: accumulated colour and moments. The moments carry `depth` in `.z`
 // and the history length in `.w`, so the temporal and atrous passes need only
@@ -2665,7 +2669,8 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     var used_obj_mv = false;
     if (params.misc.w < 1.5) {
         let mv = textureLoad(src_motion, pixel, 0);
-        if (mv.z >= 0.5) {
+        let coverage = textureLoad(src_motion_coverage, pixel, 0).x;
+        if (coverage >= 0.5) {
             source = source - mv.xy;
             used_obj_mv = true;
         }
@@ -3242,24 +3247,27 @@ fn storage_texture(
     w: u32,
     h: u32,
     format: wgpu::TextureFormat,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
+) -> crate::mem_stats::TrackedGpuTexture {
+    crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    )
 }
 
 const SCREEN_RASTER_COPY_SHADER: &str = r#"
@@ -3513,6 +3521,7 @@ impl Pipelines {
                 texture_entry(8, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_texture_entry(9, wgpu::StorageTextureAccess::WriteOnly, COLOUR_FORMAT),
                 storage_texture_entry(10, wgpu::StorageTextureAccess::WriteOnly, GUIDE_FORMAT),
+                texture_entry(11, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3690,10 +3699,10 @@ fn storage_texture_entry(
 
 /// The uploaded scene buffers. Rebuilt only when the resident set changes.
 pub struct SceneBuffers {
-    pub triangles: wgpu::Buffer,
-    pub nodes: wgpu::Buffer,
-    pub order: wgpu::Buffer,
-    pub materials: wgpu::Buffer,
+    pub triangles: crate::mem_stats::TrackedGpuBuffer,
+    pub nodes: crate::mem_stats::TrackedGpuBuffer,
+    pub order: crate::mem_stats::TrackedGpuBuffer,
+    pub materials: crate::mem_stats::TrackedGpuBuffer,
     pub counts: SceneCounts,
     /// The CPU copy, kept for the software path and for the tests.
     pub source: Arc<super::bvh::SceneGeometry>,
@@ -3731,26 +3740,38 @@ impl SceneBuffers {
         } else {
             &scene.materials[..]
         };
-        let triangles = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher triangles"),
-            contents: bytemuck::cast_slice(tri_slice),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let nodes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher bvh"),
-            contents: bytemuck::cast_slice(node_slice),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let order = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher order"),
-            contents: bytemuck::cast_slice(ord_slice),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let materials = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher materials"),
-            contents: bytemuck::cast_slice(mat_slice),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let triangles = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher triangles"),
+                contents: bytemuck::cast_slice(tri_slice),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let nodes = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher bvh"),
+                contents: bytemuck::cast_slice(node_slice),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let order = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher order"),
+                contents: bytemuck::cast_slice(ord_slice),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let materials = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher materials"),
+                contents: bytemuck::cast_slice(mat_slice),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             triangles,
             nodes,
@@ -3769,17 +3790,17 @@ impl SceneBuffers {
 
 /// The ray pass's own render targets, at the ray grid's extent.
 struct GridTargets {
-    gbuf_pos: wgpu::Texture,
-    gbuf_norm: wgpu::Texture,
-    gbuf_raster: wgpu::Texture,
+    gbuf_pos: crate::mem_stats::TrackedGpuTexture,
+    gbuf_norm: crate::mem_stats::TrackedGpuTexture,
+    gbuf_raster: crate::mem_stats::TrackedGpuTexture,
     gbuf_pos_view: wgpu::TextureView,
     gbuf_norm_view: wgpu::TextureView,
     gbuf_raster_view: wgpu::TextureView,
-    colour: wgpu::Texture,
-    guide: wgpu::Texture,
-    reflection: wgpu::Texture,
-    normals: wgpu::Texture,
-    albedo: wgpu::Texture,
+    colour: crate::mem_stats::TrackedGpuTexture,
+    guide: crate::mem_stats::TrackedGpuTexture,
+    reflection: crate::mem_stats::TrackedGpuTexture,
+    normals: crate::mem_stats::TrackedGpuTexture,
+    albedo: crate::mem_stats::TrackedGpuTexture,
     colour_view: wgpu::TextureView,
     guide_view: wgpu::TextureView,
     reflection_view: wgpu::TextureView,
@@ -3843,27 +3864,64 @@ fn plane(
     w: u32,
     h: u32,
     format: wgpu::TextureFormat,
-) -> (wgpu::Texture, wgpu::TextureView) {
+) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
     let texture = storage_texture(device, label, w, h, format);
     let view = texture.create_view(&Default::default());
     (texture, view)
 }
 
-fn depth_plane(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("raywatcher depth"),
-        size: wgpu::Extent3d {
-            width: w.max(1),
-            height: h.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+fn copy_texture_plane(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
+fn depth_plane(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+) -> (crate::mem_stats::TrackedGpuTexture, wgpu::TextureView) {
+    let texture = crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raywatcher depth"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+    );
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         aspect: wgpu::TextureAspect::DepthOnly,
         ..Default::default()
@@ -3901,11 +3959,11 @@ fn hardware_trace_ready(
 pub struct RaywatcherGpu {
     device: std::sync::Arc<wgpu::Device>,
     pipelines: Arc<Pipelines>,
-    gbuf_prep_uniforms: wgpu::Buffer,
+    gbuf_prep_uniforms: crate::mem_stats::TrackedGpuBuffer,
     gbuf_prep_bind_group: Option<wgpu::BindGroup>,
-    uniforms: wgpu::Buffer,
-    temporal_uniforms: wgpu::Buffer,
-    atrous_uniforms: Vec<wgpu::Buffer>,
+    uniforms: crate::mem_stats::TrackedGpuBuffer,
+    temporal_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    atrous_uniforms: Vec<crate::mem_stats::TrackedGpuBuffer>,
     scene: SceneBuffers,
     scene_geom: Arc<super::bvh::SceneGeometry>,
     dxr: Option<super::dxr::DxrTracer>,
@@ -3923,12 +3981,10 @@ pub struct RaywatcherGpu {
     raster_copy: Option<(
         wgpu::TextureFormat,
         (u32, u32),
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
         wgpu::BindGroup,
     )>,
-    /// Full-resolution linear raster colour used to fetch crisp reflected geometry.
-    screen_raster_tex: wgpu::Texture,
     screen_raster_view: wgpu::TextureView,
     screen_raster_bind_group: wgpu::BindGroup,
     screen_raster_copy_bind_group: Option<wgpu::BindGroup>,
@@ -3941,57 +3997,57 @@ pub struct RaywatcherGpu {
     filter_moments: [wgpu::TextureView; 2],
     temporal_bind_group: wgpu::BindGroup,
     atrous_bind_groups: Vec<wgpu::BindGroup>,
-    composite_uniforms: wgpu::Buffer,
-    radiance_cache: wgpu::Buffer,
-    restir_reservoirs: wgpu::Buffer,
+    composite_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    radiance_cache: crate::mem_stats::TrackedGpuBuffer,
+    restir_reservoirs: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs_enabled: bool,
     last_scene_albedo_gain: f32,
-    filter_colour_tex: [wgpu::Texture; 2],
-    filter_moments_tex: [wgpu::Texture; 2],
+    filter_colour_tex: [crate::mem_stats::TrackedGpuTexture; 2],
+    filter_moments_tex: [crate::mem_stats::TrackedGpuTexture; 2],
     /// First à-trous iteration is preserved as temporal history; later passes
     /// must not feed their increasingly blurred output back into SVGF.
     history_colour: wgpu::TextureView,
     history_moments: wgpu::TextureView,
-    _history_colour_tex: wgpu::Texture,
-    _history_moments_tex: wgpu::Texture,
+    _history_colour_tex: crate::mem_stats::TrackedGpuTexture,
+    _history_moments_tex: crate::mem_stats::TrackedGpuTexture,
     temporal_colour: wgpu::TextureView,
     temporal_moments: wgpu::TextureView,
-    _temporal_colour_tex: wgpu::Texture,
-    _temporal_moments_tex: wgpu::Texture,
     motion: wgpu::TextureView,
-    _motion_tex: wgpu::Texture,
+    _motion_tex: crate::mem_stats::TrackedGpuTexture,
+    motion_coverage: wgpu::TextureView,
+    _motion_coverage_tex: crate::mem_stats::TrackedGpuTexture,
     depth: wgpu::TextureView,
-    _depth_tex: wgpu::Texture,
+    _depth_tex: crate::mem_stats::TrackedGpuTexture,
     /// 3x2 cubemap atlas (`SKY_ENV_WIDTH x SKY_ENV_HEIGHT`, `COLOUR_FORMAT`)
     /// holding the real `SkyGpu` + `CloudGpu` skybox for reflections & sky GI.
-    sky_env_tex: wgpu::Texture,
+    sky_env_tex: crate::mem_stats::TrackedGpuTexture,
     sky_env_view: wgpu::TextureView,
     sky_env_face_cursor: u32,
     sky_env_initialized: bool,
     sky_env_dirty: bool,
     sky_env_scratch: Option<(
         wgpu::TextureFormat,
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
         wgpu::BindGroup,
     )>,
     /// Top-down real textured terrain albedo map (`TERRAIN_MAP_SIZE^2`, `COLOUR_FORMAT`).
-    terrain_map_tex: wgpu::Texture,
+    terrain_map_tex: crate::mem_stats::TrackedGpuTexture,
     terrain_map_view: wgpu::TextureView,
     terrain_map_anchor: Option<(f32, f32)>,
     terrain_map_dirty: bool,
     terrain_map_scratch: Option<(
         wgpu::TextureFormat,
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
-        wgpu::Texture,
+        crate::mem_stats::TrackedGpuTexture,
         wgpu::TextureView,
         wgpu::BindGroup,
     )>,
     /// Interpolated result, at the render extent, for the upscaler to consume.
-    pub output: wgpu::Texture,
+    pub output: crate::mem_stats::TrackedGpuTexture,
     pub output_view: wgpu::TextureView,
     /// Previous frame's view-projection matrix for static camera reprojection.
     prev_view_projection: Option<glam::Mat4>,
@@ -4011,9 +4067,14 @@ unsafe impl Send for RaywatcherGpu {}
 fn retire_dxr_async(tracer: super::dxr::DxrTracer) {
     // DxrTracer::drop waits for its native command queue. Keep that wait off
     // the render thread when a scene rebuild, resize or trace failure retires it.
-    let _ = std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("pwe-raywatcher-dxr-retire".to_string())
-        .spawn(move || drop(tracer));
+        .spawn(move || drop(tracer))
+    {
+        eprintln!(
+            "[Raywatcher] could not start asynchronous DXR retirement ({error}); tracer cleanup will occur on this thread"
+        );
+    }
 }
 
 impl RaywatcherGpu {
@@ -4202,78 +4263,83 @@ impl RaywatcherGpu {
                 multiview: None,
             })
         });
-        let gbuf_prep_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("raywatcher gbuf prep params"),
-            size: std::mem::size_of::<GbufPrepParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("raywatcher params"),
-            size: std::mem::size_of::<RayParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mk_denoise_buf = |label: &str| {
+        let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: std::mem::size_of::<DenoiseParams>() as u64,
+                label: Some("raywatcher gbuf prep params"),
+                size: std::mem::size_of::<GbufPrepParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            })
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let uniforms = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher params"),
+                size: std::mem::size_of::<RayParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let mk_denoise_buf = |label: &str| {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: std::mem::size_of::<DenoiseParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            )
         };
         let temporal_uniforms = mk_denoise_buf("raywatcher temporal params");
-        let atrous_uniforms: Vec<wgpu::Buffer> = (0..MAX_PASSES)
+        let atrous_uniforms: Vec<crate::mem_stats::TrackedGpuBuffer> = (0..MAX_PASSES)
             .map(|_| mk_denoise_buf("raywatcher atrous params"))
             .collect();
         let scene_geom = scene.clone();
         let scene_buffers = SceneBuffers::upload(device, scene);
         let grid = GridTargets::new(device, grid_extent.0, grid_extent.1);
-        let sky_env_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("raywatcher sky env atlas"),
-            size: wgpu::Extent3d {
-                width: SKY_ENV_WIDTH,
-                height: SKY_ENV_HEIGHT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COLOUR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let sky_env_tex = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("raywatcher sky env atlas"),
+                size: wgpu::Extent3d {
+                    width: SKY_ENV_WIDTH,
+                    height: SKY_ENV_HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COLOUR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let sky_env_view = sky_env_tex.create_view(&Default::default());
-        let terrain_map_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("raywatcher terrain albedo map"),
-            size: wgpu::Extent3d {
-                width: TERRAIN_MAP_SIZE,
-                height: TERRAIN_MAP_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COLOUR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let terrain_map_tex = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("raywatcher terrain albedo map"),
+                size: wgpu::Extent3d {
+                    width: TERRAIN_MAP_SIZE,
+                    height: TERRAIN_MAP_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COLOUR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
-        let (filter_colour_tex, filter_colour) = {
-            let (a, av) = plane(device, "raywatcher filter colour a", w, h, COLOUR_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter colour b", w, h, COLOUR_FORMAT);
-            ([a, b], [av, bv])
-        };
-        let (filter_moments_tex, filter_moments) = {
-            let (a, av) = plane(device, "raywatcher filter moments a", w, h, GUIDE_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter moments b", w, h, GUIDE_FORMAT);
-            ([a, b], [av, bv])
-        };
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4288,19 +4354,60 @@ impl RaywatcherGpu {
             h,
             GUIDE_FORMAT,
         );
-        let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
-        let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
-        let (motion_tex, motion) = plane(device, "raywatcher motion", w, h, COLOUR_FORMAT);
-        let (depth_tex, depth) = depth_plane(device, w, h);
-        let (screen_raster_tex, screen_raster_view) = plane(
+        let (temporal_colour_tex, temporal_colour) = plane(
             device,
-            "raywatcher full-resolution raster",
+            "raywatcher temporal colour / à-trous colour B",
             w,
             h,
             COLOUR_FORMAT,
         );
+        let (temporal_moments_tex, temporal_moments) = plane(
+            device,
+            "raywatcher temporal moments / à-trous moments B",
+            w,
+            h,
+            GUIDE_FORMAT,
+        );
+        // The temporal output is read by à-trous pass 0. The B ping-pong plane
+        // is not written until pass 1, after that read has completed. Alias the
+        // exact same size/format textures instead of allocating another pair.
+        let (filter_colour_a_tex, filter_colour_a) =
+            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+        let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
+        let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
+        let filter_colour = [filter_colour_a, filter_colour_b];
+        let (filter_moments_a_tex, filter_moments_a) =
+            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+        let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
+        let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
+        let filter_moments = [filter_moments_a, filter_moments_b];
+        let (motion_tex, motion) = copy_texture_plane(
+            device,
+            "raywatcher motion vectors",
+            w,
+            h,
+            wgpu::TextureFormat::Rg16Float,
+        );
+        let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
+            device,
+            "raywatcher motion coverage",
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+        );
+        let (depth_tex, depth) = depth_plane(device, w, h);
+        // The full-resolution raster is read only during the reflection trace.
+        // The output is written later by denoising / DLSS RR. They have identical
+        // extent and format and their lifetimes do not overlap, so keep separate
+        // views but back both with the single output allocation.
+        let (output, output_view) = plane(
+            device,
+            "raywatcher output / full-resolution raster",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
+        let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
             layout: &pipelines.screen_raster_layout,
@@ -4309,20 +4416,25 @@ impl RaywatcherGpu {
                 resource: wgpu::BindingResource::TextureView(&screen_raster_view),
             }],
         });
-        let (output, output_view) = plane(device, "raywatcher output", w, h, COLOUR_FORMAT);
-        let composite_uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher composite params"),
-            contents: bytemuck::bytes_of(&[1.25f32, 0.0, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let composite_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher composite params"),
+                contents: bytemuck::bytes_of(&[1.25f32, 0.0, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         // Explicitly initialise cache confidence to zero. Hardware DXR mirrors
         // this packed layout and performs its own upload-heap clear on creation.
         let radiance_cache_zeroes = vec![0u8; RADIANCE_CACHE_CELLS * 16];
-        let radiance_cache = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("raywatcher world-space radiance cache (packed atomic)"),
-            contents: &radiance_cache_zeroes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        let radiance_cache = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher world-space radiance cache (packed atomic)"),
+                contents: &radiance_cache_zeroes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let (restir_reservoirs, restir_reservoirs_enabled) =
             create_restir_reservoir_buffer(device, grid_extent);
 
@@ -4343,6 +4455,7 @@ impl RaywatcherGpu {
             &temporal_uniforms,
             &grid,
             &motion,
+            &motion_coverage,
             &depth,
             &history_colour,
             &history_moments,
@@ -4356,6 +4469,7 @@ impl RaywatcherGpu {
             &grid,
             &depth,
             &motion,
+            &motion_coverage,
             &filter_colour,
             &filter_moments,
             &temporal_colour,
@@ -4395,7 +4509,6 @@ impl RaywatcherGpu {
                 variants
             },
             raster_copy: None,
-            screen_raster_tex,
             screen_raster_view,
             screen_raster_bind_group,
             screen_raster_copy_bind_group: None,
@@ -4420,10 +4533,10 @@ impl RaywatcherGpu {
             _history_moments_tex: history_moments_tex,
             temporal_colour,
             temporal_moments,
-            _temporal_colour_tex: temporal_colour_tex,
-            _temporal_moments_tex: temporal_moments_tex,
             motion,
             _motion_tex: motion_tex,
+            motion_coverage,
+            _motion_coverage_tex: motion_coverage_tex,
             depth,
             _depth_tex: depth_tex,
             sky_env_tex,
@@ -4541,6 +4654,7 @@ impl RaywatcherGpu {
         uniforms: &wgpu::Buffer,
         grid: &GridTargets,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         history_colour: &wgpu::TextureView,
         history_moments: &wgpu::TextureView,
@@ -4595,6 +4709,10 @@ impl RaywatcherGpu {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(out_moments),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(motion_coverage),
+                },
             ],
         })
     }
@@ -4606,10 +4724,11 @@ impl RaywatcherGpu {
     fn atrous_bindings(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        uniforms: &[wgpu::Buffer],
+        uniforms: &[crate::mem_stats::TrackedGpuBuffer],
         grid: &GridTargets,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         colour: &[wgpu::TextureView; 2],
         moments: &[wgpu::TextureView; 2],
         temporal_colour: &wgpu::TextureView,
@@ -4674,6 +4793,10 @@ impl RaywatcherGpu {
                     wgpu::BindGroupEntry {
                         binding: 10,
                         resource: wgpu::BindingResource::TextureView(&moments[write]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(motion_coverage),
                     },
                 ],
             }));
@@ -4763,6 +4886,7 @@ impl RaywatcherGpu {
                 &self.temporal_uniforms,
                 &self.grid,
                 &self.motion,
+                &self.motion_coverage,
                 &self.depth,
                 &self.history_colour,
                 &self.history_moments,
@@ -4776,6 +4900,7 @@ impl RaywatcherGpu {
                 &self.grid,
                 &self.depth,
                 &self.motion,
+                &self.motion_coverage,
                 &self.filter_colour,
                 &self.filter_moments,
                 &self.temporal_colour,
@@ -4793,16 +4918,6 @@ impl RaywatcherGpu {
         }
         let pipelines = &self.pipelines;
         self.render_extent = (w, h);
-        let (filter_colour_tex, filter_colour) = {
-            let (a, av) = plane(device, "raywatcher filter colour a", w, h, COLOUR_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter colour b", w, h, COLOUR_FORMAT);
-            ([a, b], [av, bv])
-        };
-        let (filter_moments_tex, filter_moments) = {
-            let (a, av) = plane(device, "raywatcher filter moments a", w, h, GUIDE_FORMAT);
-            let (b, bv) = plane(device, "raywatcher filter moments b", w, h, GUIDE_FORMAT);
-            ([a, b], [av, bv])
-        };
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4817,19 +4932,60 @@ impl RaywatcherGpu {
             h,
             GUIDE_FORMAT,
         );
-        let (temporal_colour_tex, temporal_colour) =
-            plane(device, "raywatcher temporal colour", w, h, COLOUR_FORMAT);
-        let (temporal_moments_tex, temporal_moments) =
-            plane(device, "raywatcher temporal moments", w, h, GUIDE_FORMAT);
-        let (motion_tex, motion) = plane(device, "raywatcher motion", w, h, COLOUR_FORMAT);
-        let (depth_tex, depth) = depth_plane(device, w, h);
-        let (screen_raster_tex, screen_raster_view) = plane(
+        let (temporal_colour_tex, temporal_colour) = plane(
             device,
-            "raywatcher full-resolution raster",
+            "raywatcher temporal colour / à-trous colour B",
             w,
             h,
             COLOUR_FORMAT,
         );
+        let (temporal_moments_tex, temporal_moments) = plane(
+            device,
+            "raywatcher temporal moments / à-trous moments B",
+            w,
+            h,
+            GUIDE_FORMAT,
+        );
+        // The temporal output is read by à-trous pass 0. The B ping-pong plane
+        // is not written until pass 1, after that read has completed. Alias the
+        // exact same size/format textures instead of allocating another pair.
+        let (filter_colour_a_tex, filter_colour_a) =
+            plane(device, "raywatcher filter colour A", w, h, COLOUR_FORMAT);
+        let filter_colour_b = temporal_colour_tex.create_view(&Default::default());
+        let filter_colour_tex = [filter_colour_a_tex, temporal_colour_tex];
+        let filter_colour = [filter_colour_a, filter_colour_b];
+        let (filter_moments_a_tex, filter_moments_a) =
+            plane(device, "raywatcher filter moments A", w, h, GUIDE_FORMAT);
+        let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
+        let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
+        let filter_moments = [filter_moments_a, filter_moments_b];
+        let (motion_tex, motion) = copy_texture_plane(
+            device,
+            "raywatcher motion vectors",
+            w,
+            h,
+            wgpu::TextureFormat::Rg16Float,
+        );
+        let (motion_coverage_tex, motion_coverage) = copy_texture_plane(
+            device,
+            "raywatcher motion coverage",
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+        );
+        let (depth_tex, depth) = depth_plane(device, w, h);
+        // The full-resolution raster is read only during the reflection trace.
+        // The output is written later by denoising / DLSS RR. They have identical
+        // extent and format and their lifetimes do not overlap, so keep separate
+        // views but back both with the single output allocation.
+        let (output, output_view) = plane(
+            device,
+            "raywatcher output / full-resolution raster",
+            w,
+            h,
+            COLOUR_FORMAT,
+        );
+        let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
             layout: &pipelines.screen_raster_layout,
@@ -4838,7 +4994,6 @@ impl RaywatcherGpu {
                 resource: wgpu::BindingResource::TextureView(&screen_raster_view),
             }],
         });
-        let (output, output_view) = plane(device, "raywatcher output", w, h, COLOUR_FORMAT);
         self.trace_bind_group = Self::trace_bindings(
             device,
             pipelines,
@@ -4856,6 +5011,7 @@ impl RaywatcherGpu {
             &self.temporal_uniforms,
             &self.grid,
             &motion,
+            &motion_coverage,
             &depth,
             &history_colour,
             &history_moments,
@@ -4869,6 +5025,7 @@ impl RaywatcherGpu {
             &self.grid,
             &depth,
             &motion,
+            &motion_coverage,
             &filter_colour,
             &filter_moments,
             &temporal_colour,
@@ -4892,15 +5049,14 @@ impl RaywatcherGpu {
         self._history_moments_tex = history_moments_tex;
         self.temporal_colour = temporal_colour;
         self.temporal_moments = temporal_moments;
-        self._temporal_colour_tex = temporal_colour_tex;
-        self._temporal_moments_tex = temporal_moments_tex;
         self.motion = motion;
         self._motion_tex = motion_tex;
+        self.motion_coverage = motion_coverage;
+        self._motion_coverage_tex = motion_coverage_tex;
         self.depth = depth;
         self._depth_tex = depth_tex;
         self.blit_bind_group = Self::blit_binding(device, &self.pipelines, &output_view);
         self.raster_copy = None;
-        self.screen_raster_tex = screen_raster_tex;
         self.screen_raster_view = screen_raster_view;
         self.screen_raster_bind_group = screen_raster_bind_group;
         self.screen_raster_copy_bind_group = None;
@@ -4977,7 +5133,11 @@ impl RaywatcherGpu {
                     worker_scene.triangles.len(),
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR scene rebuild result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5021,7 +5181,11 @@ impl RaywatcherGpu {
                     triangle_count,
                     result.is_ok()
                 );
-                let _ = tx.send(result);
+                if tx.send(result).is_err() {
+                    eprintln!(
+                        "[Raywatcher] DXR initialization result receiver was retired; dropping the completed result"
+                    );
+                }
             });
         match spawn {
             Ok(_) => {
@@ -5198,6 +5362,7 @@ impl RaywatcherGpu {
         transport: &super::shade::TransportConfig,
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
+        motion_coverage: &wgpu::Texture,
         depth: &wgpu::Texture,
         water: &[super::harvest::WaterSurface],
         point_lights: &[super::frame::PointLight],
@@ -5416,68 +5581,87 @@ impl RaywatcherGpu {
             }
         }
 
+        let mut dynamic_update_error = None;
         if requested_hardware {
             if let Some(dxr) = self.dxr.as_mut() {
-                let _ = dxr.update_dynamic_character(walker_rt_verts);
-                // Copy the freshly built G-buffer planes into the shared DX12
-                // inputs and submit the wgpu encoder so the world pass +
-                // G-buffer prep complete on the GPU before DXR dispatches.
-                dxr.copy_gbuf_inputs(
-                    encoder,
-                    &self.grid.gbuf_pos,
-                    &self.grid.gbuf_norm,
-                    &self.grid.gbuf_raster,
-                    &self.screen_raster_tex,
-                    plan.effects.reflections || plan.effects.global_illumination,
-                    &self.sky_env_tex,
-                    self.sky_env_dirty,
-                    &self.terrain_map_tex,
-                    self.terrain_map_dirty,
-                );
-                self.sky_env_dirty = false;
-                self.terrain_map_dirty = false;
-                let pending = std::mem::replace(
-                    encoder,
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("raywatcher post-dxr"),
-                    }),
-                );
-                queue.submit(Some(pending.finish()));
-                // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
-                let dst_guide: Option<&wgpu::Texture> = None;
-                let dst_albedo = skip_inhouse.then_some(&self.grid.albedo);
-                packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
-                packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
-                match dxr.trace(
-                    encoder,
-                    &packed,
-                    plan.grid,
-                    &self.grid.colour,
-                    dst_guide,
-                    &self.grid.reflection,
-                    &self.grid.normals,
-                    dst_albedo,
-                ) {
-                    Ok(()) => traced_hw = true,
-                    Err(err) => {
-                        eprintln!(
+                if let Err(error) = dxr.update_dynamic_character(walker_rt_verts) {
+                    dynamic_update_error = Some(error);
+                }
+                if dynamic_update_error.is_none() {
+                    // Copy the freshly built G-buffer planes into the shared DX12
+                    // inputs and submit the wgpu encoder so the world pass +
+                    // G-buffer prep complete on the GPU before DXR dispatches.
+                    dxr.copy_gbuf_inputs(
+                        encoder,
+                        &self.grid.gbuf_pos,
+                        &self.grid.gbuf_norm,
+                        &self.grid.gbuf_raster,
+                        &self.output,
+                        plan.effects.reflections || plan.effects.global_illumination,
+                        &self.sky_env_tex,
+                        self.sky_env_dirty,
+                        &self.terrain_map_tex,
+                        self.terrain_map_dirty,
+                    );
+                    self.sky_env_dirty = false;
+                    self.terrain_map_dirty = false;
+                    let pending = std::mem::replace(
+                        encoder,
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("raywatcher post-dxr"),
+                        }),
+                    );
+                    queue.submit(Some(pending.finish()));
+                    // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
+                    let dst_guide: Option<&wgpu::Texture> = None;
+                    let dst_albedo: Option<&wgpu::Texture> =
+                        skip_inhouse.then_some(&*self.grid.albedo);
+                    packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
+                    packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
+                    match dxr.trace(
+                        encoder,
+                        &packed,
+                        plan.grid,
+                        &self.grid.colour,
+                        dst_guide,
+                        &self.grid.reflection,
+                        &self.grid.normals,
+                        dst_albedo,
+                    ) {
+                        Ok(()) => traced_hw = true,
+                        Err(err) => {
+                            eprintln!(
                             "[Raywatcher] DXR 1.1 trace failed ({err}); falling back to Software"
                         );
-                        if let Some(old) = self.dxr.take() {
-                            retire_dxr_async(old);
-                        }
-                        self.dxr_failed = true;
-                        if !software_fallback_ready(
-                            self.scene.counts.triangles,
-                            self.scene.counts.nodes,
-                        ) {
-                            // Do not produce one invalid, unshadowed frame from
-                            // the triangles-only hardware snapshot.
-                            self.last_traced_hardware = None;
-                            return;
+                            if let Some(old) = self.dxr.take() {
+                                retire_dxr_async(old);
+                            }
+                            self.dxr_failed = true;
+                            if !software_fallback_ready(
+                                self.scene.counts.triangles,
+                                self.scene.counts.nodes,
+                            ) {
+                                // Do not produce one invalid, unshadowed frame from
+                                // the triangles-only hardware snapshot.
+                                self.last_traced_hardware = None;
+                                return;
+                            }
                         }
                     }
                 }
+            }
+        }
+        if let Some(error) = dynamic_update_error {
+            eprintln!(
+                "[Raywatcher] dynamic character BLAS/TLAS update failed ({error}); retiring DXR and falling back to Software"
+            );
+            if let Some(old) = self.dxr.take() {
+                retire_dxr_async(old);
+            }
+            self.dxr_failed = true;
+            if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
+                self.last_traced_hardware = None;
+                return;
             }
         }
 
@@ -5501,6 +5685,7 @@ impl RaywatcherGpu {
                 params,
                 config,
                 motion,
+                motion_coverage,
                 unjittered_vp,
                 has_object_mv,
             );
@@ -5518,6 +5703,7 @@ impl RaywatcherGpu {
         params: &FrameParams,
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
+        motion_coverage: &wgpu::Texture,
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
     ) {
@@ -5540,6 +5726,25 @@ impl RaywatcherGpu {
                 wgpu::Extent3d {
                     width: rw.min(motion.width()),
                     height: rh.min(motion.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion_coverage,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_coverage_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion_coverage.width()),
+                    height: rh.min(motion_coverage.height()),
                     depth_or_array_layers: 1,
                 },
             );
@@ -5590,6 +5795,8 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
+            // Preserve iteration 0 as SVGF history before any later even
+            // iteration can overwrite ping-pong plane A.
             if iteration == 0 {
                 encoder.copy_texture_to_texture(
                     wgpu::ImageCopyTexture {
@@ -5675,6 +5882,7 @@ impl RaywatcherGpu {
         sdk_dir: &std::path::Path,
         params: &FrameParams,
         motion: &wgpu::TextureView,
+        motion_coverage: &wgpu::TextureView,
         reset: bool,
         layered: bool,
         unjittered_vp: glam::Mat4,
@@ -5718,6 +5926,7 @@ impl RaywatcherGpu {
             layered,
             scene_albedo_gain: self.last_scene_albedo_gain,
             motion,
+            motion_coverage,
             prev_vp_inv_vp,
             history_valid,
             jitter: params.jitter,
@@ -5786,36 +5995,42 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(fmt, ..)| *fmt != surface_format);
         if need_alloc {
-            let color = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher terrain map scratch color"),
-                size: wgpu::Extent3d {
-                    width: TERRAIN_MAP_SIZE,
-                    height: TERRAIN_MAP_SIZE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: surface_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let color = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher terrain map scratch color"),
+                    size: wgpu::Extent3d {
+                        width: TERRAIN_MAP_SIZE,
+                        height: TERRAIN_MAP_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: surface_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let color_view = color.create_view(&Default::default());
-            let depth = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher terrain map scratch depth"),
-                size: wgpu::Extent3d {
-                    width: TERRAIN_MAP_SIZE,
-                    height: TERRAIN_MAP_SIZE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
+            let depth = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher terrain map scratch depth"),
+                    size: wgpu::Extent3d {
+                        width: TERRAIN_MAP_SIZE,
+                        height: TERRAIN_MAP_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let depth_view = depth.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher terrain map blit"),
@@ -5898,37 +6113,43 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(fmt, ..)| *fmt != sky_format);
         if needs_alloc {
-            let scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher sky env scratch"),
-                size: wgpu::Extent3d {
-                    width: SKY_ENV_FACE,
-                    height: SKY_ENV_FACE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: sky_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let scratch_tex = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher sky env scratch"),
+                    size: wgpu::Extent3d {
+                        width: SKY_ENV_FACE,
+                        height: SKY_ENV_FACE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: sky_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let scratch_view = scratch_tex.create_view(&Default::default());
-            let scratch_depth = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher sky env depth"),
-                size: wgpu::Extent3d {
-                    width: SKY_ENV_FACE,
-                    height: SKY_ENV_FACE,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let scratch_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher sky env depth"),
+                    size: wgpu::Extent3d {
+                        width: SKY_ENV_FACE,
+                        height: SKY_ENV_FACE,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let scratch_depth_view = scratch_depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,
                 ..Default::default()
@@ -6120,20 +6341,23 @@ impl RaywatcherGpu {
             .as_ref()
             .is_none_or(|(f, e, _, _, _)| *f != fmt || *e != ext);
         if needs_alloc {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("raywatcher raster snapshot"),
-                size: wgpu::Extent3d {
-                    width: ext.0,
-                    height: ext.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: fmt,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let tex = crate::mem_stats::TrackedGpuTexture::estimated(
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("raywatcher raster snapshot"),
+                    size: wgpu::Extent3d {
+                        width: ext.0,
+                        height: ext.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }),
+                crate::mem_stats::Category::RenderTarget,
+            );
             let view = tex.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher composite"),
@@ -7247,11 +7471,24 @@ mod reflection_sampling_regression_tests {
     }
 
     #[test]
-    fn temporal_history_is_copied_before_later_atrous_iterations_overwrite_it() {
-        assert!(GPU_SOURCE.contains("if iteration == 0"));
-        assert!(GPU_SOURCE.contains("&self._history_colour_tex"));
-        assert!(GPU_SOURCE.contains("&self._history_moments_tex"));
+    fn temporal_history_copies_first_atrous_output_before_later_ping_pong_writes() {
         assert!(GPU_SOURCE.contains("temporal history colour"));
+        assert!(GPU_SOURCE.contains("temporal history moments"));
+        assert!(GPU_SOURCE.contains("texture: &self._history_colour_tex"));
+        assert!(GPU_SOURCE.contains("texture: &self._history_moments_tex"));
+        assert!(GPU_SOURCE.contains("if iteration == 0"));
+        assert!(GPU_SOURCE.contains("texture: &self.filter_colour_tex[0]"));
+        assert!(GPU_SOURCE.contains("texture: &self.filter_moments_tex[0]"));
+        let first_copy = GPU_SOURCE
+            .find("texture: &self._history_colour_tex")
+            .expect("first-iteration colour history copy");
+        let dispatch = GPU_SOURCE
+            .find("label: Some(\"raywatcher atrous\"),\n                timestamp_writes: None,")
+            .expect("à-trous dispatch");
+        assert!(
+            dispatch < first_copy,
+            "copy iteration 0 only after its dispatch has completed"
+        );
     }
 
     #[test]
@@ -7268,6 +7505,43 @@ mod reflection_sampling_regression_tests {
         assert!(DXR_SHADER.contains("src_screen_raster : register(t8)"));
         assert!(DXR_SHADER.contains("src_screen_raster.GetDimensions"));
         assert!(DXR_SHADER.contains("src_screen_raster.Load(int3(screen_px, 0))"));
+    }
+
+    #[test]
+    fn full_resolution_raster_surface_aliases_the_later_output() {
+        // Exclude the test modules themselves: the assertion's own search
+        // string otherwise counts as a third production allocation/view.
+        let production_source = GPU_SOURCE
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(GPU_SOURCE);
+        assert_eq!(
+            production_source
+                .matches("\"raywatcher output / full-resolution raster\"")
+                .count(),
+            2,
+            "constructor and resize must each allocate only the shared surface"
+        );
+        assert_eq!(
+            production_source
+                .matches("let screen_raster_view = output.create_view")
+                .count(),
+            2,
+            "constructor and resize must sample the shared output allocation for the trace"
+        );
+        assert!(
+            !production_source.contains("screen_raster_tex: crate::mem_stats::TrackedGpuTexture")
+        );
+        let trace = GPU_SOURCE
+            .find("label: Some(\"raywatcher trace\"),\n                timestamp_writes: None,")
+            .expect("trace dispatch");
+        let temporal = GPU_SOURCE
+            .find("label: Some(\"raywatcher temporal\"),\n                timestamp_writes: None,")
+            .expect("temporal dispatch");
+        assert!(
+            trace < temporal,
+            "trace must finish reading the raster surface before denoising overwrites it"
+        );
     }
 
     #[test]

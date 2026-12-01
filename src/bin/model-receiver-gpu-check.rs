@@ -1,6 +1,8 @@
 //! Raster regression through production posed-mesh/material/light/texture,
 //! encoded fog and SRCALPHA blending, not merely a compute lighting helper.
 #![allow(dead_code)]
+#[path = "../mem_stats.rs"]
+mod mem_stats;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]

@@ -574,11 +574,16 @@ pub struct FarTrees {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    instances: wgpu::Buffer,
+    vertices: crate::mem_stats::TrackedGpuBuffer,
+    indices: crate::mem_stats::TrackedGpuBuffer,
+    instances: crate::mem_stats::TrackedGpuBuffer,
     batches: Vec<Batch>,
     groups: Vec<Group>,
+    _texture: crate::mem_stats::TrackedGpuTexture,
+    _rocking_buffer: crate::mem_stats::TrackedGpuBuffer,
+    _leaf_normal_buffer: crate::mem_stats::TrackedGpuBuffer,
+    _placement_buffer: crate::mem_stats::TrackedGpuBuffer,
+    _lod_group_buffer: crate::mem_stats::TrackedGpuBuffer,
     rt_species: std::sync::Arc<[RtTreeSpecies]>,
     /// Slots in the instance buffer: three level slices per placement.
     capacity: usize,
@@ -587,14 +592,14 @@ pub struct FarTrees {
     /// every placement on the CPU and re-uploading the instance buffer.
     lod_pipeline: wgpu::ComputePipeline,
     lod_bind: wgpu::BindGroup,
-    lod_params: wgpu::Buffer,
+    lod_params: crate::mem_stats::TrackedGpuBuffer,
     placements: u32,
     /// Why no trees are drawn, copied from the loader so the panel and the log
     /// say the same sentence.
     off_reason: Option<String>,
     /// Indirect args, one record per batch (`DRAW_ARGS` bytes each), plus the
     /// static part of each record with `instance_count` zeroed.
-    lod_args: wgpu::Buffer,
+    lod_args: crate::mem_stats::TrackedGpuBuffer,
     lod_args_reset: Vec<u8>,
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
@@ -1137,20 +1142,23 @@ impl FarTrees {
         if instances.is_empty() {
             instances.push(Instance::zeroed())
         }
-        let image = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("far tree textures"),
-            size: wgpu::Extent3d {
-                width: side as u32,
-                height: side as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 8,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let image = crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("far tree textures"),
+                size: wgpu::Extent3d {
+                    width: side as u32,
+                    height: side as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 8,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::Other,
+        );
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &image,
@@ -1259,19 +1267,25 @@ impl FarTrees {
         if rocking_samples.is_empty() {
             rocking_samples.resize(64, [0.; 4]);
         }
-        let rocking_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("client sampled SpeedTree leaf rocking"),
-            contents: bytemuck::cast_slice(&rocking_samples),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let rocking_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("client sampled SpeedTree leaf rocking"),
+                contents: bytemuck::cast_slice(&rocking_samples),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         if leaf_normals.is_empty() {
             leaf_normals.push([0.; 4]);
         }
-        let leaf_normal_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("SpeedTree leaf normals"),
-            contents: bytemuck::cast_slice(&leaf_normals),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let leaf_normal_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("SpeedTree leaf normals"),
+                contents: bytemuck::cast_slice(&leaf_normals),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("far trees"),
             entries: &[
@@ -1419,16 +1433,22 @@ impl FarTrees {
             multisample: Default::default(),
             multiview: None,
         });
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("far tree vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("far tree indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let vertices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("far tree vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let indices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("far tree indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let instance_count = instances.len() / 3;
         // The loaded records seed the buffer and are then released: production
         // never rebuilds them on the CPU again (the compute pass owns the
@@ -1438,14 +1458,17 @@ impl FarTrees {
         let capacity = seed.len();
         // The instance buffer is the LOD compute pass's output as well as the
         // vertex input, so it keeps every (group, level) slice allocated once.
-        let instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree instances (LOD compute target)"),
-            contents: bytemuck::cast_slice(&seed),
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
+        let instances = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree instances (LOD compute target)"),
+                contents: bytemuck::cast_slice(&seed),
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         // Placement table, per-group constants and the indirect args are built
         // once here. Nothing per-frame is uploaded any more: a camera move only
         // dispatches `LOD_COMPUTE` over the placement table.
@@ -1477,22 +1500,31 @@ impl FarTrees {
             });
         }
         let placement_count = placement_data.len() as u32;
-        let placement_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree placements"),
-            contents: bytemuck::cast_slice(&placement_data),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let lod_group_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree lod groups"),
-            contents: bytemuck::cast_slice(&group_data),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let lod_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tree lod params"),
-            size: std::mem::size_of::<LodParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let placement_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree placements"),
+                contents: bytemuck::cast_slice(&placement_data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_group_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree lod groups"),
+                contents: bytemuck::cast_slice(&group_data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tree lod params"),
+                size: std::mem::size_of::<LodParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         // One indirect call for the whole batch list needs `multi_draw`, and
         // pointing each record at its own slice of the instance buffer needs
         // `first_instance` inside an indirect call. Both are optional features;
@@ -1516,14 +1548,17 @@ impl FarTrees {
             args.push(record(0..0, 0..0));
         }
         let lod_args_reset = bytemuck::cast_slice::<DrawIndexedArgs, u8>(&args).to_vec();
-        let lod_args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tree lod indirect args"),
-            contents: &lod_args_reset,
-            usage: wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
+        let lod_args = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree lod indirect args"),
+                contents: &lod_args_reset,
+                usage: wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let lod_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tree lod compute"),
             source: wgpu::ShaderSource::Wgsl(LOD_COMPUTE.into()),
@@ -1643,6 +1678,11 @@ impl FarTrees {
             instances,
             batches,
             groups,
+            _texture: image,
+            _rocking_buffer: rocking_buffer,
+            _leaf_normal_buffer: leaf_normal_buffer,
+            _placement_buffer: placement_buffer,
+            _lod_group_buffer: lod_group_buffer,
             rt_species: rt_species.into(),
             capacity,
             last_resident_update: None,
@@ -1727,13 +1767,14 @@ impl FarTrees {
         }
         rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut out = String::new();
-        let _ = writeln!(
+        writeln!(
             out,
             "[SpeedTree RT Diagnostics] species_total={} nearby_species={} max_dist={:.0}",
             self.rt_species.len(),
             rows.len(),
             max_dist
-        );
+        )
+        .expect("writing diagnostic text into String is infallible");
         // Aggregate leaf alpha-mask coverage across all nearby species to help
         // diagnose "patches" in reflections/shadows: sparse masks leave holes.
         let mut total_leaf_tris = 0usize;
@@ -1767,39 +1808,47 @@ impl FarTrees {
         } else {
             0.0
         };
-        let _ = writeln!(
+        writeln!(
             out,
             "  [LEAF COVERAGE] total_leaf_tris={} zero_coverage_tris={} ({:.1}%) low_coverage_species={}",
             total_leaf_tris,
             total_zero_coverage,
             leaf_cov_pct,
             total_low_coverage,
-        );
+        ).expect("writing diagnostic text into String is infallible");
         for (nearest_d, near_cnt, np, sp) in rows {
-            let d0 = sp.lod_diags.first().copied().unwrap_or_default();
-            let warn = if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 {
-                " [WARN: NO_FOLIAGE_IN_LOD0]"
-            } else if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 {
-                " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
-            } else if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) {
-                " [WARN: MANY_LEAVES_SKIPPED]"
-            } else {
-                ""
-            };
-            let has_skipped_leaves = d0.leaves_skipped > 0;
-            let has_leaf_tris = (d0.fixed_3d_leaves + d0.billboard_leaves) > 0;
-            let leaf_cov_warn = if has_skipped_leaves && has_leaf_tris {
-                let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
-                let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
-                if skip_pct > 30.0 {
-                    format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
-                } else {
-                    "".to_string()
+            let d0 = sp.lod_diags.first().copied();
+            let warn = match d0 {
+                None => " [WARN: NO_LOD0_DIAGNOSTICS]",
+                Some(d0) if d0.frond_tris + d0.fixed_3d_leaves + d0.billboard_leaves == 0 => {
+                    " [WARN: NO_FOLIAGE_IN_LOD0]"
                 }
-            } else {
-                "".to_string()
+                Some(_) if sp.composite_alpha_min == 255 && sp.composite_alpha_max == 255 => {
+                    " [WARN: OPAQUE_COMPOSITE_NO_ALPHA]"
+                }
+                Some(d0) if d0.leaves_skipped > (d0.fixed_3d_leaves + d0.billboard_leaves) => {
+                    " [WARN: MANY_LEAVES_SKIPPED]"
+                }
+                Some(_) => "",
             };
-            let _ = writeln!(
+            let has_skipped_leaves = matches!(d0, Some(d0) if d0.leaves_skipped > 0);
+            let has_leaf_tris = matches!(
+                d0,
+                Some(d0) if d0.fixed_3d_leaves + d0.billboard_leaves > 0
+            );
+            let leaf_cov_warn = match d0 {
+                Some(d0) if has_skipped_leaves && has_leaf_tris => {
+                    let denom = (d0.fixed_3d_leaves + d0.billboard_leaves + d0.frond_tris) as f64;
+                    let skip_pct = (d0.leaves_skipped as f64 / denom) * 100.0;
+                    if skip_pct > 30.0 {
+                        format!(" [WARN: LEAF_PATCHES_SPARSE_MASK {:.0}%_SKIPPED]", skip_pct)
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
+            };
+            writeln!(
                 out,
                 "  species #{:03}: near_inst={} nearest={:.1}u at=({:.1},{:.1},{:.1}) h={:.1} comp={}x{} alpha=[{}..{}] lods={}{}{}",
                 sp.species_id,
@@ -1814,9 +1863,9 @@ impl FarTrees {
                 sp.lods.len(),
                 warn,
                 leaf_cov_warn,
-            );
+            ).expect("writing diagnostic text into String is infallible");
             for (li, ld) in sp.lod_diags.iter().enumerate() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "    LOD{}: branch={} frond={} frond_skip={} 3d_leaf={} bb_leaf={} leaf_skip={} masked={} unmasked_foliage={}",
                     li,
@@ -1828,7 +1877,7 @@ impl FarTrees {
                     ld.leaves_skipped,
                     ld.masked_tris,
                     ld.unmasked_foliage_tris,
-                );
+                ).expect("writing diagnostic text into String is infallible");
             }
         }
         out
@@ -2004,12 +2053,15 @@ impl FarTrees {
         offset: u64,
         size: u64,
     ) -> Vec<u8> {
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tree lod readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let read = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tree lod readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let mut e = device.create_command_encoder(&Default::default());
         e.copy_buffer_to_buffer(buffer, offset, &read, 0, size);
         queue.submit(Some(e.finish()));

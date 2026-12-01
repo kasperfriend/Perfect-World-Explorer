@@ -8,17 +8,15 @@
 //! from depth and reprojects it with the previous view-projection, which is exact
 //! for everything that stands still in the world. Content that moves *on its own*
 //! cannot be recovered that way — depth carries no identity — so the passes that
-//! draw such content rasterise it a second time into `object_mv`, an
-//! `Rgba16Float` target at render extent where `xy` is the pixel-space motion
-//! vector and `z` is a coverage flag (`> 0.5` means "this pixel is mine"). Those
+//! draw such content rasterise it into `object_mv` (RG16F) and a separate
+//! `object_coverage` target (R8Unorm), a binary ownership flag. Those
 //! writes are authoritative: where the flag is set the pass takes the vector it
-//! was handed, otherwise it keeps the depth reprojection. Precipitation is the
-//! one producer today (`weather_gpu`), because its particles are analytic in the
-//! clock and therefore have an exact previous position; see `docs/blockers.md`
-//! B-25 for why model-attached sheets do not need a producer of their own.
+//! was handed, otherwise it keeps the depth reprojection. The producers are
+//! precipitation (`weather_gpu`) and blended GFX effect sheets
+//! (`gfx_effect_gpu`). Both publish their own unjittered motion; animated model
+//! attachments remain outside this surface-only path (see `docs/blockers.md` B-25).
 
 use glam::Mat4;
-use wgpu::TextureFormat;
 
 /// Clip-space jitter for a view-projection matrix.
 ///
@@ -57,9 +55,9 @@ struct MvParams {
 };
 @group(0) @binding(0) var depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> params: MvParams;
-// `xy` pixel-space motion (current + mv = previous), `z` coverage. Written by
-// the passes that know an object's own motion; zero everywhere else.
+// Signed motion and binary coverage are stored in separate compact textures.
 @group(0) @binding(2) var object_mv: texture_2d<f32>;
+@group(0) @binding(3) var object_coverage: texture_2d<f32>;
 struct VOut { @builtin(position) pos: vec4<f32> };
 @vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
     var o: VOut;
@@ -111,7 +109,8 @@ struct FOut {
     // drew it knew both the current and the previous position, which the depth
     // buffer cannot express.
     let object = textureLoad(object_mv, clamped, 0);
-    if (object.z > 0.5) {
+    let covered = textureLoad(object_coverage, clamped, 0).r;
+    if (covered > 0.5) {
         out.mv = object.xy;
     }
     return out;
@@ -192,7 +191,7 @@ pub(crate) struct FsrMvParams {
 pub(crate) struct FsrMotionVectorPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
+    params: crate::mem_stats::TrackedGpuBuffer,
 }
 
 impl FsrMotionVectorPass {
@@ -238,7 +237,16 @@ impl FsrMotionVectorPass {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        // `textureLoad` only, so it never needs to be filterable.
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
@@ -285,12 +293,15 @@ impl FsrMotionVectorPass {
             multisample: Default::default(),
             multiview: None,
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fsr motion vector params"),
-            size: std::mem::size_of::<FsrMvParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fsr motion vector params"),
+                size: std::mem::size_of::<FsrMvParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Self {
             pipeline,
             layout,
@@ -317,7 +328,7 @@ mod tests {
             "the pass must read the object-motion attachment"
         );
         assert_eq!(
-            MV_SHADER.matches("object.z > 0.5").count(),
+            MV_SHADER.matches("covered > 0.5").count(),
             1,
             "the coverage flag decides who owns the pixel"
         );

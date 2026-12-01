@@ -33,18 +33,21 @@
 //! first, then the native lists execute, then the proxy presents. The native
 //! lists restore every tracked state so wgpu's tracker never desynchronises.
 
+use super::choose_version_for_major;
 use super::imp::{
-    choose_version_for_major, raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader,
-    FfxApiResource, FfxCreateBackendDX12Desc, FfxLoader, FfxOverrideVersion,
-    FfxQueryDescGetVersions, NativeTexture2D, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
+    raw_dx12, FfxApiDimensions2D, FfxApiFloatCoords2D, FfxApiHeader, FfxApiResource,
+    FfxCreateBackendDX12Desc, FfxLoader, FfxOverrideVersion, FfxQueryDescGetVersions,
+    NativeTexture2D, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
     FFX_API_RESOURCE_STATE_RENDER_TARGET, FFX_API_SURFACE_FORMAT_R16G16_FLOAT,
     FFX_API_SURFACE_FORMAT_R32_FLOAT,
 };
 use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
+use std::cell::Cell;
 use std::ffi::c_void;
 use winapi::shared::dxgi::IDXGISwapChain;
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
+use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
 use winapi::shared::dxgi1_5::IDXGISwapChain4;
 use winapi::shared::dxgiformat::{
@@ -53,6 +56,10 @@ use winapi::shared::dxgiformat::{
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use winapi::um::d3d12 as d3d12_ty;
+use winapi::um::handleapi::CloseHandle;
+use winapi::um::synchapi::WaitForSingleObject;
+use winapi::um::winbase::WAIT_OBJECT_0;
+use winapi::um::winnt::HANDLE;
 use winapi::Interface;
 
 pub(crate) const FFX_FRAMEGENERATION_VERSION: u32 = (4 << 22) | (0 << 12) | 2;
@@ -245,6 +252,11 @@ pub struct FrameGeneration {
     swapchain_context: *mut c_void,
     /// Proxy `IDXGISwapChain4*` handed out by the swapchain context.
     proxy: *mut c_void,
+    /// Independent handle returned by `GetFrameLatencyWaitableObject`.
+    /// AMD recommends waiting on it before starting each frame so the CPU
+    /// cannot build an unbounded queue behind the frame-generation presenter.
+    frame_latency_waitable: Option<HANDLE>,
+    frame_latency_wait_disabled: Cell<bool>,
     /// `true` while the proxy is valid.
     proxy_alive: bool,
     size: (u32, u32),
@@ -287,19 +299,37 @@ impl Drop for FrameGeneration {
             // pending work; destroying both contexts afterwards releases the
             // proxy's internal swapchain.
             let mut config = self.configure_desc(false);
-            unsafe {
-                (self.loader.configure)(&mut self.fg_context, &mut config.header);
+            let configure_rc =
+                unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) };
+            if configure_rc != super::imp::FFX_API_RETURN_OK {
+                super::diag(&format!("[FSR FG] disabling frame generation during teardown failed (0x{configure_rc:x})"));
             }
-            unsafe {
-                (self.loader.destroy_context)(&mut self.fg_context, std::ptr::null());
+            let destroy_rc =
+                unsafe { (self.loader.destroy_context)(&mut self.fg_context, std::ptr::null()) };
+            if destroy_rc != super::imp::FFX_API_RETURN_OK {
+                super::diag(&format!(
+                    "[FSR FG] destroying frame-generation context failed (0x{destroy_rc:x})"
+                ));
             }
             self.fg_context = std::ptr::null_mut();
         }
         if !self.swapchain_context.is_null() {
-            unsafe {
-                (self.loader.destroy_context)(&mut self.swapchain_context, std::ptr::null());
+            let rc = unsafe {
+                (self.loader.destroy_context)(&mut self.swapchain_context, std::ptr::null())
+            };
+            if rc != super::imp::FFX_API_RETURN_OK {
+                super::diag(&format!(
+                    "[FSR FG] destroying swapchain context failed (0x{rc:x})"
+                ));
             }
             self.swapchain_context = std::ptr::null_mut();
+        }
+        // AMD requires closing this duplicated waitable handle only after both
+        // FidelityFX contexts have been destroyed.
+        if let Some(handle) = self.frame_latency_waitable.take() {
+            unsafe {
+                CloseHandle(handle);
+            }
         }
         if self.proxy_alive {
             unsafe {
@@ -322,7 +352,7 @@ impl FrameGeneration {
     /// `hwnd` must be a valid window handle for this thread's process.
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         sdk_dir: &str,
         hwnd: *mut c_void,
         render_extent: (u32, u32),
@@ -330,7 +360,6 @@ impl FrameGeneration {
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
     ) -> Result<FrameGeneration, String> {
-        let _ = queue;
         let loader = FfxLoader::load(sdk_dir)?;
         let (raw_device, raw_queue) = raw_dx12(device)?;
         let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -413,7 +442,8 @@ impl FrameGeneration {
         // CreateSwapChainForHwnd until DXGI accepts a description, and returns
         // that description plus a factory parented to our device's adapter.
         let (width, height) = display_extent;
-        let prepared = super::swapchain::prepare(device, hwnd, width, height, backbuffer_format)?;
+        let prepared =
+            super::swapchain::prepare(device, hwnd, width, height, backbuffer_format, 2)?;
         let factory = prepared.factory;
         let mut desc1 = prepared.desc;
         let mut fullscreen = prepared.fullscreen;
@@ -563,9 +593,7 @@ impl FrameGeneration {
             if rc == super::imp::FFX_API_RETURN_OK && !fg_context.is_null() {
                 super::diag(&format!(
                     "[FSR FG] frame generation context created{}",
-                    candidate
-                        .map(|id| format!(" with override 0x{id:x}"))
-                        .unwrap_or_default()
+                    candidate.map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
                 ));
                 fg_created = true;
                 created_override = *candidate;
@@ -574,8 +602,7 @@ impl FrameGeneration {
             super::diag(&format!(
                 "[FSR FG] ffxCreateContext with override {}failed (0x{rc:x}); trying the next provider",
                 candidate
-                    .map(|id| format!("0x{id:x} "))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |id| format!("0x{id:x} "))
             ));
             last_rc = rc;
             fg_context = std::ptr::null_mut();
@@ -584,7 +611,10 @@ impl FrameGeneration {
             // Unwind the swapchain context we created before returning.
             let mut sc_ctx = swapchain_context;
             unsafe {
-                (loader.destroy_context)(&mut sc_ctx, std::ptr::null());
+                let destroy_rc = (loader.destroy_context)(&mut sc_ctx, std::ptr::null());
+                if destroy_rc != super::imp::FFX_API_RETURN_OK {
+                    super::diag(&format!("[FSR FG] destroying swapchain context after failed creation failed (0x{destroy_rc:x})"));
+                }
                 (*(proxy as *mut IDXGISwapChain4)).Release();
             }
             return Err(format!(
@@ -629,15 +659,76 @@ impl FrameGeneration {
                         },
                         frame_id: 0,
                     };
-                    (loader.configure)(&mut fg, &mut disable.header);
-                    (loader.destroy_context)(&mut fg, std::ptr::null());
-                    (loader.destroy_context)(&mut sc, std::ptr::null());
+                    let configure_rc = (loader.configure)(&mut fg, &mut disable.header);
+                    if configure_rc != super::imp::FFX_API_RETURN_OK {
+                        super::diag(&format!("[FSR FG] disabling partial frame-generation context failed (0x{configure_rc:x})"));
+                    }
+                    let fg_destroy_rc = (loader.destroy_context)(&mut fg, std::ptr::null());
+                    if fg_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                        super::diag(&format!("[FSR FG] destroying partial frame-generation context failed (0x{fg_destroy_rc:x})"));
+                    }
+                    let sc_destroy_rc = (loader.destroy_context)(&mut sc, std::ptr::null());
+                    if sc_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                        super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
+                    }
                     (*(proxy as *mut IDXGISwapChain4)).Release();
                 }
                 return Err(error);
             }
         };
         let mv_pass = FsrMotionVectorPass::new(device);
+
+        // The swapchain descriptor normally carries FRAME_LATENCY_WAITABLE_OBJECT.
+        // Query the proxy once (each GetFrameLatencyWaitableObject call returns a
+        // separately owned handle), then wait before the next rendered frame.
+        // A fallback descriptor may omit the flag; that case stays functional
+        // but logs that CPU-side queue limiting is unavailable.
+        let frame_latency_waitable = unsafe {
+            let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
+            let query_hr = (*(proxy as *mut IDXGISwapChain4)).QueryInterface(
+                &IDXGISwapChain2::uuidof(),
+                &mut swapchain2 as *mut *mut IDXGISwapChain2 as *mut *mut c_void,
+            );
+            if query_hr < 0 || swapchain2.is_null() {
+                super::diag(&format!(
+                    "[FSR FG] IDXGISwapChain2 query for frame-latency waitable object failed (HRESULT 0x{query_hr:08x}); CPU queue limiting unavailable"
+                ));
+                None
+            } else {
+                // The shared proxy now prefers two application-side buffers
+                // (AMD's guide says more do not help its internal triple-buffered
+                // real swapchain and only add latency). Waitable swapchains default
+                // to a one-frame cap, so raise it to two to keep one real/generated
+                // pair in flight without allowing a deeper CPU run-ahead queue.
+                let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+                if latency_hr < 0 {
+                    // A waitable swapchain defaults to a one-frame latency.
+                    // FSR needs room for its real/generated pair, so never wait
+                    // on this object when raising the cap failed: doing so can
+                    // deadlock the present path on the very frame we are trying
+                    // to pace. Running without the app-side wait is the safe
+                    // fallback; FFX's own presenter continues to pace output.
+                    super::diag(&format!(
+                        "[FSR FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); disabling the app-side wait to avoid a one-frame queue deadlock"
+                    ));
+                    (*swapchain2).Release();
+                    None
+                } else {
+                    super::diag(
+                        "[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)",
+                    );
+                    let handle = (*swapchain2).GetFrameLatencyWaitableObject();
+                    (*swapchain2).Release();
+                    if handle.is_null() {
+                        super::diag("[FSR FG] proxy has no frame-latency waitable object; CPU queue limiting unavailable");
+                        None
+                    } else {
+                        super::diag("[FSR FG] DXGI frame-latency waitable object active");
+                        Some(handle)
+                    }
+                }
+            }
+        };
 
         Ok(FrameGeneration {
             loader,
@@ -647,6 +738,8 @@ impl FrameGeneration {
             fg_context,
             swapchain_context,
             proxy,
+            frame_latency_waitable,
+            frame_latency_wait_disabled: Cell::new(false),
             proxy_alive: true,
             size: display_extent,
             render_extent,
@@ -664,6 +757,30 @@ impl FrameGeneration {
                 .unwrap_or(false),
             selected_version: created_override,
         })
+    }
+
+    /// Wait until DXGI reports capacity for another frame in the proxy
+    /// swapchain. This is an app-side queue bound, not a second presentation
+    /// pacer: FSR's own swapchain threads still determine real/generated
+    /// presentation timing.
+    pub fn wait_for_frame_latency(&self) {
+        let Some(handle) = self.frame_latency_waitable else {
+            return;
+        };
+        // A driver/device-loss or occlusion edge must not leave the UI thread
+        // blocked forever or make every later frame pay another timeout. After
+        // one abnormal wait, disable only this CPU-side wait for the rest of the
+        // FG session; the DXGI queue cap and FFX presenter remain active.
+        if self.frame_latency_wait_disabled.get() {
+            return;
+        }
+        const WAIT_TIMEOUT_MS: u32 = 250;
+        let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
+        if result != WAIT_OBJECT_0 && !self.frame_latency_wait_disabled.replace(true) {
+            super::diag(&format!(
+                "[FSR FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); disabling the app-side wait for this session (DXGI queue cap retained)"
+            ));
+        }
     }
 
     unsafe fn make_compose(
@@ -871,6 +988,7 @@ impl FrameGeneration {
         queue: &wgpu::Queue,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
         unjittered_vp: &Mat4,
         frame_time_ms: f32,
         reset: bool,
@@ -921,6 +1039,10 @@ impl FrameGeneration {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
                 },
             ],
         });
@@ -1249,7 +1371,16 @@ impl FrameGeneration {
             },
             frame_id: self.frame_index,
         };
+        let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if dispatch_ms >= 5.0 {
+            crate::diag!(
+                TimingFrame,
+                "[FSR FG] SDK dispatch CPU {:.2} ms",
+                dispatch_ms
+            );
+        }
         if rc != super::imp::FFX_API_RETURN_OK {
             drop(backbuffer);
             return Err(format!("ffxDispatch frame generation failed (0x{rc:x})"));
