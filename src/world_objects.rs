@@ -1719,12 +1719,14 @@ fn extract_rt_triangles(
     }
     let mut out = Vec::with_capacity(tri_count.min(MAX_RT_TRIS_PER_PAGE));
     for &(range_start, range_end) in ranges {
-        let mut t = (range_start as usize / 3).min(indices.len() / 3);
-        let end_triangle = ((range_end as usize) / 3).min(indices.len() / 3);
-        while t < end_triangle && out.len() < MAX_RT_TRIS_PER_PAGE {
-            let i0 = indices[t * 3] as usize;
-            let i1 = indices[t * 3 + 1] as usize;
-            let i2 = indices[t * 3 + 2] as usize;
+        let mut index_offset = (range_start as usize).min(indices.len());
+        let end_index = (range_end as usize).min(indices.len());
+        while index_offset.saturating_add(2) < end_index
+            && out.len() < MAX_RT_TRIS_PER_PAGE
+        {
+            let i0 = indices[index_offset] as usize;
+            let i1 = indices[index_offset + 1] as usize;
+            let i2 = indices[index_offset + 2] as usize;
             if let (Some(v0), Some(v1), Some(v2)) =
                 (vertices.get(i0), vertices.get(i1), vertices.get(i2))
             {
@@ -1953,7 +1955,7 @@ fn extract_rt_triangles(
                     diag.degenerate_tris += 1;
                 }
             }
-            t += 1;
+            index_offset += 3;
         }
         if out.len() >= MAX_RT_TRIS_PER_PAGE {
             break;
