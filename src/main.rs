@@ -87,18 +87,18 @@ mod gfx_owner;
 #[allow(dead_code)]
 mod gfx_player;
 mod gpu;
-mod hiz;
-mod mem_stats;
 mod grass;
 mod grass_instances;
 mod grass_mips;
 mod grass_wind;
+mod hiz;
 mod indirect_args;
 mod latency;
 #[cfg(windows)]
 mod launcher_ui;
 mod light_consumers;
 mod load_status;
+mod mem_stats;
 // The throughput sparkline is drawn by the standalone loading window and by the
 // in-viewer overlay a world change shows, and the overlay is compiled on every
 // host, so this module is no longer Windows-only.
@@ -3256,7 +3256,6 @@ mod tests {
         )
         .is_available());
     }
-
 }
 
 // ----------------------------------------------------------------
