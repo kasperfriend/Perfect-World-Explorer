@@ -55,8 +55,8 @@ src/pck.rs:604 probe optional continuation-sidecar probe; absent metadata means 
 src/pck.rs:611 probe optional .pkx continuation-sidecar probe; absence means no sidecar is mounted
 src/pck.rs:612 probe optional continuation-sidecar metadata probe
 src/world_page_cache.rs:48 probe source canonicalization failure disables cache identity only; source page construction continues
-src/world_page_cache.rs:62 probe missing archive metadata disables cache reuse only; the source builder still handles the archive
-src/world_page_cache.rs:65 probe unavailable source timestamp disables the cache key; it does not skip source loading
+src/world_page_cache.rs:59 probe missing archive metadata disables cache reuse only; the source builder still handles the archive
+src/world_page_cache.rs:62 probe unavailable source timestamp disables the cache key; it does not skip source loading
 # The world worker reports through a window-owned channel. A failed send
 # means the window/receiver has already been torn down; there is no live UI
 # whose progress or final result can be updated.
