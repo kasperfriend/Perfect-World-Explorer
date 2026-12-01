@@ -131,18 +131,7 @@ src/world_page_cache.rs unreachable removing an evicted cache directory is best-
 # and meshopt preprocessing. These return an explicit "not available" result:
 # cache misses rebuild from source assets; absent optional PKX sidecars are not
 # mounted; meshopt adapter failure falls back to original source indices.
-src/pck.rs probe optional .pkx continuation probe; code: let len = fs::metadata(path).ok()?.len();
-src/pck.rs probe missing/unreadable optional continuation means no .pkx sidecar is mounted; code: let file = File::open(&pkx).ok()?;
-src/pck.rs probe optional sidecar metadata probe; code: let len = file.metadata().ok()?.len();
 src/world_objects.rs probe meshopt adapter construction is an optimization probe; None keeps original BMD indices; code: ).ok()?;
-src/world_page_cache.rs probe inability to canonicalize the source disables cache reuse; page construction still reads original assets; code: let root = element.canonicalize().ok()?;
-src/world_page_cache.rs probe missing source archive metadata disables only the cache key; the source builder reports/handles the archive; code: let metadata = fs::metadata(root.join(name)).ok()?;
-src/world_page_cache.rs probe unavailable or pre-epoch source timestamp disables cache reuse; it does not skip source loading; code: let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-src/world_page_cache.rs probe missing/corrupt cache manifest becomes a cache miss and rebuilds pages from source; code: let bytes = fs::read(dir.join("manifest.bin")).ok()?;
-src/world_page_cache.rs probe optional cached GPU sidecar open; a miss falls back to source page construction; code: let mut gpu_file = File::open(&gpu_path).ok()?;
-src/world_page_cache.rs probe unreadable cached GPU sidecar header becomes a cache miss; code: gpu_file.read_exact(&mut gpu_magic).ok()?;
-src/world_page_cache.rs probe unavailable cached GPU sidecar metadata invalidates reuse only; code: let gpu_file_len = gpu_file.metadata().ok()?.len();
-src/world_page_cache.rs probe absent or corrupt cached page blocks become a cache miss and source rebuild; code: let pages_file = BlockReader::open(File::open(dir.join("pages.bin")).ok()?).ok()?;
 
 # fmt::Write into String cannot fail: no I/O or content is discarded.
 src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write_str is infallible; code: let _ = writeln!(out, "[{SECTION}]");
@@ -159,3 +148,14 @@ src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write
 src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write_str is infallible; code: let _ = writeln!(out, "diagnostics_log={}", self.settings.diagnostics_log);
 src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write_str is infallible; code: let _ = writeln!(out, "sdk_dir={}", self.settings.sdk_dir);
 src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write_str is infallible; code: let _ = writeln!(
+src/pck.rs:604 probe optional continuation-sidecar probe; absent metadata means no continuation is mounted
+src/pck.rs:611 probe optional .pkx continuation-sidecar probe; absence means no sidecar is mounted
+src/pck.rs:612 probe optional continuation-sidecar metadata probe
+src/world_page_cache.rs:56 probe source canonicalization failure disables cache identity only; source page construction continues
+src/world_page_cache.rs:65 probe missing archive metadata disables cache reuse only; the source builder still handles the archive
+src/world_page_cache.rs:68 probe unavailable source timestamp disables the cache key; it does not skip source loading
+src/world_page_cache.rs:791 probe absent/corrupt cache manifest is a cache miss; pages rebuild from source assets
+src/world_page_cache.rs:816 probe optional cached GPU sidecar open; a miss falls back to source page construction
+src/world_page_cache.rs:818 probe unreadable cached GPU sidecar header makes the cache miss
+src/world_page_cache.rs:822 probe unavailable cached GPU sidecar metadata prevents cache reuse only
+src/world_page_cache.rs:823 probe absent/corrupt cached page blocks make the cache miss and trigger source rebuild
