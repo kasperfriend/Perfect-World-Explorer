@@ -1878,7 +1878,7 @@ mod tests {
     fn disabling_the_feature_prevents_the_retained_composite_from_drawing() {
         let source = include_str!("canopy.rs");
         let invalidate = source
-            .split("pub(crate) fn invalidate_history()")
+            .split("pub(crate) fn invalidate_history(&mut self)")
             .nth(1)
             .expect("Canopy deactivation path")
             .split("fn shaft_bind_group(")
@@ -1889,10 +1889,7 @@ mod tests {
         let composite = source
             .split("pub(crate) fn composite(")
             .nth(1)
-            .expect("Canopy composite path")
-            .split("fn ensure_composite_pipeline(")
-            .next()
-            .unwrap_or_else(|| source.split("pub(crate) fn composite(").nth(1).unwrap());
+            .expect("Canopy composite path");
         assert!(composite.contains("if !self.active"));
     }
 
