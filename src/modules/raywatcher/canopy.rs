@@ -1700,8 +1700,10 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
         assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
-        assert!(gpu::CANOPY_SHADER.contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
-        assert!(gpu::CANOPY_SHADER.contains("motion_reprojection_rejected(displacement.x, displacement.y)"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("motion_reprojection_rejected(displacement.x, displacement.y)"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1713,8 +1715,12 @@ mod tests {
             ("canopy transmittance/fog compute", gpu::CANOPY_SHADER),
             ("canopy bilateral composite", gpu::CANOPY_COMPOSITE_SHADER),
         ] {
-            let module = naga::front::wgsl::parse_str(source)
-                .unwrap_or_else(|error| panic!("{label} WGSL parse failed: {}", error.emit_to_string(source)));
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
+                panic!(
+                    "{label} WGSL parse failed: {}",
+                    error.emit_to_string(source)
+                )
+            });
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
