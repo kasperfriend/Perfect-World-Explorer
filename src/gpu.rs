@@ -1697,9 +1697,9 @@ fn build(
                 .get(&cache_key)
                 .and_then(|cached| cached.as_deref());
             let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
-            if let Some(clusters) = clusters.filter(|_| {
-                lod_transform_valid && mesh_index <= u16::MAX as usize
-            }) {
+            if let Some(clusters) =
+                clusters.filter(|_| lod_transform_valid && mesh_index <= u16::MAX as usize)
+            {
                 let (lod0, lod1, lod2) = crate::world_objects::append_meshlet_lods(
                     &mut page.indices,
                     base,
@@ -2371,7 +2371,6 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
     }
     out
 }
-
 
 fn world_hiz_enabled_from_env() -> bool {
     std::env::var("PW_WORLD_HIZ")
@@ -3779,10 +3778,8 @@ impl Renderer {
         // Sample the previous main-view frame's complete opaque hierarchy.
         // The current hierarchy is rebuilt after world pages finish drawing.
         let primary_view = matches!(pass_kind, Pass::Main | Pass::Fog);
-        let use_hiz = self.world_done
-            && self.world_hiz_enabled
-            && primary_view
-            && self.world_hiz_valid.get();
+        let use_hiz =
+            self.world_done && self.world_hiz_enabled && primary_view && self.world_hiz_valid.get();
         let world_cull = if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             self.world_culler.as_ref().and_then(|culler| {
