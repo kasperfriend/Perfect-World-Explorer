@@ -256,7 +256,16 @@ impl Pyramid {
                 })
             })
             .collect();
-        let base_layer_view = layer_views[0].clone();
+        let base_layer_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Hi-Z base layer depth input"),
+            format: Some(wgpu::TextureFormat::R32Float),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
 
         let base_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
