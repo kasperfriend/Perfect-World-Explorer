@@ -85,11 +85,15 @@ struct MeshletLodData {
 /// simplified; textured cutouts retain identical triangles at every LOD.
 fn build_bmd_meshlet_lods(
     positions: &[[f32; 3]],
+    attributes: &[[f32; 11]],
     indices: &[u32],
     mode: MeshOptimizationMode,
 ) -> Option<Vec<MeshletLodData>> {
     if !mode.supports_meshlets()
         || positions.is_empty()
+        || attributes.len() != positions.len()
+        || positions.iter().flatten().any(|value| !value.is_finite())
+        || attributes.iter().flatten().any(|value| !value.is_finite())
         || indices.is_empty()
         || indices.len() % 3 != 0
         || indices.iter().any(|&index| index as usize >= positions.len())
@@ -112,6 +116,18 @@ fn build_bmd_meshlet_lods(
         let cluster_positions: Vec<[f32; 3]> = meshlet.vertices
             .iter()
             .map(|&index| positions[index as usize])
+            .collect();
+        // Preserve the BMD's vertex-lit appearance while simplifying opaque
+        // meshes. Attribute values contain the transformed normal plus all
+        // four packed day/night diffuse channels; cutout meshes do not enter
+        // the simplifier at all.
+        let cluster_attributes: Vec<[f32; 11]> = meshlet.vertices
+            .iter()
+            .map(|&index| attributes[index as usize])
+            .collect();
+        let attribute_stream: Vec<f32> = cluster_attributes
+            .iter()
+            .flat_map(|attribute| attribute.iter().copied())
             .collect();
         let mut minimum = [f32::INFINITY; 3];
         let mut maximum = [f32::NEG_INFINITY; 3];
@@ -140,9 +156,18 @@ fn build_bmd_meshlet_lods(
                 0,
             ).ok()?;
             let mut relative_error = 0.0f32;
-            let simplified = meshopt::simplify::simplify(
+            let vertex_locks = vec![
+                meshopt::simplify::SimplifyVertex::None;
+                cluster_positions.len()
+            ];
+            let attribute_weights = [1.0f32; 11];
+            let simplified = meshopt::simplify::simplify_with_attributes_and_locks(
                 &local_indices,
                 &adapter,
+                &attribute_stream,
+                &attribute_weights,
+                std::mem::size_of::<[f32; 11]>(),
+                &vertex_locks,
                 target_indices,
                 allowed_error,
                 meshopt::simplify::SimplifyOptions::None,
@@ -1175,6 +1200,7 @@ fn run(
                 let sx = slot.w as f32 / SIDE as f32;
                 let sy = slot.h as f32 / SIDE as f32;
                 let mut world_positions = Vec::with_capacity(mesh.vertices.len());
+                let mut world_attributes = Vec::with_capacity(mesh.vertices.len());
                 for v in &mesh.vertices {
                     let pos = Vec3::from_array(model.position)
                         + x * (v.position[0] * model.scale[0])
@@ -1183,6 +1209,19 @@ fn run(
                     world_positions.push(pos.to_array());
                     let normal =
                         (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]).normalize_or_zero();
+                    let unpack = |packed: u32| [
+                        (packed & 0xff) as f32 / 255.0,
+                        ((packed >> 8) & 0xff) as f32 / 255.0,
+                        ((packed >> 16) & 0xff) as f32 / 255.0,
+                        ((packed >> 24) & 0xff) as f32 / 255.0,
+                    ];
+                    let day = unpack(v.day_diffuse);
+                    let night = unpack(v.night_diffuse);
+                    world_attributes.push([
+                        normal.x, normal.y, normal.z,
+                        day[0], day[1], day[2], day[3],
+                        night[0], night[1], night[2], night[3],
+                    ]);
                     page.vertices.push(Vertex {
                         pos: pos.to_array(),
                         normal: normal.to_array(),
@@ -1199,7 +1238,9 @@ fn run(
                 // from this meshoptimizer pass. Curtains retain source index
                 // order; alpha-cutout meshlets keep their complete silhouettes.
                 let optimization = MeshOptimizationMode::from_baked_kind(kind);
-                let clusters = build_bmd_meshlet_lods(&world_positions, &mesh.indices, optimization);
+                let clusters = build_bmd_meshlet_lods(
+                    &world_positions, &world_attributes, &mesh.indices, optimization
+                );
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
                 if let Some(clusters) = clusters.filter(|clusters| {
                     mesh_index <= u16::MAX as usize && clusters.len() <= u16::MAX as usize + 1
