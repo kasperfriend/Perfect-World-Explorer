@@ -2822,13 +2822,27 @@ fn log_world_submission_summary(
     lists: &[WorldDrawList; WORLD_VIEWS],
 ) {
     let triangles: u64 = pages.iter().map(|page| u64::from(page.count / 3)).sum();
+    let page_runs = |list: &WorldDrawList| {
+        if list.cmds.is_empty() {
+            0
+        } else {
+            1 + list
+                .cmds
+                .windows(2)
+                .filter(|pair| pair[0].page != pair[1].page)
+                .count()
+        }
+    };
     let line = format!(
-        "[WorldCulling] {source}: {} pages, {:.2}M stored index triangles (all LODs), mesh draw records main={} reflection={} refraction={}",
+        "[WorldCulling] {source}: {} pages, {:.2}M stored index triangles (all LODs), mesh draw records main={} ({} page runs) reflection={} ({} page runs) refraction={} ({} page runs)",
         pages.len(),
         triangles as f64 / 1_000_000.0,
         lists[0].cmds.len(),
+        page_runs(&lists[0]),
         lists[1].cmds.len(),
+        page_runs(&lists[1]),
         lists[2].cmds.len(),
+        page_runs(&lists[2]),
     );
     eprintln!("{line}");
     crate::diagnostics::session(&line);
