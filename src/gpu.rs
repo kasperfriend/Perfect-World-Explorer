@@ -7834,9 +7834,6 @@ pub fn run(
     // decides; a failed creation is sticky for the session and leaves the
     // vsync'd present path untouched.
     let mut latency: Option<crate::latency::LatencySession> = None;
-    // Reflex is a CPU-side pacer (no SDK, no device object); it exists while
-    // Graphics -> Latency -> Reflex is selected.
-    let mut reflex: Option<crate::latency::ReflexPacer> = None;
     let mut latency_failed = false;
     let mut latency_fail_reason: Option<String> = None;
     let mut surface: Option<wgpu::Surface<'static>> = Some(surface);
@@ -8301,11 +8298,6 @@ pub fn run(
                     if let Some(encode)=present_encode.as_mut() {encode.resize(&renderer.device,s.width,s.height);}
                 }
                 WindowEvent::RedrawRequested => {
-                    // Reflex pacing first: everything below belongs to the
-                    // frame the CPU is only allowed to start now.
-                    if let Some(pacer) = reflex.as_mut() {
-                        pacer.begin_frame();
-                    }
                     // XeSS Frame Generation: xellSleep must be called once per
                     // frame before any simulation or render work for it.
                     if let Some(fg) = xess_framegen.as_mut() {
@@ -8776,24 +8768,6 @@ pub fn run(
                             &sdk_report,
                         )
                         .is_available();
-                    // Graphics -> Latency -> Reflex: pure CPU pacing, so it is
-                    // created whenever the mode is selected and needs no
-                    // capability probe or failure path.
-                    if settings.latency == crate::LatencyMode::Reflex {
-                        if reflex.is_none() {
-                            // Seeded at 60 Hz and re-learned from the present
-                            // timestamps within a few frames, so this needs no
-                            // monitor query and has no failure path.
-                            let pacer = crate::latency::ReflexPacer::new(60.0);
-                            crate::latency::diag(&format!(
-                                "Reflex pacing active ({:.1} ms initial frame budget, re-learned from the present cadence); presents stay vsync'd with sync interval 1",
-                                pacer.budget_ms()
-                            ));
-                            reflex = Some(pacer);
-                        }
-                    } else {
-                        reflex = None;
-                    }
                     if !want_latency {
                         // Dropping the session destroys the XeLL context; the
                         // swapchain is untouched, so nothing else changes.
@@ -9690,9 +9664,6 @@ pub fn run(
                                     )
                                 })
                                 .or_else(|| {
-                                    reflex.as_ref().map(|pacer| pacer.status())
-                                })
-                                .or_else(|| {
                                     // XeSS Frame Generation owns the context in this
                                     // combination; say so instead of claiming nothing
                                     // is running.
@@ -10314,11 +10285,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             }
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
-                            }
-                            // Reflex: the present instant is the cadence the
-                            // pacer learns its budget from.
-                            if let Some(pacer) = reflex.as_mut() {
-                                pacer.present();
                             }
                             if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
                         }
