@@ -370,6 +370,20 @@ pub struct Settings {
     /// Folder the reconstruction SDKs are loaded from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, then `<exe>/sdk`, the same rule the upscalers use.
     pub sdk_dir: String,
+    /// Optional canopy-transmittance volumetric shafts. This is module-local and defaults off.
+    pub canopy_fog_enabled: bool,
+    /// Sun shaft quality controls march samples and map refresh cadence.
+    pub canopy_sun_quality: super::canopy::ShaftQuality,
+    /// Trace the bluish moon shaft map at night (every fourth frame).
+    pub canopy_moon_shafts: bool,
+    /// Base extinction coefficient for the low-frequency height fog.
+    pub canopy_fog_density: f32,
+    /// World-space ceiling at which the fog density fades out.
+    pub canopy_fog_top_height: f32,
+    /// Multiplier for sun and moon shaft in-scattering.
+    pub canopy_shaft_intensity: f32,
+    /// Full-resolution pixels per fog texel (4 = quarter resolution).
+    pub canopy_resolution_scale: u32,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -415,6 +429,13 @@ impl Default for Settings {
             camera_light_warmness: 0.0,
             diagnostics_log: false,
             sdk_dir: String::new(),
+            canopy_fog_enabled: false,
+            canopy_sun_quality: super::canopy::ShaftQuality::Medium,
+            canopy_moon_shafts: true,
+            canopy_fog_density: 0.035,
+            canopy_fog_top_height: 420.0,
+            canopy_shaft_intensity: 1.0,
+            canopy_resolution_scale: 4,
         }
     }
 }
@@ -449,6 +470,12 @@ impl Settings {
             finite_or(self.reflection_roughness_cutoff, 0.4).clamp(0., 1.);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
+        self.canopy_fog_density = finite_or(self.canopy_fog_density, 0.035).clamp(0.0, 0.20);
+        self.canopy_fog_top_height = finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
+        self.canopy_shaft_intensity = finite_or(self.canopy_shaft_intensity, 1.0).clamp(0.0, 8.0);
+        if !matches!(self.canopy_resolution_scale, 2 | 4 | 8) {
+            self.canopy_resolution_scale = 4;
+        }
     }
 
     /// True when this configuration replaces at least one original effect, i.e.
