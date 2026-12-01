@@ -886,12 +886,33 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
+    // The main viewer's saved windowed mode is maximised. Apply that mode
+    // before taking the placement snapshot for borderless fullscreen so the
+    // loading-image dimensions are never mistaken for the user's app size.
+    unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
     if fullscreen {
         set_host_fullscreen(handle, true);
-    } else {
-        // The current renderer's initial non-fullscreen mode is maximised
-        // windowed. After startup this HWND keeps whatever size the user chooses.
-        unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
+    }
+}
+
+/// Set a renderer child behind or in front of its sibling windows. The loading
+/// screen and the outgoing renderer remain visible until the replacement's
+/// first frame is ready, avoiding a blank client area during world handoff.
+pub fn set_child_window_z_order(handle: usize, top: bool) {
+    if handle == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = handle as Hwnd;
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let insert_after = if top {
+            std::ptr::null_mut()
+        } else {
+            1usize as Hwnd // HWND_BOTTOM
+        };
+        SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
     }
 }
 
