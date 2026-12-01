@@ -30,6 +30,22 @@ fn page_vertex_limit() -> usize {
         .unwrap_or(DEFAULT_MAX_VERTICES)
 }
 
+/// CPU meshopt preprocessing is opt-in until a representative hardware benchmark
+/// demonstrates that its cold-load cost is repaid by runtime rendering savings.
+pub(crate) fn meshopt_lods_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PW_WORLD_MESHOPT")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MeshOptimizationMode {
     /// Fully opaque, baked static geometry: eligible for geometric simplification.
@@ -251,7 +267,7 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     // Avoid even allocating a position/attribute copy for paths that cannot
     // simplify: alpha-cutout meshes must preserve their silhouette, and
     // sub-32-triangle opaque props never produce a lower LOD.
-    if !mode.supports_meshlets() || mesh.indices.len() < 96 {
+    if !meshopt_lods_enabled() || !mode.supports_meshlets() || mesh.indices.len() < 96 {
         return None;
     }
     let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vertex.position).collect();
@@ -1556,7 +1572,8 @@ fn run(
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
     log_world_submission_summary("cold build", &world_metadata, &world_draw_cmds);
     eprintln!(
-        "[WorldMeshopt] {} unique model-mesh builds, {} repeated-placement reuses, {:.1} ms spent in meshlet/LOD construction",
+        "[WorldMeshopt] LOD preprocessing {}; {} unique model-mesh builds, {} repeated-placement reuses, {:.1} ms spent in meshlet/LOD construction",
+        if meshopt_lods_enabled() { "enabled (PW_WORLD_MESHOPT=1)" } else { "disabled (set PW_WORLD_MESHOPT=1 to opt in)" },
         meshlet_cache_builds,
         meshlet_cache_hits,
         meshlet_build_micros as f64 / 1000.0,
