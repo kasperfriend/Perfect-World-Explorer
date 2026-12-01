@@ -398,8 +398,9 @@ upload budget are exposed under **Settings → World → Advanced world loading
 and culling**; no environment variables are needed to tune normal world loads.
 Meshopt LOD generation and the DirectStorage sidecar default off because their
 additional cold-build CPU/disk costs have not yet shown a measured benefit on
-the target machine. Changing page-build options while the whole world is on
-automatically cancels and rebuilds the pages. Hi-Z allocation is a startup
+the target machine. When the whole world is already loaded, changing
+page-build options shows an **Apply and rebuild whole-world pages** button;
+no background rebuild begins until it is clicked. Hi-Z allocation is a startup
 choice and requires restarting the viewer. Finished CPU pages are persisted
 under `<viewer root>/cache/world-pages-v2/` (or beneath `PW_CACHE_DIR`,
 resolved relative to the viewer root when it is not absolute) and reused on
