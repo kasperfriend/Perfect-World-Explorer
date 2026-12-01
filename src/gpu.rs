@@ -2096,6 +2096,9 @@ struct Renderer {
     model_scene: std::sync::Arc<crate::scene::Scene>,
     /// Previous-frame main-view reversed-Z hierarchy, rebuilt after opaque world draws.
     world_hiz: Option<crate::hiz::Pyramid>,
+    /// Diagnostic opt-out: PW_WORLD_HIZ=0 keeps frustum/LOD culling but skips
+    /// the previous-frame depth pyramid and its per-frame compute work.
+    world_hiz_enabled: bool,
     world_hiz_valid: std::cell::Cell<bool>,
     /// Actual depth/render target extent used for projected-pixel LOD selection.
     world_render_extent: (u32, u32),
@@ -2369,6 +2372,18 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
     out
 }
 
+
+fn world_hiz_enabled_from_env() -> bool {
+    std::env::var("PW_WORLD_HIZ")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
+}
+
 /// Reallocate every size-dependent world render target at the *scaled* render
 /// resolution. The scene depth, water/refraction targets and post chain must
 /// all share one extent: they are combined as attachments in the same render
@@ -2382,18 +2397,21 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.object_mv_view = object_mv_view;
     renderer.object_coverage = object_coverage;
     renderer.object_coverage_view = object_coverage_view;
-    // The single-dispatch hierarchy and the culler's bind-group view must be
-    // replaced together with the depth target; otherwise a dynamic-resolution
-    // change would sample a stale-sized array and project LODs at the old size.
+    // Replace the hierarchy and culler together with the depth target. The
+    // diagnostic opt-out leaves GPU frustum/LOD culling operational.
     renderer.world_hiz_valid.set(false);
-    renderer.world_hiz = match crate::hiz::Pyramid::new_half_resolution(&renderer.device, w, h) {
-        Ok(pyramid) => Some(pyramid),
-        Err(error) => {
-            crate::diagnostics::session(&format!(
-                "[WorldCulling] Hi-Z resize unavailable; using frustum-only culling: {error}"
-            ));
-            None
+    renderer.world_hiz = if renderer.world_hiz_enabled {
+        match crate::hiz::Pyramid::new_half_resolution(&renderer.device, w, h) {
+            Ok(pyramid) => Some(pyramid),
+            Err(error) => {
+                crate::diagnostics::session(&format!(
+                    "[WorldCulling] Hi-Z resize unavailable; using frustum-only culling: {error}"
+                ));
+                None
+            }
         }
+    } else {
+        None
     };
     renderer.world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
         &renderer.device,
@@ -2927,12 +2945,18 @@ impl Renderer {
         // (`sky_id_day = 0`, `sky_id_night = 1` for this build) after the
         // `sky.lst` rows have been loaded. The machine starts on the day set;
         // the first frame's phase drives the native swap.
-        let world_hiz = match crate::hiz::Pyramid::new_half_resolution(&device, w, h) {
-            Ok(pyramid) => Some(pyramid),
-            Err(error) => {
-                crate::diagnostics::session(&format!("[WorldCulling] Hi-Z allocation unavailable; using frustum-only culling: {error}"));
-                None
+        let world_hiz_enabled = world_hiz_enabled_from_env();
+        let world_hiz = if world_hiz_enabled {
+            match crate::hiz::Pyramid::new_half_resolution(&device, w, h) {
+                Ok(pyramid) => Some(pyramid),
+                Err(error) => {
+                    crate::diagnostics::session(&format!("[WorldCulling] Hi-Z allocation unavailable; using frustum-only culling: {error}"));
+                    None
+                }
             }
+        } else {
+            crate::diagnostics::session("[WorldCulling] Hi-Z disabled by PW_WORLD_HIZ=0; GPU frustum/LOD culling remains enabled");
+            None
         };
         let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
             &device,
@@ -2979,6 +3003,7 @@ impl Renderer {
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
             world_hiz,
+            world_hiz_enabled,
             world_hiz_valid: std::cell::Cell::new(false),
             world_render_extent: (w, h),
             terrain_gpu,
@@ -3754,7 +3779,10 @@ impl Renderer {
         // Sample the previous main-view frame's complete opaque hierarchy.
         // The current hierarchy is rebuilt after world pages finish drawing.
         let primary_view = matches!(pass_kind, Pass::Main | Pass::Fog);
-        let use_hiz = self.world_done && primary_view && self.world_hiz_valid.get();
+        let use_hiz = self.world_done
+            && self.world_hiz_enabled
+            && primary_view
+            && self.world_hiz_valid.get();
         let world_cull = if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             self.world_culler.as_ref().and_then(|culler| {
