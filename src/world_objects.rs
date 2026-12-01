@@ -1921,6 +1921,8 @@ static GPU_CULL_LIMIT_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static GPU_CULL_CREATE_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static GPU_CULL_PATH_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
@@ -2601,6 +2603,15 @@ impl GpuCuller {
                 );
             }
             return None;
+        }
+        if !GPU_CULL_PATH_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let line = format!(
+                "[WorldCulling] GPU indirect path: {count} mesh draw records, {workgroups} workgroups, multi_draw={}, Hi-Z={}",
+                self.multi_draw,
+                pyramid.is_some(),
+            );
+            eprintln!("{line}");
+            crate::diagnostics::session(&line);
         }
         let mut mips = [[1, 1, 0, 0]; 16];
         if let Some(pyramid) = pyramid {
