@@ -1643,8 +1643,7 @@ fn build(
             let sx = slot.w as f32 / ATLAS as f32;
             let sy = slot.h as f32 / ATLAS as f32;
             let mut world_positions = Vec::with_capacity(mesh.vertices.len());
-            let mut world_attributes: Vec<[f32; 13]> =
-                Vec::with_capacity(mesh.vertices.len());
+            let mut world_attributes: Vec<[f32; 13]> = Vec::with_capacity(mesh.vertices.len());
             for vert in &mesh.vertices {
                 let p = Vec3::from_array(model.position)
                     + x * (vert.position[0] * model.scale[0])
@@ -1653,20 +1652,20 @@ fn build(
                 let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
                     .normalize_or_zero();
                 world_positions.push(p.to_array());
-                let unpack = |packed: u32| [
-                    (packed & 0xff) as f32 / 255.0,
-                    ((packed >> 8) & 0xff) as f32 / 255.0,
-                    ((packed >> 16) & 0xff) as f32 / 255.0,
-                    ((packed >> 24) & 0xff) as f32 / 255.0,
-                ];
+                let unpack = |packed: u32| {
+                    [
+                        (packed & 0xff) as f32 / 255.0,
+                        ((packed >> 8) & 0xff) as f32 / 255.0,
+                        ((packed >> 16) & 0xff) as f32 / 255.0,
+                        ((packed >> 24) & 0xff) as f32 / 255.0,
+                    ]
+                };
                 let day = unpack(vert.day_diffuse);
                 let night = unpack(vert.night_diffuse);
                 // UVs are part of the simplifier's attribute metric. This
                 // discourages collapses across atlas texture-coordinate seams.
                 world_attributes.push([
-                    n.x, n.y, n.z,
-                    vert.uv[0], vert.uv[1],
-                    day[0], day[1], day[2], day[3],
+                    n.x, n.y, n.z, vert.uv[0], vert.uv[1], day[0], day[1], day[2], day[3],
                     night[0], night[1], night[2], night[3],
                 ]);
                 page.vertices.push(Vertex {
@@ -1680,10 +1679,8 @@ fn build(
                 });
             }
 
-            let source_indices: Vec<u32> =
-                mesh.indices.iter().map(|&index| index as u32).collect();
-            let optimization =
-                crate::world_objects::MeshOptimizationMode::from_baked_kind(kind);
+            let source_indices: Vec<u32> = mesh.indices.iter().map(|&index| index as u32).collect();
+            let optimization = crate::world_objects::MeshOptimizationMode::from_baked_kind(kind);
             let clusters = crate::world_objects::build_bmd_meshlet_lods(
                 &world_positions,
                 &world_attributes,
@@ -1697,31 +1694,37 @@ fn build(
                 for (cluster_index, cluster) in clusters.into_iter().enumerate() {
                     let order = base_order | cluster_index as u64;
                     let start = page.indices.len() as u32;
-                    page.indices.extend(cluster.lod0.iter().map(|&index| base + index));
+                    page.indices
+                        .extend(cluster.lod0.iter().map(|&index| base + index));
                     let end = page.indices.len() as u32;
                     if end <= start {
                         continue;
                     }
                     let lod0 = crate::world_objects::LodRange {
-                        start, end, geometric_error: 0.0,
+                        start,
+                        end,
+                        geometric_error: 0.0,
                     };
                     let mut lod1 = lod0;
                     if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
                         !indices.is_empty() && error.is_finite() && *error >= 0.0
                     }) {
                         let lod_start = page.indices.len() as u32;
-                        page.indices.extend(indices.iter().map(|&index| base + index));
+                        page.indices
+                            .extend(indices.iter().map(|&index| base + index));
                         lod1 = crate::world_objects::LodRange {
                             start: lod_start,
                             end: page.indices.len() as u32,
                             geometric_error: error,
                         };
                     }
-                    let lod2 = if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
-                        !indices.is_empty() && error.is_finite() && *error >= 0.0
-                    }) {
+                    let lod2 = if let Some((indices, error)) =
+                        cluster.lod2.filter(|(indices, error)| {
+                            !indices.is_empty() && error.is_finite() && *error >= 0.0
+                        }) {
                         let lod_start = page.indices.len() as u32;
-                        page.indices.extend(indices.iter().map(|&index| base + index));
+                        page.indices
+                            .extend(indices.iter().map(|&index| base + index));
                         crate::world_objects::LodRange {
                             start: lod_start,
                             end: page.indices.len() as u32,
@@ -1744,11 +1747,14 @@ fn build(
                 // Blended curtains, unsupported meshes and malformed input keep
                 // their original per-mesh index stream and ordering.
                 let start = page.indices.len() as u32;
-                page.indices.extend(source_indices.iter().map(|&index| base + index));
+                page.indices
+                    .extend(source_indices.iter().map(|&index| base + index));
                 let end = page.indices.len() as u32;
                 if end > start {
                     let lod0 = crate::world_objects::LodRange {
-                        start, end, geometric_error: 0.0,
+                        start,
+                        end,
+                        geometric_error: 0.0,
                     };
                     page.placements.push(crate::world_objects::PlacementRange {
                         start,
@@ -2250,7 +2256,12 @@ fn object_mv_target(
     device: &wgpu::Device,
     w: u32,
     h: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("object motion vectors"),
         size: wgpu::Extent3d {
@@ -2270,12 +2281,18 @@ fn object_mv_target(
     let view = texture.create_view(&Default::default());
     let coverage = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("object motion coverage"),
-        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let coverage_view = coverage.create_view(&Default::default());
@@ -2385,7 +2402,8 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = depth(&renderer.device, w, h);
-    let (object_mv, object_mv_view, object_coverage, object_coverage_view) = object_mv_target(&renderer.device, w, h);
+    let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+        object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
     renderer.object_mv_view = object_mv_view;
     renderer.object_coverage = object_coverage;
@@ -2394,9 +2412,7 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     // replaced together with the depth target; otherwise a dynamic-resolution
     // change would sample a stale-sized array and project LODs at the old size.
     renderer.world_hiz_valid.set(false);
-    renderer.world_hiz = match crate::hiz::Pyramid::new_half_resolution(
-        &renderer.device, w, h,
-    ) {
+    renderer.world_hiz = match crate::hiz::Pyramid::new_half_resolution(&renderer.device, w, h) {
         Ok(pyramid) => Some(pyramid),
         Err(error) => {
             crate::diagnostics::session(&format!(
@@ -2868,7 +2884,8 @@ impl Renderer {
             Some(&terrain_gpu.grass_light_layout),
         );
         let d = depth_tex;
-        let (object_mv, object_mv_view, object_coverage, object_coverage_view) = object_mv_target(&device, w, h);
+        let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
+            object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
         let local_pages = m
@@ -2944,11 +2961,14 @@ impl Renderer {
             }
         };
         let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
-            &device, world_hiz.as_ref().map(|pyramid| pyramid.texture()),
+            &device,
+            world_hiz.as_ref().map(|pyramid| pyramid.texture()),
         ) {
             Ok(culler) => Some(culler),
             Err(error) => {
-                crate::diagnostics::session(&format!("[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"));
+                crate::diagnostics::session(&format!(
+                    "[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"
+                ));
                 None
             }
         };
@@ -3768,19 +3788,36 @@ impl Renderer {
                 if use_hiz {
                     if let Some(pyramid) = self.world_hiz.as_ref() {
                         return culler.prepare_with_hiz_at_slot(
-                            &self.device, &self.queue, e, list, frustum,
-                            view_projection, pyramid, visibility_slot,
+                            &self.device,
+                            &self.queue,
+                            e,
+                            list,
+                            frustum,
+                            view_projection,
+                            pyramid,
+                            visibility_slot,
                         );
                     }
                 }
                 if matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction) {
                     culler.prepare_with_lod_at_slot(
-                        &self.device, &self.queue, e, list, frustum,
-                        view_projection, self.world_render_extent, visibility_slot,
+                        &self.device,
+                        &self.queue,
+                        e,
+                        list,
+                        frustum,
+                        view_projection,
+                        self.world_render_extent,
+                        visibility_slot,
                     )
                 } else {
                     culler.prepare_at_slot(
-                        &self.device, &self.queue, e, list, frustum, visibility_slot,
+                        &self.device,
+                        &self.queue,
+                        e,
+                        list,
+                        frustum,
+                        visibility_slot,
                     )
                 }
             })
@@ -6041,19 +6078,24 @@ impl Renderer {
         {
             let _ = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_mv_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &self.object_coverage_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_mv_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.object_coverage_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
