@@ -28,7 +28,6 @@ src/gpu.rs unreachable the harvest poll installs the completed scene in its cach
 src/gpu.rs unreachable refusing an identical initial day/night pairing leaves the seeded sky transition state valid; code: let _ = sky_transition.author(
 src/world_page_cache.rs unreachable a clock before the Unix epoch yields zero; the nonce also carries a counter; code: .unwrap_or_default()
 src/world_page_cache.rs unreachable removing an incomplete temporary cache is best-effort cleanup; code: let _ = fs::remove_dir_all(&self.temp);
-src/world_page_cache.rs unreachable cache eviction/invalidation directory removal is best-effort cleanup; failed removal is retried or rejected by the next validated cache open; code: let _ = fs::remove_dir_all(&self.dir);
 
 # Best-effort probes added/retained in the world cache, package continuation,
 # and meshopt preprocessing. These return an explicit "not available" result:
