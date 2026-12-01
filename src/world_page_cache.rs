@@ -715,7 +715,6 @@ fn read_gpu_page_metadata(
     }))
 }
 
-
 const BLOCK_MAGIC: &[u8; 8] = b"PWWBLK02";
 const MAX_STORED_BLOCK: usize = IO_CHUNK * 4;
 
