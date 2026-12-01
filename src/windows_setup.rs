@@ -815,7 +815,9 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
                 eprintln!("[Window] could not query the monitor for borderless fullscreen");
                 return;
             }
-            SetWindowLongW(hwnd, -16, 0x8000_0000u32 as i32); // WS_POPUP
+            // Keep WS_VISIBLE while replacing the framed style with
+            // WS_POPUP; clearing it would hide the host during the mode switch.
+            SetWindowLongW(hwnd, -16, 0x9000_0000u32 as i32); // WS_POPUP | WS_VISIBLE
             let rect = info.monitor;
             SetWindowPos(
                 hwnd,
