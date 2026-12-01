@@ -1637,6 +1637,10 @@ pub struct GpuCuller {
 struct GpuCullBounds {
     min: [f32; 4],
     max: [f32; 4],
+    lod0: [u32; 4],
+    lod1: [u32; 4],
+    lod2: [u32; 4],
+    errors: [f32; 4],
 }
 
 #[repr(C)]
@@ -1659,7 +1663,14 @@ struct Params {
     count: vec4<u32>,
     mips: array<vec4<u32>, 16>,
 };
-struct Bounds { min: vec4<f32>, max: vec4<f32> };
+struct Bounds {
+    min: vec4<f32>,
+    max: vec4<f32>,
+    lod0: vec4<u32>,
+    lod1: vec4<u32>,
+    lod2: vec4<u32>,
+    errors: vec4<f32>,
+};
 struct Args {
     index_count: u32,
     instance_count: atomic<u32>,
@@ -1697,6 +1708,34 @@ fn in_frustum(b: Bounds) -> bool {
         }
     }
     return true;
+}
+
+// Worst-case projected geometric deviation in pixels at the actual view
+// resolution. The minimum clip-w over the AABB corners makes perspective
+// selection conservative for the nearest part of the placement.
+fn projected_error_pixels(error: f32, b: Bounds) -> f32 {
+    if !finite(error) || error <= 0.0 || p.viewport.y == 0u {
+        return 1.0e30;
+    }
+    var nearest_w = 1.0e30;
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let choose_max = vec3<bool>(
+            (corner & 1u) != 0u,
+            (corner & 2u) != 0u,
+            (corner & 4u) != 0u
+        );
+        let world = select(b.min.xyz, b.max.xyz, choose_max);
+        let clip = p.matrix * vec4<f32>(world, 1.0);
+        if !finite(clip.w) || clip.w <= 1.0e-4 {
+            return 1.0e30;
+        }
+        nearest_w = min(nearest_w, clip.w);
+    }
+    let vertical_scale = length(vec3<f32>(
+        p.matrix[0].y, p.matrix[1].y, p.matrix[2].y
+    ));
+    let pixels = error * vertical_scale * f32(p.viewport.y) / (2.0 * nearest_w);
+    return select(1.0e30, pixels, finite(pixels) && pixels >= 0.0);
 }
 
 // Returns true only when every Hi-Z cell intersecting the padded screen-space
@@ -1788,14 +1827,32 @@ fn hiz_occluded(b: Bounds) -> bool {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
     if index >= p.count.x { return; }
-    let frustum_visible = in_frustum(bounds[index]);
+    let b = bounds[index];
+    // Restore LOD0 every frame before selecting a lower-detail range. The
+    // indirect records persist across frames and may have selected another LOD.
+    args[index].index_count = b.lod0.y - b.lod0.x;
+    args[index].first_index = b.lod0.x;
+    if p.count.w != 0u {
+        let error_lod2 = projected_error_pixels(b.errors.z, b);
+        if b.errors.z > 0.0 && error_lod2 <= 1.0 {
+            args[index].index_count = b.lod2.y - b.lod2.x;
+            args[index].first_index = b.lod2.x;
+        } else {
+            let error_lod1 = projected_error_pixels(b.errors.y, b);
+            if b.errors.y > 0.0 && error_lod1 <= 1.0 {
+                args[index].index_count = b.lod1.y - b.lod1.x;
+                args[index].first_index = b.lod1.x;
+            }
+        }
+    }
+    let frustum_visible = in_frustum(b);
     let was_visible = visibility_history[index] != 0u;
     // Newly frustum-visible placements bypass Hi-Z for one frame. This grace
     // phase prevents a stale/quantized hierarchy from making an arriving
     // placement pop into the scene. The hierarchy itself is rebuilt from this
     // view's depth before this pass, so old occluded bits are never reused.
     let drawn = frustum_visible &&
-        (!was_visible || !hiz_occluded(bounds[index]));
+        (!was_visible || !hiz_occluded(b));
     atomicStore(&args[index].instance_count, select(0u, 1u, drawn));
     visibility_history[index] = select(0u, 1u, frustum_visible);
 }
@@ -2043,7 +2100,7 @@ impl GpuCuller {
         list: &WorldDrawList,
         frustum: &[[f32; 4]; 6],
     ) -> Option<GpuCullBatch> {
-        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None)
+        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None)
     }
 
     pub fn prepare_with_hiz(
@@ -2056,7 +2113,23 @@ impl GpuCuller {
         view_projection: glam::Mat4,
         pyramid: &crate::hiz::Pyramid,
     ) -> Option<GpuCullBatch> {
-        self.prepare_internal(device, queue, encoder, list, frustum, view_projection, Some(pyramid))
+        let extent = pyramid.source_extent();
+        self.prepare_internal(device, queue, encoder, list, frustum, view_projection, Some(pyramid), Some(extent))
+    }
+
+    pub fn prepare_with_lod(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        view_projection: glam::Mat4,
+        render_extent: (u32, u32),
+    ) -> Option<GpuCullBatch> {
+        self.prepare_internal(
+            device, queue, encoder, list, frustum, view_projection, None, Some(render_extent)
+        )
     }
 
     fn prepare_internal(
@@ -2068,6 +2141,7 @@ impl GpuCuller {
         frustum: &[[f32; 4]; 6],
         view_projection: glam::Mat4,
         pyramid: Option<&crate::hiz::Pyramid>,
+        render_extent: Option<(u32, u32)>,
     ) -> Option<GpuCullBatch> {
         let count = u32::try_from(list.cmds.len()).ok()?;
         if count < GPU_CULL_MIN_COMMANDS as u32 {
@@ -2095,7 +2169,7 @@ impl GpuCuller {
         if let Some(pyramid) = pyramid {
             mips = pyramid.shader_mips();
         }
-        let viewport = pyramid.map(crate::hiz::Pyramid::source_extent).unwrap_or((1, 1));
+        let viewport = render_extent.unwrap_or((1, 1));
         let base = pyramid.map(crate::hiz::Pyramid::extent).unwrap_or((1, 1));
         let params = GpuCullParams {
             planes: *frustum,
@@ -2105,7 +2179,7 @@ impl GpuCuller {
                 count,
                 u32::from(pyramid.is_some()),
                 pyramid.map_or(0, |h| h.levels().len() as u32),
-                0,
+                u32::from(render_extent.is_some()),
             ],
             mips,
         };
@@ -2172,6 +2246,10 @@ impl GpuCuller {
                     .map(|cmd| GpuCullBounds {
                         min: [cmd.min[0], cmd.min[1], cmd.min[2], 0.0],
                         max: [cmd.max[0], cmd.max[1], cmd.max[2], 0.0],
+                        lod0: [cmd.start, cmd.end, 0, 0],
+                        lod1: [cmd.lod1.start, cmd.lod1.end, 0, 0],
+                        lod2: [cmd.lod2.start, cmd.lod2.end, 0, 0],
+                        errors: [0.0, cmd.lod1.geometric_error, cmd.lod2.geometric_error, 0.0],
                     })
                     .collect();
                 let args: Vec<_> = list
