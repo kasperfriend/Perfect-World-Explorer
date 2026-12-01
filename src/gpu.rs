@@ -7522,11 +7522,15 @@ fn selected_map_label(catalog: &crate::world_catalog::Catalog, id: &str) -> Stri
 
 /// A child signals readiness only after its visible window has presented a
 /// usable frame, not when its data structures merely exist in memory.
-fn signal_handoff_first_frame(signaled: &mut bool) {
+fn signal_handoff_first_frame(signaled: &mut bool, host_window: usize) {
     if *signaled || !crate::world_handoff::is_handoff_child() {
         return;
     }
     *signaled = true;
+    // The host is shared with every process in the handoff chain. Publish it
+    // only after the replacement has presented a complete frame, so the parent
+    // never hides the outgoing renderer while this child is still blank.
+    crate::world_handoff::publish_window_handle(host_window);
     crate::world_handoff::publish_progress("First world frame is ready.");
     crate::world_handoff::signal_ready();
 }
@@ -8406,13 +8410,15 @@ pub fn run(
     let mut ambience = crate::music::AmbiencePlayer::new_for_map(&t.element, &zones_path);
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
     #[cfg(windows)]
-    drop(loading);
+    let mut loading = loading;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window_hwnd(&window) {
+        // Keep the loading child (or the outgoing world's overlay) above the
+        // replacement renderer until its first complete frame is presented.
+        crate::windows_setup::set_child_window_z_order(hwnd as usize, false);
+    }
     window.set_visible(true);
     if crate::world_handoff::is_handoff_child() {
-        // All renderer children are attached to the same top-level host. Publish
-        // that host (not this child HWND) so the foreground owner activates the
-        // one application window while the old render child is hidden.
-        crate::world_handoff::publish_window_handle(host_window);
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
     let water_areas = t.water.clone();
@@ -11000,7 +11006,20 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 presented_once = true;
                             }
                             if presented_once {
-                                signal_handoff_first_frame(&mut handoff_ready_signaled);
+                                #[cfg(windows)]
+                                {
+                                    if let Ok(hwnd) = window_hwnd(&window) {
+                                        crate::windows_setup::set_child_window_z_order(hwnd as usize, true);
+                                    }
+                                    // The renderer now owns the visible surface;
+                                    // release the loading image child only after
+                                    // the swapchain has produced a complete frame.
+                                    drop(loading.take());
+                                }
+                                signal_handoff_first_frame(
+                                    &mut handoff_ready_signaled,
+                                    host_window,
+                                );
                             }
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
