@@ -1712,238 +1712,238 @@ fn extract_rt_triangles(
         let mut t = (range_start as usize / 3).min(indices.len() / 3);
         let end_triangle = ((range_end as usize) / 3).min(indices.len() / 3);
         while t < end_triangle && out.len() < MAX_RT_TRIS_PER_PAGE {
-        let i0 = indices[t * 3] as usize;
-        let i1 = indices[t * 3 + 1] as usize;
-        let i2 = indices[t * 3 + 2] as usize;
-        if let (Some(v0), Some(v1), Some(v2)) =
-            (vertices.get(i0), vertices.get(i1), vertices.get(i2))
-        {
-            let a = v0.pos;
-            let b = v1.pos;
-            let c = v2.pos;
-            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let nx = e1[1] * e2[2] - e1[2] * e2[1];
-            let ny = e1[2] * e2[0] - e1[0] * e2[2];
-            let nz = e1[0] * e2[1] - e1[1] * e2[0];
-            let len2 = nx * nx + ny * ny + nz * nz;
-            if len2 > 1e-8 {
-                let inv = len2.sqrt().recip();
-                let geo_n = [nx * inv, ny * inv, nz * inv];
-                // Preserve smooth artist-authored BMD vertex normals instead of
-                // flat geometric triangle normals so curved roofs, pillars, and
-                // trunks reflect smoothly without triangle faceting.
-                let sx = v0.normal[0] + v1.normal[0] + v2.normal[0];
-                let sy = v0.normal[1] + v1.normal[1] + v2.normal[1];
-                let sz = v0.normal[2] + v1.normal[2] + v2.normal[2];
-                let slen2 = sx * sx + sy * sy + sz * sz;
-                let smooth_n = if slen2 > 1e-4 && sx.is_finite() && sy.is_finite() && sz.is_finite()
-                {
-                    let sinv = slen2.sqrt().recip();
-                    let mut n = [sx * sinv, sy * sinv, sz * sinv];
-                    if n[0] * geo_n[0] + n[1] * geo_n[1] + n[2] * geo_n[2] < 0.0 {
-                        n = [-n[0], -n[1], -n[2]];
-                    }
-                    n
-                } else {
-                    geo_n
-                };
-                // Average baked vertex diffuse RGB (0xAARRGGBB) into linear albedo.
-                let decode = |d: u32| -> [f32; 3] {
-                    [
-                        srgb_to_linear_u8(((d >> 16) & 0xff) as u8),
-                        srgb_to_linear_u8(((d >> 8) & 0xff) as u8),
-                        srgb_to_linear_u8((d & 0xff) as u8),
-                    ]
-                };
-                let kind = v0.kind;
-                let is_sdr_blend = (kind > 2.01 && kind < 2.03) || (kind > 2.11 && kind < 2.13);
-                // Sample real RGBA8 texture atlas at 7 triangle points (centroid + 3 corners
-                // + 3 mid-edges). Checking the 3 corners catches leaf cards whose opaque
-                // cluster covers the interior while transparent margins live near corners.
-                let uv_c = [
-                    (v0.uv[0] + v1.uv[0] + v2.uv[0]) / 3.0,
-                    (v0.uv[1] + v1.uv[1] + v2.uv[1]) / 3.0,
-                ];
-                let mut tex_rgb = [0.0f32; 3];
-                let mut tex_rgb_w = 0.0f32;
-                let mut tex_alpha_sum = 0.0f32;
-                let mut tex_alpha_min = 1.0f32;
-                let mut tex_samples = 0u32;
-                for uv in [
-                    uv_c,
-                    v0.uv,
-                    v1.uv,
-                    v2.uv,
-                    [(uv_c[0] + v0.uv[0]) * 0.5, (uv_c[1] + v0.uv[1]) * 0.5],
-                    [(uv_c[0] + v1.uv[0]) * 0.5, (uv_c[1] + v1.uv[1]) * 0.5],
-                    [(uv_c[0] + v2.uv[0]) * 0.5, (uv_c[1] + v2.uv[1]) * 0.5],
-                ] {
-                    if let Some((rgb, a)) =
-                        sample_atlas_rgba(atlas, atlas_w, atlas_h, v0.color, kind, uv)
+            let i0 = indices[t * 3] as usize;
+            let i1 = indices[t * 3 + 1] as usize;
+            let i2 = indices[t * 3 + 2] as usize;
+            if let (Some(v0), Some(v1), Some(v2)) =
+                (vertices.get(i0), vertices.get(i1), vertices.get(i2))
+            {
+                let a = v0.pos;
+                let b = v1.pos;
+                let c = v2.pos;
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                let len2 = nx * nx + ny * ny + nz * nz;
+                if len2 > 1e-8 {
+                    let inv = len2.sqrt().recip();
+                    let geo_n = [nx * inv, ny * inv, nz * inv];
+                    // Preserve smooth artist-authored BMD vertex normals instead of
+                    // flat geometric triangle normals so curved roofs, pillars, and
+                    // trunks reflect smoothly without triangle faceting.
+                    let sx = v0.normal[0] + v1.normal[0] + v2.normal[0];
+                    let sy = v0.normal[1] + v1.normal[1] + v2.normal[1];
+                    let sz = v0.normal[2] + v1.normal[2] + v2.normal[2];
+                    let slen2 = sx * sx + sy * sy + sz * sz;
+                    let smooth_n = if slen2 > 1e-4 && sx.is_finite() && sy.is_finite() && sz.is_finite()
                     {
-                        tex_samples += 1;
-                        tex_alpha_sum += a;
-                        if a < tex_alpha_min {
-                            tex_alpha_min = a;
+                        let sinv = slen2.sqrt().recip();
+                        let mut n = [sx * sinv, sy * sinv, sz * sinv];
+                        if n[0] * geo_n[0] + n[1] * geo_n[1] + n[2] * geo_n[2] < 0.0 {
+                            n = [-n[0], -n[1], -n[2]];
                         }
-                        if a >= 0.20 {
-                            tex_rgb[0] += rgb[0] * a;
-                            tex_rgb[1] += rgb[1] * a;
-                            tex_rgb[2] += rgb[2] * a;
-                            tex_rgb_w += a;
+                        n
+                    } else {
+                        geo_n
+                    };
+                    // Average baked vertex diffuse RGB (0xAARRGGBB) into linear albedo.
+                    let decode = |d: u32| -> [f32; 3] {
+                        [
+                            srgb_to_linear_u8(((d >> 16) & 0xff) as u8),
+                            srgb_to_linear_u8(((d >> 8) & 0xff) as u8),
+                            srgb_to_linear_u8((d & 0xff) as u8),
+                        ]
+                    };
+                    let kind = v0.kind;
+                    let is_sdr_blend = (kind > 2.01 && kind < 2.03) || (kind > 2.11 && kind < 2.13);
+                    // Sample real RGBA8 texture atlas at 7 triangle points (centroid + 3 corners
+                    // + 3 mid-edges). Checking the 3 corners catches leaf cards whose opaque
+                    // cluster covers the interior while transparent margins live near corners.
+                    let uv_c = [
+                        (v0.uv[0] + v1.uv[0] + v2.uv[0]) / 3.0,
+                        (v0.uv[1] + v1.uv[1] + v2.uv[1]) / 3.0,
+                    ];
+                    let mut tex_rgb = [0.0f32; 3];
+                    let mut tex_rgb_w = 0.0f32;
+                    let mut tex_alpha_sum = 0.0f32;
+                    let mut tex_alpha_min = 1.0f32;
+                    let mut tex_samples = 0u32;
+                    for uv in [
+                        uv_c,
+                        v0.uv,
+                        v1.uv,
+                        v2.uv,
+                        [(uv_c[0] + v0.uv[0]) * 0.5, (uv_c[1] + v0.uv[1]) * 0.5],
+                        [(uv_c[0] + v1.uv[0]) * 0.5, (uv_c[1] + v1.uv[1]) * 0.5],
+                        [(uv_c[0] + v2.uv[0]) * 0.5, (uv_c[1] + v2.uv[1]) * 0.5],
+                    ] {
+                        if let Some((rgb, a)) =
+                            sample_atlas_rgba(atlas, atlas_w, atlas_h, v0.color, kind, uv)
+                        {
+                            tex_samples += 1;
+                            tex_alpha_sum += a;
+                            if a < tex_alpha_min {
+                                tex_alpha_min = a;
+                            }
+                            if a >= 0.20 {
+                                tex_rgb[0] += rgb[0] * a;
+                                tex_rgb[1] += rgb[1] * a;
+                                tex_rgb[2] += rgb[2] * a;
+                                tex_rgb_w += a;
+                            }
                         }
                     }
-                }
-                let tex_alpha = if tex_samples > 0 {
-                    Some(tex_alpha_sum / tex_samples as f32)
-                } else {
-                    diag.untextured_tris += 1;
-                    None
-                };
-                // For any BMD triangle whose texture is not solidly opaque (`ta < 0.96`
-                // or any corner/edge sample below 0.95), sample the exact 7x7 (49-bit)
-                // texture alpha cutout mask so leaf cards never degrade to solid quads.
-                let mut alpha_mask = 0u64;
-                let mut mask_albedo = None;
-                let mut mask_opacity = None;
-                if let Some(ta) = tex_alpha {
-                    if ta < 0.99 || tex_alpha_min < 0.98 {
-                        let mut m_bits = 0u64;
-                        let mut m_rgb = [0.0f32; 3];
-                        let mut m_w = 0.0f32;
-                        let mut m_hits = 0u32;
-                        let mut m_max_a = 0.0f32;
-                        for iy in 0..7u32 {
-                            let tv = (iy as f32 + 0.5) / 7.0;
-                            for ix in 0..7u32 {
-                                let sv = (ix as f32 + 0.5) / 7.0;
-                                let bx = sv;
-                                let by = tv * (1.0 - sv);
-                                let bw = 1.0 - bx - by;
-                                let su = [
-                                    v0.uv[0] * bw + v1.uv[0] * bx + v2.uv[0] * by,
-                                    v0.uv[1] * bw + v1.uv[1] * bx + v2.uv[1] * by,
-                                ];
-                                if let Some((c, a)) =
-                                    sample_atlas_rgba(atlas, atlas_w, atlas_h, v0.color, kind, su)
-                                {
-                                    if a > m_max_a {
-                                        m_max_a = a;
-                                    }
-                                    if a >= 0.48 {
-                                        m_bits |= 1u64 << (iy * 7 + ix);
-                                        m_hits += 1;
-                                        m_rgb[0] += c[0] * a;
-                                        m_rgb[1] += c[1] * a;
-                                        m_rgb[2] += c[2] * a;
-                                        m_w += a;
+                    let tex_alpha = if tex_samples > 0 {
+                        Some(tex_alpha_sum / tex_samples as f32)
+                    } else {
+                        diag.untextured_tris += 1;
+                        None
+                    };
+                    // For any BMD triangle whose texture is not solidly opaque (`ta < 0.96`
+                    // or any corner/edge sample below 0.95), sample the exact 7x7 (49-bit)
+                    // texture alpha cutout mask so leaf cards never degrade to solid quads.
+                    let mut alpha_mask = 0u64;
+                    let mut mask_albedo = None;
+                    let mut mask_opacity = None;
+                    if let Some(ta) = tex_alpha {
+                        if ta < 0.99 || tex_alpha_min < 0.98 {
+                            let mut m_bits = 0u64;
+                            let mut m_rgb = [0.0f32; 3];
+                            let mut m_w = 0.0f32;
+                            let mut m_hits = 0u32;
+                            let mut m_max_a = 0.0f32;
+                            for iy in 0..7u32 {
+                                let tv = (iy as f32 + 0.5) / 7.0;
+                                for ix in 0..7u32 {
+                                    let sv = (ix as f32 + 0.5) / 7.0;
+                                    let bx = sv;
+                                    let by = tv * (1.0 - sv);
+                                    let bw = 1.0 - bx - by;
+                                    let su = [
+                                        v0.uv[0] * bw + v1.uv[0] * bx + v2.uv[0] * by,
+                                        v0.uv[1] * bw + v1.uv[1] * bx + v2.uv[1] * by,
+                                    ];
+                                    if let Some((c, a)) =
+                                        sample_atlas_rgba(atlas, atlas_w, atlas_h, v0.color, kind, su)
+                                    {
+                                        if a > m_max_a {
+                                            m_max_a = a;
+                                        }
+                                        if a >= 0.48 {
+                                            m_bits |= 1u64 << (iy * 7 + ix);
+                                            m_hits += 1;
+                                            m_rgb[0] += c[0] * a;
+                                            m_rgb[1] += c[1] * a;
+                                            m_rgb[2] += c[2] * a;
+                                            m_w += a;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if m_hits == 0 && (!is_sdr_blend || m_max_a < 0.12) {
-                            // Raster alpha-test (`tex.a < 0.5`) discards 100% of this triangle;
-                            // drop it instead of emitting an unmasked speckled quad.
-                            diag.dropped_transparent_tris += 1;
-                            t += 1;
-                            continue;
-                        }
-                        if m_hits > 0 && m_hits < 49 {
-                            alpha_mask = m_bits;
-                            mask_opacity =
-                                Some((0.45 + 0.48 * (m_hits as f32 / 49.0)).clamp(0.45, 0.92));
-                            if m_w > 1e-4 {
-                                mask_albedo = Some([
-                                    (m_rgb[0] / m_w).clamp(0.06, 0.95),
-                                    (m_rgb[1] / m_w).clamp(0.06, 0.95),
-                                    (m_rgb[2] / m_w).clamp(0.06, 0.95),
-                                ]);
+                            if m_hits == 0 && (!is_sdr_blend || m_max_a < 0.12) {
+                                // Raster alpha-test (`tex.a < 0.5`) discards 100% of this triangle;
+                                // drop it instead of emitting an unmasked speckled quad.
+                                diag.dropped_transparent_tris += 1;
+                                t += 1;
+                                continue;
                             }
-                        } else if m_hits == 49 && !is_sdr_blend {
-                            // All 49 samples pass alpha-test: solid opaque leaf interior.
-                            mask_opacity = Some(1.0);
+                            if m_hits > 0 && m_hits < 49 {
+                                alpha_mask = m_bits;
+                                mask_opacity =
+                                    Some((0.45 + 0.48 * (m_hits as f32 / 49.0)).clamp(0.45, 0.92));
+                                if m_w > 1e-4 {
+                                    mask_albedo = Some([
+                                        (m_rgb[0] / m_w).clamp(0.06, 0.95),
+                                        (m_rgb[1] / m_w).clamp(0.06, 0.95),
+                                        (m_rgb[2] / m_w).clamp(0.06, 0.95),
+                                    ]);
+                                }
+                            } else if m_hits == 49 && !is_sdr_blend {
+                                // All 49 samples pass alpha-test: solid opaque leaf interior.
+                                mask_opacity = Some(1.0);
+                            }
                         }
                     }
-                }
-                let albedo = mask_albedo.unwrap_or_else(|| {
-                    if tex_rgb_w > 1e-4 {
-                        [
-                            (tex_rgb[0] / tex_rgb_w).clamp(0.06, 0.95),
-                            (tex_rgb[1] / tex_rgb_w).clamp(0.06, 0.95),
-                            (tex_rgb[2] / tex_rgb_w).clamp(0.06, 0.95),
-                        ]
-                    } else {
-                        let has_rgb = ((v0.diffuse | v1.diffuse | v2.diffuse) & 0x00ff_ffff) != 0;
-                        if has_rgb {
-                            let c0 = decode(v0.diffuse);
-                            let c1 = decode(v1.diffuse);
-                            let c2 = decode(v2.diffuse);
+                    let albedo = mask_albedo.unwrap_or_else(|| {
+                        if tex_rgb_w > 1e-4 {
                             [
-                                ((c0[0] + c1[0] + c2[0]) / 3.0).clamp(0.12, 0.92),
-                                ((c0[1] + c1[1] + c2[1]) / 3.0).clamp(0.12, 0.92),
-                                ((c0[2] + c1[2] + c2[2]) / 3.0).clamp(0.12, 0.92),
+                                (tex_rgb[0] / tex_rgb_w).clamp(0.06, 0.95),
+                                (tex_rgb[1] / tex_rgb_w).clamp(0.06, 0.95),
+                                (tex_rgb[2] / tex_rgb_w).clamp(0.06, 0.95),
                             ]
                         } else {
-                            [0.42, 0.40, 0.37]
+                            let has_rgb = ((v0.diffuse | v1.diffuse | v2.diffuse) & 0x00ff_ffff) != 0;
+                            if has_rgb {
+                                let c0 = decode(v0.diffuse);
+                                let c1 = decode(v1.diffuse);
+                                let c2 = decode(v2.diffuse);
+                                [
+                                    ((c0[0] + c1[0] + c2[0]) / 3.0).clamp(0.12, 0.92),
+                                    ((c0[1] + c1[1] + c2[1]) / 3.0).clamp(0.12, 0.92),
+                                    ((c0[2] + c1[2] + c2[2]) / 3.0).clamp(0.12, 0.92),
+                                ]
+                            } else {
+                                [0.42, 0.40, 0.37]
+                            }
                         }
-                    }
-                });
-                let a0 = ((v0.diffuse >> 24) & 0xff) as f32 / 255.0;
-                let a1 = ((v1.diffuse >> 24) & 0xff) as f32 / 255.0;
-                let a2 = ((v2.diffuse >> 24) & 0xff) as f32 / 255.0;
-                let v_alpha = ((a0 + a1 + a2) / 3.0).clamp(0.0, 1.0);
-                let opacity = if let Some(mo) = mask_opacity {
-                    mo
-                } else if let Some(ta) = tex_alpha {
-                    if ta < 0.92 {
-                        (ta * 0.80).clamp(0.28, 0.86)
+                    });
+                    let a0 = ((v0.diffuse >> 24) & 0xff) as f32 / 255.0;
+                    let a1 = ((v1.diffuse >> 24) & 0xff) as f32 / 255.0;
+                    let a2 = ((v2.diffuse >> 24) & 0xff) as f32 / 255.0;
+                    let v_alpha = ((a0 + a1 + a2) / 3.0).clamp(0.0, 1.0);
+                    let opacity = if let Some(mo) = mask_opacity {
+                        mo
+                    } else if let Some(ta) = tex_alpha {
+                        if ta < 0.92 {
+                            (ta * 0.80).clamp(0.28, 0.86)
+                        } else if is_sdr_blend {
+                            if v_alpha > 0.01 {
+                                (v_alpha * 0.65).clamp(0.25, 0.85)
+                            } else {
+                                0.55
+                            }
+                        } else {
+                            1.0
+                        }
                     } else if is_sdr_blend {
                         if v_alpha > 0.01 {
                             (v_alpha * 0.65).clamp(0.25, 0.85)
                         } else {
                             0.55
                         }
+                    } else if kind > 3.5 {
+                        if v_alpha > 0.01 {
+                            (v_alpha * 0.75).clamp(0.35, 0.90)
+                        } else {
+                            0.65
+                        }
                     } else {
                         1.0
-                    }
-                } else if is_sdr_blend {
-                    if v_alpha > 0.01 {
-                        (v_alpha * 0.65).clamp(0.25, 0.85)
+                    };
+                    diag.total_tris += 1;
+                    if alpha_mask != 0 {
+                        diag.masked_tris += 1;
+                    } else if opacity >= 0.99 {
+                        diag.opaque_tris += 1;
                     } else {
-                        0.55
+                        diag.semi_unmasked_tris += 1;
                     }
-                } else if kind > 3.5 {
-                    if v_alpha > 0.01 {
-                        (v_alpha * 0.75).clamp(0.35, 0.90)
-                    } else {
-                        0.65
-                    }
+                    out.push(RtMeshTriangle {
+                        a,
+                        b,
+                        c,
+                        normal: smooth_n,
+                        albedo,
+                        opacity,
+                        alpha_mask,
+                    });
                 } else {
-                    1.0
-                };
-                diag.total_tris += 1;
-                if alpha_mask != 0 {
-                    diag.masked_tris += 1;
-                } else if opacity >= 0.99 {
-                    diag.opaque_tris += 1;
-                } else {
-                    diag.semi_unmasked_tris += 1;
+                    diag.degenerate_tris += 1;
                 }
-                out.push(RtMeshTriangle {
-                    a,
-                    b,
-                    c,
-                    normal: smooth_n,
-                    albedo,
-                    opacity,
-                    alpha_mask,
-                });
-            } else {
-                diag.degenerate_tris += 1;
             }
-        }
-        t += 1;
+            t += 1;
         }
         if out.len() >= MAX_RT_TRIS_PER_PAGE {
             break;
