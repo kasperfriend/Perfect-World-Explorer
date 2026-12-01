@@ -4126,11 +4126,10 @@ mod gpu_culler_tests {
             [0.0, 1.0, 0.0],
             [0.5, 0.5, 0.0],
         ];
-        let attributes = vec![[0.0; 13]; positions.len()];
         let indices = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
         let meshlets = build_bmd_meshlet_lods(
             &positions,
-            &attributes,
+            &[],
             &indices,
             MeshOptimizationMode::OpaqueStatic,
         )
@@ -4212,7 +4211,7 @@ mod gpu_culler_tests {
 
         let cutout = build_bmd_meshlet_lods(
             &positions,
-            &attributes,
+            &[],
             &indices,
             MeshOptimizationMode::AlphaCutoutStatic,
         )
