@@ -79,10 +79,10 @@ struct MeshletLodData {
     lod2: Option<(Vec<u32>, f32)>,
 }
 
-/// Build source-order meshlets for one static BMD mesh. meshopt's scan builder
-/// partitions contiguous source triangles, which keeps alpha-cutout and
-/// translucent submission ordering deterministic. Only opaque meshes are
-/// simplified; textured cutouts retain identical triangles at every LOD.
+/// Build meshlets for one static BMD mesh. Opaque geometry uses spatial
+/// clustering; alpha-cutout geometry uses the source-order scan builder and
+/// never changes its silhouette. Blended curtains and animated/skinned models
+/// bypass this function. Only opaque meshes are simplified.
 fn build_bmd_meshlet_lods(
     positions: &[[f32; 3]],
     attributes: &[[f32; 11]],
@@ -100,7 +100,20 @@ fn build_bmd_meshlet_lods(
     {
         return None;
     }
-    let meshlets = meshopt::clusterize::build_meshlets_scan(indices, positions.len(), 64, 124);
+    let meshlets = match mode {
+        MeshOptimizationMode::OpaqueStatic => {
+            let adapter = meshopt::VertexDataAdapter::new(
+                bytemuck::cast_slice(positions),
+                std::mem::size_of::<[f32; 3]>(),
+                0,
+            ).ok()?;
+            meshopt::clusterize::build_meshlets(indices, &adapter, 64, 124, 0.0)
+        }
+        MeshOptimizationMode::AlphaCutoutStatic => {
+            meshopt::clusterize::build_meshlets_scan(indices, positions.len(), 64, 124)
+        }
+        MeshOptimizationMode::BlendedStatic | MeshOptimizationMode::Animated => return None,
+    };
     if meshlets.is_empty() {
         return None;
     }
