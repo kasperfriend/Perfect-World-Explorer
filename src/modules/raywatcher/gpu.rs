@@ -5273,6 +5273,15 @@ impl RaywatcherGpu {
     /// The host calls this while the module is disabled. Keep the GPU state
     /// alive until its detached DXR worker has finished, so re-enabling the
     /// module cannot start a second full initialization in parallel.
+    /// Clear cached canopy shafts and temporal fog when Raywatcher is disabled
+    /// or its harvested scene is replaced. The GPU object can be retained while
+    /// a detached DXR worker finishes, so this must not depend on dropping self.
+    pub fn invalidate_canopy(&mut self) {
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
+    }
+
     pub fn discard_completed_background_work(&mut self) -> bool {
         let Some(rx) = self.dxr_init.as_ref() else {
             return true;
@@ -5324,6 +5333,7 @@ impl RaywatcherGpu {
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
         // notice that its scene snapshot is stale, then rebuild the newest one.
+        self.invalidate_canopy();
         self.scene_geom = scene.clone();
         self.scene = SceneBuffers::upload(device, scene.clone());
         // Keep the temporal reprojection state across scene swaps. The depth
@@ -6754,6 +6764,23 @@ impl RaywatcherGpu {
     /// The ray grid the trace pass runs at.
     pub fn grid_extent(&self) -> (u32, u32) {
         self.grid_extent
+    }
+}
+
+#[cfg(test)]
+mod canopy_lifecycle_tests {
+    #[test]
+    fn replacing_the_scene_invalidates_canopy_map_and_history_cache() {
+        let source = include_str!("gpu.rs");
+        let set_scene = source
+            .split("pub fn set_scene(")
+            .nth(1)
+            .expect("Raywatcher scene replacement")
+            .split("pub fn record(")
+            .next()
+            .expect("set_scene body");
+        assert!(set_scene.contains("self.invalidate_canopy();"));
+        assert!(source.contains("pub fn invalidate_canopy(&mut self)"));
     }
 }
 
