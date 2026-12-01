@@ -445,6 +445,21 @@ fn append_gpu_page_payload(
     gpu_file: &mut File,
     page: &Page,
 ) -> std::io::Result<Option<GpuPageUploadMeta>> {
+    // This sidecar performs another full GDeflate encode of each page during
+    // the cold build. It is useful only when a later warm load can use the
+    // DirectStorage GPU destination path, so keep it opt-in instead of charging
+    // every first load for an optional upload optimisation.
+    let enabled = std::env::var("PW_WORLD_GPU_CACHE_UPLOAD")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(None);
+    }
     let start = gpu_file.seek(SeekFrom::End(0))?;
     let payload = match build_gpu_page_payload(page) {
         Ok(payload) => payload,
