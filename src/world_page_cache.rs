@@ -1314,6 +1314,7 @@ mod tests {
         assert_eq!(restored.placements[0].order, 12);
         assert_eq!(restored.placements[0].lod1.geometric_error, 0.125);
         assert_eq!(restored.placements[0].lod2.geometric_error, 0.25);
+        assert_eq!(restored.rt_ranges, vec![(0, 1)]);
         assert_eq!(restored.placements[0].visibility.reflect, true);
         reader.invalidate();
     }
