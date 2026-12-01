@@ -1931,8 +1931,21 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             }
             0
         }
+        0x0005 => {
+            // WM_SIZE: keep the loading and render child HWNDs fitted to the
+            // persistent top-level client area through every mode transition.
+            resize_child_windows(hwnd);
+            0
+        }
         0x10 => {
-            LAUNCH_ACTION.store(3, Ordering::SeqCst);
+            // WM_CLOSE: the host owns the whole session. Destroying it closes
+            // the embedded renderer and posts WM_QUIT to the owning thread.
+            DestroyWindow(hwnd);
+            0
+        }
+        0x0002 => {
+            let _ = fs::remove_file(host_placement_path(hwnd as usize));
+            PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2025,7 +2038,53 @@ fn present_scan(hwnd: Hwnd, scan: &crate::client_detect::Scan) {
     );
     eprintln!("{}", scan.report());
 }
-pub fn start_window() -> Result<Option<PathBuf>, String> {
+/// Create the same persistent host without showing the client picker. This is
+/// used by explicit command-line launches; the loading and render stages still
+/// become children of this one top-level HWND.
+pub fn create_shell_window() -> Result<usize, String> {
+    unsafe {
+        crate::launcher_ui::initialize();
+        let instance = GetModuleHandleW(std::ptr::null());
+        let class = wide("PerfectWorldViewerLauncher");
+        let wc = WindowClass {
+            style: 0,
+            proc: Some(launch_proc),
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: std::ptr::null_mut(),
+            cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16),
+            background: GetSysColorBrush(15),
+            menu_name: std::ptr::null(),
+            class_name: class.as_ptr(),
+        };
+        // A prior helper in this process may already have registered the class.
+        let _ = RegisterClassW(&wc);
+        let title = wide("Perfect World Explorer");
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            0x00ca0000 | 0x10000000,
+            0x80000000u32 as i32,
+            0x80000000u32 as i32,
+            966,
+            602,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return Err("Cannot create the viewer host window".into());
+        }
+        ShowWindow(hwnd, 5);
+        UpdateWindow(hwnd);
+        Ok(hwnd as usize)
+    }
+}
+
+pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
     use std::sync::atomic::Ordering;
     unsafe {
         LAUNCH_ACTION.store(0, Ordering::SeqCst);
@@ -2087,7 +2146,9 @@ pub fn start_window() -> Result<Option<PathBuf>, String> {
             let mut msg: WinMessage = std::mem::zeroed();
             let n = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
             if n <= 0 {
-                DestroyWindow(hwnd);
+                if IsWindow(hwnd) != 0 {
+                    DestroyWindow(hwnd);
+                }
                 return Ok(None);
             }
             TranslateMessage(&msg);
@@ -2185,8 +2246,8 @@ pub fn start_window() -> Result<Option<PathBuf>, String> {
                         if crate::launcher_ui::low_memory() {
                             std::env::set_var("PW_SMALL_MASK_ATLAS", "1");
                         }
-                        DestroyWindow(hwnd);
-                        return Ok(Some(client.element));
+                        SetWindowTextW(hwnd, wide("Perfect World Explorer").as_ptr());
+                        return Ok(Some((client.element, hwnd as usize)));
                     }
                 }
                 3 => {
