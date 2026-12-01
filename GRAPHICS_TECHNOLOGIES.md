@@ -24,10 +24,16 @@ on wgpu's own device, imports it through wgpu 0.19's
 `Device::create_buffer_from_hal`, and submits the page's compressed blocks to
 a DirectStorage queue after checking the runtime's GDeflate GPU support flags.
 After completion, wgpu copies the destination buffer into vertex/index buffers
-and atlas texture mips. Any sidecar, queue, destination-buffer or wgpu-copy
-failure falls back to the already-decoded CPU page upload; non-Windows and
-DirectStorage-absent builds retain that CPU path. This GPU sidecar/upload path
-is **Implemented, runtime-unverified**. The ordinary CPU page stream remains
+and atlas texture mips. Sidecar generation is opt-in with
+`PW_WORLD_GPU_CACHE_UPLOAD=1`: its extra per-page CPU GDeflate encode is not
+charged to every cold build by default. Enable it only when the DirectStorage
+GPU upload path has been measured on the target machine. Any sidecar, queue,
+destination-buffer or wgpu-copy failure falls back to the already-decoded CPU
+page upload; non-Windows and DirectStorage-absent builds retain that CPU path.
+The whole-world-ready message is also sent before optional cache block
+compression and final fsync/publication, so cache housekeeping does not delay
+the visible page hand-off. This GPU sidecar/upload path is
+**Implemented, runtime-unverified**. The ordinary CPU page stream remains
 the authoritative integrity/fallback representation; no speedup is claimed.
 The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
