@@ -1213,6 +1213,7 @@ fn run(
             }
             if valid {
                 let world_draw_cmds = world_culled_commands_from_meta(&metadata);
+                log_world_submission_summary("warm cache", &metadata, &world_draw_cmds);
                 let _ = tx.send(Message::Done {
                     processed: reader.processed,
                     skipped: reader.skipped,
@@ -1521,6 +1522,7 @@ fn run(
         }
     }
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
+    log_world_submission_summary("cold build", &world_metadata, &world_draw_cmds);
     eprintln!(
         "[WorldMeshopt] {} unique model-mesh builds, {} repeated-placement reuses, {:.1} ms spent in meshlet/LOD construction",
         meshlet_cache_builds,
@@ -2784,6 +2786,24 @@ impl WorldPageMeta {
             page_has_sdr: page.page_has_sdr,
         }
     }
+}
+
+fn log_world_submission_summary(
+    source: &str,
+    pages: &[WorldPageMeta],
+    lists: &[WorldDrawList; WORLD_VIEWS],
+) {
+    let triangles: u64 = pages.iter().map(|page| u64::from(page.count / 3)).sum();
+    let line = format!(
+        "[WorldCulling] {source}: {} pages, {:.2}M source triangles, mesh draw records main={} reflection={} refraction={}",
+        pages.len(),
+        triangles as f64 / 1_000_000.0,
+        lists[0].cmds.len(),
+        lists[1].cmds.len(),
+        lists[2].cmds.len(),
+    );
+    eprintln!("{line}");
+    crate::diagnostics::session(&line);
 }
 #[cfg(all(windows, pwe_directstorage))]
 fn try_gpu_cached_page_upload(
