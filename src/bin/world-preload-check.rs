@@ -33,6 +33,10 @@ mod diagnostics {
 mod direct_storage;
 #[path = "../indirect_args.rs"]
 mod indirect_args;
+#[path = "../mem_stats.rs"]
+mod mem_stats;
+#[path = "../hiz.rs"]
+mod hiz;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
