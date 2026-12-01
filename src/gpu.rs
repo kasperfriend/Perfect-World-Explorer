@@ -1697,62 +1697,23 @@ fn build(
                 .get(&cache_key)
                 .and_then(|cached| cached.as_deref());
             let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
-            if let Some(clusters) = clusters.filter(|clusters| {
-                lod_transform_valid
-                    && mesh_index <= u16::MAX as usize
-                    && clusters.len() <= u16::MAX as usize + 1
+            if let Some(clusters) = clusters.filter(|_| {
+                lod_transform_valid && mesh_index <= u16::MAX as usize
             }) {
-                for (cluster_index, cluster) in clusters.iter().enumerate() {
-                    let order = base_order | cluster_index as u64;
-                    let start = page.indices.len() as u32;
-                    page.indices
-                        .extend(cluster.lod0.iter().map(|&index| base + index));
-                    let end = page.indices.len() as u32;
-                    if end <= start {
-                        continue;
-                    }
-                    let lod0 = crate::world_objects::LodRange {
-                        start,
-                        end,
-                        geometric_error: 0.0,
-                    };
-                    let mut lod1 = lod0;
-                    if let Some((indices, error)) =
-                        cluster.lod1.as_ref().filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error >= 0.0
-                        })
-                    {
-                        let lod_start = page.indices.len() as u32;
-                        page.indices
-                            .extend(indices.iter().map(|&index| base + index));
-                        lod1 = crate::world_objects::LodRange {
-                            start: lod_start,
-                            end: page.indices.len() as u32,
-                            geometric_error: *error * lod_error_scale,
-                        };
-                    }
-                    let lod2 = if let Some((indices, error)) =
-                        cluster.lod2.as_ref().filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error >= 0.0
-                        }) {
-                        let lod_start = page.indices.len() as u32;
-                        page.indices
-                            .extend(indices.iter().map(|&index| base + index));
-                        crate::world_objects::LodRange {
-                            start: lod_start,
-                            end: page.indices.len() as u32,
-                            geometric_error: (*error * lod_error_scale).max(lod1.geometric_error),
-                        }
-                    } else {
-                        lod1
-                    };
+                let (lod0, lod1, lod2) = crate::world_objects::append_meshlet_lods(
+                    &mut page.indices,
+                    base,
+                    clusters,
+                    lod_error_scale,
+                );
+                if lod0.end > lod0.start {
                     page.placements.push(crate::world_objects::PlacementRange {
-                        start,
-                        end,
+                        start: lod0.start,
+                        end: lod0.end,
                         lod1,
                         lod2,
                         export_id: t.objects.ornaments[id].export_id,
-                        order,
+                        order: base_order,
                         visibility,
                     });
                 }
