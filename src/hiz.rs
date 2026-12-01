@@ -324,11 +324,13 @@ impl Pyramid {
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
+    /// Actual allocation size: array layers share the base extent even though
+    /// each coarser level writes only its own smaller rectangle.
     pub fn memory_size(&self) -> u64 {
-        self.levels
-            .iter()
-            .map(|level| u64::from(level.width) * u64::from(level.height) * 4)
-            .sum()
+        u64::from(self.extent.0)
+            * u64::from(self.extent.1)
+            * self.levels.len() as u64
+            * 4
     }
 
     /// Per-level (width, height, array-layer, 0) table for WGSL.
