@@ -388,9 +388,9 @@ fn projected_geometric_error_pixels(
     min: [f32; 3],
     max: [f32; 3],
     view_projection: glam::Mat4,
-    render_height: u32,
+    render_extent: (u32, u32),
 ) -> f32 {
-    if !error.is_finite() || error < 0.0 || render_height == 0 {
+    if !error.is_finite() || error < 0.0 || render_extent.0 == 0 || render_extent.1 == 0 {
         return f32::INFINITY;
     }
     if error == 0.0 {
@@ -402,6 +402,8 @@ fn projected_geometric_error_pixels(
         return f32::INFINITY;
     }
     let mut nearest_w = f32::INFINITY;
+    let mut max_abs_clip_x = 0.0f32;
+    let mut max_abs_clip_y = 0.0f32;
     for corner in 0..8 {
         let world = glam::Vec3::new(
             if corner & 1 == 0 { min[0] } else { max[0] },
@@ -409,34 +411,49 @@ fn projected_geometric_error_pixels(
             if corner & 4 == 0 { min[2] } else { max[2] },
         );
         let clip = view_projection * world.extend(1.0);
-        if !clip.w.is_finite() || clip.w <= 1.0e-4 {
+        if !clip.is_finite() || clip.w <= 1.0e-4 {
             return f32::INFINITY;
         }
         nearest_w = nearest_w.min(clip.w);
+        max_abs_clip_x = max_abs_clip_x.max(clip.x.abs());
+        max_abs_clip_y = max_abs_clip_y.max(clip.y.abs());
     }
-    let vertical_scale = glam::Vec3::new(
-        view_projection.x_axis.y,
-        view_projection.y_axis.y,
-        view_projection.z_axis.y,
+    let row_x = glam::Vec3::new(
+        view_projection.x_axis.x, view_projection.y_axis.x, view_projection.z_axis.x
     ).length();
-    let pixels = error * vertical_scale * render_height as f32 / (2.0 * nearest_w);
+    let row_y = glam::Vec3::new(
+        view_projection.x_axis.y, view_projection.y_axis.y, view_projection.z_axis.y
+    ).length();
+    let row_w = glam::Vec3::new(
+        view_projection.x_axis.w, view_projection.y_axis.w, view_projection.z_axis.w
+    ).length();
+    let inverse_w = 1.0 / nearest_w;
+    let ndc_x_per_world = row_x * inverse_w
+        + max_abs_clip_x * row_w * inverse_w * inverse_w;
+    let ndc_y_per_world = row_y * inverse_w
+        + max_abs_clip_y * row_w * inverse_w * inverse_w;
+    // Frobenius norm upper-bounds the largest singular value of the 2x3
+    // projection Jacobian, so this does not underestimate off-axis error.
+    let pixel_x = ndc_x_per_world * render_extent.0 as f32 * 0.5;
+    let pixel_y = ndc_y_per_world * render_extent.1 as f32 * 0.5;
+    let pixels = error * (pixel_x * pixel_x + pixel_y * pixel_y).sqrt();
     if pixels.is_finite() && pixels >= 0.0 { pixels } else { f32::INFINITY }
 }
 
 fn selected_lod_range(
     cmd: &WorldDrawCmd,
     view_projection: glam::Mat4,
-    render_height: u32,
+    render_extent: (u32, u32),
 ) -> (u32, u32) {
     if (cmd.lod2.start != cmd.start || cmd.lod2.end != cmd.end)
         && projected_geometric_error_pixels(
-            cmd.lod2.geometric_error, cmd.min, cmd.max, view_projection, render_height
+            cmd.lod2.geometric_error, cmd.min, cmd.max, view_projection, render_extent
         ) <= 1.0
     {
         (cmd.lod2.start, cmd.lod2.end)
     } else if (cmd.lod1.start != cmd.start || cmd.lod1.end != cmd.end)
         && projected_geometric_error_pixels(
-            cmd.lod1.geometric_error, cmd.min, cmd.max, view_projection, render_height
+            cmd.lod1.geometric_error, cmd.min, cmd.max, view_projection, render_extent
         ) <= 1.0
     {
         (cmd.lod1.start, cmd.lod1.end)
@@ -1833,13 +1850,16 @@ fn in_frustum(b: Bounds) -> bool {
 // resolution. The minimum clip-w over the AABB corners makes perspective
 // selection conservative for the nearest part of the placement.
 fn projected_error_pixels(error: f32, b: Bounds) -> f32 {
-    if !finite(error) || error < 0.0 || p.viewport.y == 0u {
+    if !finite(error) || error < 0.0 ||
+       p.viewport.x == 0u || p.viewport.y == 0u {
         return 1.0e30;
     }
     if error == 0.0 {
         return 0.0;
     }
     var nearest_w = 1.0e30;
+    var max_abs_clip_x = 0.0;
+    var max_abs_clip_y = 0.0;
     for (var corner = 0u; corner < 8u; corner += 1u) {
         let choose_max = vec3<bool>(
             (corner & 1u) != 0u,
@@ -1848,15 +1868,27 @@ fn projected_error_pixels(error: f32, b: Bounds) -> f32 {
         );
         let world = select(b.min.xyz, b.max.xyz, choose_max);
         let clip = p.matrix * vec4<f32>(world, 1.0);
-        if !finite(clip.w) || clip.w <= 1.0e-4 {
+        if !finite(clip.x) || !finite(clip.y) ||
+           !finite(clip.w) || clip.w <= 1.0e-4 {
             return 1.0e30;
         }
         nearest_w = min(nearest_w, clip.w);
+        max_abs_clip_x = max(max_abs_clip_x, abs(clip.x));
+        max_abs_clip_y = max(max_abs_clip_y, abs(clip.y));
     }
-    let vertical_scale = length(vec3<f32>(
-        p.matrix[0].y, p.matrix[1].y, p.matrix[2].y
-    ));
-    let pixels = error * vertical_scale * f32(p.viewport.y) / (2.0 * nearest_w);
+    let row_x = length(vec3<f32>(p.matrix[0].x, p.matrix[1].x, p.matrix[2].x));
+    let row_y = length(vec3<f32>(p.matrix[0].y, p.matrix[1].y, p.matrix[2].y));
+    let row_w = length(vec3<f32>(p.matrix[0].w, p.matrix[1].w, p.matrix[2].w));
+    let inverse_w = 1.0 / nearest_w;
+    let ndc_x_per_world = row_x * inverse_w +
+        max_abs_clip_x * row_w * inverse_w * inverse_w;
+    let ndc_y_per_world = row_y * inverse_w +
+        max_abs_clip_y * row_w * inverse_w * inverse_w;
+    let pixel_x = ndc_x_per_world * f32(p.viewport.x) * 0.5;
+    let pixel_y = ndc_y_per_world * f32(p.viewport.y) * 0.5;
+    // Frobenius norm upper-bounds the projection Jacobian's largest singular
+    // value, retaining a conservative one-pixel error ceiling off axis.
+    let pixels = error * sqrt(pixel_x * pixel_x + pixel_y * pixel_y);
     return select(1.0e30, pixels, finite(pixels) && pixels >= 0.0);
 }
 
@@ -3149,7 +3181,7 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
         view_projection: glam::Mat4,
-        render_height: u32,
+        render_extent: (u32, u32),
     ) {
         let mut bound = None;
         let mut pending: Option<(usize, u32, u32)> = None;
@@ -3170,7 +3202,7 @@ impl GpuPage {
                 }
                 counters.drawn += 1;
                 let (selected_start, selected_end) =
-                    selected_lod_range(cmd, view_projection, render_height);
+                    selected_lod_range(cmd, view_projection, render_extent);
                 if let Some((cur_page, cur_start, cur_end)) = pending {
                     if cur_page == cmd.page && cur_end == selected_start {
                         pending = Some((cur_page, cur_start, selected_end));
@@ -3933,12 +3965,12 @@ mod gpu_culler_tests {
             has_sdr: false,
         };
         assert_eq!(
-            selected_lod_range(&cmd, glam::Mat4::IDENTITY, 1000),
+            selected_lod_range(&cmd, glam::Mat4::IDENTITY, (1000, 1000)),
             (6, 9),
             "0.002 world units projects to exactly one pixel at 1000 px height"
         );
         assert_eq!(
-            selected_lod_range(&cmd, glam::Mat4::IDENTITY, 2000),
+            selected_lod_range(&cmd, glam::Mat4::IDENTITY, (2000, 2000)),
             (0, 3),
             "the same LOD exceeds one pixel at twice the render height"
         );
