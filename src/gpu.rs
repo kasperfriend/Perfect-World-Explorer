@@ -1664,9 +1664,16 @@ fn build(
                 .extend(mesh.indices.iter().map(|n| base + *n as u32));
             let range_end = page.indices.len() as u32;
             if range_end > range_start {
+                let lod0 = crate::world_objects::LodRange {
+                    start: range_start,
+                    end: range_end,
+                    geometric_error: 0.0,
+                };
                 page.placements.push(crate::world_objects::PlacementRange {
                     start: range_start,
                     end: range_end,
+                    lod1: lod0,
+                    lod2: lod0,
                     export_id: t.objects.ornaments[id].export_id,
                     order: 0,
                     visibility,
@@ -3574,8 +3581,8 @@ impl Renderer {
         clear_color: Option<wgpu::Color>,
         frustum: &[[f32; 4]; 6],
         view_projection: Mat4,
-        /// Stable identity for temporal visibility history; independent of
-        /// whether an optional water/reflection pass is executed this frame.
+        // Stable identity for temporal visibility history, independent of
+        // whether an optional water/reflection pass is executed this frame.
         visibility_slot: usize,
         // The water's extra views are read only by the water surface, inside
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
