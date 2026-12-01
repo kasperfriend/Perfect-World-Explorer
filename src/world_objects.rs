@@ -706,6 +706,9 @@ pub struct Page {
     pub used_height: usize,
     pub mips: Vec<Vec<u8>>,
     pub placements: Vec<PlacementRange>,
+    /// Compact LOD0-only index ranges retained for Raywatcher's CPU triangle extraction.
+    /// LOD1/LOD2 are alternate render ranges, not additional scene geometry.
+    pub rt_ranges: Vec<(u32, u32)>,
     /// Bounds are prepared by the loader worker rather than on the UI thread.
     pub bounds: Vec<PlacementBounds>,
     pub page_min: [f32; 3],
@@ -739,6 +742,14 @@ impl Page {
         self.vertices.shrink_to_fit();
         self.indices.shrink_to_fit();
         self.placements.shrink_to_fit();
+        // Keep the ray-tracing source list separate from the concatenated LOD
+        // index buffer. Placements are discarded after world-page metadata is
+        // frozen, but the RT extractor still needs only the original LOD0 spans.
+        if self.rt_ranges.is_empty() {
+            self.rt_ranges
+                .extend(self.placements.iter().map(|placement| (placement.start, placement.end)));
+        }
+        self.rt_ranges.shrink_to_fit();
         self.bounds = Vec::with_capacity(self.placements.len());
         self.page_min = [f32::INFINITY; 3];
         self.page_max = [f32::NEG_INFINITY; 3];
@@ -1664,6 +1675,7 @@ pub struct RtPageDiag {
 fn extract_rt_triangles(
     vertices: &[Vertex],
     indices: &[u32],
+    rt_ranges: &[(u32, u32)],
     atlas: &[u8],
     atlas_w: usize,
     atlas_h: usize,
@@ -1673,14 +1685,28 @@ fn extract_rt_triangles(
         used_thumb_atlas,
         ..Default::default()
     };
-    let tri_count = indices.len() / 3;
+    // Placement LOD0 spans identify the actual source scene. LOD1/LOD2 are
+    // alternatives appended to the same index buffer, and must never be
+    // expanded into duplicate RT triangles. Empty ranges are used by small
+    // diagnostic/test pages and retain the historical whole-buffer behavior.
+    let full_range = [(0u32, indices.len().min(u32::MAX as usize) as u32)];
+    let ranges = if rt_ranges.is_empty() {
+        &full_range[..]
+    } else {
+        rt_ranges
+    };
+    let tri_count: usize = ranges
+        .iter()
+        .map(|(start, end)| end.saturating_sub(*start) as usize / 3)
+        .sum();
     if tri_count == 0 {
         return (Vec::new(), diag);
     }
-    // Never stride individual triangles (step > 1 deletes every 2nd triangle of quads!).
     let mut out = Vec::with_capacity(tri_count.min(MAX_RT_TRIS_PER_PAGE));
-    let mut t = 0usize;
-    while t < tri_count && out.len() < MAX_RT_TRIS_PER_PAGE {
+    for &(range_start, range_end) in ranges {
+        let mut t = (range_start as usize / 3).min(indices.len() / 3);
+        let end_triangle = ((range_end as usize) / 3).min(indices.len() / 3);
+        while t < end_triangle && out.len() < MAX_RT_TRIS_PER_PAGE {
         let i0 = indices[t * 3] as usize;
         let i1 = indices[t * 3 + 1] as usize;
         let i2 = indices[t * 3 + 2] as usize;
@@ -1913,6 +1939,10 @@ fn extract_rt_triangles(
             }
         }
         t += 1;
+        }
+        if out.len() >= MAX_RT_TRIS_PER_PAGE {
+            break;
+        }
     }
     (out, diag)
 }
@@ -3261,6 +3291,7 @@ impl GpuPage {
             extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
+                &page.rt_ranges,
                 &page.atlas,
                 SIDE,
                 atlas_h,
@@ -3270,6 +3301,7 @@ impl GpuPage {
             extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
+                &page.rt_ranges,
                 &atlas_thumb.2,
                 atlas_thumb.0,
                 atlas_thumb.1,
@@ -3866,6 +3898,7 @@ mod page_tests {
             used_height: 256,
             mips: Vec::new(),
             placements: Vec::new(),
+            rt_ranges: Vec::new(),
             bounds: Vec::new(),
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
@@ -3895,6 +3928,7 @@ mod page_tests {
             used_height: rows,
             mips: Vec::new(),
             placements: Vec::new(),
+            rt_ranges: Vec::new(),
             bounds: Vec::new(),
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
@@ -3927,6 +3961,7 @@ mod page_tests {
             used_height: rows,
             mips: Vec::new(),
             placements: Vec::new(),
+            rt_ranges: Vec::new(),
             bounds: Vec::new(),
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
@@ -4138,6 +4173,28 @@ mod raywatcher_extract_tests {
     use super::*;
 
     #[test]
+    fn rt_extraction_uses_only_lod0_ranges_when_lods_share_the_index_buffer() {
+        let v = |pos: [f32; 3]| Vertex {
+            pos,
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            kind: 2.0,
+            diffuse: 0xffff_ffff,
+            night_diffuse: 0xffff_ffff,
+        };
+        let verts = vec![
+            v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]),
+            v([2.0, 0.0, 0.0]), v([3.0, 0.0, 0.0]), v([2.0, 1.0, 0.0]),
+            v([4.0, 0.0, 0.0]), v([5.0, 0.0, 0.0]), v([4.0, 1.0, 0.0]),
+        ];
+        // Three appended ranges stand for LOD0, LOD1 and LOD2.
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (tris, _) = extract_rt_triangles(&verts, &indices, &[(0, 3)], &[], 0, 0, false);
+        assert_eq!(tris.len(), 1, "alternate LOD triangles must not be duplicated into RT");
+    }
+
+    #[test]
     fn opaque_bmd_triangles_with_zero_vertex_alpha_remain_fully_opaque() {
         let v = |pos: [f32; 3], diffuse: u32, kind: f32| Vertex {
             pos,
@@ -4157,7 +4214,7 @@ mod raywatcher_extract_tests {
             v([4.0, 0.0, 0.0], 0x0000_0000, 2.0),
             v([0.0, 4.0, 0.0], 0x0000_0000, 2.0),
         ];
-        let (tris, _diag) = extract_rt_triangles(&verts, &[0, 1, 2, 3, 4, 5], &[], 0, 0, false);
+        let (tris, _diag) = extract_rt_triangles(&verts, &[0, 1, 2, 3, 4, 5], &[], &[], 0, 0, false);
         assert_eq!(tris.len(), 2);
         assert!(
             (tris[0].opacity - 1.0).abs() < 1e-5,
