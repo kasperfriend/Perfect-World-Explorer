@@ -1147,8 +1147,8 @@ mod tests {
             placements: vec![PlacementRange {
                 start: 0,
                 end: 1,
-                lod1: LodRange { start: 0, end: 1, geometric_error: 0.0 },
-                lod2: LodRange { start: 0, end: 1, geometric_error: 0.0 },
+                lod1: LodRange { start: 0, end: 1, geometric_error: 0.125 },
+                lod2: LodRange { start: 0, end: 1, geometric_error: 0.25 },
                 export_id: 4,
                 order: 12,
                 visibility: crate::scenery_visibility::Visibility {
@@ -1170,6 +1170,8 @@ mod tests {
         reader.complete().unwrap();
         assert_eq!(restored.vertices[0].pos, page.vertices[0].pos);
         assert_eq!(restored.placements[0].order, 12);
+        assert_eq!(restored.placements[0].lod1.geometric_error, 0.125);
+        assert_eq!(restored.placements[0].lod2.geometric_error, 0.25);
         assert_eq!(restored.placements[0].visibility.reflect, true);
         reader.invalidate();
     }
