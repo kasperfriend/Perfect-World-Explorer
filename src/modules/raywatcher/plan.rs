@@ -374,7 +374,7 @@ pub struct Settings {
     pub canopy_fog_enabled: bool,
     /// Sun shaft quality controls march samples and map refresh cadence.
     pub canopy_sun_quality: super::canopy::ShaftQuality,
-    /// Trace the bluish moon shaft map at night (every fourth frame).
+    /// Trace the bluish moon shaft map at night (every second frame).
     pub canopy_moon_shafts: bool,
     /// Fog density slider in thousandths: 1.0 means an extinction coefficient of 0.001.
     pub canopy_fog_density: f32,
