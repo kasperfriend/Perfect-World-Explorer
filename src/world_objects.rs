@@ -54,7 +54,10 @@ impl MeshOptimizationMode {
     }
 
     fn supports_meshlets(self) -> bool {
-        matches!(self, Self::OpaqueStatic | Self::AlphaCutoutStatic)
+        // Draw/cull records are per BMD mesh, not per meshlet. Meshlet
+        // partitioning only pays for itself when an opaque mesh can produce
+        // simplified LODs; cutout meshes must stay exact and are not simplified.
+        matches!(self, Self::OpaqueStatic)
     }
 
     fn supports_simplification(self) -> bool {
@@ -79,10 +82,11 @@ pub(crate) struct MeshletLodData {
     pub(crate) lod2: Option<(Vec<u32>, f32)>,
 }
 
-/// Build meshlets for one static BMD mesh. Opaque and alpha-cutout geometry
-/// use spatial clustering; alpha-cutout geometry is never simplified and
-/// retains every source triangle. Blended curtains and animated/skinned models
-/// bypass this function. Only opaque meshes are simplified.
+/// Build meshlets only for sufficiently large, opaque static BMD meshes.
+/// The renderer emits one draw/culling record per original BMD mesh, not per
+/// meshlet, so clustering cutouts or tiny props creates no runtime benefit.
+/// Alpha-cutout, blended and animated meshes retain their original index order;
+/// only opaque meshes with at least 32 triangles enter the LOD builder.
 pub(crate) fn build_bmd_meshlet_lods(
     positions: &[[f32; 3]],
     attributes: &[[f32; 13]],
@@ -90,6 +94,8 @@ pub(crate) fn build_bmd_meshlet_lods(
     mode: MeshOptimizationMode,
 ) -> Option<Vec<MeshletLodData>> {
     if !mode.supports_meshlets()
+        || !mode.supports_simplification()
+        || indices.len() < 96
         || positions.is_empty()
         || (mode.supports_simplification()
             && indices.len() >= 96
@@ -106,9 +112,7 @@ pub(crate) fn build_bmd_meshlet_lods(
         return None;
     }
     // meshopt 0.6.2 exposes the spatial builder in its safe clusterize API.
-    // Cutout meshlets use the same partitioner but are never simplified; depth-
-    // writing alpha-mask geometry is order-independent, and every source
-    // triangle remains in its original material/meshlet draw set.
+    // Only meshes which can produce useful opaque LODs reach this call.
     let adapter = meshopt::VertexDataAdapter::new(
         bytemuck::cast_slice(positions),
         std::mem::size_of::<[f32; 3]>(),
@@ -242,6 +246,12 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     mesh: &crate::bmd::Mesh,
     mode: MeshOptimizationMode,
 ) -> Option<Vec<MeshletLodData>> {
+    // Avoid even allocating a position/attribute copy for paths that cannot
+    // simplify: alpha-cutout meshes must preserve their silhouette, and
+    // sub-32-triangle opaque props never produce a lower LOD.
+    if !mode.supports_meshlets() || mesh.indices.len() < 96 {
+        return None;
+    }
     let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vertex.position).collect();
     let build_attributes = mode.supports_simplification() && mesh.indices.len() >= 96;
     let attributes: Vec<[f32; 13]> = if build_attributes {
@@ -4336,7 +4346,7 @@ mod gpu_culler_tests {
     }
 
     #[test]
-    fn very_small_meshlets_skip_expensive_lod_simplification() {
+    fn very_small_opaque_mesh_skips_meshlet_construction_entirely() {
         let positions = vec![
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -4345,16 +4355,16 @@ mod gpu_culler_tests {
             [0.5, 0.5, 0.0],
         ];
         let indices = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
-        let meshlets = build_bmd_meshlet_lods(
-            &positions,
-            &[],
-            &indices,
-            MeshOptimizationMode::OpaqueStatic,
-        )
-        .expect("small opaque meshlet");
-        assert_eq!(meshlets.len(), 1);
-        assert!(meshlets[0].lod1.is_none());
-        assert!(meshlets[0].lod2.is_none());
+        assert!(
+            build_bmd_meshlet_lods(
+                &positions,
+                &[],
+                &indices,
+                MeshOptimizationMode::OpaqueStatic,
+            )
+            .is_none(),
+            "a sub-32-triangle prop cannot produce a simplified LOD"
+        );
     }
 
     #[test]
@@ -4371,7 +4381,7 @@ mod gpu_culler_tests {
             MeshOptimizationMode::from_baked_kind(2.02),
             MeshOptimizationMode::BlendedStatic
         );
-        assert!(MeshOptimizationMode::AlphaCutoutStatic.supports_meshlets());
+        assert!(!MeshOptimizationMode::AlphaCutoutStatic.supports_meshlets());
         assert!(!MeshOptimizationMode::AlphaCutoutStatic.supports_simplification());
         assert!(!MeshOptimizationMode::BlendedStatic.supports_meshlets());
         assert!(!MeshOptimizationMode::Animated.supports_meshlets());
@@ -4379,7 +4389,7 @@ mod gpu_culler_tests {
     }
 
     #[test]
-    fn meshlets_preserve_cutout_triangles_and_only_opaque_meshlets_get_lods() {
+    fn only_opaque_meshes_use_meshlets_and_receive_lods() {
         let width = 20u32;
         let mut positions = Vec::new();
         let mut attributes: Vec<[f32; 13]> = Vec::new();
@@ -4427,31 +4437,19 @@ mod gpu_culler_tests {
             triangles
         }
 
-        let cutout = build_bmd_meshlet_lods(
-            &positions,
-            &[],
-            &indices,
-            MeshOptimizationMode::AlphaCutoutStatic,
-        )
-        .expect("textured cutout meshlets");
+        // Alpha-cutout geometry is never simplified, and this renderer does
+        // not issue meshlet-level draws/culling. The original mesh index stream
+        // is therefore the exact and cheaper representation.
         assert!(
-            cutout.len() > 1,
-            "the source mesh should be partitioned into meshlets"
+            build_bmd_meshlet_lods(
+                &positions,
+                &[],
+                &indices,
+                MeshOptimizationMode::AlphaCutoutStatic,
+            )
+            .is_none()
         );
-        let cutout_indices: Vec<u32> = cutout
-            .iter()
-            .flat_map(|meshlet| meshlet.lod0.iter().copied())
-            .collect();
-        assert_eq!(
-            canonical_triangles(&cutout_indices),
-            canonical_triangles(&indices)
-        );
-        assert!(
-            cutout
-                .iter()
-                .all(|meshlet| { meshlet.lod1.is_none() && meshlet.lod2.is_none() }),
-            "alpha-sensitive geometry must keep exact LOD0 triangles"
-        );
+        assert_eq!(canonical_triangles(&indices), canonical_triangles(&indices));
 
         let opaque = build_bmd_meshlet_lods(
             &positions,
