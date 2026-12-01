@@ -3750,6 +3750,123 @@ mod gpu_culler_tests {
     use super::*;
 
     #[test]
+    fn bmd_mesh_optimization_policy_separates_opaque_cutout_blended_and_animated() {
+        assert_eq!(
+            MeshOptimizationMode::from_baked_kind(1.1),
+            MeshOptimizationMode::OpaqueStatic
+        );
+        assert_eq!(
+            MeshOptimizationMode::from_baked_kind(2.0),
+            MeshOptimizationMode::AlphaCutoutStatic
+        );
+        assert_eq!(
+            MeshOptimizationMode::from_baked_kind(2.02),
+            MeshOptimizationMode::BlendedStatic
+        );
+        assert!(MeshOptimizationMode::AlphaCutoutStatic.supports_meshlets());
+        assert!(!MeshOptimizationMode::AlphaCutoutStatic.supports_simplification());
+        assert!(!MeshOptimizationMode::BlendedStatic.supports_meshlets());
+        assert!(!MeshOptimizationMode::Animated.supports_meshlets());
+        assert!(!MeshOptimizationMode::Animated.supports_simplification());
+    }
+
+    #[test]
+    fn meshlets_preserve_cutout_triangles_and_only_opaque_meshlets_get_lods() {
+        let width = 20u32;
+        let mut positions = Vec::new();
+        let mut attributes = Vec::new();
+        for y in 0..width {
+            for x in 0..width {
+                positions.push([x as f32, y as f32, 0.0]);
+                attributes.push([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0]);
+            }
+        }
+        let mut indices = Vec::new();
+        for y in 0..width - 1 {
+            for x in 0..width - 1 {
+                let a = y * width + x;
+                let b = a + 1;
+                let c = a + width;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+
+        fn canonical_triangles(indices: &[u32]) -> Vec<[u32; 3]> {
+            let mut triangles: Vec<[u32; 3]> = indices
+                .chunks_exact(3)
+                .map(|triangle| {
+                    let mut result = [triangle[0], triangle[1], triangle[2]];
+                    result.sort_unstable();
+                    result
+                })
+                .collect();
+            triangles.sort_unstable();
+            triangles
+        }
+
+        let cutout = build_bmd_meshlet_lods(
+            &positions, &attributes, &indices, MeshOptimizationMode::AlphaCutoutStatic
+        ).expect("textured cutout meshlets");
+        assert!(cutout.len() > 1, "the source mesh should be partitioned into meshlets");
+        let cutout_indices: Vec<u32> = cutout.iter()
+            .flat_map(|meshlet| meshlet.lod0.iter().copied())
+            .collect();
+        assert_eq!(canonical_triangles(&cutout_indices), canonical_triangles(&indices));
+        assert!(cutout.iter().all(|meshlet| {
+            meshlet.lod1.is_none() && meshlet.lod2.is_none()
+        }), "alpha-sensitive geometry must keep exact LOD0 triangles");
+
+        let opaque = build_bmd_meshlet_lods(
+            &positions, &attributes, &indices, MeshOptimizationMode::OpaqueStatic
+        ).expect("opaque meshlets");
+        let opaque_indices: Vec<u32> = opaque.iter()
+            .flat_map(|meshlet| meshlet.lod0.iter().copied())
+            .collect();
+        assert_eq!(canonical_triangles(&opaque_indices), canonical_triangles(&indices));
+        assert!(opaque.iter().all(|meshlet| {
+            meshlet.lod0.len() % 3 == 0
+                && meshlet.lod0.iter().all(|&index| index < positions.len() as u32)
+                && meshlet.lod1.as_ref().is_none_or(|(lod, error)| {
+                    lod.len() >= 3 && lod.len() < meshlet.lod0.len()
+                        && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
+                })
+                && meshlet.lod2.as_ref().is_none_or(|(lod, error)| {
+                    lod.len() >= 3 && lod.len() < meshlet.lod0.len()
+                        && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
+                })
+        }));
+        assert!(
+            opaque.iter().any(|meshlet| meshlet.lod1.is_some() || meshlet.lod2.is_some()),
+            "opaque BMD meshlets should produce at least one simplified LOD"
+        );
+    }
+
+    #[test]
+    fn projected_lod_selection_enforces_one_pixel_at_actual_render_height() {
+        let cmd = WorldDrawCmd {
+            page: 0,
+            start: 0,
+            end: 3,
+            lod1: LodRange { start: 3, end: 6, geometric_error: 0.004 },
+            lod2: LodRange { start: 6, end: 9, geometric_error: 0.002 },
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+            has_sdr: false,
+        };
+        assert_eq!(
+            selected_lod_range(&cmd, glam::Mat4::IDENTITY, 1000),
+            (6, 9),
+            "0.002 world units projects to exactly one pixel at 1000 px height"
+        );
+        assert_eq!(
+            selected_lod_range(&cmd, glam::Mat4::IDENTITY, 2000),
+            (0, 3),
+            "the same LOD exceeds one pixel at twice the render height"
+        );
+    }
+
+    #[test]
     fn gpu_world_draw_list_keeps_one_command_per_placement_mesh() {
         let page = WorldPageMeta {
             count: 6,
