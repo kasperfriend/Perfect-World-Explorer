@@ -622,12 +622,18 @@ fn read_gpu_page_metadata(
             || file_offset % 16 != 0
             || file_offset < *gpu_end
             || file_offset - *gpu_end >= 16
-            || file_offset.checked_add(u64::from(stored_size)).map_or(true, |end| end > gpu_file_len) {
+            || file_offset
+                .checked_add(u64::from(stored_size))
+                .map_or(true, |end| end > gpu_file_len)
+        {
             return Err("invalid or non-contiguous/aligned GPU page sidecar block".into());
         }
-        expected_raw_offset = expected_raw_offset.checked_add(u64::from(raw_size))
+        expected_raw_offset = expected_raw_offset
+            .checked_add(u64::from(raw_size))
             .ok_or("GPU page raw offset overflow")?;
-        *gpu_end = file_offset.checked_add(u64::from(stored_size)).ok_or("GPU file offset overflow")?;
+        *gpu_end = file_offset
+            .checked_add(u64::from(stored_size))
+            .ok_or("GPU file offset overflow")?;
         chunks.push(crate::world_objects::GpuPageUploadChunk {
             file_offset,
             stored_size,
@@ -646,7 +652,12 @@ fn read_gpu_page_metadata(
     }
     let mut regions = Vec::with_capacity(region_count);
     let mut previous_mip = None;
-    let mut end_of_regions = u64::try_from(vertex_bytes.checked_add(index_bytes).ok_or("GPU geometry length overflow")?).map_err(|_| "GPU geometry length overflow")?;
+    let mut end_of_regions = u64::try_from(
+        vertex_bytes
+            .checked_add(index_bytes)
+            .ok_or("GPU geometry length overflow")?,
+    )
+    .map_err(|_| "GPU geometry length overflow")?;
     for _ in 0..region_count {
         let mip_level = read_u32(file, hash)?;
         let offset = read_u64(file, hash)?;
@@ -659,14 +670,24 @@ fn read_gpu_page_metadata(
         let expected_width = (crate::world_objects::SIDE >> mip_level) as u32;
         let expected_height = (used_height >> mip_level) as u32;
         let row_bytes = width.checked_mul(4).ok_or("GPU atlas row width overflow")?;
-        let expected_pitch = row_bytes.checked_add((GPU_UPLOAD_ALIGNMENT - 1) as u32)
+        let expected_pitch = row_bytes
+            .checked_add((GPU_UPLOAD_ALIGNMENT - 1) as u32)
             .map(|n| n & !((GPU_UPLOAD_ALIGNMENT - 1) as u32))
             .ok_or("GPU atlas pitch overflow")?;
-        let region_bytes = u64::from(row_pitch).checked_mul(u64::from(height)).ok_or("GPU atlas region size overflow")?;
-        let region_end = offset.checked_add(region_bytes).ok_or("GPU atlas region end overflow")?;
-        if width != expected_width || height != expected_height || height == 0
-            || row_pitch != expected_pitch || offset % GPU_UPLOAD_ALIGNMENT as u64 != 0
-            || offset < end_of_regions || region_end > raw_size as u64 {
+        let region_bytes = u64::from(row_pitch)
+            .checked_mul(u64::from(height))
+            .ok_or("GPU atlas region size overflow")?;
+        let region_end = offset
+            .checked_add(region_bytes)
+            .ok_or("GPU atlas region end overflow")?;
+        if width != expected_width
+            || height != expected_height
+            || height == 0
+            || row_pitch != expected_pitch
+            || offset % GPU_UPLOAD_ALIGNMENT as u64 != 0
+            || offset < end_of_regions
+            || region_end > raw_size as u64
+        {
             return Err("invalid GPU atlas mip region".into());
         }
         end_of_regions = region_end;
@@ -1015,11 +1036,16 @@ impl Reader {
             let order = read_u64(file, &mut hash)?;
             let mut flags = [0; 2];
             read_hashed(file, &mut hash, &mut flags)?;
-            if start > end || end as usize > index_count
-                || lod1.start > lod1.end || lod1.end as usize > index_count
-                || lod2.start > lod2.end || lod2.end as usize > index_count
-                || !lod1.geometric_error.is_finite() || lod1.geometric_error < 0.0
-                || !lod2.geometric_error.is_finite() || lod2.geometric_error < 0.0
+            if start > end
+                || end as usize > index_count
+                || lod1.start > lod1.end
+                || lod1.end as usize > index_count
+                || lod2.start > lod2.end
+                || lod2.end as usize > index_count
+                || !lod1.geometric_error.is_finite()
+                || lod1.geometric_error < 0.0
+                || !lod2.geometric_error.is_finite()
+                || lod2.geometric_error < 0.0
             {
                 return Err("invalid cached placement/LOD index range or geometric error".into());
             }
@@ -1228,8 +1254,16 @@ mod tests {
             placements: vec![PlacementRange {
                 start: 0,
                 end: 1,
-                lod1: LodRange { start: 0, end: 1, geometric_error: 0.125 },
-                lod2: LodRange { start: 0, end: 1, geometric_error: 0.25 },
+                lod1: LodRange {
+                    start: 0,
+                    end: 1,
+                    geometric_error: 0.125,
+                },
+                lod2: LodRange {
+                    start: 0,
+                    end: 1,
+                    geometric_error: 0.25,
+                },
                 export_id: 4,
                 order: 12,
                 visibility: crate::scenery_visibility::Visibility {
