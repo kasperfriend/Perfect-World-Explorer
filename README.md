@@ -395,8 +395,14 @@ batches default to 2 million vertices (from 1 million) to reduce GPU buffer/page
 bookkeeping; `PW_WORLD_PAGE_VERTICES=1000000..8000000` tunes that tradeoff.
 Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v2/` (or beneath
 `PW_CACHE_DIR`, resolved relative to the viewer root when it is not absolute) and reused on later runs, including with **All to VRAM** enabled.
-The cache is keyed from the world placements and source archive metadata, has
-per-page checksums, and is published atomically only after a complete build.
+Static-mesh LOD preprocessing is opt-in with `PW_WORLD_MESHOPT=1`; by
+default, world loading keeps original BMD index streams instead of clustering
+and simplifying every eligible unique opaque mesh. The optional GPU-upload
+sidecar is independently opt-in with `PW_WORLD_GPU_CACHE_UPLOAD=1`.
+The cache identity includes the meshopt setting, so both modes retain separate
+baked pages. The cache is keyed from the world placements and source archive
+metadata, has per-page checksums, and is published atomically only after a
+complete build.
 It skips PCK indexing, model/texture reads and decoding, geometry/atlas/mip
 building, and command sorting on warm runs; GPU resources still have to be
 created and uploaded each process, so this is not an instant-render guarantee.
