@@ -184,7 +184,8 @@ impl Pyramid {
         if levels.len() as u32 > limits.max_texture_array_layers {
             return Err(format!(
                 "Hi-Z needs {} array layers but the adapter supports {}",
-                levels.len(), limits.max_texture_array_layers
+                levels.len(),
+                limits.max_texture_array_layers
             ));
         }
 
@@ -327,10 +328,7 @@ impl Pyramid {
     /// Actual allocation size: array layers share the base extent even though
     /// each coarser level writes only its own smaller rectangle.
     pub fn memory_size(&self) -> u64 {
-        u64::from(self.extent.0)
-            * u64::from(self.extent.1)
-            * self.levels.len() as u64
-            * 4
+        u64::from(self.extent.0) * u64::from(self.extent.1) * self.levels.len() as u64 * 4
     }
 
     /// Per-level (width, height, array-layer, 0) table for WGSL.
