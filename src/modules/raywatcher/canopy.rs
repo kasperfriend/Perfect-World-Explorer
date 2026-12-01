@@ -460,16 +460,33 @@ mod gpu {
         }
     }
 
-    history_index: usize,
-    previous_view_projection: Option<Mat4>,
-    previous_eye: Option<Vec3>,
-    last_sun_refresh: Option<u32>,
-    last_moon_refresh: Option<u32>,
-    sun_map_transform: Option<LightMapTransform>,
-    moon_map_transform: Option<LightMapTransform>,
-    pipeline_compile_ms: f64,
-    active: bool,
-}
+    pub(crate) struct CanopyFogGpu {
+        layout: wgpu::BindGroupLayout,
+        shaft_sun_pipeline: wgpu::ComputePipeline,
+        shaft_moon_pipeline: wgpu::ComputePipeline,
+        fog_pipeline: wgpu::ComputePipeline,
+        temporal_pipeline: wgpu::ComputePipeline,
+        composite_layout: wgpu::BindGroupLayout,
+        composite_module: wgpu::ShaderModule,
+        composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        shaft_sun_params: wgpu::Buffer,
+        shaft_moon_params: wgpu::Buffer,
+        fog_params: wgpu::Buffer,
+        temporal_params: wgpu::Buffer,
+        targets: Targets,
+        render_extent: (u32, u32),
+        fog_extent: (u32, u32),
+        scale: u32,
+        history_index: usize,
+        previous_view_projection: Option<Mat4>,
+        previous_eye: Option<Vec3>,
+        last_sun_refresh: Option<u32>,
+        last_moon_refresh: Option<u32>,
+        sun_map_transform: Option<LightMapTransform>,
+        moon_map_transform: Option<LightMapTransform>,
+        pipeline_compile_ms: f64,
+        active: bool,
+    }
 
 impl CanopyFogGpu {
     /// Pipelines are created only when the user enables canopy fog for the
