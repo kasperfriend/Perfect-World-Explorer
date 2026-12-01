@@ -1,8 +1,10 @@
 //! Conservative hierarchical depth (Hi-Z) pyramid for reversed-Z depth buffers.
 //!
-//! Level zero copies source depth. Every later level stores the minimum of its
-//! 2x2 source footprint in an R32Float mipmapped texture. Clear depth is zero,
-//! so holes propagate and remain visible to the conservative occlusion test.
+//! A single compute dispatch writes every hierarchy level to a D2Array texture.
+//! Each output texel reduces its complete source-depth footprint directly, so
+//! levels do not depend on cross-workgroup synchronization. The final texel on
+//! each odd edge absorbs the remaining source row/column. Clear depth (0) and
+//! invalid values propagate through the minimum reduction and stay visible.
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -11,19 +13,19 @@ const MAX_LEVELS: usize = 16;
 const WORKGROUP: u32 = 8;
 const REDUCE_WGSL: &str = r#"
 struct Params {
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
-    src_offset: u32,
-    dst_offset: u32,
-    mode: u32,
-    _pad: u32,
+    source_width: u32,
+    source_height: u32,
+    base_width: u32,
+    base_height: u32,
+    level_count: u32,
+    downsample_depth: u32,
+    _pad0: u32,
+    _pad1: u32,
+    dimensions: array<vec4<u32>, 16>,
 };
 @group(0) @binding(0) var source_depth: texture_depth_2d;
-@group(0) @binding(1) var source_values: texture_2d<f32>;
-@group(0) @binding(2) var destination: texture_storage_2d<r32float, write>;
-@group(0) @binding(3) var<uniform> p: Params;
+@group(0) @binding(1) var destination: texture_storage_2d_array<r32float, write>;
+@group(0) @binding(2) var<uniform> p: Params;
 
 fn finite(v: f32) -> bool {
     return v >= -3.0e38 && v <= 3.0e38;
@@ -31,116 +33,84 @@ fn finite(v: f32) -> bool {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= p.dst_width || id.y >= p.dst_height {
+    if id.x >= p.base_width || id.y >= p.base_height {
         return;
     }
-    var result = 1.0;
-    if p.mode == 0u {
-        result = textureLoad(source_depth, vec2<i32>(id.xy), 0);
-        if !finite(result) {
-            result = 0.0;
+
+    // Every invocation owns one coordinate in every level in which that
+    // coordinate exists. Each destination texel is written exactly once.
+    for (var level = 0u; level < p.level_count; level += 1u) {
+        let extent = p.dimensions[level].xy;
+        if id.x >= extent.x || id.y >= extent.y {
+            continue;
         }
-    } else if p.mode == 2u {
-        // Half-resolution base level: one conservative minimum per 2x2 source
-        // block. Fold any odd trailing row/column into the last output texel.
-        var x_count = 2u;
-        var y_count = 2u;
-        if id.x == p.dst_width - 1u && (p.src_width & 1u) == 1u {
-            x_count = 3u;
+        let scale = 1u << level;
+        let base_x0 = id.x * scale;
+        let base_y0 = id.y * scale;
+        // Floor-halved mip extents make the last texel absorb every odd
+        // trailing source element at every reduction level.
+        let base_x1 = select(min((id.x + 1u) * scale, p.base_width),
+                             p.base_width, id.x == extent.x - 1u);
+        let base_y1 = select(min((id.y + 1u) * scale, p.base_height),
+                             p.base_height, id.y == extent.y - 1u);
+
+        var source_x0 = base_x0;
+        var source_y0 = base_y0;
+        var source_x1 = base_x1;
+        var source_y1 = base_y1;
+        if p.downsample_depth != 0u {
+            source_x0 = base_x0 * 2u;
+            source_y0 = base_y0 * 2u;
+            source_x1 = min(base_x1 * 2u, p.source_width);
+            source_y1 = min(base_y1 * 2u, p.source_height);
         }
-        if id.y == p.dst_height - 1u && (p.src_height & 1u) == 1u {
-            y_count = 3u;
-        }
-        for (var oy = 0u; oy < 3u; oy += 1u) {
-            for (var ox = 0u; ox < 3u; ox += 1u) {
-                let sx = id.x * 2u + ox;
-                let sy = id.y * 2u + oy;
-                if ox < x_count && oy < y_count && sx < p.src_width && sy < p.src_height {
-                    let value = textureLoad(source_depth, vec2<i32>(i32(sx), i32(sy)), 0);
-                    if !finite(value) || value < 0.0 || value > 1.0 {
-                        result = 0.0;
-                    } else {
-                        result = min(result, value);
-                    }
+
+        var minimum = 1.0;
+        for (var sy = source_y0; sy < source_y1; sy += 1u) {
+            for (var sx = source_x0; sx < source_x1; sx += 1u) {
+                let value = textureLoad(source_depth, vec2<i32>(i32(sx), i32(sy)), 0);
+                // Reversed-Z clear pixels and uncertain samples are zero:
+                // either one prevents an unsafe occlusion decision.
+                if !finite(value) || value < 0.0 || value > 1.0 {
+                    minimum = 0.0;
+                } else {
+                    minimum = min(minimum, value);
                 }
             }
         }
-    } else {
-        // Ceil-halving keeps odd right/bottom edges in the hierarchy.
-        var x_count = 2u;
-        var y_count = 2u;
-        if id.x == p.dst_width - 1u && (p.src_width & 1u) == 1u {
-            x_count = 3u;
-        }
-        if id.y == p.dst_height - 1u && (p.src_height & 1u) == 1u {
-            y_count = 3u;
-        }
-        for (var oy = 0u; oy < 3u; oy += 1u) {
-            for (var ox = 0u; ox < 3u; ox += 1u) {
-                let sx = id.x * 2u + ox;
-                let sy = id.y * 2u + oy;
-                if ox < x_count && oy < y_count && sx < p.src_width && sy < p.src_height {
-                    let value = textureLoad(
-                        source_values,
-                        vec2<i32>(i32(sx), i32(sy)),
-                        0
-                    ).r;
-                    // Invalid depth is treated exactly like a clear pixel.
-                    if !finite(value) || value < 0.0 || value > 1.0 {
-                        result = 0.0;
-                    } else {
-                        result = min(result, value);
-                    }
-                }
-            }
-        }
+        textureStore(destination, vec2<i32>(id.xy), i32(level),
+                     vec4<f32>(minimum, 0.0, 0.0, 0.0));
     }
-    textureStore(
-        destination,
-        vec2<i32>(id.xy),
-        vec4<f32>(result, 0.0, 0.0, 0.0)
-    );
 }
 "#;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct DispatchParams {
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
-    src_offset: u32,
-    dst_offset: u32,
-    mode: u32,
-    pad: u32,
+struct PyramidParams {
+    header: [u32; 8],
+    dimensions: [[u32; 4]; MAX_LEVELS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelInfo {
     pub width: u32,
     pub height: u32,
-    /// Offset in the CPU reference's packed representation; texture mips use
-    /// their native mip indices and do not consume this offset.
+    /// Array-layer index in the single-dispatch hierarchy texture.
     pub offset: u32,
 }
 
 pub struct Pyramid {
-    /// Base mip extent. Production uses half the source depth resolution.
+    /// Base layer extent. Production uses half the source depth resolution.
     extent: (u32, u32),
     source_extent: (u32, u32),
     downsample_depth: bool,
     levels: Vec<LevelInfo>,
     texture: crate::mem_stats::TrackedGpuTexture,
     view: wgpu::TextureView,
-    level_views: Vec<wgpu::TextureView>,
-    _dummy_texture: crate::mem_stats::TrackedGpuTexture,
-    dummy_view: wgpu::TextureView,
+    _params: crate::mem_stats::TrackedGpuBuffer,
     pipeline: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
-    _params: Vec<crate::mem_stats::TrackedGpuBuffer>,
-    /// Bind groups are immutable until the scene-depth texture is resized.
-    depth_bindings: Option<Vec<wgpu::BindGroup>>,
+    depth_binding: Option<wgpu::BindGroup>,
 }
 
 impl Pyramid {
@@ -149,7 +119,7 @@ impl Pyramid {
         Self::new_scaled(device, width, height, width, height, false)
     }
 
-    /// Production hierarchy: half-resolution base mip, conservatively formed
+    /// Production hierarchy: half-resolution base layer, conservatively formed
     /// by taking the minimum of every 2x2 source-depth footprint.
     pub fn new_half_resolution(
         device: &wgpu::Device,
@@ -194,39 +164,39 @@ impl Pyramid {
 
         let mut levels = Vec::with_capacity(MAX_LEVELS);
         let (mut w, mut h) = (width, height);
-        let mut next_offset = 0u64;
         loop {
             if levels.len() == MAX_LEVELS {
-                return Err("Hi-Z requires more than 16 mip levels".into());
-            }
-            if next_offset > u32::MAX as u64 {
-                return Err("Hi-Z element offset exceeds WGSL u32 range".into());
+                return Err("Hi-Z requires more than 16 levels".into());
             }
             levels.push(LevelInfo {
                 width: w,
                 height: h,
-                offset: next_offset as u32,
+                offset: (levels.len()) as u32,
             });
-            next_offset = next_offset
-                .checked_add(u64::from(w) * u64::from(h))
-                .ok_or("Hi-Z allocation size overflow")?;
             if w == 1 && h == 1 {
                 break;
             }
-            // Native texture mip extents floor-halve. The reduction kernel
-            // folds any odd trailing row/column into the last destination texel.
+            // Preserve the existing floor-halved mip dimensions. The last
+            // output texel at an odd edge owns the full remaining source tail.
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
+        if levels.len() as u32 > limits.max_texture_array_layers {
+            return Err(format!(
+                "Hi-Z needs {} array layers but the adapter supports {}",
+                levels.len(), limits.max_texture_array_layers
+            ));
+        }
+
         let texture = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("reversed-Z minimum depth pyramid"),
+                label: Some("single-dispatch reversed-Z minimum depth pyramid"),
                 size: wgpu::Extent3d {
                     width,
                     height,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: levels.len() as u32,
                 },
-                mip_level_count: levels.len() as u32,
+                mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R32Float,
@@ -238,52 +208,44 @@ impl Pyramid {
             crate::mem_stats::Category::RenderTarget,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("Hi-Z full mip texture view"),
+            label: Some("Hi-Z D2Array pyramid view"),
             format: Some(wgpu::TextureFormat::R32Float),
-            dimension: Some(wgpu::TextureViewDimension::D2),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
             aspect: wgpu::TextureAspect::All,
             base_mip_level: 0,
-            mip_level_count: Some(levels.len() as u32),
+            mip_level_count: Some(1),
             base_array_layer: 0,
-            array_layer_count: Some(1),
+            array_layer_count: Some(levels.len() as u32),
         });
-        let level_views: Vec<_> = (0..levels.len())
-            .map(|index| {
-                texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("Hi-Z single mip view"),
-                    format: Some(wgpu::TextureFormat::R32Float),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    aspect: wgpu::TextureAspect::All,
-                    base_mip_level: index as u32,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(1),
-                })
-            })
-            .collect();
-        // Level zero's unused source binding must not alias its destination
-        // storage view, even though mode=0 never loads it.
-        let dummy_texture = crate::mem_stats::TrackedGpuTexture::estimated(
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Hi-Z unused source mip fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+
+        let mut dimensions = [[1, 1, 0, 0]; MAX_LEVELS];
+        for (i, level) in levels.iter().enumerate() {
+            dimensions[i] = [level.width, level.height, level.offset, 0];
+        }
+        let params = PyramidParams {
+            header: [
+                source_width,
+                source_height,
+                width,
+                height,
+                levels.len() as u32,
+                u32::from(downsample_depth),
+                0,
+                0,
+            ],
+            dimensions,
+        };
+        let params_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("single-dispatch Hi-Z pyramid parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
             }),
-            crate::mem_stats::Category::RenderTarget,
+            crate::mem_stats::Category::Other,
         );
-        let dummy_view = dummy_texture.create_view(&Default::default());
 
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Hi-Z reduction bindings"),
+            label: Some("single-dispatch Hi-Z reduction bindings"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -298,25 +260,15 @@ impl Pyramid {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                     },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -328,63 +280,21 @@ impl Pyramid {
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Hi-Z minimum reduction WGSL"),
+            label: Some("single-dispatch Hi-Z WGSL"),
             source: wgpu::ShaderSource::Wgsl(REDUCE_WGSL.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Hi-Z reduction pipeline layout"),
+            label: Some("single-dispatch Hi-Z pipeline layout"),
             bind_group_layouts: &[&bind_layout],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Hi-Z minimum reduction"),
+            label: Some("single-dispatch reversed-Z Hi-Z pyramid"),
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: "main",
         });
 
-        let mut params = Vec::with_capacity(levels.len());
-        for index in 0..levels.len() {
-            let dst = levels[index];
-            let (src_width, src_height, src_offset, mode) = if index == 0 {
-                (
-                    if downsample_depth {
-                        source_width
-                    } else {
-                        width
-                    },
-                    if downsample_depth {
-                        source_height
-                    } else {
-                        height
-                    },
-                    0,
-                    if downsample_depth { 2 } else { 0 },
-                )
-            } else {
-                let src = levels[index - 1];
-                (src.width, src.height, src.offset, 1)
-            };
-            let data = DispatchParams {
-                src_width,
-                src_height,
-                dst_width: dst.width,
-                dst_height: dst.height,
-                src_offset,
-                dst_offset: dst.offset,
-                mode,
-                pad: 0,
-            };
-            let uniform = crate::mem_stats::TrackedGpuBuffer::new(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Hi-Z level parameters"),
-                    contents: bytemuck::bytes_of(&data),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                }),
-                crate::mem_stats::Category::Other,
-            );
-            params.push(uniform);
-        }
         Ok(Self {
             extent: (width, height),
             source_extent: (source_width, source_height),
@@ -392,13 +302,10 @@ impl Pyramid {
             levels,
             texture,
             view,
-            level_views,
-            _dummy_texture: dummy_texture,
-            dummy_view,
+            _params: params_buffer,
             pipeline,
             bind_layout,
-            _params: params,
-            depth_bindings: None,
+            depth_binding: None,
         })
     }
 
@@ -424,99 +331,72 @@ impl Pyramid {
             .sum()
     }
 
-    /// Per-mip (width, height, 0, 0) table for WGSL.
+    /// Per-level (width, height, array-layer, 0) table for WGSL.
     pub fn shader_mips(&self) -> [[u32; 4]; MAX_LEVELS] {
         let mut out = [[1, 1, 0, 0]; MAX_LEVELS];
         for (slot, level) in out.iter_mut().zip(&self.levels) {
-            *slot = [level.width, level.height, 0, 0];
+            *slot = [level.width, level.height, level.offset, 0];
         }
         out
     }
 
-    /// Cache the current scene-depth view against all mip destinations.
+    /// Cache the current scene-depth view against the array-layer destination.
     /// Call once after creating or resizing the depth target.
     pub fn set_depth_view(&mut self, device: &wgpu::Device, depth_view: &wgpu::TextureView) {
-        self.depth_bindings = Some(self.make_depth_bindings(device, depth_view));
+        self.depth_binding = Some(self.make_depth_binding(device, depth_view));
     }
 
-    fn make_depth_bindings(
+    fn make_depth_binding(
         &self,
         device: &wgpu::Device,
         depth_view: &wgpu::TextureView,
-    ) -> Vec<wgpu::BindGroup> {
-        self.level_views
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                let source_view = if index == 0 {
-                    &self.dummy_view
-                } else {
-                    &self.level_views[index - 1]
-                };
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Hi-Z reduction mip bindings"),
-                    layout: &self.bind_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(depth_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(source_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.level_views[index]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self._params[index].as_entire_binding(),
-                        },
-                    ],
-                })
-            })
-            .collect()
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("single-dispatch Hi-Z depth and pyramid bindings"),
+            layout: &self.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self._params.as_entire_binding(),
+                },
+            ],
+        })
     }
 
-    fn encode_bindings(&self, encoder: &mut wgpu::CommandEncoder, bindings: &[wgpu::BindGroup]) {
-        for (index, level) in self.levels.iter().enumerate() {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(if index == 0 {
-                    if self.downsample_depth {
-                        "Hi-Z downsample scene depth"
-                    } else {
-                        "Hi-Z copy current depth"
-                    }
-                } else {
-                    "Hi-Z reduce minimum depth"
-                }),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bindings[index], &[]);
-            pass.dispatch_workgroups(
-                level.width.div_ceil(WORKGROUP),
-                level.height.div_ceil(WORKGROUP),
-                1,
-            );
-        }
-    }
-
-    /// Production calls use cached bindings; diagnostic users that do not
-    /// install a depth view retain the original safe uncached path.
+    /// One compute pass and one dispatch generate every level of the hierarchy.
+    /// Production calls use cached bindings; diagnostics retain the uncached path.
     pub fn encode(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         depth_view: &wgpu::TextureView,
     ) {
-        if let Some(bindings) = &self.depth_bindings {
-            self.encode_bindings(encoder, bindings);
+        let temporary;
+        let binding = if let Some(binding) = self.depth_binding.as_ref() {
+            binding
         } else {
-            let bindings = self.make_depth_bindings(device, depth_view);
-            self.encode_bindings(encoder, &bindings);
-        }
+            temporary = self.make_depth_binding(device, depth_view);
+            &temporary
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("single-dispatch reversed-Z Hi-Z pyramid"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, binding, &[]);
+        pass.dispatch_workgroups(
+            self.extent.0.div_ceil(WORKGROUP),
+            self.extent.1.div_ceil(WORKGROUP),
+            1,
+        );
     }
 }
 
