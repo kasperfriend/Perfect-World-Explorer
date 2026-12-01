@@ -1466,15 +1466,11 @@ fn run(
                     .get(&cache_key)
                     .and_then(|cached| cached.as_deref());
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
-                if let Some(clusters) = clusters.filter(|clusters| {
-                    lod_transform_valid && mesh_index <= u16::MAX as usize
-                }) {
-                    let (lod0, lod1, lod2) = append_meshlet_lods(
-                        &mut page.indices,
-                        base,
-                        clusters,
-                        lod_error_scale,
-                    );
+                if let Some(clusters) = clusters
+                    .filter(|clusters| lod_transform_valid && mesh_index <= u16::MAX as usize)
+                {
+                    let (lod0, lod1, lod2) =
+                        append_meshlet_lods(&mut page.indices, base, clusters, lod_error_scale);
                     if lod0.end > lod0.start {
                         page.placements.push(PlacementRange {
                             start: lod0.start,
@@ -4213,7 +4209,6 @@ mod gpu_culler_tests {
         assert_eq!(transition(0, true, true), (true, 1));
     }
 
-
     #[test]
     fn meshlet_lods_are_coalesced_into_one_mesh_draw_record() {
         let clusters = vec![
@@ -4235,7 +4230,10 @@ mod gpu_culler_tests {
         assert_eq!((lod2.start, lod2.end), (21, 30));
         assert_eq!(lod1.geometric_error, 0.2);
         assert_eq!(lod2.geometric_error, 0.4);
-        assert_eq!(&indices[0..12], &[10, 11, 12, 10, 12, 13, 14, 15, 16, 14, 16, 17]);
+        assert_eq!(
+            &indices[0..12],
+            &[10, 11, 12, 10, 12, 13, 14, 15, 16, 14, 16, 17]
+        );
         assert_eq!(&indices[12..21], &[10, 11, 12, 14, 15, 16, 14, 16, 17]);
         assert_eq!(&indices[21..30], &[10, 11, 12, 14, 15, 16, 14, 16, 17]);
     }
