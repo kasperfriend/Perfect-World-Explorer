@@ -1284,7 +1284,6 @@ fn run(
                         }
                         let lod0 = LodRange { start, end, geometric_error: 0.0 };
                         let mut lod1 = lod0;
-                        let mut lod2 = lod0;
                         if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
                             !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
@@ -1296,19 +1295,19 @@ fn run(
                                 geometric_error: error,
                             };
                         }
-                        if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
+                        let lod2 = if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
                             !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                             let lod_start = page.indices.len() as u32;
                             page.indices.extend(indices.iter().map(|&index| base + index));
-                            lod2 = LodRange {
+                            LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
                                 geometric_error: error.max(lod1.geometric_error),
-                            };
+                            }
                         } else {
-                            lod2 = lod1;
-                        }
+                            lod1
+                        };
                         page.placements.push(PlacementRange {
                             start,
                             end,
