@@ -88,6 +88,7 @@ fn page(right: bool, shared: bool) -> Page {
         processed: 1,
         used_height: 128,
         mips: Vec::new(),
+        rt_ranges: vec![(0, 3)],
         bounds: Vec::new(),
         page_min: [f32::INFINITY; 3],
         page_max: [f32::NEG_INFINITY; 3],
