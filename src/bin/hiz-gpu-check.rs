@@ -105,9 +105,9 @@ fn main() {
     assert!(pyramid.memory_size() >= u64::from(WIDTH * HEIGHT * 4));
     let _sampled_view = pyramid.view();
     let metadata = pyramid.shader_mips();
-    for (entry, level) in metadata.iter().zip(pyramid.levels()) {
+    for (index, (entry, level)) in metadata.iter().zip(pyramid.levels()).enumerate() {
         assert_eq!((entry[0], entry[1]), (level.width, level.height));
-        assert_eq!(entry[2], 0, "texture mips use native mip indices");
+        assert_eq!(entry[2], index as u32, "each hierarchy level is an array layer");
     }
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("Hi-Z GPU regression encoder"),
@@ -151,8 +151,8 @@ fn main() {
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: pyramid.texture(),
-                mip_level: index as u32,
-                origin: wgpu::Origin3d::ZERO,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: index as u32 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::ImageCopyBuffer {
@@ -244,8 +244,8 @@ fn main() {
         half_encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
                 texture: half.texture(),
-                mip_level: index as u32,
-                origin: wgpu::Origin3d::ZERO,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: index as u32 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::ImageCopyBuffer {
