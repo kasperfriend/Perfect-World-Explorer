@@ -4449,7 +4449,6 @@ mod gpu_culler_tests {
             )
             .is_none()
         );
-        assert_eq!(canonical_triangles(&indices), canonical_triangles(&indices));
 
         let opaque = build_bmd_meshlet_lods(
             &positions,
