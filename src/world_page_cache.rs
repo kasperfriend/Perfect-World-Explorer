@@ -272,7 +272,6 @@ impl Drop for Writer {
     }
 }
 
-
 // A compact metadata-only descriptor stored in the checksummed CPU page record.
 // Payload bytes live in gpu-pages.bin so DirectStorage can address each compressed
 // page block by file offset without parsing the CPU page stream on the GPU path.
@@ -285,30 +284,57 @@ struct GpuPageUploadMeta {
 }
 
 fn align_gpu(value: usize) -> Option<usize> {
-    value.checked_add(GPU_UPLOAD_ALIGNMENT - 1)
+    value
+        .checked_add(GPU_UPLOAD_ALIGNMENT - 1)
         .map(|n| n & !(GPU_UPLOAD_ALIGNMENT - 1))
 }
 
 #[cfg(all(windows, pwe_directstorage))]
-fn build_gpu_page_payload(page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, u32, Vec<crate::world_objects::GpuPageUploadRegion>)>> {
+fn build_gpu_page_payload(
+    page: &Page,
+) -> std::io::Result<
+    Option<(
+        Vec<u8>,
+        u32,
+        u32,
+        Vec<crate::world_objects::GpuPageUploadRegion>,
+    )>,
+> {
     let vertices = bytemuck::cast_slice::<crate::gpu::Vertex, u8>(&page.vertices);
     let indices = bytemuck::cast_slice::<u32, u8>(&page.indices);
     let vertex_bytes = u32::try_from(vertices.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU page vertex payload exceeds u32")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPU page vertex payload exceeds u32",
+        )
     })?;
     let index_bytes = u32::try_from(indices.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU page index payload exceeds u32")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPU page index payload exceeds u32",
+        )
     })?;
 
     let mut total = vertices.len().checked_add(indices.len()).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU page payload size overflow")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPU page payload size overflow",
+        )
     })?;
     total = align_gpu(total).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU page alignment overflow")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPU page alignment overflow",
+        )
     })?;
     let mut atlas_sources: Vec<(u32, u32, u32, &[u8])> = Vec::new();
     if page.shared_atlas.is_none() {
-        atlas_sources.push((0, crate::world_objects::SIDE as u32, page.used_height as u32, &page.atlas));
+        atlas_sources.push((
+            0,
+            crate::world_objects::SIDE as u32,
+            page.used_height as u32,
+            &page.atlas,
+        ));
         for (index, mip) in page.mips.iter().enumerate() {
             let level = index + 1;
             atlas_sources.push((
@@ -326,10 +352,16 @@ fn build_gpu_page_payload(page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, 
         }
         for (_, width, height, bytes) in &atlas_sources {
             let row_bytes = (*width as usize).checked_mul(4).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU atlas row size overflow")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GPU atlas row size overflow",
+                )
             })?;
             let expected = row_bytes.checked_mul(*height as usize).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU atlas mip size overflow")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GPU atlas mip size overflow",
+                )
             })?;
             if bytes.len() != expected {
                 return Err(std::io::Error::new(
@@ -338,10 +370,19 @@ fn build_gpu_page_payload(page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, 
                 ));
             }
             let pitch = align_gpu(row_bytes).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU atlas row pitch overflow")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GPU atlas row pitch overflow",
+                )
             })?;
-            total = align_gpu(total).and_then(|n| n.checked_add(pitch.checked_mul(*height as usize)?))
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU atlas payload size overflow"))?;
+            total = align_gpu(total)
+                .and_then(|n| n.checked_add(pitch.checked_mul(*height as usize)?))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "GPU atlas payload size overflow",
+                    )
+                })?;
         }
     }
     if total == 0 || total > MAX_GPU_PAGE_BYTES {
@@ -350,7 +391,10 @@ fn build_gpu_page_payload(page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, 
 
     let mut raw = Vec::new();
     raw.try_reserve_exact(total).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, format!("GPU page sidecar allocation failed: {e}"))
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("GPU page sidecar allocation failed: {e}"),
+        )
     })?;
     raw.extend_from_slice(vertices);
     raw.extend_from_slice(indices);
@@ -384,11 +428,23 @@ fn build_gpu_page_payload(page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, 
 }
 
 #[cfg(not(all(windows, pwe_directstorage)))]
-fn build_gpu_page_payload(_page: &Page) -> std::io::Result<Option<(Vec<u8>, u32, u32, Vec<crate::world_objects::GpuPageUploadRegion>)>> {
+fn build_gpu_page_payload(
+    _page: &Page,
+) -> std::io::Result<
+    Option<(
+        Vec<u8>,
+        u32,
+        u32,
+        Vec<crate::world_objects::GpuPageUploadRegion>,
+    )>,
+> {
     Ok(None)
 }
 
-fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<Option<GpuPageUploadMeta>> {
+fn append_gpu_page_payload(
+    gpu_file: &mut File,
+    page: &Page,
+) -> std::io::Result<Option<GpuPageUploadMeta>> {
     let start = gpu_file.seek(SeekFrom::End(0))?;
     let payload = match build_gpu_page_payload(page) {
         Ok(payload) => payload,
@@ -420,17 +476,26 @@ fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<
             .checked_add(15)
             .map(|offset| offset & !15)
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar alignment overflow")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GPU sidecar alignment overflow",
+                )
             })?;
         if file_offset != current_offset {
             const ZERO_PAD: [u8; 16] = [0; 16];
             gpu_file.write_all(&ZERO_PAD[..(file_offset - current_offset) as usize])?;
         }
         let stored_size = u32::try_from(compressed.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar block exceeds u32")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPU sidecar block exceeds u32",
+            )
         })?;
         let raw_size = u32::try_from(raw_chunk.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU sidecar raw block exceeds u32")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPU sidecar raw block exceeds u32",
+            )
         })?;
         let checksum: [u8; 32] = Sha256::digest(&compressed).into();
         gpu_file.write_all(&compressed)?;
@@ -451,7 +516,10 @@ fn append_gpu_page_payload(gpu_file: &mut File, page: &Page) -> std::io::Result<
     }
     Ok(Some(GpuPageUploadMeta {
         raw_size: u32::try_from(raw.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "GPU page sidecar exceeds u32")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPU page sidecar exceeds u32",
+            )
         })?,
         vertex_bytes,
         index_bytes,
@@ -520,9 +588,19 @@ fn read_gpu_page_metadata(
         }
         return Ok(None);
     }
-    if vertex_bytes != vertex_count.checked_mul(std::mem::size_of::<crate::gpu::Vertex>()).ok_or("GPU vertex byte count overflow")?
-        || index_bytes != index_count.checked_mul(std::mem::size_of::<u32>()).ok_or("GPU index byte count overflow")?
-        || vertex_bytes.checked_add(index_bytes).ok_or("GPU vertex/index byte count overflow")? > raw_size {
+    if vertex_bytes
+        != vertex_count
+            .checked_mul(std::mem::size_of::<crate::gpu::Vertex>())
+            .ok_or("GPU vertex byte count overflow")?
+        || index_bytes
+            != index_count
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or("GPU index byte count overflow")?
+        || vertex_bytes
+            .checked_add(index_bytes)
+            .ok_or("GPU vertex/index byte count overflow")?
+            > raw_size
+    {
         return Err("GPU page vertex/index byte counts do not match CPU page metadata".into());
     }
     let mut chunks = Vec::with_capacity(chunk_count);
@@ -536,7 +614,10 @@ fn read_gpu_page_metadata(
         read_hashed(file, hash, &mut codec)?;
         let mut checksum = [0u8; 32];
         read_hashed(file, hash, &mut checksum)?;
-        if codec[0] != 1 || stored_size == 0 || raw_size == 0 || raw_size as usize > IO_CHUNK
+        if codec[0] != 1
+            || stored_size == 0
+            || raw_size == 0
+            || raw_size as usize > IO_CHUNK
             || raw_offset != expected_raw_offset
             || file_offset % 16 != 0
             || file_offset < *gpu_end
