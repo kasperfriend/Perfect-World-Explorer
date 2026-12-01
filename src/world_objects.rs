@@ -1592,7 +1592,7 @@ fn run(
             },
         },
         world_draw_cmds,
-    });
+    };
     let _ = tx.send(done);
     // The remaining task is only disk-cache publication. Release the decoded
     // archive/resolver, placement metadata and meshlet working sets before
