@@ -2,7 +2,7 @@
 //! Derived client data stays below the ignored runtime cache root.
 use crate::{
     scene::Ornament,
-    world_objects::{Page, PlacementBounds, PlacementRange},
+    world_objects::{LodRange, Page, PlacementBounds, PlacementRange},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE2";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG002";
-const FORMAT: u64 = 12;
+const FORMAT: u64 = 13;
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
@@ -195,6 +195,12 @@ impl Writer {
         for placement in &page.placements {
             write_u32(file, &mut hash, placement.start)?;
             write_u32(file, &mut hash, placement.end)?;
+            write_u32(file, &mut hash, placement.lod1.start)?;
+            write_u32(file, &mut hash, placement.lod1.end)?;
+            write_f32(file, &mut hash, placement.lod1.geometric_error)?;
+            write_u32(file, &mut hash, placement.lod2.start)?;
+            write_u32(file, &mut hash, placement.lod2.end)?;
+            write_f32(file, &mut hash, placement.lod2.geometric_error)?;
             write_u32(file, &mut hash, placement.export_id)?;
             write_u64(file, &mut hash, placement.order)?;
             write_hashed(
@@ -914,16 +920,33 @@ impl Reader {
         for _ in 0..placement_count {
             let start = read_u32(file, &mut hash)?;
             let end = read_u32(file, &mut hash)?;
+            let lod1 = LodRange {
+                start: read_u32(file, &mut hash)?,
+                end: read_u32(file, &mut hash)?,
+                geometric_error: read_f32(file, &mut hash)?,
+            };
+            let lod2 = LodRange {
+                start: read_u32(file, &mut hash)?,
+                end: read_u32(file, &mut hash)?,
+                geometric_error: read_f32(file, &mut hash)?,
+            };
             let export_id = read_u32(file, &mut hash)?;
             let order = read_u64(file, &mut hash)?;
             let mut flags = [0; 2];
             read_hashed(file, &mut hash, &mut flags)?;
-            if start > end || end as usize > index_count {
-                return Err("invalid cached placement index range".into());
+            if start > end || end as usize > index_count
+                || lod1.start > lod1.end || lod1.end as usize > index_count
+                || lod2.start > lod2.end || lod2.end as usize > index_count
+                || !lod1.geometric_error.is_finite() || lod1.geometric_error < 0.0
+                || !lod2.geometric_error.is_finite() || lod2.geometric_error < 0.0
+            {
+                return Err("invalid cached placement/LOD index range or geometric error".into());
             }
             placements.push(PlacementRange {
                 start,
                 end,
+                lod1,
+                lod2,
                 export_id,
                 order,
                 visibility: crate::scenery_visibility::Visibility {
@@ -1124,6 +1147,8 @@ mod tests {
             placements: vec![PlacementRange {
                 start: 0,
                 end: 1,
+                lod1: LodRange { start: 0, end: 1, geometric_error: 0.0 },
+                lod2: LodRange { start: 0, end: 1, geometric_error: 0.0 },
                 export_id: 4,
                 order: 12,
                 visibility: crate::scenery_visibility::Visibility {
