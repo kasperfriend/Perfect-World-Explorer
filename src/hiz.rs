@@ -229,7 +229,7 @@ impl Pyramid {
                 width,
                 height,
                 levels.len() as u32,
-                u32::from(downsample_depth),
+                if downsample_depth { 1 } else { 0 },
                 0,
                 0,
             ],
