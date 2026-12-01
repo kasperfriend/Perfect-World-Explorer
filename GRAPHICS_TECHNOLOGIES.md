@@ -39,12 +39,14 @@ The new cache namespace leaves older derived page data untouched; cache failures
 
 Whole-world baked BMD scenery has a compute-driven per-mesh frustum/Hi-Z
 visibility path for lists of 64 or more mesh draw records. The static BMD
-builder uses meshoptimizer meshlets only for opaque meshes large enough to
-produce lower-detail geometry (at least 32 triangles), then concatenates the
-meshlets' LOD0/LOD1/LOD2 index ranges into one draw/culling record per original
-BMD mesh. Small opaque props and alpha-cutout meshes keep their original index
-stream and alias LOD1/LOD2 to LOD0: the renderer does not issue meshlet-level
-draws, and cutouts cannot be simplified without changing their silhouettes.
+builder uses meshoptimizer meshlets only when `PW_WORLD_MESHOPT=1` is set.
+This is opt-in because clustering and simplification run once for every
+eligible unique opaque mesh during a cold world build, while a hardware runtime
+win has not yet been demonstrated. With the default disabled setting, meshes
+keep their original index streams and LOD1/LOD2 alias LOD0. When enabled, only
+opaque meshes large enough to produce lower-detail geometry (at least 32
+triangles) enter the meshopt builder; small opaque props and alpha-cutout
+meshes retain their exact original index streams.
 Each view uses a stable history slot (main, underwater refraction, above-water
 refraction, reflection, and map), so optional water passes cannot shift another
 view's temporal history. Bounds, parameters, indirect arguments and visibility
