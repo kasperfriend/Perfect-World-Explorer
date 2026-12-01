@@ -28,7 +28,7 @@ src/gpu.rs unreachable the harvest poll installs the completed scene in its cach
 src/gpu.rs unreachable refusing an identical initial day/night pairing leaves the seeded sky transition state valid; code: let _ = sky_transition.author(
 src/world_page_cache.rs unreachable a clock before the Unix epoch yields zero; the nonce also carries a counter; code: .unwrap_or_default()
 src/world_page_cache.rs unreachable removing an incomplete temporary cache is best-effort cleanup; code: let _ = fs::remove_dir_all(&self.temp);
-src/world_page_cache.rs unreachable removing an evicted cache directory is best-effort; a failed removal is retried on the next write; code: let _ = fs::remove_dir_all(&self.dir);
+src/world_page_cache.rs unreachable cache eviction/invalidation directory removal is best-effort cleanup; failed removal is retried or rejected by the next validated cache open; code: let _ = fs::remove_dir_all(&self.dir);
 
 # Best-effort probes added/retained in the world cache, package continuation,
 # and meshopt preprocessing. These return an explicit "not available" result:
@@ -58,15 +58,18 @@ src/pck.rs:612 probe optional continuation-sidecar metadata probe
 src/world_page_cache.rs:56 probe source canonicalization failure disables cache identity only; source page construction continues
 src/world_page_cache.rs:65 probe missing archive metadata disables cache reuse only; the source builder still handles the archive
 src/world_page_cache.rs:68 probe unavailable source timestamp disables the cache key; it does not skip source loading
-src/world_page_cache.rs:872 probe absent/corrupt cache manifest is a cache miss; pages rebuild from source assets
-src/world_page_cache.rs:897 probe optional cached GPU sidecar open; a miss falls back to source page construction
-src/world_page_cache.rs:899 probe unreadable cached GPU sidecar header makes the cache miss
-src/world_page_cache.rs:903 probe unavailable cached GPU sidecar metadata prevents cache reuse only
-src/world_page_cache.rs:904 probe absent/corrupt cached page blocks make the cache miss and trigger source rebuild
 # The world worker reports through a window-owned channel. A failed send
 # means the window/receiver has already been torn down; there is no live UI
 # whose progress or final result can be updated.
 src/world_objects.rs unreachable worker error notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Error(e));
 src/world_objects.rs unreachable cache-invalidation notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::CacheInvalid);
 src/world_objects.rs unreachable completed world-page notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Done {
-src/world_page_cache.rs:945 unreachable invalidating an incomplete/corrupt cache is best-effort cleanup; the next cache open validates the manifest and rebuilds on failure
+
+# Cache reads are optional accelerators. Any missing, truncated, or corrupt
+# manifest/sidecar/page block is a cache miss; source page generation remains
+# the authoritative fallback.
+src/world_page_cache.rs probe missing/corrupt cache manifest becomes a cache miss and rebuilds pages from source; code: let bytes = fs::read(dir.join("manifest.bin")).ok()?;
+src/world_page_cache.rs probe absent cached GPU sidecar becomes a cache miss; CPU page upload/source construction remains available; code: let mut gpu_file = File::open(&gpu_path).ok()?;
+src/world_page_cache.rs probe truncated GPU sidecar header invalidates reuse and triggers source rebuild; code: gpu_file.read_exact(&mut gpu_magic).ok()?;
+src/world_page_cache.rs probe unavailable GPU sidecar metadata invalidates reuse only; source pages remain authoritative; code: let gpu_file_len = gpu_file.metadata().ok()?.len();
+src/world_page_cache.rs probe missing/corrupt cached page blocks become a cache miss and trigger source rebuild; code: let pages_file = BlockReader::open(File::open(dir.join("pages.bin")).ok()?).ok()?;
