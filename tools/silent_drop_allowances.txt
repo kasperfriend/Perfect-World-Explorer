@@ -69,3 +69,4 @@ src/world_page_cache.rs:904 probe absent/corrupt cached page blocks make the cac
 src/world_objects.rs unreachable worker error notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Error(e));
 src/world_objects.rs unreachable cache-invalidation notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::CacheInvalid);
 src/world_objects.rs unreachable completed world-page notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Done {
+src/world_page_cache.rs:945 unreachable invalidating an incomplete/corrupt cache is best-effort cleanup; the next cache open validates the manifest and rebuilds on failure
