@@ -70,9 +70,10 @@ used as occluders.
 
 - Opaque static meshes use spatial meshlet partitioning with a maximum of
   64 unique vertices and 124 triangles per meshlet.
-- Textured alpha-sensitive meshes use source-scan meshlets and keep the full
-  source triangle set; no simplification is applied, protecting cutout
-  silhouettes and material coverage.
+- Textured alpha-sensitive meshes use spatial meshlet partitioning and keep
+  the full source triangle set; no simplification is applied, protecting
+  cutout silhouettes and material coverage. Their mask/depth-writing pass is
+  order-independent, so spatial clustering does not alter blended ordering.
 - Blended SDR curtains (the `2.02` / `2.12` kinds) keep their source index
   range and submission order and bypass meshlet/simplification processing.
 - Animated/skinned models use the separate model queue and do not enter the
