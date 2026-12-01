@@ -5,6 +5,7 @@
 //! dependency, so every source texel is read only by the next level rather than
 //! repeatedly rescanning the full-resolution depth attachment.
 use glam::{Mat4, Vec3};
+use wgpu::util::DeviceExt;
 
 const MAX_LEVELS: usize = 16;
 const WORKGROUP: u32 = 8;
@@ -54,8 +55,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 const REDUCE_WGSL: &str = r#"
+struct ReduceParams {
+    source_size: vec2<u32>,
+    output_size: vec2<u32>,
+};
 @group(0) @binding(0) var source_level: texture_2d<f32>;
 @group(0) @binding(1) var destination: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var<uniform> params: ReduceParams;
 
 fn finite(v: f32) -> bool {
     return v >= -3.0e38 && v <= 3.0e38;
@@ -63,8 +69,10 @@ fn finite(v: f32) -> bool {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let source_size = textureDimensions(source_level);
-    let output_size = textureDimensions(destination);
+    // Every array layer uses the pyramid's full physical base extent. Pass
+    // each mip's active logical dimensions explicitly for correct odd edges.
+    let source_size = params.source_size;
+    let output_size = params.output_size;
     if id.x >= output_size.x || id.y >= output_size.y {
         return;
     }
@@ -95,6 +103,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ReduceParams {
+    source_size: [u32; 2],
+    output_size: [u32; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelInfo {
     pub width: u32,
@@ -114,6 +129,7 @@ pub struct Pyramid {
     base_pipeline: wgpu::ComputePipeline,
     reduce_pipeline: wgpu::ComputePipeline,
     base_bind_layout: wgpu::BindGroupLayout,
+    reduce_params: Vec<wgpu::Buffer>,
     reduce_bindings: Vec<wgpu::BindGroup>,
     depth_binding: Option<wgpu::BindGroup>,
 }
@@ -292,6 +308,16 @@ impl Pyramid {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -329,8 +355,18 @@ impl Pyramid {
             entry_point: "main",
         });
 
+        let mut reduce_params = Vec::with_capacity(levels.len().saturating_sub(1));
         let mut reduce_bindings = Vec::with_capacity(levels.len().saturating_sub(1));
         for level in 1..levels.len() {
+            let params = ReduceParams {
+                source_size: [levels[level - 1].width, levels[level - 1].height],
+                output_size: [levels[level].width, levels[level].height],
+            };
+            let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Hi-Z active source/output level extents"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
             reduce_bindings.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Hi-Z previous-to-next level bindings"),
                 layout: &reduce_bind_layout,
@@ -343,8 +379,13 @@ impl Pyramid {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(&layer_views[level]),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: params_buffer.as_entire_binding(),
+                    },
                 ],
             }));
+            reduce_params.push(params_buffer);
         }
 
         Ok(Self {
@@ -357,6 +398,7 @@ impl Pyramid {
             base_pipeline,
             reduce_pipeline,
             base_bind_layout,
+            reduce_params,
             reduce_bindings,
             depth_binding: None,
         })
