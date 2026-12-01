@@ -50,10 +50,7 @@ pub(crate) fn identity(
     hash.update(b"PWWORLD-FINAL-PAGES-V4");
     hash.update(FORMAT.to_le_bytes());
     // These options change the baked page layout or optional upload sidecar.
-    hash.update([
-        u8::from(meshopt_lods),
-        u8::from(gpu_cache_upload),
-    ]);
+    hash.update([u8::from(meshopt_lods), u8::from(gpu_cache_upload)]);
     hash.update((std::mem::size_of::<crate::gpu::Vertex>() as u64).to_le_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
     hash.update(root.to_string_lossy().as_bytes());
