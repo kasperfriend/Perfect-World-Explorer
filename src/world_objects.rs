@@ -91,7 +91,9 @@ pub(crate) fn build_bmd_meshlet_lods(
 ) -> Option<Vec<MeshletLodData>> {
     if !mode.supports_meshlets()
         || positions.is_empty()
-        || (mode.supports_simplification() && indices.len() >= 96 && attributes.len() != positions.len())
+        || (mode.supports_simplification()
+            && indices.len() >= 96
+            && attributes.len() != positions.len())
         || (!attributes.is_empty() && attributes.len() != positions.len())
         || positions.iter().flatten().any(|value| !value.is_finite())
         || attributes.iter().flatten().any(|value| !value.is_finite())
@@ -1246,8 +1248,8 @@ fn run(
             let y = basis(model.up);
             let x = y.cross(z).normalize_or_zero();
             let lod_error_scale = conservative_transform_scale(x, y, z, model.scale);
-            let lod_transform_valid = lod_error_scale.is_finite()
-                && model.position.iter().all(|value| value.is_finite());
+            let lod_transform_valid =
+                lod_error_scale.is_finite() && model.position.iter().all(|value| value.is_finite());
             for (mesh_index, mesh) in model.meshes.iter().enumerate() {
                 if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
                     lossy_gbk_names += 1;
@@ -1381,7 +1383,8 @@ fn run(
                     .and_then(|cached| cached.as_deref());
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
                 if let Some(clusters) = clusters.filter(|clusters| {
-                    lod_transform_valid && mesh_index <= u16::MAX as usize
+                    lod_transform_valid
+                        && mesh_index <= u16::MAX as usize
                         && clusters.len() <= u16::MAX as usize + 1
                 }) {
                     for (cluster_index, cluster) in clusters.iter().enumerate() {
@@ -1399,9 +1402,11 @@ fn run(
                             geometric_error: 0.0,
                         };
                         let mut lod1 = lod0;
-                        if let Some((indices, error)) = cluster.lod1.as_ref().filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error >= 0.0
-                        }) {
+                        if let Some((indices, error)) =
+                            cluster.lod1.as_ref().filter(|(indices, error)| {
+                                !indices.is_empty() && error.is_finite() && *error >= 0.0
+                            })
+                        {
                             let lod_start = page.indices.len() as u32;
                             page.indices
                                 .extend(indices.iter().map(|&index| base + index));
@@ -1421,7 +1426,8 @@ fn run(
                             LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
-                                geometric_error: (*error * lod_error_scale).max(lod1.geometric_error),
+                                geometric_error: (*error * lod_error_scale)
+                                    .max(lod1.geometric_error),
                             }
                         } else {
                             lod1
@@ -4096,16 +4102,13 @@ mod gpu_culler_tests {
         assert_eq!(transition(0, true, true), (true, 1));
     }
 
-
     #[test]
     fn placement_transform_scale_bound_is_exact_for_diagonal_scale_and_conservative_for_shear() {
         assert!(
-            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [1.0; 3]) - 1.0).abs()
-                < 1e-6
+            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [1.0; 3]) - 1.0).abs() < 1e-6
         );
         assert!(
-            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [2.0, 0.5, 3.0]) - 3.0)
-                .abs()
+            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [2.0, 0.5, 3.0]) - 3.0).abs()
                 < 1e-6
         );
         let bound = conservative_transform_scale(
