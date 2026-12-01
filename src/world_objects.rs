@@ -1345,7 +1345,8 @@ fn run(
                                 !indices.is_empty() && error.is_finite() && *error >= 0.0
                             }) {
                             let lod_start = page.indices.len() as u32;
-                            page.indices.extend(indices.iter().map(|&index| base + index));
+                            page.indices
+                                .extend(indices.iter().map(|&index| base + index));
                             LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
