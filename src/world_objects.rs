@@ -91,7 +91,8 @@ pub(crate) fn build_bmd_meshlet_lods(
 ) -> Option<Vec<MeshletLodData>> {
     if !mode.supports_meshlets()
         || positions.is_empty()
-        || attributes.len() != positions.len()
+        || (mode.supports_simplification() && indices.len() >= 96 && attributes.len() != positions.len())
+        || (!attributes.is_empty() && attributes.len() != positions.len())
         || positions.iter().flatten().any(|value| !value.is_finite())
         || attributes.iter().flatten().any(|value| !value.is_finite())
         || indices.is_empty()
@@ -143,19 +144,18 @@ pub(crate) fn build_bmd_meshlet_lods(
             .iter()
             .map(|&index| positions[index as usize])
             .collect();
-        // Preserve the BMD's vertex-lit appearance while simplifying opaque
-        // meshes. Attribute values contain the model-space normal plus all
-        // four packed day/night diffuse channels; cutout meshes do not enter
-        // the simplifier at all.
-        let cluster_attributes: Vec<[f32; 13]> = meshlet
-            .vertices
-            .iter()
-            .map(|&index| attributes[index as usize])
-            .collect();
-        let attribute_stream: Vec<f32> = cluster_attributes
-            .iter()
-            .flat_map(|attribute| attribute.iter().copied())
-            .collect();
+        // Only sizeable opaque meshlets simplify. Cutouts and tiny props do
+        // not consume an attribute stream they cannot use.
+        let attribute_stream: Vec<f32> =
+            if mode.supports_simplification() && local_indices.len() >= 96 {
+                meshlet
+                    .vertices
+                    .iter()
+                    .flat_map(|&index| attributes[index as usize].iter().copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let mut minimum = [f32::INFINITY; 3];
         let mut maximum = [f32::NEG_INFINITY; 3];
         for position in &cluster_positions {
@@ -241,38 +241,42 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     mode: MeshOptimizationMode,
 ) -> Option<Vec<MeshletLodData>> {
     let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vertex.position).collect();
-    let attributes: Vec<[f32; 13]> = mesh
-        .vertices
-        .iter()
-        .map(|vertex| {
-            let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
-            let unpack = |packed: u32| {
+    let build_attributes = mode.supports_simplification() && mesh.indices.len() >= 96;
+    let attributes: Vec<[f32; 13]> = if build_attributes {
+        mesh.vertices
+            .iter()
+            .map(|vertex| {
+                let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
+                let unpack = |packed: u32| {
+                    [
+                        (packed & 0xff) as f32 / 255.0,
+                        ((packed >> 8) & 0xff) as f32 / 255.0,
+                        ((packed >> 16) & 0xff) as f32 / 255.0,
+                        ((packed >> 24) & 0xff) as f32 / 255.0,
+                    ]
+                };
+                let day = unpack(vertex.day_diffuse);
+                let night = unpack(vertex.night_diffuse);
                 [
-                    (packed & 0xff) as f32 / 255.0,
-                    ((packed >> 8) & 0xff) as f32 / 255.0,
-                    ((packed >> 16) & 0xff) as f32 / 255.0,
-                    ((packed >> 24) & 0xff) as f32 / 255.0,
+                    normal.x,
+                    normal.y,
+                    normal.z,
+                    vertex.uv[0],
+                    vertex.uv[1],
+                    day[0],
+                    day[1],
+                    day[2],
+                    day[3],
+                    night[0],
+                    night[1],
+                    night[2],
+                    night[3],
                 ]
-            };
-            let day = unpack(vertex.day_diffuse);
-            let night = unpack(vertex.night_diffuse);
-            [
-                normal.x,
-                normal.y,
-                normal.z,
-                vertex.uv[0],
-                vertex.uv[1],
-                day[0],
-                day[1],
-                day[2],
-                day[3],
-                night[0],
-                night[1],
-                night[2],
-                night[3],
-            ]
-        })
-        .collect();
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     build_bmd_meshlet_lods(&positions, &attributes, &mesh.indices, mode)
 }
 
