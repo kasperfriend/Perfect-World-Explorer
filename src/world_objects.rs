@@ -31,7 +31,7 @@ fn page_vertex_limit() -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MeshOptimizationMode {
+pub(crate) enum MeshOptimizationMode {
     /// Fully opaque, baked static geometry: eligible for geometric simplification.
     OpaqueStatic,
     /// Textured baked geometry uses alpha cutout; topology and silhouettes must remain exact.
@@ -43,7 +43,7 @@ enum MeshOptimizationMode {
 }
 
 impl MeshOptimizationMode {
-    fn from_baked_kind(kind: f32) -> Self {
+    pub(crate) fn from_baked_kind(kind: f32) -> Self {
         if (2.01..2.03).contains(&kind) || (2.11..2.13).contains(&kind) {
             Self::BlendedStatic
         } else if kind > 1.5 && kind < 2.5 {
@@ -73,19 +73,19 @@ pub struct LodRange {
 }
 
 #[derive(Clone, Debug)]
-struct MeshletLodData {
-    lod0: Vec<u32>,
-    lod1: Option<(Vec<u32>, f32)>,
-    lod2: Option<(Vec<u32>, f32)>,
+pub(crate) struct MeshletLodData {
+    pub(crate) lod0: Vec<u32>,
+    pub(crate) lod1: Option<(Vec<u32>, f32)>,
+    pub(crate) lod2: Option<(Vec<u32>, f32)>,
 }
 
 /// Build meshlets for one static BMD mesh. Opaque and alpha-cutout geometry
 /// use spatial clustering; alpha-cutout geometry is never simplified and
 /// retains every source triangle. Blended curtains and animated/skinned models
 /// bypass this function. Only opaque meshes are simplified.
-fn build_bmd_meshlet_lods(
+pub(crate) fn build_bmd_meshlet_lods(
     positions: &[[f32; 3]],
-    attributes: &[[f32; 11]],
+    attributes: &[[f32; 13]],
     indices: &[u32],
     mode: MeshOptimizationMode,
 ) -> Option<Vec<MeshletLodData>> {
@@ -135,7 +135,7 @@ fn build_bmd_meshlet_lods(
         // meshes. Attribute values contain the transformed normal plus all
         // four packed day/night diffuse channels; cutout meshes do not enter
         // the simplifier at all.
-        let cluster_attributes: Vec<[f32; 11]> = meshlet.vertices
+        let cluster_attributes: Vec<[f32; 13]> = meshlet.vertices
             .iter()
             .map(|&index| attributes[index as usize])
             .collect();
@@ -171,13 +171,13 @@ fn build_bmd_meshlet_lods(
             ).ok()?;
             let mut relative_error = 0.0f32;
             let vertex_locks = vec![false; cluster_positions.len()];
-            let attribute_weights = [1.0f32; 11];
+            let attribute_weights = [1.0f32; 13];
             let simplified = meshopt::simplify::simplify_with_attributes_and_locks(
                 &local_indices,
                 &adapter,
                 &attribute_stream,
                 &attribute_weights,
-                std::mem::size_of::<[f32; 11]>(),
+                std::mem::size_of::<[f32; 13]>(),
                 &vertex_locks,
                 target_indices,
                 allowed_error,
@@ -1228,7 +1228,7 @@ fn run(
                 let sx = slot.w as f32 / SIDE as f32;
                 let sy = slot.h as f32 / SIDE as f32;
                 let mut world_positions = Vec::with_capacity(mesh.vertices.len());
-                let mut world_attributes = Vec::with_capacity(mesh.vertices.len());
+                let mut world_attributes: Vec<[f32; 13]> = Vec::with_capacity(mesh.vertices.len());
                 for v in &mesh.vertices {
                     let pos = Vec3::from_array(model.position)
                         + x * (v.position[0] * model.scale[0])
@@ -1247,6 +1247,7 @@ fn run(
                     let night = unpack(v.night_diffuse);
                     world_attributes.push([
                         normal.x, normal.y, normal.z,
+                        v.uv[0], v.uv[1],
                         day[0], day[1], day[2], day[3],
                         night[0], night[1], night[2], night[3],
                     ]);
@@ -3926,11 +3927,11 @@ mod gpu_culler_tests {
     fn meshlets_preserve_cutout_triangles_and_only_opaque_meshlets_get_lods() {
         let width = 20u32;
         let mut positions = Vec::new();
-        let mut attributes = Vec::new();
+        let mut attributes: Vec<[f32; 13]> = Vec::new();
         for y in 0..width {
             for x in 0..width {
                 positions.push([x as f32, y as f32, 0.0]);
-                attributes.push([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0]);
+                attributes.push([0.0, 0.0, 1.0, x as f32 / width as f32, y as f32 / width as f32, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0]);
             }
         }
         let mut indices = Vec::new();
