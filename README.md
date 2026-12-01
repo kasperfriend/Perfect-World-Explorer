@@ -392,17 +392,21 @@ admission. Atlas pages grow only to their occupied rows, texture placement
 uses integer nearest-neighbor blits instead of per-pixel floating-point
 sampling, and small mip levels avoid repeatedly spawning worker teams. Geometry
 batches default to 2 million vertices (from 1 million) to reduce GPU buffer/page
-bookkeeping; `PW_WORLD_PAGE_VERTICES=1000000..8000000` tunes that tradeoff.
-Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v2/` (or beneath
-`PW_CACHE_DIR`, resolved relative to the viewer root when it is not absolute) and reused on later runs, including with **All to VRAM** enabled.
-Static-mesh LOD preprocessing is opt-in with `PW_WORLD_MESHOPT=1`; by
-default, world loading keeps original BMD index streams instead of clustering
-and simplifying every eligible unique opaque mesh. The optional GPU-upload
-sidecar is independently opt-in with `PW_WORLD_GPU_CACHE_UPLOAD=1`.
-The cache identity includes the meshopt setting, so both modes retain separate
-baked pages. The cache is keyed from the world placements and source archive
-metadata, has per-page checksums, and is published atomically only after a
-complete build.
+bookkeeping. The page vertex limit, static-mesh LOD preprocessing, optional
+DirectStorage GPU-upload sidecar, Hi-Z occlusion culling and per-frame page
+upload budget are exposed under **Settings → World → Advanced world loading
+and culling**; no environment variables are needed to tune normal world loads.
+Meshopt LOD generation and the DirectStorage sidecar default off because their
+additional cold-build CPU/disk costs have not yet shown a measured benefit on
+the target machine. Changing page-build options while the whole world is on
+automatically cancels and rebuilds the pages. Hi-Z allocation is a startup
+choice and requires restarting the viewer. Finished CPU pages are persisted
+under `<viewer root>/cache/world-pages-v2/` (or beneath `PW_CACHE_DIR`,
+resolved relative to the viewer root when it is not absolute) and reused on
+later runs, including with **All to VRAM** enabled. Cache identity includes
+the page size, LOD setting and GPU-upload sidecar setting, and the cache is
+keyed from world placements and source archive metadata, has per-page checksums,
+and is published atomically only after a complete build.
 It skips PCK indexing, model/texture reads and decoding, geometry/atlas/mip
 building, and command sorting on warm runs; GPU resources still have to be
 created and uploaded each process, so this is not an instant-render guarantee.
@@ -412,14 +416,17 @@ if you need to reclaim space or force a rebuild.
 While pages are ready, the renderer uploads them in bounded batches and reports
 the latest page-upload time while loading plus total enable-to-ready time when
 finished. The default per-frame upload budget is 40 ms (up to 64 pages, with
-one page always allowed); `PW_WORLD_UPLOAD_BUDGET_MS=1..250` trades frame
-responsiveness for faster preload completion. Whole-world baked BMD scenery also has a compute-driven per-command
-frustum culler for large lists (64+ commands). Per-view bounds and index
-records persist on the GPU until the world-list generation changes. It writes indexed-indirect instance counts while preserving
-the frozen native submission order, using multi-draw indirect only when the
-adapter supports it and individual indirect records otherwise. Adapter storage/workgroup limits or pipeline/buffer creation failures leave
-the existing CPU culling path in place. This path is implemented but runtime-unverified; post-submit device-loss/runtime GPU failure recovery is not implemented. Hi-Z occlusion,
-two-phase visibility, meshlet clusters and BMD LOD chains are not included.
+one page always allowed); it is adjustable in **Settings → World** from 1 to
+250 ms, trading frame responsiveness for faster preload completion. Whole-world
+baked BMD scenery has a compute-driven per-command frustum culler for large
+lists (64+ commands), plus optional previous-frame Hi-Z occlusion. Per-view
+bounds and index records persist on the GPU until the world-list generation
+changes. It writes indexed-indirect instance counts while preserving frozen
+native submission order, using multi-draw indirect only when supported and
+individual indirect records otherwise. Adapter storage/workgroup limits or
+pipeline/buffer creation failures leave the CPU culling path in place. The
+GPU culling/Hi-Z/meshopt LOD paths remain runtime-unverified; post-submit
+device-loss/runtime GPU failure recovery is not implemented.
 
 The viewer continues to show the
 existing local scenery until every whole-world page is uploaded, to avoid
