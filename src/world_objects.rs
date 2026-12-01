@@ -272,7 +272,7 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     // Avoid even allocating a position/attribute copy for paths that cannot
     // simplify: alpha-cutout meshes must preserve their silhouette, and
     // sub-32-triangle opaque props never produce a lower LOD.
-    if !meshopt_lods_enabled() || !mode.supports_meshlets() || mesh.indices.len() < 96 {
+    if !mode.supports_meshlets() || mesh.indices.len() < 96 {
         return None;
     }
     let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vertex.position).collect();
