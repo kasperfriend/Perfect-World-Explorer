@@ -2116,7 +2116,7 @@ struct Renderer {
     model_scene: std::sync::Arc<crate::scene::Scene>,
     /// Previous-frame main-view reversed-Z hierarchy, rebuilt after opaque world draws.
     world_hiz: Option<crate::hiz::Pyramid>,
-    world_hiz_valid: bool,
+    world_hiz_valid: std::cell::Cell<bool>,
     /// Actual depth/render target extent used for projected-pixel LOD selection.
     world_render_extent: (u32, u32),
     world_culler: Option<crate::world_objects::GpuCuller>,
@@ -2393,7 +2393,7 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     // The single-dispatch hierarchy and the culler's bind-group view must be
     // replaced together with the depth target; otherwise a dynamic-resolution
     // change would sample a stale-sized array and project LODs at the old size.
-    renderer.world_hiz_valid = false;
+    renderer.world_hiz_valid.set(false);
     renderer.world_hiz = match crate::hiz::Pyramid::new_half_resolution(
         &renderer.device, w, h,
     ) {
@@ -2985,7 +2985,7 @@ impl Renderer {
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
             world_hiz,
-            world_hiz_valid: false,
+            world_hiz_valid: std::cell::Cell::new(false),
             world_render_extent: (w, h),
             terrain_gpu,
             sky,
@@ -3670,7 +3670,7 @@ impl Renderer {
         }
     }
     fn draw_opaque(
-        &mut self,
+        &self,
         e: &mut wgpu::CommandEncoder,
         label: &str,
         view: &wgpu::TextureView,
@@ -3760,7 +3760,7 @@ impl Renderer {
         // Sample the previous main-view frame's complete opaque hierarchy.
         // The current hierarchy is rebuilt after world pages finish drawing.
         let primary_view = matches!(pass_kind, Pass::Main | Pass::Fog);
-        let use_hiz = self.world_done && primary_view && self.world_hiz_valid;
+        let use_hiz = self.world_done && primary_view && self.world_hiz_valid.get();
         let world_cull = if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             self.world_culler.as_ref().and_then(|culler| {
@@ -3931,9 +3931,9 @@ impl Renderer {
         if self.world_done && matches!(pass_kind, Pass::Main | Pass::Fog) {
             if let Some(pyramid) = self.world_hiz.as_ref() {
                 pyramid.encode(&self.device, e, depth);
-                self.world_hiz_valid = true;
+                self.world_hiz_valid.set(true);
             } else {
-                self.world_hiz_valid = false;
+                self.world_hiz_valid.set(false);
             }
         }
     }
@@ -6082,7 +6082,7 @@ impl Renderer {
         let water_edge_reads_terrain_depth = has_visible_complex_water;
         if reset_history {
             // A camera cut invalidates the previous view's screen-space depth.
-            self.world_hiz_valid = false;
+            self.world_hiz_valid.set(false);
         }
         self.draw_opaque(
             &mut e,
@@ -8988,7 +8988,7 @@ pub fn run(
                     if want_world != world_enabled {
                         world_enabled=want_world;
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
-                        world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;renderer.world_hiz_valid=false;
+                        world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;renderer.world_hiz_valid.set(false);
                         if world_enabled {
                          let (tx, rx) = std::sync::mpsc::sync_channel(
                              if crate::objects::unbounded_textures() { 8 } else { 2 },
@@ -9093,7 +9093,7 @@ pub fn run(
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
                                 renderer.world_done = true;
-                                renderer.world_hiz_valid = false;
+                                renderer.world_hiz_valid.set(false);
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
@@ -10669,7 +10669,7 @@ pub fn preview(
                     renderer.local_pages.shrink_to_fit();
                     renderer.local_page_keys.clear();
                     renderer.world_done = true;
-                    renderer.world_hiz_valid = false;
+                    renderer.world_hiz_valid.set(false);
                     break;
                 }
                 crate::world_objects::Message::Error(e) => return Err(e),
