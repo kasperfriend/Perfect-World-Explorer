@@ -2284,6 +2284,33 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     let (object_mv, object_mv_view) = object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
     renderer.object_mv_view = object_mv_view;
+    // The single-dispatch hierarchy and the culler's bind-group view must be
+    // replaced together with the depth target; otherwise a dynamic-resolution
+    // change would sample a stale-sized array and project LODs at the old size.
+    renderer.world_hiz = match crate::hiz::Pyramid::new_half_resolution(
+        &renderer.device, w, h,
+    ) {
+        Ok(pyramid) => Some(pyramid),
+        Err(error) => {
+            crate::diagnostics::session(&format!(
+                "[WorldCulling] Hi-Z resize unavailable; using frustum-only culling: {error}"
+            ));
+            None
+        }
+    };
+    renderer.world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
+        &renderer.device,
+        renderer.world_hiz.as_ref().map(|pyramid| pyramid.texture()),
+    ) {
+        Ok(culler) => Some(culler),
+        Err(error) => {
+            crate::diagnostics::session(&format!(
+                "[WorldCulling] GPU culler resize unavailable; retaining CPU culling: {error}"
+            ));
+            None
+        }
+    };
+    renderer.world_render_extent = (w, h);
     // Sky keeps its dummy depth — sampling the real depth in the same
     // pass that writes it is a feedback hazard.
     renderer.water.resize(&renderer.device, w, h);
