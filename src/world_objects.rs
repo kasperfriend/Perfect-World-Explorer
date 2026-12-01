@@ -2045,10 +2045,23 @@ impl GpuCuller {
 
     pub fn new_with_hiz(
         device: &wgpu::Device,
-        hiz_view: Option<&wgpu::TextureView>,
+        hiz_texture: Option<&wgpu::Texture>,
     ) -> Result<Self, String> {
-        let (dummy_hiz, hiz_view) = if let Some(view) = hiz_view {
-            (None, view.clone())
+        let (dummy_hiz, hiz_view) = if let Some(texture) = hiz_texture {
+            let extent = texture.size();
+            (
+                None,
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("world culler Hi-Z array view"),
+                    format: Some(wgpu::TextureFormat::R32Float),
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    aspect: wgpu::TextureAspect::All,
+                    base_mip_level: 0,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: Some(extent.depth_or_array_layers),
+                }),
+            )
         } else {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("disabled Hi-Z culler fallback"),
