@@ -32,12 +32,12 @@ mod diagnostics {
 // the SDK-absent fallback on non-Windows CI.
 #[path = "../direct_storage.rs"]
 mod direct_storage;
+#[path = "../hiz.rs"]
+mod hiz;
 #[path = "../indirect_args.rs"]
 mod indirect_args;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
-#[path = "../hiz.rs"]
-mod hiz;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
@@ -95,8 +95,16 @@ fn page(right: bool, shared: bool) -> Page {
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,
-            lod1: world_objects::LodRange { start: 0, end: 3, geometric_error: 0.0 },
-            lod2: world_objects::LodRange { start: 0, end: 3, geometric_error: 0.0 },
+            lod1: world_objects::LodRange {
+                start: 0,
+                end: 3,
+                geometric_error: 0.0,
+            },
+            lod2: world_objects::LodRange {
+                start: 0,
+                end: 3,
+                geometric_error: 0.0,
+            },
             export_id: 1,
             order: u64::from(right),
             visibility: scenery_visibility::Visibility {
