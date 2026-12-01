@@ -161,6 +161,15 @@ pub const fn sun_term_enabled(sun_visible: bool) -> bool {
     sun_visible
 }
 
+/// A change between day, night, or a no-celestial-light state invalidates the
+/// fog history so old sunlight cannot linger after the Sun drops below horizon.
+pub fn celestial_sources_changed(
+    previous: Option<(bool, bool)>,
+    current: (bool, bool),
+) -> bool {
+    previous.is_some_and(|old| old != current)
+}
+
 pub const fn moon_term_enabled(moon_visible: bool, moon_shafts: bool) -> bool {
     moon_visible && moon_shafts
 }
@@ -494,6 +503,7 @@ mod gpu {
         last_moon_refresh: Option<u32>,
         sun_map_transform: Option<LightMapTransform>,
         moon_map_transform: Option<LightMapTransform>,
+        previous_celestial_sources: Option<(bool, bool)>,
         pipeline_compile_ms: f64,
         active: bool,
     }
@@ -714,6 +724,7 @@ mod gpu {
                 last_moon_refresh: None,
                 sun_map_transform: None,
                 moon_map_transform: None,
+                previous_celestial_sources: None,
                 pipeline_compile_ms,
                 active: false,
             }
@@ -739,6 +750,8 @@ mod gpu {
             self.last_moon_refresh = None;
             self.sun_map_transform = None;
             self.moon_map_transform = None;
+            self.previous_celestial_sources = None;
+            self.active = false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -753,6 +766,7 @@ mod gpu {
             self.last_moon_refresh = None;
             self.sun_map_transform = None;
             self.moon_map_transform = None;
+            self.previous_celestial_sources = None;
         }
 
         fn shaft_bind_group(
@@ -911,6 +925,7 @@ mod gpu {
             self.resize(device, frame.extent, settings.canopy_resolution_scale);
             self.active = false;
             if scene.counts.nodes == 0 || scene.counts.triangles == 0 {
+                self.invalidate_history();
                 eprintln!(
                     "[Raywatcher][Canopy] skipped: compute BVH is unavailable for this scene"
                 );
@@ -931,6 +946,9 @@ mod gpu {
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
             ) && moon_dir.y > 0.0;
+            let celestial_sources = (sun_active, moon_active);
+            let celestial_changed =
+                celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
             let sun_refresh = self.sun_map_transform.is_none()
@@ -990,9 +1008,17 @@ mod gpu {
                 eye: eye.extend(1.0).to_array(),
                 sun_dir: sun_map.direction.extend(0.0).to_array(),
                 moon_dir: moon_map.direction.extend(0.0).to_array(),
-                sun_colour: (frame.sun.colour * frame.sun.intensity)
-                    .extend(0.0)
-                    .to_array(),
+                // FrameParams::sun tracks the active directional light, which
+                // becomes the Moon at night. Never let moon radiance leak into
+                // the independent solar term, even if a future shader edit
+                // accidentally weakens the source flag.
+                sun_colour: (if sun_active {
+                    frame.sun.colour * frame.sun.intensity
+                } else {
+                    Vec3::ZERO
+                })
+                .extend(0.0)
+                .to_array(),
                 right: sun_map.right.extend(0.0).to_array(),
                 up: sun_map.up.extend(0.0).to_array(),
                 sun_map_center: sun_map.center.extend(1.0).to_array(),
@@ -1020,7 +1046,9 @@ mod gpu {
             let history_read = self.history_index;
             let history_write = 1 - history_read;
             let camera_reset = frame.history_valid == 0 || moved_far;
-            let history_valid = self.previous_view_projection.is_some() && !camera_reset;
+            let history_valid = self.previous_view_projection.is_some()
+                && !camera_reset
+                && !celestial_changed;
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
@@ -1138,6 +1166,7 @@ mod gpu {
             self.history_index = history_write;
             self.previous_view_projection = Some(unjittered_view_projection);
             self.previous_eye = Some(eye);
+            self.previous_celestial_sources = Some(celestial_sources);
             self.active = true;
             if frame.frame % 60 == 0 {
                 eprintln!(
@@ -1498,18 +1527,43 @@ fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) 
     );
 }
 
-fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
-    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) { return 1.0; }
-    let dim = vec2<i32>(textureDimensions(map_tex));
-    let coord = clamp(vec2<i32>(uv * vec2<f32>(dim)), vec2<i32>(0), dim - vec2<i32>(1));
+fn map_texel_visibility(
+    map_tex: texture_2d<f32>,
+    coord: vec2<i32>,
+    dim: vec2<i32>,
+    sample_depth: f32,
+) -> f32 {
+    // Samples beyond the finite map footprint are intentionally unoccluded.
+    if any(coord < vec2<i32>(0)) || any(coord >= dim) {
+        return 1.0;
+    }
     let shaft_data = textureLoad(map_tex, coord, 0);
-    // The second channel is the first opaque terrain/building hit. Receiver
-    // samples closer to the camera than that blocker are shadowed; samples
-    // beyond it toward the light remain illuminated.
+    // Evaluate the blocker test per tap before filtering. This keeps opaque
+    // building/terrain silhouettes correct while softening the edge itself.
     if sample_depth < shaft_data.y && shaft_data.y < fog.map_data.y {
         return 0.0;
     }
     return clamp(shaft_data.x, 0.0, 1.0);
+}
+
+fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return 1.0;
+    }
+    let dim = vec2<i32>(textureDimensions(map_tex));
+    // The old integer lookup produced razor-sharp one-map-texel transitions.
+    // Bilinear filtering makes leaf gaps and object silhouettes blend smoothly
+    // across adjacent 512x512 shaft texels rather than snapping between them.
+    let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(sample_pos));
+    let frac = fract(sample_pos);
+    let top_left = map_texel_visibility(map_tex, base, dim, sample_depth);
+    let top_right = map_texel_visibility(map_tex, base + vec2<i32>(1, 0), dim, sample_depth);
+    let bottom_left = map_texel_visibility(map_tex, base + vec2<i32>(0, 1), dim, sample_depth);
+    let bottom_right = map_texel_visibility(map_tex, base + vec2<i32>(1, 1), dim, sample_depth);
+    let top = mix(top_left, top_right, frac.x);
+    let bottom = mix(bottom_left, bottom_right, frac.x);
+    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1808,6 +1862,15 @@ mod tests {
     }
 
     #[test]
+    fn celestial_source_switches_invalidate_fog_history() {
+        assert!(!celestial_sources_changed(None, (true, false)));
+        assert!(!celestial_sources_changed(Some((true, false)), (true, false)));
+        assert!(celestial_sources_changed(Some((true, false)), (false, true)));
+        assert!(celestial_sources_changed(Some((true, false)), (false, false)));
+        assert!(celestial_sources_changed(Some((false, true)), (false, false)));
+    }
+
+    #[test]
     fn sun_and_moon_terms_are_mutually_gated_by_the_horizon() {
         assert!(sun_term_enabled(true));
         assert!(!sun_term_enabled(false));
@@ -1899,6 +1962,15 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shaft_map_visibility_uses_subtexel_bilinear_filtering() {
+        assert!(gpu::CANOPY_SHADER.contains("fn map_texel_visibility("));
+        assert!(gpu::CANOPY_SHADER.contains("let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5)"));
+        assert!(gpu::CANOPY_SHADER.contains("mix(top, bottom, frac.y)"));
+        assert!(gpu::CANOPY_SHADER.contains("sample_depth < shaft_data.y"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
