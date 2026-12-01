@@ -3671,7 +3671,7 @@ impl Renderer {
         }
     }
     fn draw_opaque(
-        &self,
+        &mut self,
         e: &mut wgpu::CommandEncoder,
         label: &str,
         view: &wgpu::TextureView,
