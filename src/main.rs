@@ -4209,20 +4209,42 @@ fn main() {
     world_load::install_recoverable_panic_hook();
     #[allow(unused_mut)]
     let mut args: Vec<_> = env::args_os().collect();
-    // `--world <id>` is an explicit startup override from a replacement-process
-    // handoff. Validate it before any path or process argument is constructed.
+    // `--world` selects a destination; `--host-window` attaches this
+    // process to the already visible top-level window. `--host-child` marks
+    // replacement processes that must never destroy or own that host.
     let mut requested_world: Option<String> = None;
+    let mut requested_host_window: Option<usize> = None;
+    let mut host_child_arg = false;
     let mut index = 1usize;
     while index < args.len() {
-        if args[index].to_string_lossy() == "--world" {
-            if index + 1 >= args.len() {
-                eprintln!("Error: --world requires a map ID");
-                std::process::exit(2);
+        match args[index].to_string_lossy().as_ref() {
+            "--world" => {
+                if index + 1 >= args.len() {
+                    eprintln!("Error: --world requires a map ID");
+                    std::process::exit(2);
+                }
+                requested_world = Some(args[index + 1].to_string_lossy().into_owned());
+                args.drain(index..index + 2);
             }
-            requested_world = Some(args[index + 1].to_string_lossy().into_owned());
-            args.drain(index..index + 2);
-        } else {
-            index += 1;
+            "--host-window" => {
+                if index + 1 >= args.len() {
+                    eprintln!("Error: --host-window requires a Win32 HWND value");
+                    std::process::exit(2);
+                }
+                match args[index + 1].to_string_lossy().parse::<usize>() {
+                    Ok(handle) if handle != 0 => requested_host_window = Some(handle),
+                    _ => {
+                        eprintln!("Error: --host-window must be a nonzero decimal HWND value");
+                        std::process::exit(2);
+                    }
+                }
+                args.drain(index..index + 2);
+            }
+            "--host-child" => {
+                host_child_arg = true;
+                args.remove(index);
+            }
+            _ => index += 1,
         }
     }
     if let Some(id) = requested_world.as_deref() {
@@ -4291,9 +4313,14 @@ fn main() {
         }
     }
     #[cfg(windows)]
+    let mut host_window = requested_host_window;
+    #[cfg(windows)]
     if args.len() == 1 {
         match windows_setup::start_window() {
-            Ok(Some(path)) => args.push(path.into_os_string()),
+            Ok(Some((path, hwnd))) => {
+                args.push(path.into_os_string());
+                host_window = Some(hwnd);
+            }
             Ok(None) => return,
             Err(e) => {
                 windows_setup::show_error(&e);
@@ -4307,6 +4334,32 @@ fn main() {
         );
         std::process::exit(2)
     }
+    let viewer_mode = args.len() == 2;
+    #[cfg(windows)]
+    let host_child = host_child_arg || world_handoff::is_handoff_child();
+    #[cfg(not(windows))]
+    let _host_child = host_child_arg;
+    #[cfg(windows)]
+    let host_window = if viewer_mode {
+        match host_window {
+            Some(handle) if windows_setup::host_window_exists(handle) => handle,
+            Some(_) => {
+                eprintln!("Error: the supplied host window no longer exists");
+                std::process::exit(2);
+            }
+            None => match windows_setup::create_shell_window() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    windows_setup::show_error(&error);
+                    return;
+                }
+            },
+        }
+    } else {
+        0
+    };
+    #[cfg(windows)]
+    let host_owner = !host_child;
     let path = PathBuf::from(&args[1]);
     // A direct map directory still belongs to the containing client; logs must
     // resolve against that root rather than nesting inside the map folder.
@@ -4376,10 +4429,9 @@ fn main() {
     objects::set_model_load_logger(log_model_load);
     objects::set_unbounded_textures(saved.all_to_vram);
     let all_to_vram = saved.all_to_vram;
-    let viewer_mode = args.len() == 2;
-    // The old process's non-interactive overlay is the only loading UI for a
-    // handoff child. Create the standalone loading window once, before terrain
-    // fallback, so a second attempt never opens another Win32 window.
+    // There is one persistent top-level host. The initial process embeds the
+    // loading artwork in it; replacement processes reuse the same HWND and let
+    // the still-visible parent renderer show the handoff overlay.
     //
     // The window opens before the map resolves, so no `Terrain` exists yet to
     // name the client's `element` folder: the user's selection is resolved here
@@ -4395,21 +4447,22 @@ fn main() {
     // change that actually takes the time. The old process hides its own copy as
     // soon as the child publishes its HWND.
     #[cfg(windows)]
-    let loading = {
+    let loading = if viewer_mode && !host_child {
         let resolved = world_catalog::resolve(&path, Some(&selected_world)).ok();
         let element = resolved
             .as_ref()
             .map(|map| map.element.clone())
             .unwrap_or_else(|| loading_screen::element_folder(&path));
-        // The destination's own names, so the picture is matched to the place
-        // instead of only drawn at random.
         let location = resolved
             .as_ref()
             .map(|map| loading_screen::Location::new(&map.id, &map.display_name, &map.name));
         Some(windows_setup::LoadingWindow::start_for(
             Some(&element),
             location.as_ref(),
+            host_window,
         ))
+    } else {
+        None
     };
     // Loading terrain is the only operation that can be retried in-process.
     // PR #40 showed that retrying `gpu::run` after a visible window has been
