@@ -1594,7 +1594,6 @@ fn run(
     drop(meshlet_cache);
     drop(shared_slots);
     drop(shared_geometry);
-    drop(page);
     if pages > 0 {
         if let Some(writer) = cache.take() {
             if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
