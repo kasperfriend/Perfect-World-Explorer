@@ -25,7 +25,11 @@ pub fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 
 /// A finite first solid hit blocks samples on the receiver side of that hit;
 /// samples beyond it, toward the light, are not shadowed by that surface.
-pub fn solid_hit_blocks_sample(sample_depth: f32, first_solid_depth: f32, max_distance: f32) -> bool {
+pub fn solid_hit_blocks_sample(
+    sample_depth: f32,
+    first_solid_depth: f32,
+    max_distance: f32,
+) -> bool {
     first_solid_depth.is_finite()
         && sample_depth.is_finite()
         && first_solid_depth < max_distance
@@ -189,278 +193,273 @@ pub fn history_rejected(
     {
         return true;
     }
-    let relative_error = (stored_previous_depth - expected_previous_depth).abs()
-        / expected_previous_depth.max(1e-3);
+    let relative_error =
+        (stored_previous_depth - expected_previous_depth).abs() / expected_previous_depth.max(1e-3);
     relative_error > HISTORY_DEPTH_RELATIVE_LIMIT
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu {
-use super::*;
+    use super::*;
 
-/// Parameters shared with the shaft-map compute entry points.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ShaftParams {
-    eye: [f32; 4],
-    light_dir: [f32; 4],
-    right: [f32; 4],
-    up: [f32; 4],
-    map: [f32; 4], // coverage, max distance, material count, BVH node count
-}
+    /// Parameters shared with the shaft-map compute entry points.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct ShaftParams {
+        eye: [f32; 4],
+        light_dir: [f32; 4],
+        right: [f32; 4],
+        up: [f32; 4],
+        map: [f32; 4], // coverage, max distance, material count, BVH node count
+    }
 
-/// Params for the quarter-resolution fog integration.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct FogParams {
-    inv_view_projection: [[f32; 4]; 4],
-    eye: [f32; 4],
-    sun_dir: [f32; 4],
-    moon_dir: [f32; 4],
-    sun_colour: [f32; 4],
-    right: [f32; 4],
-    up: [f32; 4],
-    sun_map_center: [f32; 4],
-    moon_right: [f32; 4],
-    moon_up: [f32; 4],
-    moon_map_center: [f32; 4],
-    map_data: [f32; 4], // coverage, unused, unused, unused
-    fog: [f32; 4],      // density, top height, shaft intensity, far distance
-    extents: [u32; 4],  // render width/height, fog width/height
-    quality: [u32; 4],  // frame, steps, moon enabled, scale
-    celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
-}
+    /// Params for the quarter-resolution fog integration.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct FogParams {
+        inv_view_projection: [[f32; 4]; 4],
+        eye: [f32; 4],
+        sun_dir: [f32; 4],
+        moon_dir: [f32; 4],
+        sun_colour: [f32; 4],
+        right: [f32; 4],
+        up: [f32; 4],
+        sun_map_center: [f32; 4],
+        moon_right: [f32; 4],
+        moon_up: [f32; 4],
+        moon_map_center: [f32; 4],
+        map_data: [f32; 4],  // coverage, unused, unused, unused
+        fog: [f32; 4],       // density, top height, shaft intensity, far distance
+        extents: [u32; 4],   // render width/height, fog width/height
+        quality: [u32; 4],   // frame, steps, moon enabled, scale
+        celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
+    }
 
-/// Params for motion-vector reprojection, depth rejection and colour clamping.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TemporalParams {
-    previous_vp_times_current_inverse: [[f32; 4]; 4],
-    extents: [u32; 4], // render width/height, fog width/height
-    flags: [u32; 4],   // valid, scale, frame, has_object_motion
-}
+    /// Params for motion-vector reprojection, depth rejection and colour clamping.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct TemporalParams {
+        previous_vp_times_current_inverse: [[f32; 4]; 4],
+        extents: [u32; 4], // render width/height, fog width/height
+        flags: [u32; 4],   // valid, scale, frame, has_object_motion
+    }
 
-#[derive(Clone, Copy)]
-struct LightMapTransform {
-    center: Vec3,
-    direction: Vec3,
-    right: Vec3,
-    up: Vec3,
-}
+    #[derive(Clone, Copy)]
+    struct LightMapTransform {
+        center: Vec3,
+        direction: Vec3,
+        right: Vec3,
+        up: Vec3,
+    }
 
-fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
-    let direction = if direction.length_squared() > 0.5 {
-        direction.normalize()
-    } else {
-        Vec3::Y
-    };
-    let axis = if direction.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-    let right = direction.cross(axis).normalize_or_zero();
-    let up = right.cross(direction).normalize_or_zero();
-    LightMapTransform { center, direction, right, up }
-}
+    fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
+        let direction = if direction.length_squared() > 0.5 {
+            direction.normalize()
+        } else {
+            Vec3::Y
+        };
+        let axis = if direction.y.abs() > 0.95 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let right = direction.cross(axis).normalize_or_zero();
+        let up = right.cross(direction).normalize_or_zero();
+        LightMapTransform {
+            center,
+            direction,
+            right,
+            up,
+        }
+    }
 
-struct Targets {
-    sun: crate::mem_stats::TrackedGpuTexture,
-    sun_view: wgpu::TextureView,
-    moon: crate::mem_stats::TrackedGpuTexture,
-    moon_view: wgpu::TextureView,
-    raw: crate::mem_stats::TrackedGpuTexture,
-    raw_view: wgpu::TextureView,
-    history: [crate::mem_stats::TrackedGpuTexture; 2],
-    history_views: [wgpu::TextureView; 2],
-    history_depth: [crate::mem_stats::TrackedGpuTexture; 2],
-    history_depth_views: [wgpu::TextureView; 2],
-}
+    struct Targets {
+        sun: crate::mem_stats::TrackedGpuTexture,
+        sun_view: wgpu::TextureView,
+        moon: crate::mem_stats::TrackedGpuTexture,
+        moon_view: wgpu::TextureView,
+        raw: crate::mem_stats::TrackedGpuTexture,
+        raw_view: wgpu::TextureView,
+        history: [crate::mem_stats::TrackedGpuTexture; 2],
+        history_views: [wgpu::TextureView; 2],
+        history_depth: [crate::mem_stats::TrackedGpuTexture; 2],
+        history_depth_views: [wgpu::TextureView; 2],
+    }
 
-fn tracked_texture(
-    device: &wgpu::Device,
-    label: &str,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> crate::mem_stats::TrackedGpuTexture {
-    crate::mem_stats::TrackedGpuTexture::estimated(
-        device.create_texture(&wgpu::TextureDescriptor {
+    fn tracked_texture(
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> crate::mem_stats::TrackedGpuTexture {
+        crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        )
+    }
+
+    fn make_targets(
+        device: &wgpu::Device,
+        render: (u32, u32),
+        scale: u32,
+    ) -> (Targets, (u32, u32)) {
+        let fog = (
+            render.0.div_ceil(scale).max(1),
+            render.1.div_ceil(scale).max(1),
+        );
+        let sun = tracked_texture(
+            device,
+            "raywatcher canopy sun transmittance 512",
+            SHAFT_MAP_SIZE,
+            SHAFT_MAP_SIZE,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let moon = tracked_texture(
+            device,
+            "raywatcher canopy moon transmittance 512",
+            SHAFT_MAP_SIZE,
+            SHAFT_MAP_SIZE,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let raw = tracked_texture(
+            device,
+            "raywatcher canopy fog raw quarter",
+            fog.0,
+            fog.1,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let history = [
+            tracked_texture(
+                device,
+                "raywatcher canopy fog history A",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            tracked_texture(
+                device,
+                "raywatcher canopy fog history B",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+        ];
+        let history_depth = [
+            tracked_texture(
+                device,
+                "raywatcher canopy fog depth history A",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::R32Float,
+            ),
+            tracked_texture(
+                device,
+                "raywatcher canopy fog depth history B",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::R32Float,
+            ),
+        ];
+        let targets = Targets {
+            sun_view: sun.create_view(&Default::default()),
+            moon_view: moon.create_view(&Default::default()),
+            raw_view: raw.create_view(&Default::default()),
+            history_views: [
+                history[0].create_view(&Default::default()),
+                history[1].create_view(&Default::default()),
+            ],
+            history_depth_views: [
+                history_depth[0].create_view(&Default::default()),
+                history_depth[1].create_view(&Default::default()),
+            ],
+            sun,
+            moon,
+            raw,
+            history,
+            history_depth,
+        };
+        (targets, fog)
+    }
+
+    fn uniform_buffer<T: bytemuck::Pod>(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
+            size: std::mem::size_of::<T>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING,
-            view_formats: &[],
-        }),
-        crate::mem_stats::Category::RenderTarget,
-    )
-}
-
-fn make_targets(device: &wgpu::Device, render: (u32, u32), scale: u32) -> (Targets, (u32, u32)) {
-    let fog = (
-        render.0.div_ceil(scale).max(1),
-        render.1.div_ceil(scale).max(1),
-    );
-    let sun = tracked_texture(
-        device,
-        "raywatcher canopy sun transmittance 512",
-        SHAFT_MAP_SIZE,
-        SHAFT_MAP_SIZE,
-        wgpu::TextureFormat::Rgba16Float,
-    );
-    let moon = tracked_texture(
-        device,
-        "raywatcher canopy moon transmittance 512",
-        SHAFT_MAP_SIZE,
-        SHAFT_MAP_SIZE,
-        wgpu::TextureFormat::Rgba16Float,
-    );
-    let raw = tracked_texture(
-        device,
-        "raywatcher canopy fog raw quarter",
-        fog.0,
-        fog.1,
-        wgpu::TextureFormat::Rgba16Float,
-    );
-    let history = [
-        tracked_texture(
-            device,
-            "raywatcher canopy fog history A",
-            fog.0,
-            fog.1,
-            wgpu::TextureFormat::Rgba16Float,
-        ),
-        tracked_texture(
-            device,
-            "raywatcher canopy fog history B",
-            fog.0,
-            fog.1,
-            wgpu::TextureFormat::Rgba16Float,
-        ),
-    ];
-    let history_depth = [
-        tracked_texture(
-            device,
-            "raywatcher canopy fog depth history A",
-            fog.0,
-            fog.1,
-            wgpu::TextureFormat::R32Float,
-        ),
-        tracked_texture(
-            device,
-            "raywatcher canopy fog depth history B",
-            fog.0,
-            fog.1,
-            wgpu::TextureFormat::R32Float,
-        ),
-    ];
-    let targets = Targets {
-        sun_view: sun.create_view(&Default::default()),
-        moon_view: moon.create_view(&Default::default()),
-        raw_view: raw.create_view(&Default::default()),
-        history_views: [
-            history[0].create_view(&Default::default()),
-            history[1].create_view(&Default::default()),
-        ],
-        history_depth_views: [
-            history_depth[0].create_view(&Default::default()),
-            history_depth[1].create_view(&Default::default()),
-        ],
-        sun,
-        moon,
-        raw,
-        history,
-        history_depth,
-    };
-    (targets, fog)
-}
-
-fn uniform_buffer<T: bytemuck::Pod>(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: std::mem::size_of::<T>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+            count: None,
+        }
     }
-}
 
-fn storage_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+    fn storage_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
     }
-}
 
-fn texture_entry(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-    sample_type: wgpu::TextureSampleType,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
+    fn texture_entry(
+        binding: u32,
+        visibility: wgpu::ShaderStages,
+        sample_type: wgpu::TextureSampleType,
+    ) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }
     }
-}
 
-fn storage_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
+    fn storage_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        }
     }
-}
 
-pub(crate) struct CanopyFogGpu {
-    layout: wgpu::BindGroupLayout,
-    shaft_sun_pipeline: wgpu::ComputePipeline,
-    shaft_moon_pipeline: wgpu::ComputePipeline,
-    fog_pipeline: wgpu::ComputePipeline,
-    temporal_pipeline: wgpu::ComputePipeline,
-    composite_layout: wgpu::BindGroupLayout,
-    composite_module: wgpu::ShaderModule,
-    composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    shaft_sun_params: wgpu::Buffer,
-    shaft_moon_params: wgpu::Buffer,
-    fog_params: wgpu::Buffer,
-    temporal_params: wgpu::Buffer,
-    targets: Targets,
-    render_extent: (u32, u32),
-    fog_extent: (u32, u32),
-    scale: u32,
     history_index: usize,
     previous_view_projection: Option<Mat4>,
     previous_eye: Option<Vec3>,

@@ -912,10 +912,14 @@ fn gpu_frame_durations(
         fg_finish_ms: gpu_timestamp_delta_ms(timestamps[9], timestamps[10], period_ns)?,
         canopy_shaft_ms: if timestamps[11] > timestamps[0] && timestamps[12] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[11], timestamps[12], period_ns)
-        } else { None },
+        } else {
+            None
+        },
         canopy_fog_ms: if timestamps[13] > timestamps[0] && timestamps[14] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[13], timestamps[14], period_ns)
-        } else { None },
+        } else {
+            None
+        },
     })
 }
 
@@ -1180,8 +1184,11 @@ impl GpuFrameProfiler {
                     "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_shaft_samples_ms),
                     frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
-                    self.canopy_shaft_samples_ms.last().expect("non-empty after branch check"),
-                ).expect("writing canopy timing diagnostic is infallible");
+                    self.canopy_shaft_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
             }
             if !self.canopy_fog_samples_ms.is_empty() {
                 use std::fmt::Write;
@@ -1190,8 +1197,11 @@ impl GpuFrameProfiler {
                     "; canopy fog {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_fog_samples_ms),
                     frame_percentile(&self.canopy_fog_samples_ms, 0.95),
-                    self.canopy_fog_samples_ms.last().expect("non-empty after branch check"),
-                ).expect("writing canopy timing diagnostic is infallible");
+                    self.canopy_fog_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
             }
             crate::diag!(
                 TimingFrame,
@@ -5058,7 +5068,9 @@ impl Renderer {
         destination: &wgpu::Texture,
         timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
-        use crate::modules::raywatcher::frame::{CelestialShafts, FrameParams, LightingRecord, Sun};
+        use crate::modules::raywatcher::frame::{
+            CelestialShafts, FrameParams, LightingRecord, Sun,
+        };
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
             return;
@@ -5694,11 +5706,13 @@ impl Renderer {
                     sun_direction: Vec3::from_array(crate::sky_celestial::direction(
                         state.sun_elevation,
                         state.azimuth,
-                    )).normalize_or_zero(),
+                    ))
+                    .normalize_or_zero(),
                     moon_direction: Vec3::from_array(crate::sky_celestial::direction(
                         state.moon_elevation,
                         state.azimuth,
-                    )).normalize_or_zero(),
+                    ))
+                    .normalize_or_zero(),
                     sun_visible,
                     moon_visible,
                 }
