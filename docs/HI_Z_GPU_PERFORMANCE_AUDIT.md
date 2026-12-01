@@ -1,94 +1,119 @@
-# Hi-Z visibility and GPU performance audit
+# Hi-Z visibility, static BMD meshlets and LOD audit
 
-**Scope:** PR #58, branch `perf/gpu-full-map-effects-100-more`. This is a code-based audit of the renderer and its pinned API surface as of 2026-11-26. It does not change the target branch or merge the PR.
+**Scope:** PR #68, branch `feat/gdeflate-gpu-culling-nrd` in
+`kasperfriend/Perfect-World-Explorer`. This document describes the current
+implementation in this branch, not a general proposal. The base branch is not
+modified and this PR is not merged.
 
-## Renderer facts verified in source
+## Reversed-Z depth and single-dispatch hierarchy
 
-- `Cargo.toml` pins the `wgpu 0.19` API line; `Cargo.lock` resolves `wgpu 0.19.4`.
-- The scene depth attachment is `Depth32Float`, created with one sample and `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`. Main opaque depth clears to **0.0** and writes with `Greater`; scenery uses `GreaterEqual`. The camera matrix is a reversed-depth perspective matrix: its near plane maps toward 1 and far plane toward 0 in WebGPU's [0, 1] depth range.
-- There is no MSAA depth resolve in this path: scene, reflection and refraction depth targets are single-sampled.
-- `src/hiz.rs` builds an `R32Float` minimum-reduction pyramid. Clear depth (0), non-finite values and out-of-range values become zero, so uncertainty propagates toward coarser mips instead of being lost. Odd right/bottom edges are included in the final destination texel. The tree shader selects a mip from projected rectangle size, pads its screen rectangle, samples every overlapped cell, and culls only when every cell is strictly in front of the candidate by a depth bias.
-- Candidate tree bounds are expanded using authored tree height; invalid projections, near-plane intersections, uncertain depth and out-of-range clips are fail-open. The production path uses GPU compute/indirect args and does not read results back to the CPU. The readback in `src/bin/hiz-gpu-check.rs` is test-only.
-- Main, reflected, and each refraction view invoke the opaque renderer with their own depth target, projection matrix, clip plane and optional scissor. They reuse the pyramid storage sequentially, rebuilding it from the active view. Minimap/full-map explicitly pass `use_hiz = false`.
-- The depth copy used for water-edge reconstruction is intentionally taken immediately after terrain; it remains terrain-only even after the opaque scenery pass.
-- SDR curtains use a blended pipeline with depth writes disabled. Water, particles, and dynamic receiving-model effects are scheduled separately and are not valid static occluders.
+- The renderer's scene depth targets are single-sampled `Depth32Float`, clear
+  to **0.0**, and use reversed-Z comparisons (`Greater` / `GreaterEqual`).
+- `src/hiz.rs` creates a half-resolution `R32Float` hierarchy for world
+  placement culling. The base layer takes the minimum of each source 2x2
+  footprint; later levels use floor-halved extents, with the final texel on
+  every odd edge absorbing the remaining source row or column.
+- A single compute dispatch writes every hierarchy level into a separate
+  array layer. Each output texel reduces its complete region directly from the
+  current depth texture. This avoids cross-workgroup synchronization and
+  guarantees each destination texel has one writer. Clear depth, NaN and
+  out-of-range depth become zero, so uncertainty propagates conservatively.
+- This is a genuine one-dispatch hierarchy build. It is not yet the optimized
+  tiled/shared-memory, atomic-counter form of SPD: directly reducing each
+  level from source depth trades implementation simplicity and race freedom
+  for redundant depth reads. Profile before describing it as a performance
+  win or replacing it with a more complex SPD implementation.
+- `src/bin/hiz-gpu-check.rs` covers full- and half-resolution outputs,
+  array-layer indexing, Depth32Float input, and odd-edge clear-hole
+  propagation. The PR workflow invokes it on software Vulkan.
 
-## Hi-Z integration change in this PR
+## World placement visibility and temporal history
 
-Previously, `draw_opaque` generated the hierarchy immediately after terrain, before drawing static opaque scenery. That meant mountains/buildings/world objects could not contribute depth when the tree compute shader tested its candidates.
+The `draw_opaque` path renders terrain first, preserves the terrain-only depth
+copy for the water-edge reader when needed, builds the current view's Hi-Z
+hierarchy, then dispatches whole-world placement culling before opening the
+opaque page render pass. This ordering ensures the depth attachment has
+finished writing before the compute shader samples it.
 
-The revised order is:
+**Occluder boundary:** the hierarchy at this point contains terrain depth, not
+depth from other whole-world BMD placements. Consequently, current Hi-Z tests
+can reject a placement hidden by terrain and remain conservative around clear
+holes; buildings and other BMD placements do not yet occlude one another.
+Water, SDR curtains, particles and dynamic receiving-model effects are not
+used as occluders.
 
-1. Render sky/terrain and clear the current view's depth.
-2. Preserve the terrain-only depth copy when water needs it.
-3. Render static opaque scenery (local and whole-world pages) using the same view frustum, water clip and scissor.
-4. Build this view's Hi-Z pyramid and run the GPU tree visibility/LOD compaction in the same command buffer.
-5. Draw far trees and grass, then draw blended SDR scenery.
+- Main, reflection, and refraction use the hierarchy for the active view.
+  Minimap/full-map use the frustum-only route.
+- Candidate world-space AABBs are transformed with the active view-projection
+  matrix. Bounds crossing the near plane, invalid/non-finite projections,
+  invalid depth values and uncertain rectangles fail open.
+- The projected rectangle is padded in base-layer pixels. The culler selects a
+  hierarchy level whose rectangle covers at most a small set of cells and
+  rejects only if **every** sampled minimum depth is strictly nearer than the
+  candidate's nearest reversed-Z depth plus a conservative bias.
+- Persistent visibility history is indexed by stable view identity rather
+  than the ordinal order in which optional passes happen to execute. Separate
+  slots are assigned to main, underwater refraction, above-water refraction,
+  reflection, and map views. A newly frustum-visible placement is drawn for
+  one grace frame; current Hi-Z is then evaluated every frame. Previously
+  occluded state is never treated as current occlusion evidence.
+- GPU compute/indirect submission is used for lists with at least 64 commands
+  and within adapter buffer/workgroup limits. Smaller lists, buffer/pipeline
+  creation failures, and unsupported limits retain the CPU frustum/LOD path.
+  Runtime device-loss recovery after a submitted compute pass is not added.
 
-This makes terrain plus depth-writing opaque scenery valid occluders for the far-tree candidates without drawing the static scenery twice. Alpha-cutout fragments remain governed by the existing opaque shader's discard behavior. Transparent effects and water are excluded. The existing frustum/LOD fallback remains when Hi-Z allocation is unavailable; minimap remains disabled.
+## Meshoptimizer integration for static BMD geometry
 
-**Coverage boundary:** Hi-Z currently rejects far-tree placements. The world-page and model paths still use their existing CPU-side frustum/clip/screen-size visibility logic; this change does not claim GPU Hi-Z rejection for every arbitrary world-object draw. Those are the next worthwhile candidates, but need separate per-page command compaction and material-safe batching.
+`src/world_objects.rs` runs meshoptimizer during static BMD page construction:
 
-## Additional performance technologies
+- Opaque static meshes use spatial meshlet partitioning with a maximum of
+  64 unique vertices and 124 triangles per meshlet.
+- Textured alpha-sensitive meshes use source-scan meshlets and keep the full
+  source triangle set; no simplification is applied, protecting cutout
+  silhouettes and material coverage.
+- Blended SDR curtains (the `2.02` / `2.12` kinds) keep their source index
+  range and submission order and bypass meshlet/simplification processing.
+- Animated/skinned models use the separate model queue and do not enter the
+  static baked-BMD optimizer.
+- Opaque meshlets attempt 50% and 25% triangle targets. Simplification uses
+  transformed positions plus normals and day/night vertex diffuse attributes.
+  The resulting relative error is scaled by the cluster's world-space
+  diagonal and stored with each LOD range. A missing/invalid simplified range
+  aliases the closest valid LOD instead of producing an empty draw.
 
-### A. GPU-driven rendering and indirect submission
+Meshlets become individual placement draw records, so existing per-placement
+AABB culling and indirect submission operate at meshlet granularity without
+requiring mesh shaders (which are not exposed by the pinned `wgpu 0.19` API).
 
-**Already present**
-- `src/far_trees_gpu.rs` uploads immutable tree placements/groups once, computes per-frame visibility and LOD on the GPU, atomically compacts instances, and writes indirect instance counts. It uses multi-draw indexed indirect when enabled and a per-batch indirect fallback otherwise.
-- `src/terrain_gpu.rs` uploads per-view visible terrain runs into reusable indirect argument buffers and uses multi-draw when supported. CPU still computes the run list and writes the arguments.
-- `src/world_objects.rs` stores pages, placement AABBs and 32-command chunks. Large static world lists (64+ commands) now have a compute frustum culler that writes one zero/one-instance indexed-indirect record per stable command. It preserves global page order and contiguous page-local runs. Multi-draw is used when supported; otherwise records are submitted individually with indirect draws. Smaller lists and workloads exceeding the adapter's storage/workgroup limits retain the CPU page/chunk/placement culler.
-- Near-world vertex/index buffers and several indirect scratch buffers are capacity-reused rather than recreated for every small update.
+## Projected-error LOD selection
 
-**Implemented in this branch, runtime-unverified:** whole-world command lists with at least 64 records use a compute pass to test each command's AABB against the current view's six frustum planes. Per-view persistent slots retain bounds, parameter, and indexed-indirect buffers; immutable bounds and initial index records are uploaded only when that view's world-list generation changes, while the frustum parameters are refreshed each frame. The compute pass writes each record's instance count to zero or one. Contiguous commands for the same page are submitted with multi-draw indirect when available, otherwise with one indirect draw per record. The opaque pass and SDR subset reuse the same culling result; SDR membership is filtered while submitting. Smaller lists and lists exceeding storage/workgroup limits retain the CPU hierarchy culler. This is frustum-only: it does not yet test Hi-Z depth, clip planes, projected size or distance, and does not implement the requested two-phase previous-visible-set scheme.
+Both GPU and CPU fallback cull paths use the active view-projection matrix and
+full render-target extent. The world-space geometric deviation is projected
+through a conservative two-axis bound on the perspective projection Jacobian,
+including the perspective-divide term and the AABB's nearest clip-space
+`w`. The Frobenius norm upper-bounds the largest singular value, so off-axis
+projection is not underestimated. A lower-detail range is selected only when
+its projected geometric error is **at most 1 pixel**; uncertain bounds or
+near-plane crossings stay at LOD0. The renderer passes the actual world depth
+target width and height, not the swapchain's nominal or UI resolution.
 
-**Next step:** profile the new compute path against the CPU hierarchy on large worlds, then consider GPU Hi-Z rejection for static world commands only if a safe current-view depth source exists before their submission. Keep the CPU path for unsupported adapters and diagnostic views.
+The page-cache format was bumped to version 13 and now serializes/validates
+both LOD index ranges and finite non-negative geometric errors. This prevents
+older cache layouts from being interpreted as the expanded page representation.
 
-The pinned `wgpu 0.19.4` source already defines `MULTI_DRAW_INDIRECT_COUNT`, but this project currently requests `MULTI_DRAW_INDIRECT` and `INDIRECT_FIRST_INSTANCE`, not the count feature. The count variant is documented for DX12 and Vulkan 1.2 (or its extension), so it must be feature-gated rather than assumed. A count-based path is most useful after a compute pass actually compacts visible world commands; enabling it alone will not reduce the current CPU culling cost.
+## Verification and known limits
 
-### B. Clustered / meshlet visibility
-
-The current asset path produces page/placement ranges and AABBs, not meshlets. There is no mesh-shader/task-shader feature in the pinned `wgpu 0.19.4` feature enum. A renderer upgrade solely for mesh shaders would be a disruptive dependency/backend change.
-
-A compatible intermediate step is to divide large static placements into small indexed clusters during CPU asset conversion, retain per-cluster AABBs (and material/alpha flags), then compute-cull those clusters and write indirect commands. Start with coarse placement clusters where the current AABBs already exist; only build finer clusters for large meshes shown by profiling to dominate vertex work. Cone/backface rejection must be disabled for two-sided or alpha-sensitive materials unless their semantics are known.
-
-### C. Temporal visibility reuse
-
-The tree path currently rebuilds visibility for every Hi-Z-enabled view and does not reuse a previous-frame occluded result. This is conservative and avoids stale depth causing newly exposed geometry to disappear after a camera turn, teleport, water-plane change or streaming update.
-
-For future static world chunks, cache **visible** results freely as a draw-safe fallback; do not reuse an old **occluded** bit as proof of current occlusion. Any more aggressive reuse needs a fresh current-view test or a conservative motion/geometry bound, plus invalidation on camera cuts, view/projection changes, water clip/scissor changes, world-page replacement and dynamic-object movement.
-
-### D. Rendering and bandwidth
-
-- The pass boundary before Hi-Z is required: the depth attachment must be finished before the compute shader samples it. The revised order reuses the color+depth scenery pass; it does not add a second full scenery depth prepass. Avoid introducing a duplicate depth prepass without GPU timestamp evidence that saved fragment overdraw exceeds its extra vertex/alpha-test work.
-- The hierarchy is rebuilt per view because the depth contents and projection differ. This costs compute bandwidth for each reflection/refraction view; scissoring limits rendered geometry, while clear pixels intentionally reduce culling rather than create false positives.
-- Keep blended water/effects/SDR out of the occluder set. The existing post-water effect scheduling and no-depth-write SDR pipeline preserve this separation.
-- Terrain upload already attempts native BC texture uploads when supported and otherwise retains decoded source resolution/mips. Keep compression capability-gated; do not trade away texture quality or authored mips for a synthetic benchmark.
-- Add GPU timestamp measurements around terrain, opaque scenery, hierarchy generation, tree compute and water subviews before tuning mip resolution, dispatch granularity or a depth prepass. Existing frame-stage measurements should not be mistaken for GPU execution time.
-
-### E. Asset loading and streaming
-
-- `src/direct_storage.rs` is an optional Windows DirectStorage **range-read** accelerator with ordinary positioned-I/O fallback. Its FFI ranges target CPU memory; `src/pck.rs` then performs zlib inflation through `flate2` on the CPU. This is not GPU decompression.
-- `src/world_page_cache.rs` persists converted world pages with format/version identity and SHA-256 verification, reads batches sequentially, and parallelizes page deserialization across CPU workers. This is already a strong warm-start cache for expensive legacy conversion.
-- `src/client_region_stream.rs` uses a bounded FIFO admission budget for newly exposed scene blocks. `src/terrain_gpu.rs` parallelizes several decode/packing jobs and batches GPU uploads.
-- DirectStorage's public samples demonstrate GPU decompression paths for supported compressed payloads (including GDeflate); the existing PCK payloads use zlib, so enabling a GPU decompressor does not make them compatible. A worthwhile future experiment would be an offline conversion/cache format with independently compressed chunks, explicit checksums and a GPU-decompressible codec, while keeping the current PCK reader and CPU zlib fallback authoritative. Do not replace the current cache until cold/warm load timings show a benefit.
-
-### F. Modern hardware features in the pinned API
-
-The API check below uses the upstream `v0.19.4` source, matching this repository's lockfile:
-
-- `MULTI_DRAW_INDIRECT` is already requested when supported by the adapter. The upstream feature declaration lists DX12, Vulkan and Metal Apple3+/Mac1+ (Metal may emulate it).
-- `MULTI_DRAW_INDIRECT_COUNT` exists in 0.19.4 but is not requested by this app; upstream lists DX12 and Vulkan 1.2 / `VK_KHR_draw_indirect_count`.
-- `TEXTURE_BINDING_ARRAY` and `BUFFER_BINDING_ARRAY` exist as native-only options. Texture arrays list DX12/Vulkan/Metal; buffer arrays list DX12/Vulkan. These can reduce bind-group churn only after assets are grouped into stable, bounded descriptor sets and all fallbacks are retained.
-- Non-uniform sampled-texture/storage-buffer array indexing exists, but backend support is narrower and adapter-feature dependent. It should be a capability tier, not a baseline assumption.
-- Subgroup operations and mesh/task shaders are not exposed in this pinned 0.19.4 feature API. Do not write WGSL that assumes them. Re-evaluate these only as part of a tested `wgpu` upgrade.
-- The adapter's supported feature set is intersected with the application's request during device creation; all optional features need a clean fallback.
-
-References: [wgpu 0.19.4 feature declarations](https://github.com/gfx-rs/wgpu/blob/v0.19.4/wgpu-types/src/lib.rs), [DirectStorage samples and GPU decompression overview](https://github.com/microsoft/DirectStorage).
-
-## Recommended order after this PR's Hi-Z pass
-
-1. Profile the new per-view Hi-Z cost and far-tree rejection counts on a large world with several water views.
-2. Add GPU coarse-culling for static world-page placements/chunks, gated by compute + indirect capabilities; preserve the CPU fallback.
-3. Add finer meshlet-like indexed clusters only for measured high-cost large placements.
-4. Rework PCK payloads for GPU decompression only if a compatible independent-chunk codec and measurable CPU/decompression bottleneck justify it.
-5. Consider temporal reuse only for conservative positive visibility; never allow stale negative visibility to hide newly exposed geometry.
+- The branch includes CPU tests for odd-edge reversed-Z reduction, clear-hole
+  conservatism, meshlet triangle coverage, alpha-cutout non-simplification,
+  animation/blend policy, LOD cache round-trip, and the exact 1-pixel threshold.
+- The headless `hiz-gpu-check` validates the actual production WGSL on
+  software Vulkan, including half-resolution odd edges.
+- The PR's `PR checks and Windows build` workflow is the authoritative compile,
+  unit-test, GPU-regression and Windows-build check. At the time this
+  document was updated, that workflow had started but had not completed.
+- No performance claim is made. In particular, the direct-source single
+  dispatch may have higher depth bandwidth than a tiled SPD implementation,
+  and terrain-only occlusion limits which placements can be rejected.
+- This change deliberately preserves existing CPU fallbacks, blended curtain
+  order, alpha-sensitive topology, animated model handling, and native-derived
+  scenery distance/reflect/refract gates.
