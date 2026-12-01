@@ -1025,7 +1025,7 @@ impl CanopyFogGpu {
     }
 }
 
-const CANOPY_SHADER: &str = r#"
+pub(super) const CANOPY_SHADER: &str = r#"
 struct ShaftParams {
     eye: vec4<f32>,
     light_dir: vec4<f32>,
@@ -1548,13 +1548,14 @@ mod tests {
         assert!(!moon_term_enabled(true, false));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn temporal_shader_uses_object_motion_and_camera_reprojection_safely() {
-        assert!(CANOPY_SHADER.contains("temporal.flags.w != 0u"));
-        assert!(CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
-        assert!(CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
-        assert!(CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
-        assert!(CANOPY_SHADER.contains("motion_reprojection_rejected"));
+        assert!(gpu::CANOPY_SHADER.contains("temporal.flags.w != 0u"));
+        assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
+        assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
+        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
+        assert!(gpu::CANOPY_SHADER.contains("motion_reprojection_rejected"));
     }
 
     #[test]

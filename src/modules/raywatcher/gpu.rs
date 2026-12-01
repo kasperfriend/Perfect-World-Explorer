@@ -5742,12 +5742,10 @@ impl RaywatcherGpu {
         // Raywatcher main-view record path. Reflection/refraction views never
         // call this method. The setting is opt-in, so pipelines remain lazy.
         if settings.canopy_fog_enabled {
+            let render_extent = self.render_extent;
+            let resolution_scale = settings.canopy_resolution_scale;
             let canopy = self.canopy.get_or_insert_with(|| {
-                super::canopy::CanopyFogGpu::new(
-                    device,
-                    self.render_extent,
-                    settings.canopy_resolution_scale,
-                )
+                super::canopy::CanopyFogGpu::new(device, render_extent, resolution_scale)
             });
             canopy.record(
                 device,
