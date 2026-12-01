@@ -267,10 +267,9 @@ impl Pyramid {
             array_layer_count: Some(1),
         });
 
-        let base_bind_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Hi-Z depth-to-base-level bindings"),
-                entries: &[
+        let base_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Hi-Z depth-to-base-level bindings"),
+            entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::COMPUTE,
@@ -291,8 +290,8 @@ impl Pyramid {
                         },
                         count: None,
                     },
-                ],
-            });
+            ],
+        });
         let reduce_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Hi-Z level-to-level reduction bindings"),
@@ -334,12 +333,11 @@ impl Pyramid {
             label: Some("Hi-Z depth-to-base WGSL"),
             source: wgpu::ShaderSource::Wgsl(BASE_WGSL.into()),
         });
-        let base_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Hi-Z depth-to-base pipeline layout"),
-                bind_group_layouts: &[&base_bind_layout],
-                push_constant_ranges: &[],
-            });
+        let base_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Hi-Z depth-to-base pipeline layout"),
+            bind_group_layouts: &[&base_bind_layout],
+            push_constant_ranges: &[],
+        });
         let base_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Hi-Z depth-to-base reduction"),
             layout: Some(&base_pipeline_layout),
