@@ -95,6 +95,8 @@ fn page(right: bool, shared: bool) -> Page {
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,
+            lod1: world_objects::LodRange { start: 0, end: 3, geometric_error: 0.0 },
+            lod2: world_objects::LodRange { start: 0, end: 3, geometric_error: 0.0 },
             export_id: 1,
             order: u64::from(right),
             visibility: scenery_visibility::Visibility {
