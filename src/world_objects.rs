@@ -182,7 +182,8 @@ pub(crate) fn build_bmd_meshlet_lods(
                 bytemuck::cast_slice(&cluster_positions),
                 std::mem::size_of::<[f32; 3]>(),
                 0,
-            ).ok()?;
+            )
+            .ok()?;
             let mut relative_error = 0.0f32;
             let vertex_locks = vec![false; cluster_positions.len()];
             let attribute_weights = [1.0f32; 13];
