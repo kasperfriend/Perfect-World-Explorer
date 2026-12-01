@@ -1549,14 +1549,10 @@ fn run(
         meshlet_cache_hits,
         meshlet_build_micros as f64 / 1000.0,
     );
-    if pages > 0 {
-        if let Some(writer) = cache.take() {
-            if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
-                eprintln!("Whole-world cache publish failed: {error}");
-            }
-        }
-    }
-    let _ = tx.send(Message::Done {
+    // The pages have already been sent in FIFO order. Publish readiness as soon
+    // as the main thread has uploaded them; optional cache compression and fsync
+    // must not hold the visible world hostage.
+    let done = Message::Done {
         processed: limit,
         skipped,
         stats: DoneStats {
@@ -1586,6 +1582,14 @@ fn run(
         },
         world_draw_cmds,
     });
+    let _ = tx.send(done);
+    if pages > 0 {
+        if let Some(writer) = cache.take() {
+            if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
+                eprintln!("Whole-world cache publish failed: {error}");
+            }
+        }
+    }
     Ok(())
 }
 /// Compact world-space triangle extracted from a `Page` for Raywatcher's
