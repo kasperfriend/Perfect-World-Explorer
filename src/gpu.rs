@@ -2810,7 +2810,7 @@ impl Renderer {
             }
         };
         let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
-            &device, world_hiz.as_ref().map(|pyramid| pyramid.view()),
+            &device, world_hiz.as_ref().map(|pyramid| pyramid.texture()),
         ) {
             Ok(culler) => Some(culler),
             Err(error) => {
