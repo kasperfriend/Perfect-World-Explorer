@@ -689,6 +689,7 @@ mod tests {
                 angular_radius: 0.01,
                 intensity: 1.,
             },
+            celestial_shafts: super::frame::CelestialShafts::default(),
             lighting: LightingRecord::default(),
             bounces: 0,
             samples: 1,

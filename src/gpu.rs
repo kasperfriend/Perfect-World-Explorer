@@ -5039,10 +5039,11 @@ impl Renderer {
     /// Trace and filter this frame's rays, then write the result into the world
     /// target the upscaler reads.
     ///
-    /// Runs after the world pass and before the upscaler. Raywatcher never
-    /// changes the render extent, never disables upscaling and never touches
-    /// frame generation: the filtered ray image simply *is* the image the
-    /// upscaler reconstructs.
+    /// Runs once after the main world render and before the upscaler. The
+    /// world's reflection/refraction views have already completed inside
+    /// Renderer::render; this hook is not called from those per-view passes, so
+    /// Raywatcher's optional canopy dispatch is main-view only. Raywatcher never
+    /// changes the render extent, disables upscaling or touches frame generation.
     #[allow(clippy::too_many_arguments)]
     fn raywatcher_record(
         &mut self,
@@ -5685,6 +5686,24 @@ impl Renderer {
                 authored_rw,
                 region_light_rw.as_ref(),
             );
+        let celestial_shafts = crate::sky_time::evaluate(camera.time_of_day, authored_rw)
+            .map(|state| {
+                let sun_visible = state.sun_elevation > 0.03;
+                let moon_visible = !sun_visible && state.moon_elevation > 0.03;
+                crate::modules::raywatcher::frame::CelestialShafts {
+                    sun_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.sun_elevation,
+                        state.azimuth,
+                    )).normalize_or_zero(),
+                    moon_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.moon_elevation,
+                        state.azimuth,
+                    )).normalize_or_zero(),
+                    sun_visible,
+                    moon_visible,
+                }
+            })
+            .unwrap_or_default();
         let mut lighting = lighting;
         lighting.direction = cel_dir;
         lighting.diffuse = cel_col;
@@ -5721,6 +5740,7 @@ impl Renderer {
             frame: self.modules.raywatcher().frame_index(),
             history_valid: u32::from(!reset_history),
             sun,
+            celestial_shafts,
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,

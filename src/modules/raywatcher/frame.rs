@@ -630,6 +630,27 @@ pub fn tracked_celestial_light(
     )
 }
 
+/// Independently tracked sun/moon directions for effects that need both shafts.
+/// The moon is suppressed whenever the sun is above its horizon threshold.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CelestialShafts {
+    pub sun_direction: Vec3,
+    pub moon_direction: Vec3,
+    pub sun_visible: bool,
+    pub moon_visible: bool,
+}
+
+impl Default for CelestialShafts {
+    fn default() -> Self {
+        Self {
+            sun_direction: Vec3::Y,
+            moon_direction: Vec3::Y,
+            sun_visible: false,
+            moon_visible: false,
+        }
+    }
+}
+
 /// Everything one ray pass needs that is not in [`LightingRecord`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FrameParams {
@@ -659,6 +680,8 @@ pub struct FrameParams {
     /// resize.
     pub history_valid: u32,
     pub sun: Sun,
+    /// Actual ephemeris directions, not an inferred opposite-sun direction.
+    pub celestial_shafts: CelestialShafts,
     pub lighting: LightingRecord,
     /// Reflection ray budget per pixel.
     pub bounces: u32,

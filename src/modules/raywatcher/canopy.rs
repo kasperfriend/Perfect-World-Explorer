@@ -146,12 +146,27 @@ pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom)
 }
 
-pub const fn sun_term_enabled(sun_y: f32) -> bool {
-    sun_y > 0.0
+pub const fn sun_term_enabled(sun_visible: bool) -> bool {
+    sun_visible
 }
 
-pub const fn moon_term_enabled(sun_y: f32, moon_shafts: bool) -> bool {
-    moon_shafts && sun_y <= 0.0
+pub const fn moon_term_enabled(moon_visible: bool, moon_shafts: bool) -> bool {
+    moon_visible && moon_shafts
+}
+
+/// CPU reference for the shader dispatch cadence. The first frame, a forced
+/// refresh (camera relocation), or a wrapped frame delta at the interval refreshes.
+pub fn should_refresh_map(
+    frame: u32,
+    last_refresh: Option<u32>,
+    force_refresh: bool,
+    interval: u32,
+) -> bool {
+    force_refresh
+        || match last_refresh {
+            None => true,
+            Some(last) => frame.wrapping_sub(last) >= interval.max(1),
+        }
 }
 
 /// Reject stale fog history at cuts, invalid history, sky/depth discontinuities,
@@ -163,7 +178,7 @@ pub fn history_rejected(
     history_valid: bool,
     camera_teleported: bool,
 ) -> bool {
-    if motion_reprojection_rejected(0.0, 0.0) || !history_valid
+    if !history_valid
         || camera_teleported
         || !current_depth.is_finite()
         || !expected_previous_depth.is_finite()
@@ -201,14 +216,19 @@ struct FogParams {
     inv_view_projection: [[f32; 4]; 4],
     eye: [f32; 4],
     sun_dir: [f32; 4],
+    moon_dir: [f32; 4],
     sun_colour: [f32; 4],
     right: [f32; 4],
     up: [f32; 4],
-    map_center: [f32; 4],
+    sun_map_center: [f32; 4],
+    moon_right: [f32; 4],
+    moon_up: [f32; 4],
+    moon_map_center: [f32; 4],
     map_data: [f32; 4], // coverage, unused, unused, unused
     fog: [f32; 4],      // density, top height, shaft intensity, far distance
     extents: [u32; 4],  // render width/height, fog width/height
     quality: [u32; 4],  // frame, steps, moon enabled, scale
+    celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
 }
 
 /// Params for motion-vector reprojection, depth rejection and colour clamping.
@@ -218,6 +238,26 @@ struct TemporalParams {
     previous_vp_times_current_inverse: [[f32; 4]; 4],
     extents: [u32; 4], // render width/height, fog width/height
     flags: [u32; 4],   // valid, scale, frame, reserved
+}
+
+#[derive(Clone, Copy)]
+struct LightMapTransform {
+    center: Vec3,
+    direction: Vec3,
+    right: Vec3,
+    up: Vec3,
+}
+
+fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
+    let direction = if direction.length_squared() > 0.5 {
+        direction.normalize()
+    } else {
+        Vec3::Y
+    };
+    let axis = if direction.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+    let right = direction.cross(axis).normalize_or_zero();
+    let up = right.cross(direction).normalize_or_zero();
+    LightMapTransform { center, direction, right, up }
 }
 
 struct Targets {
@@ -426,6 +466,8 @@ pub(crate) struct CanopyFogGpu {
     previous_eye: Option<Vec3>,
     last_sun_refresh: Option<u32>,
     last_moon_refresh: Option<u32>,
+    sun_map_transform: Option<LightMapTransform>,
+    moon_map_transform: Option<LightMapTransform>,
     pipeline_compile_ms: f64,
     active: bool,
 }
@@ -556,6 +598,8 @@ impl CanopyFogGpu {
             previous_eye: None,
             last_sun_refresh: None,
             last_moon_refresh: None,
+            sun_map_transform: None,
+            moon_map_transform: None,
             pipeline_compile_ms,
             active: false,
         }
@@ -579,6 +623,8 @@ impl CanopyFogGpu {
         self.previous_eye = None;
         self.last_sun_refresh = None;
         self.last_moon_refresh = None;
+        self.sun_map_transform = None;
+        self.moon_map_transform = None;
     }
 
     pub(crate) fn invalidate_history(&mut self) {
@@ -590,7 +636,7 @@ impl CanopyFogGpu {
     fn compute_bind_group(
         &self,
         device: &wgpu::Device,
-        scene: &super::super::super::gpu::SceneBuffers,
+        scene: &super::super::gpu::SceneBuffers,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         motion_coverage: &wgpu::TextureView,
@@ -648,34 +694,36 @@ impl CanopyFogGpu {
             return;
         }
         let eye = frame.eye;
-        let sun_dir = frame.sun.direction.normalize_or_zero();
-        if sun_dir.length_squared() < 0.5 {
-            return;
-        }
-        let axis = if sun_dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-        let right = sun_dir.cross(axis).normalize_or_zero();
-        let up = right.cross(sun_dir).normalize_or_zero();
+        let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
+        let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
+        let sun_candidate = light_map_transform(eye, sun_dir);
+        let moon_candidate = light_map_transform(eye, moon_dir);
         let moved_far = self
             .previous_eye
             .is_some_and(|old| old.distance(eye) > 192.0);
         let force_map_refresh = self.previous_eye.is_none() || moved_far;
-        let sun_active = sun_term_enabled(sun_dir.y);
-        let moon_active = moon_term_enabled(sun_dir.y, settings.canopy_moon_shafts);
+        let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible) && sun_dir.y > 0.0;
+        let moon_active = moon_term_enabled(
+            frame.celestial_shafts.moon_visible,
+            settings.canopy_moon_shafts,
+        ) && moon_dir.y > 0.0;
 
         let quality = settings.canopy_sun_quality;
-        let sun_refresh = force_map_refresh
-            || self.last_sun_refresh.is_none()
-            || frame.frame.wrapping_sub(self.last_sun_refresh.unwrap_or(0))
-                >= quality.sun_refresh_frames();
-        let moon_refresh = force_map_refresh
-            || self.last_moon_refresh.is_none()
-            || frame.frame.wrapping_sub(self.last_moon_refresh.unwrap_or(0)) >= 4;
+        let sun_refresh = self.sun_map_transform.is_none()
+            || should_refresh_map(
+                frame.frame,
+                self.last_sun_refresh,
+                force_map_refresh,
+                quality.sun_refresh_frames(),
+            );
+        let moon_refresh = self.moon_map_transform.is_none()
+            || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 4);
 
-        let make_shaft_params = |direction: Vec3| ShaftParams {
-            eye: eye.extend(1.0).to_array(),
-            light_dir: direction.extend(0.0).to_array(),
-            right: right.extend(0.0).to_array(),
-            up: up.extend(0.0).to_array(),
+        let make_shaft_params = |transform: LightMapTransform| ShaftParams {
+            eye: transform.center.extend(1.0).to_array(),
+            light_dir: transform.direction.extend(0.0).to_array(),
+            right: transform.right.extend(0.0).to_array(),
+            up: transform.up.extend(0.0).to_array(),
             map: [
                 SHAFT_MAP_COVERAGE,
                 SHAFT_MAX_DISTANCE,
@@ -683,27 +731,48 @@ impl CanopyFogGpu {
                 scene.counts.nodes as f32,
             ],
         };
-        queue.write_buffer(
-            &self.shaft_sun_params,
-            0,
-            bytemuck::bytes_of(&make_shaft_params(sun_dir)),
-        );
-        queue.write_buffer(
-            &self.shaft_moon_params,
-            0,
-            bytemuck::bytes_of(&make_shaft_params(-sun_dir)),
-        );
+        if sun_active {
+            if sun_refresh {
+                self.sun_map_transform = Some(sun_candidate);
+                queue.write_buffer(
+                    &self.shaft_sun_params,
+                    0,
+                    bytemuck::bytes_of(&make_shaft_params(sun_candidate)),
+                );
+            }
+        } else {
+            self.last_sun_refresh = None;
+        }
+        if moon_active {
+            if moon_refresh {
+                self.moon_map_transform = Some(moon_candidate);
+                queue.write_buffer(
+                    &self.shaft_moon_params,
+                    0,
+                    bytemuck::bytes_of(&make_shaft_params(moon_candidate)),
+                );
+            }
+        } else {
+            self.last_moon_refresh = None;
+        }
 
+        // Keep each cached texture paired with the exact projection that generated it.
+        let sun_map = self.sun_map_transform.unwrap_or(sun_candidate);
+        let moon_map = self.moon_map_transform.unwrap_or(moon_candidate);
         let scale = self.scale;
         let (fw, fh) = self.fog_extent;
         let fog_params = FogParams {
             inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
             eye: eye.extend(1.0).to_array(),
-            sun_dir: sun_dir.extend(0.0).to_array(),
+            sun_dir: sun_map.direction.extend(0.0).to_array(),
+            moon_dir: moon_map.direction.extend(0.0).to_array(),
             sun_colour: (frame.sun.colour * frame.sun.intensity).extend(0.0).to_array(),
-            right: right.extend(0.0).to_array(),
-            up: up.extend(0.0).to_array(),
-            map_center: eye.extend(1.0).to_array(),
+            right: sun_map.right.extend(0.0).to_array(),
+            up: sun_map.up.extend(0.0).to_array(),
+            sun_map_center: sun_map.center.extend(1.0).to_array(),
+            moon_right: moon_map.right.extend(0.0).to_array(),
+            moon_up: moon_map.up.extend(0.0).to_array(),
+            moon_map_center: moon_map.center.extend(1.0).to_array(),
             map_data: [SHAFT_MAP_COVERAGE, SHAFT_MAX_DISTANCE, 0.0, 0.0],
             fog: [
                 settings.canopy_fog_density,
@@ -722,6 +791,12 @@ impl CanopyFogGpu {
                 quality.fog_steps(),
                 u32::from(settings.canopy_moon_shafts),
                 scale,
+            ],
+            celestial: [
+                u32::from(sun_active),
+                u32::from(moon_active),
+                0,
+                0,
             ],
         };
         queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
@@ -961,14 +1036,19 @@ struct FogParams {
     inv_view_projection: mat4x4<f32>,
     eye: vec4<f32>,
     sun_dir: vec4<f32>,
+    moon_dir: vec4<f32>,
     sun_colour: vec4<f32>,
     right: vec4<f32>,
     up: vec4<f32>,
-    map_center: vec4<f32>,
+    sun_map_center: vec4<f32>,
+    moon_right: vec4<f32>,
+    moon_up: vec4<f32>,
+    moon_map_center: vec4<f32>,
     map_data: vec4<f32>,
     fog: vec4<f32>,
     extents: vec4<u32>,
     quality: vec4<u32>,
+    celestial: vec4<u32>,
 };
 struct TemporalParams {
     previous_vp_times_current_inverse: mat4x4<f32>,
@@ -1168,11 +1248,11 @@ fn hash_noise(p: vec3<f32>, frame_index: u32) -> f32 {
     return 0.80 + 0.20 * (0.5 + 0.5 * wave);
 }
 
-fn map_uv(world: vec3<f32>) -> vec2<f32> {
-    let rel = world - fog.map_center.xyz;
+fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
+    let rel = world - center;
     return vec2<f32>(
-        dot(rel, fog.right.xyz) / fog.map_data.x + 0.5,
-        dot(rel, fog.up.xyz) / fog.map_data.x + 0.5
+        dot(rel, right) / fog.map_data.x + 0.5,
+        dot(rel, up) / fog.map_data.x + 0.5
     );
 }
 
@@ -1224,8 +1304,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     var previous_t = 0.0;
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
-    let sun_on = fog.sun_dir.y > 0.0;
-    let moon_on = fog.quality.z != 0u && fog.sun_dir.y <= 0.0;
+    let sun_on = fog.celestial.x != 0u;
+    let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u;
     for (var step = 0u; step < steps; step = step + 1u) {
         let u = (f32(step) + jitter) / f32(steps);
         let t = max_distance * pow(clamp(u, 0.0, 1.0), 1.65);
@@ -1235,21 +1315,25 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
         if density <= 1e-6 { continue; }
-        let shaft_uv = map_uv(world);
-        let shaft_origin = fog.map_center.xyz
-            + fog.right.xyz * ((shaft_uv.x - 0.5) * fog.map_data.x)
-            + fog.up.xyz * ((shaft_uv.y - 0.5) * fog.map_data.x);
+        let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
+        let sun_origin = fog.sun_map_center.xyz
+            + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
+            + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
         var source = vec3<f32>(0.0);
         if sun_on {
-            let sun_sample_depth = dot(world - shaft_origin, fog.sun_dir.xyz);
-            let visibility = map_visibility(sun_map, shaft_uv, sun_sample_depth);
+            let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
+            let visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
             let phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.6) * 12.5663706;
             source += fog.sun_colour.rgb * phase * visibility * fog.fog.z;
         }
         if moon_on {
-            let moon_sample_depth = dot(world - shaft_origin, -fog.sun_dir.xyz);
-            let visibility = map_visibility(moon_map, shaft_uv, moon_sample_depth);
-            let phase = phase_hg(dot(ray_dir, -fog.sun_dir.xyz), 0.3) * 12.5663706;
+            let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
+            let moon_origin = fog.moon_map_center.xyz
+                + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
+                + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
+            let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
+            let visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
+            let phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
             source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * phase * visibility * fog.fog.z);
         }
         let attenuation = exp(-density * segment);
@@ -1431,6 +1515,17 @@ mod tests {
     }
 
     #[test]
+    fn shaft_map_refresh_obeys_quality_and_wraparound_cadence() {
+        assert!(should_refresh_map(10, None, false, 2));
+        assert!(!should_refresh_map(11, Some(10), false, 2));
+        assert!(should_refresh_map(12, Some(10), false, 2));
+        assert!(!should_refresh_map(13, Some(10), false, 4));
+        assert!(should_refresh_map(14, Some(10), false, 4));
+        assert!(should_refresh_map(11, Some(10), true, 4));
+        assert!(should_refresh_map(1, Some(u32::MAX), false, 2));
+    }
+
+    #[test]
     fn phase_function_matches_isotropic_and_forward_scattering_values() {
         let isotropic = phase_hg(0.0, 0.0);
         assert!((isotropic - 1.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-6);
@@ -1440,11 +1535,11 @@ mod tests {
 
     #[test]
     fn sun_and_moon_terms_are_mutually_gated_by_the_horizon() {
-        assert!(sun_term_enabled(0.01));
-        assert!(!sun_term_enabled(-0.01));
-        assert!(!moon_term_enabled(0.01, true));
-        assert!(moon_term_enabled(-0.01, true));
-        assert!(!moon_term_enabled(-0.01, false));
+        assert!(sun_term_enabled(true));
+        assert!(!sun_term_enabled(false));
+        assert!(!moon_term_enabled(false, true), "moon is gated while the sun is up");
+        assert!(moon_term_enabled(true, true));
+        assert!(!moon_term_enabled(true, false));
     }
 
     #[test]
