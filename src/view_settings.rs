@@ -405,7 +405,7 @@ impl ViewSettings {
         // the other in the file, so resolve the pair after the key loop.
         let mut legacy_fsr_bare = false;
         let mut legacy_fsr_version: Option<u32> = None;
-        for line in text.lines().take(100) {
+        for line in text.lines().take(128) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
