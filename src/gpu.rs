@@ -9020,8 +9020,6 @@ pub fn run(
                     };
                     let explicit_options_rebuild = want_world
                         && std::mem::take(&mut world_rebuild_requested);
-                    let build_options_changed = world_enabled
-                        && active_world_build_options != Some(build_options);
                     if want_world != world_enabled || explicit_options_rebuild {
                         world_enabled=want_world;
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
