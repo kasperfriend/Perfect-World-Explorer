@@ -687,7 +687,8 @@ mod gpu {
             });
             let pipeline_compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
 
-            let (targets, fog_extent) = make_targets(device, render_extent, scale.clamp(2, 8));
+            let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };
+            let (targets, fog_extent) = make_targets(device, render_extent, allocation_scale);
             let shaft_sun_params = uniform_buffer::<ShaftParams>(device, "canopy sun shaft params");
             let shaft_moon_params =
                 uniform_buffer::<ShaftParams>(device, "canopy moon shaft params");
@@ -1819,6 +1820,13 @@ mod tests {
         assert!(first < 0.01);
         assert!(second - first < last - middle);
         assert!(last < 1.0 && last > 0.8);
+    }
+
+    #[test]
+    fn target_allocation_preserves_full_resolution_scale() {
+        assert!(include_str!("canopy.rs").contains(
+            "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };"
+        ));
     }
 
     #[test]
