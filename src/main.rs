@@ -4447,7 +4447,7 @@ fn main() {
     // change that actually takes the time. The old process hides its own copy as
     // soon as the child publishes its HWND.
     #[cfg(windows)]
-    let loading = if viewer_mode && !host_child {
+    let loading = if viewer_mode && !world_handoff::is_handoff_child() {
         let resolved = world_catalog::resolve(&path, Some(&selected_world)).ok();
         let element = resolved
             .as_ref()
@@ -4588,111 +4588,107 @@ fn main() {
         }
     })
     .and_then(|result| result);
-    if let Ok(exit) = run_result {
-        #[cfg(windows)]
-        match exit {
-            gpu::RunExit::HandoffComplete => {
-                // This process may be the original HWND owner or an earlier
-                // replacement. The owner pumps messages; descendants wait for
-                // the same host to be destroyed.
-                windows_setup::wait_for_host_close(host_window, host_owner);
-            }
-            gpu::RunExit::CloseHost => {
-                windows_setup::request_host_close(host_window);
-                if host_owner {
-                    windows_setup::wait_for_host_close(host_window, true);
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = exit;
-    } else if let Err(error) = run_result {
-        if world_load::post_load_failure_decision(&preferred_world, viewer_mode)
-            == world_load::PostLoadDecision::RestartMainWorld
-        {
-            // Same rule as the terrain fallback above: restart on the main
-            // world, but leave `selected_world` alone so the map the user chose
-            // is tried again on the next launch instead of being forgotten.
-            if let Err(save_error) = saved.save() {
-                eprintln!("Could not persist the recovered main-world session: {save_error}");
-            }
-            let notice = format!(
-                "Map {} failed after loading. The explorer is restarting in the main world.\n\n{error}",
-                preferred_world
-            );
-            eprintln!("{notice}");
-            let restarted = env::current_exe()
-                .map_err(|e| e.to_string())
-                .and_then(|exe| {
-                    let mut command = std::process::Command::new(exe);
-                    command.arg(&client_root).arg("--world").arg("world");
-                    #[cfg(windows)]
-                    command
-                        .arg("--host-window")
-                        .arg(host_window.to_string())
-                        .arg("--host-child");
-                    world_handoff::clear_child_environment(&mut command);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        // Do not flash a console window behind the GUI restart.
-                        command.creation_flags(0x08000000);
-                    }
-                    command
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|restart_error| restart_error.to_string())
-                });
-            match restarted {
-                Ok(()) => {
-                    // Publish after the fresh process exists. The parent sees a
-                    // progress notice and readiness, so it exits its overlay
-                    // instead of leaving a second window with a failure dialog.
-                    // The restart deliberately inherits no handoff files.
-                    world_handoff::publish_progress(&notice);
-                    world_handoff::signal_ready();
-                    #[cfg(windows)]
-                    if !host_child {
-                        windows_setup::show_error(&notice);
-                    }
-                    #[cfg(windows)]
+    match run_result {
+        Ok(exit) => {
+            #[cfg(windows)]
+            match exit {
+                gpu::RunExit::HandoffComplete => {
+                    // The original process owns the HWND; replacement processes
+                    // stay alive until that same host is closed by the user.
                     windows_setup::wait_for_host_close(host_window, host_owner);
-                    return;
                 }
-                Err(restart_error) => {
-                    let fatal =
-                        format!("{notice}\n\nCould not restart the explorer: {restart_error}");
-                    world_handoff::publish_failure(&fatal);
-                    eprintln!("Error: {fatal}");
-                    #[cfg(windows)]
-                    {
-                        if !host_child {
-                            windows_setup::show_error(&fatal);
-                        }
-                        if host_owner {
-                            windows_setup::close_host_window(host_window);
-                        } else if host_child && !world_handoff::is_handoff_child() {
-                            windows_setup::request_host_close(host_window);
-                        }
+                gpu::RunExit::CloseHost => {
+                    windows_setup::request_host_close(host_window);
+                    if host_owner {
+                        windows_setup::wait_for_host_close(host_window, true);
                     }
-                    std::process::exit(1);
                 }
             }
+            #[cfg(not(windows))]
+            let _ = exit;
         }
-        world_handoff::publish_failure(&error);
-        eprintln!("Error: {error}");
-        #[cfg(windows)]
-        {
-            if !host_child {
-                windows_setup::show_error(&error);
+        Err(error) => {
+            if world_load::post_load_failure_decision(&preferred_world, viewer_mode)
+                == world_load::PostLoadDecision::RestartMainWorld
+            {
+                // Restart in the main world without replacing the user's
+                // selected-world preference or creating another top-level HWND.
+                if let Err(save_error) = saved.save() {
+                    eprintln!("Could not persist the recovered main-world session: {save_error}");
+                }
+                let notice = format!(
+                    "Map {} failed after loading. The explorer is restarting in the main world.\n\n{error}",
+                    preferred_world
+                );
+                eprintln!("{notice}");
+                let restarted = env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| {
+                        let mut command = std::process::Command::new(exe);
+                        command.arg(&client_root).arg("--world").arg("world");
+                        #[cfg(windows)]
+                        command
+                            .arg("--host-window")
+                            .arg(host_window.to_string())
+                            .arg("--host-child");
+                        world_handoff::clear_child_environment(&mut command);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            command.creation_flags(0x08000000);
+                        }
+                        command
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|restart_error| restart_error.to_string())
+                    });
+                match restarted {
+                    Ok(()) => {
+                        world_handoff::publish_progress(&notice);
+                        world_handoff::signal_ready();
+                        #[cfg(windows)]
+                        if !host_child {
+                            windows_setup::show_error(&notice);
+                        }
+                        #[cfg(windows)]
+                        windows_setup::wait_for_host_close(host_window, host_owner);
+                        return;
+                    }
+                    Err(restart_error) => {
+                        let fatal =
+                            format!("{notice}\n\nCould not restart the explorer: {restart_error}");
+                        world_handoff::publish_failure(&fatal);
+                        eprintln!("Error: {fatal}");
+                        #[cfg(windows)]
+                        {
+                            if !host_child {
+                                windows_setup::show_error(&fatal);
+                            }
+                            if host_owner {
+                                windows_setup::close_host_window(host_window);
+                            } else if host_child && !world_handoff::is_handoff_child() {
+                                windows_setup::request_host_close(host_window);
+                            }
+                        }
+                        std::process::exit(1);
+                    }
+                }
             }
-            if host_owner {
-                windows_setup::close_host_window(host_window);
-            } else if host_child && !world_handoff::is_handoff_child() {
-                windows_setup::request_host_close(host_window);
+            world_handoff::publish_failure(&error);
+            eprintln!("Error: {error}");
+            #[cfg(windows)]
+            {
+                if !host_child {
+                    windows_setup::show_error(&error);
+                }
+                if host_owner {
+                    windows_setup::close_host_window(host_window);
+                } else if host_child && !world_handoff::is_handoff_child() {
+                    windows_setup::request_host_close(host_window);
+                }
             }
+            std::process::exit(1);
         }
-        std::process::exit(1);
     }
 }
 
