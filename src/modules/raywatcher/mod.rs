@@ -520,11 +520,7 @@ impl Raywatcher {
                 });
         });
         ui.checkbox(&mut settings.canopy_moon_shafts, "Moon shafts at night");
-        ui.add(
-            egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=0.20)
-                .text("Fog density")
-                
-        );
+        ui.add(egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=0.20).text("Fog density"));
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
                 .text("Fog top height"),
@@ -758,20 +754,48 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "debug_view={}", self.settings.debug_view.token())
             .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_fog_enabled={}", u8::from(self.settings.canopy_fog_enabled))
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_sun_quality={}", self.settings.canopy_sun_quality.token())
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_moon_shafts={}", u8::from(self.settings.canopy_moon_shafts))
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_fog_density={}", self.settings.canopy_fog_density)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_fog_top_height={}", self.settings.canopy_fog_top_height)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_shaft_intensity={}", self.settings.canopy_shaft_intensity)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_resolution_scale={}", self.settings.canopy_resolution_scale)
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_enabled={}",
+            u8::from(self.settings.canopy_fog_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_sun_quality={}",
+            self.settings.canopy_sun_quality.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_moon_shafts={}",
+            u8::from(self.settings.canopy_moon_shafts)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_density={}",
+            self.settings.canopy_fog_density
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_top_height={}",
+            self.settings.canopy_fog_top_height
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_shaft_intensity={}",
+            self.settings.canopy_shaft_intensity
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_resolution_scale={}",
+            self.settings.canopy_resolution_scale
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         let effects = self.settings.effects;
         for (name, on) in [
             ("shadows", effects.shadows),

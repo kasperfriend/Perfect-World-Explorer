@@ -471,7 +471,8 @@ impl Settings {
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
         self.canopy_fog_density = finite_or(self.canopy_fog_density, 0.035).clamp(0.0, 0.20);
-        self.canopy_fog_top_height = finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
+        self.canopy_fog_top_height =
+            finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
         self.canopy_shaft_intensity = finite_or(self.canopy_shaft_intensity, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;

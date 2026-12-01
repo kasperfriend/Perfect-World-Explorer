@@ -491,11 +491,7 @@ mod gpu {
     impl CanopyFogGpu {
         /// Pipelines are created only when the user enables canopy fog for the
         /// first time. This is intentionally not part of Raywatcher's boot bundle.
-        pub(crate) fn new(
-            device: &wgpu::Device,
-            render_extent: (u32, u32),
-            scale: u32,
-        ) -> Self {
+        pub(crate) fn new(device: &wgpu::Device, render_extent: (u32, u32), scale: u32) -> Self {
             let compile_started = Instant::now();
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("raywatcher canopy transmittance shafts"),
@@ -511,14 +507,46 @@ mod gpu {
                     storage_buffer_entry(4),
                     storage_buffer_entry(5),
                     storage_buffer_entry(6),
-                    texture_entry(7, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Depth),
-                    texture_entry(8, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(9, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(10, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(11, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(12, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(13, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                    texture_entry(14, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture_entry(
+                        7,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Depth,
+                    ),
+                    texture_entry(
+                        8,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        9,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        10,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        11,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        12,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        13,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_entry(
+                        14,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
                     storage_entry(15, wgpu::TextureFormat::Rgba16Float),
                     storage_entry(16, wgpu::TextureFormat::Rgba16Float),
                     storage_entry(17, wgpu::TextureFormat::Rgba16Float),
@@ -531,30 +559,33 @@ mod gpu {
                 bind_group_layouts: &[&layout],
                 push_constant_ranges: &[],
             });
-            let shaft_sun_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher canopy sun shaft map"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "shaft_map_sun",
-            });
-            let shaft_moon_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher canopy moon shaft map"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "shaft_map_moon",
-            });
+            let shaft_sun_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher canopy sun shaft map"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: "shaft_map_sun",
+                });
+            let shaft_moon_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher canopy moon shaft map"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: "shaft_map_moon",
+                });
             let fog_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("raywatcher canopy quarter-resolution fog march"),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: "fog_march",
             });
-            let temporal_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher canopy temporal reprojection"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: "temporal_fog",
-            });
+            let temporal_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher canopy temporal reprojection"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: "temporal_fog",
+                });
 
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -585,7 +616,8 @@ mod gpu {
 
             let (targets, fog_extent) = make_targets(device, render_extent, scale.clamp(2, 8));
             let shaft_sun_params = uniform_buffer::<ShaftParams>(device, "canopy sun shaft params");
-            let shaft_moon_params = uniform_buffer::<ShaftParams>(device, "canopy moon shaft params");
+            let shaft_moon_params =
+                uniform_buffer::<ShaftParams>(device, "canopy moon shaft params");
             let fog_params = uniform_buffer::<FogParams>(device, "canopy fog params");
             let temporal_params =
                 uniform_buffer::<TemporalParams>(device, "canopy temporal params");
@@ -664,26 +696,94 @@ mod gpu {
                 label: Some("raywatcher canopy frame bindings"),
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: sun_uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.fog_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.temporal_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: scene.triangles.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: scene.nodes.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: scene.order.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: scene.materials.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(depth) },
-                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.targets.sun_view) },
-                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.targets.moon_view) },
-                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(motion) },
-                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(motion_coverage) },
-                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.targets.raw_view) },
-                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&self.targets.history_views[history_read]) },
-                    wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&self.targets.history_depth_views[history_read]) },
-                    wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&self.targets.sun_view) },
-                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&self.targets.moon_view) },
-                    wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&self.targets.raw_view) },
-                    wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&self.targets.history_views[history_write]) },
-                    wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&self.targets.history_depth_views[history_write]) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: sun_uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.fog_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.temporal_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scene.triangles.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scene.nodes.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: scene.order.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: scene.materials.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.sun_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.moon_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(motion),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(motion_coverage),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_views[history_read],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_depth_views[history_read],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.sun_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.moon_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_views[history_write],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 19,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_depth_views[history_write],
+                        ),
+                    },
                 ],
             })
         }
@@ -707,7 +807,9 @@ mod gpu {
             self.resize(device, frame.extent, settings.canopy_resolution_scale);
             self.active = false;
             if scene.counts.nodes == 0 || scene.counts.triangles == 0 {
-                eprintln!("[Raywatcher][Canopy] skipped: compute BVH is unavailable for this scene");
+                eprintln!(
+                    "[Raywatcher][Canopy] skipped: compute BVH is unavailable for this scene"
+                );
                 return;
             }
             let eye = frame.eye;
@@ -719,7 +821,8 @@ mod gpu {
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible) && sun_dir.y > 0.0;
+            let sun_active =
+                sun_term_enabled(frame.celestial_shafts.sun_visible) && sun_dir.y > 0.0;
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
@@ -783,7 +886,9 @@ mod gpu {
                 eye: eye.extend(1.0).to_array(),
                 sun_dir: sun_map.direction.extend(0.0).to_array(),
                 moon_dir: moon_map.direction.extend(0.0).to_array(),
-                sun_colour: (frame.sun.colour * frame.sun.intensity).extend(0.0).to_array(),
+                sun_colour: (frame.sun.colour * frame.sun.intensity)
+                    .extend(0.0)
+                    .to_array(),
                 right: sun_map.right.extend(0.0).to_array(),
                 up: sun_map.up.extend(0.0).to_array(),
                 sun_map_center: sun_map.center.extend(1.0).to_array(),
@@ -797,24 +902,14 @@ mod gpu {
                     settings.canopy_shaft_intensity,
                     frame.far.min(SHAFT_MAX_DISTANCE),
                 ],
-                extents: [
-                    frame.extent.0,
-                    frame.extent.1,
-                    fw,
-                    fh,
-                ],
+                extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
                     frame.frame,
                     quality.fog_steps(),
                     u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
-                celestial: [
-                    u32::from(sun_active),
-                    u32::from(moon_active),
-                    0,
-                    0,
-                ],
+                celestial: [u32::from(sun_active), u32::from(moon_active), 0, 0],
             };
             queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
 
@@ -822,11 +917,13 @@ mod gpu {
             let history_write = 1 - history_read;
             let camera_reset = frame.history_valid == 0 || moved_far;
             let history_valid = self.previous_view_projection.is_some() && !camera_reset;
-            let previous_vp = self.previous_view_projection.unwrap_or(unjittered_view_projection);
-            let previous_vp_times_current_inverse =
-                previous_vp * frame.inv_view_projection;
+            let previous_vp = self
+                .previous_view_projection
+                .unwrap_or(unjittered_view_projection);
+            let previous_vp_times_current_inverse = previous_vp * frame.inv_view_projection;
             let temporal_params = TemporalParams {
-                previous_vp_times_current_inverse: previous_vp_times_current_inverse.to_cols_array_2d(),
+                previous_vp_times_current_inverse: previous_vp_times_current_inverse
+                    .to_cols_array_2d(),
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 flags: [
                     u32::from(history_valid),
@@ -866,8 +963,12 @@ mod gpu {
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_START);
             }
-            if !sun_active { self.last_sun_refresh = None; }
-            if !moon_active { self.last_moon_refresh = None; }
+            if !sun_active {
+                self.last_sun_refresh = None;
+            }
+            if !moon_active {
+                self.last_moon_refresh = None;
+            }
             if sun_active && sun_refresh {
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -946,7 +1047,11 @@ mod gpu {
                 return;
             }
             let format = destination.format();
-            if !self.composite_pipelines.iter().any(|(known, _)| *known == format) {
+            if !self
+                .composite_pipelines
+                .iter()
+                .any(|(known, _)| *known == format)
+            {
                 let pipeline_started = Instant::now();
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy composite layout"),
@@ -994,7 +1099,10 @@ mod gpu {
                     self.pipeline_compile_ms
                 );
             }
-            let Some((_, pipeline)) = self.composite_pipelines.iter().find(|(known, _)| *known == format)
+            let Some((_, pipeline)) = self
+                .composite_pipelines
+                .iter()
+                .find(|(known, _)| *known == format)
             else {
                 return;
             };
@@ -1502,7 +1610,6 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(scatter, opacity);
 }
 "#;
-
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1559,7 +1666,10 @@ mod tests {
     fn sun_and_moon_terms_are_mutually_gated_by_the_horizon() {
         assert!(sun_term_enabled(true));
         assert!(!sun_term_enabled(false));
-        assert!(!moon_term_enabled(false, true), "moon is gated while the sun is up");
+        assert!(
+            !moon_term_enabled(false, true),
+            "moon is gated while the sun is up"
+        );
         assert!(moon_term_enabled(true, true));
         assert!(!moon_term_enabled(true, false));
     }
@@ -1603,10 +1713,26 @@ mod tests {
     fn leaf_opacity_multiplies_transmittance_and_solids_stop_it() {
         let result = accumulate_transmittance(
             [
-                TransmittanceHit { distance: 2.0, opacity: 0.25, solid: false },
-                TransmittanceHit { distance: 4.0, opacity: 0.40, solid: false },
-                TransmittanceHit { distance: 8.0, opacity: 1.0, solid: true },
-                TransmittanceHit { distance: 9.0, opacity: 0.9, solid: false },
+                TransmittanceHit {
+                    distance: 2.0,
+                    opacity: 0.25,
+                    solid: false,
+                },
+                TransmittanceHit {
+                    distance: 4.0,
+                    opacity: 0.40,
+                    solid: false,
+                },
+                TransmittanceHit {
+                    distance: 8.0,
+                    opacity: 1.0,
+                    solid: true,
+                },
+                TransmittanceHit {
+                    distance: 9.0,
+                    opacity: 0.9,
+                    solid: false,
+                },
             ],
             100.0,
         );
@@ -1617,7 +1743,11 @@ mod tests {
     #[test]
     fn no_solid_hit_keeps_the_ray_open_to_max_distance() {
         let result = accumulate_transmittance(
-            [TransmittanceHit { distance: 5.0, opacity: 0.5, solid: false }],
+            [TransmittanceHit {
+                distance: 5.0,
+                opacity: 0.5,
+                solid: false,
+            }],
             64.0,
         );
         assert_eq!(result.first_solid_depth, 64.0);
