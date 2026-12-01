@@ -42,6 +42,8 @@ pub(crate) fn identity(
     ornaments: &[Ornament],
     order: &[usize],
     vertex_limit: usize,
+    meshopt_lods: bool,
+    gpu_cache_upload: bool,
 ) -> Option<[u8; 32]> {
     if [
         "PW_WORLD_KEEP_ORDER_TEST",
@@ -55,10 +57,13 @@ pub(crate) fn identity(
     }
     let root = element.canonicalize().ok()?;
     let mut hash = Sha256::new();
-    hash.update(b"PWWORLD-FINAL-PAGES-V3");
+    hash.update(b"PWWORLD-FINAL-PAGES-V4");
     hash.update(FORMAT.to_le_bytes());
-    // The same source world has different baked index streams in meshopt mode.
-    hash.update([u8::from(crate::world_objects::meshopt_lods_enabled())]);
+    // These options change the baked page layout or optional upload sidecar.
+    hash.update([
+        u8::from(meshopt_lods),
+        u8::from(gpu_cache_upload),
+    ]);
     hash.update((std::mem::size_of::<crate::gpu::Vertex>() as u64).to_le_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
     hash.update(root.to_string_lossy().as_bytes());
@@ -120,11 +125,12 @@ pub(crate) struct Writer {
     final_dir: PathBuf,
     pages_file: Option<File>,
     gpu_file: Option<File>,
+    gpu_upload_enabled: bool,
     pages: usize,
     published: bool,
 }
 impl Writer {
-    pub(crate) fn new(key: [u8; 32]) -> std::io::Result<Self> {
+    pub(crate) fn new(key: [u8; 32], gpu_upload_enabled: bool) -> std::io::Result<Self> {
         let parent = cache_root();
         fs::create_dir_all(&parent)?;
         let final_dir = final_dir(&key);
@@ -154,6 +160,7 @@ impl Writer {
             final_dir,
             pages_file: Some(pages_file),
             gpu_file: Some(gpu_file),
+            gpu_upload_enabled,
             pages: 0,
             published: false,
         })
@@ -163,7 +170,7 @@ impl Writer {
         // every 4 MiB segment compresses with the vendored GDeflate CPU codec;
         // otherwise the ordinary checksummed CPU page stream remains complete.
         let gpu_meta = if let Some(gpu_file) = self.gpu_file.as_mut() {
-            append_gpu_page_payload(gpu_file, page)?
+            append_gpu_page_payload(gpu_file, page, self.gpu_upload_enabled)?
         } else {
             None
         };
@@ -446,19 +453,11 @@ fn build_gpu_page_payload(
 fn append_gpu_page_payload(
     gpu_file: &mut File,
     page: &Page,
+    enabled: bool,
 ) -> std::io::Result<Option<GpuPageUploadMeta>> {
     // This sidecar performs another full GDeflate encode of each page during
-    // the cold build. It is useful only when a later warm load can use the
-    // DirectStorage GPU destination path, so keep it opt-in instead of charging
-    // every first load for an optional upload optimisation.
-    let enabled = std::env::var("PW_WORLD_GPU_CACHE_UPLOAD")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
+    // the cold build. It is controlled by the persisted Settings → World
+    // option, not by a process environment variable.
     if !enabled {
         return Ok(None);
     }
