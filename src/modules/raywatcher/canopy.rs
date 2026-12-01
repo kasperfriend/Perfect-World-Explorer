@@ -1408,7 +1408,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let uv = (vec2<f32>(full_pixel) + vec2<f32>(0.5)) / vec2<f32>(rw, rh);
+    let uv = (vec2<f32>(full_pixel) + vec2<f32>(0.5)) / vec2<f32>(f32(rw), f32(rh));
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     // Reversed-Z has its far plane at zero. A tiny positive depth avoids the
     // w=0 direction-at-infinity singularity on infinite-far projections.
@@ -1501,7 +1501,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         if !used_object_motion {
-            let uv = center / vec2<f32>(rw, rh);
+            let uv = center / vec2<f32>(f32(rw), f32(rh));
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
                 * vec4<f32>(ndc, current_depth, 1.0);
@@ -1521,7 +1521,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             && source_pixel.x < f32(rw) && source_pixel.y < f32(rh);
         if in_bounds && !motion_reprojection_rejected(displacement.x, displacement.y) {
             let old_pixel = clamp(
-                vec2<i32>(source_pixel / vec2<f32>(rw, rh) * vec2<f32>(fw, fh)),
+                vec2<i32>(source_pixel / vec2<f32>(rw, rh) * vec2<f32>(f32(fw), f32(fh))),
                 vec2<i32>(0),
                 vec2<i32>(i32(fw) - 1, i32(fh) - 1)
             );
@@ -1682,6 +1682,19 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
         assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
         assert!(gpu::CANOPY_SHADER.contains("motion_reprojection_rejected"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn canopy_shader_wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(gpu::CANOPY_SHADER)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(gpu::CANOPY_SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("Canopy WGSL must pass Naga validation before runtime pipeline creation");
     }
 
     #[test]
