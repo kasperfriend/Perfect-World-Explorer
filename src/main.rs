@@ -87,6 +87,8 @@ mod gfx_owner;
 #[allow(dead_code)]
 mod gfx_player;
 mod gpu;
+mod hiz;
+mod mem_stats;
 mod grass;
 mod grass_instances;
 mod grass_mips;
