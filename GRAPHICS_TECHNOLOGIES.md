@@ -68,19 +68,19 @@ and map views use their own frustum/LOD paths and do not sample the main
 view's depth. PW_WORLD_HIZ=0 is a diagnostic opt-out that keeps GPU frustum
 and LOD culling active while disabling Hi-Z allocation and per-frame reduction.
 
-Static BMD preprocessing uses meshoptimizer meshlets (up to 64 vertices /
-124 triangles) only for opaque meshes with at least 32 triangles, where
-simplification can actually produce lower-detail ranges. Normals and day/night
-diffuse attributes participate in simplification. Small opaque props and
-textured alpha-cutout meshes retain their original index order and exact
-silhouettes; neither path spends time clustering geometry that would still
-render at LOD0. Blended SDR curtains retain their original triangle order;
-animated/skinned models remain on their separate model path. The page stores
-one pair of combined lower-detail ranges per BMD mesh; LOD1/LOD2 keep unsimplified
-meshlets verbatim where a larger meshlet has no valid simplified range. Their
-geometric-error bounds use the worst participating meshlet so the one-pixel
-selection threshold remains conservative. The page cache still stores and
-validates the combined LOD ranges and errors.
+When `PW_WORLD_MESHOPT=1` is set, static BMD preprocessing uses
+meshoptimizer meshlets (up to 64 vertices / 124 triangles) only for opaque
+meshes with at least 32 triangles, where simplification can produce lower-detail
+ranges. Normals and day/night diffuse attributes participate in simplification.
+Small opaque props and textured alpha-cutout meshes retain their original index
+order and exact silhouettes. Blended SDR curtains retain their original
+triangle order; animated/skinned models remain on their separate model path.
+The page stores one pair of combined lower-detail ranges per BMD mesh; LOD1/LOD2
+keep unsimplified meshlets verbatim where a larger meshlet has no valid
+simplified range. Their geometric-error bounds use the worst participating
+meshlet so the one-pixel selection threshold remains conservative. The page
+cache identity includes the opt-in setting and stores/validates the combined
+LOD ranges and errors.
 
 The loader logs [WorldCulling] page/triangle/mesh-command totals, GPU indirect
 command count and multi-draw capability, and [WorldMeshopt] build/reuse/time
