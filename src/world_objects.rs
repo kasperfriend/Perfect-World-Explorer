@@ -3182,7 +3182,7 @@ impl GpuPage {
         sdr_only: bool,
     ) {
         Self::draw_world_culled_with_lod(
-            pages, list, pass, reflected, frustum, sdr_only, glam::Mat4::IDENTITY, 0
+            pages, list, pass, reflected, frustum, sdr_only, glam::Mat4::IDENTITY, (0, 0)
         );
     }
 
