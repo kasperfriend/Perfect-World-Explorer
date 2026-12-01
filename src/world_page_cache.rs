@@ -57,6 +57,8 @@ pub(crate) fn identity(
     let mut hash = Sha256::new();
     hash.update(b"PWWORLD-FINAL-PAGES-V3");
     hash.update(FORMAT.to_le_bytes());
+    // The same source world has different baked index streams in meshopt mode.
+    hash.update([u8::from(crate::world_objects::meshopt_lods_enabled())]);
     hash.update((std::mem::size_of::<crate::gpu::Vertex>() as u64).to_le_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
     hash.update(root.to_string_lossy().as_bytes());
