@@ -124,6 +124,20 @@ pub struct ViewSettings {
     /// that speed. Applied at startup.
     pub all_to_vram: bool,
     pub whole_world: bool,
+    /// Use previous-frame Hi-Z occlusion in addition to GPU frustum/LOD culling.
+    /// The depth-pyramid resources are allocated at renderer startup; restart to
+    /// apply a change to this setting.
+    pub world_hiz_culling: bool,
+    /// Build static opaque BMD LODs with meshoptimizer during whole-world preload.
+    /// Enabling it adds CPU work to cold builds; a world reload applies the change.
+    pub world_meshopt_lods: bool,
+    /// Generate the optional DirectStorage GPU-upload sidecar while writing the
+    /// world-page cache. This can make cold cache publication more expensive.
+    pub world_gpu_cache_upload: bool,
+    /// Maximum baked vertices per world page (1–8 million).
+    pub world_page_vertices: usize,
+    /// Maximum time spent uploading world pages in one frame (1–250 ms).
+    pub world_upload_budget_ms: u16,
     pub water_reflections: bool,
     /// Draw the world's own animated effects: the roots `world.ecwld` and the
     /// model events place in the map — waterfalls, torch fire, glows. On by
@@ -292,6 +306,11 @@ impl Default for ViewSettings {
             time_pass_speed: 1.,
             all_to_vram: false,
             whole_world: false,
+            world_hiz_culling: true,
+            world_meshopt_lods: false,
+            world_gpu_cache_upload: false,
+            world_page_vertices: 2_000_000,
+            world_upload_budget_ms: 40,
             water_reflections: true,
             world_effects: true,
             effect_shaft: EffectShaft::Client,
@@ -542,6 +561,19 @@ impl ViewSettings {
                 }
                 "cloud_detail" => flag!(s.cloud_detail),
                 "whole_world" => flag!(s.whole_world),
+                "world_hiz_culling" => flag!(s.world_hiz_culling),
+                "world_meshopt_lods" => flag!(s.world_meshopt_lods),
+                "world_gpu_cache_upload" => flag!(s.world_gpu_cache_upload),
+                "world_page_vertices" => {
+                    if let Ok(value) = v.parse::<usize>() {
+                        s.world_page_vertices = value.clamp(1_000_000, 8_000_000);
+                    }
+                }
+                "world_upload_budget_ms" => {
+                    if let Ok(value) = v.parse::<u16>() {
+                        s.world_upload_budget_ms = value.clamp(1, 250);
+                    }
+                }
                 "water_reflections" => flag!(s.water_reflections),
                 "logging_mask" => {
                     if let Ok(bits) = v.parse::<u64>() {
@@ -626,11 +658,11 @@ impl ViewSettings {
     fn encode(&self) -> String {
         format!(concat!("# Perfect World Explorer settings, version 2\n",
             "radius={}\nterrain_cutoff={}\ntree_lod_scale={}\nscenery_quality={}\ncamera_speed={}\nboost={}\nsensitivity={}\nfar={}\ntime_of_day={}\ntime_pass_enabled={}\ntime_pass_speed={}\nall_to_vram={}\n",
-            "whole_world={}\nwater_reflections={}\nworld_effects={}\natmospheric_fog={}\natmospheric_fog_explicit={}\nbloom={}\nbloom_strength={}\nbloom_mode={}\nbloom_tint={}\nbloom_brightness_fade={}\nbloom_opacity_fade={}\nclient_gamma={}\ngamma_setting={}\n",
+            "whole_world={}\nworld_hiz_culling={}\nworld_meshopt_lods={}\nworld_gpu_cache_upload={}\nworld_page_vertices={}\nworld_upload_budget_ms={}\nwater_reflections={}\nworld_effects={}\natmospheric_fog={}\natmospheric_fog_explicit={}\nbloom={}\nbloom_strength={}\nbloom_mode={}\nbloom_tint={}\nbloom_brightness_fade={}\nbloom_opacity_fade={}\nclient_gamma={}\ngamma_setting={}\n",
             "terrain_lightmaps={}\nmodel_backface_culling={}\nmusic_enabled={}\nmusic_volume={}\nambience_enabled={}\nsound_volume={}\neffects_enabled={}\neffects_volume={}\nfullscreen={}\nshow_zone_entry={}\n",
             "show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
             self.detail.radius,self.detail.terrain_cutoff,self.detail.tree_lod_scale,self.detail.scenery_quality,self.camera_speed,self.boost,self.sensitivity,self.far,self.time_of_day,self.time_pass_enabled,self.time_pass_speed,self.all_to_vram,
-            self.whole_world,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
+            self.whole_world,self.world_hiz_culling,self.world_meshopt_lods,self.world_gpu_cache_upload,self.world_page_vertices,self.world_upload_budget_ms,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
             self.terrain_lightmaps,self.model_backface_culling,self.music_enabled,self.music_volume,self.ambience_enabled,self.sound_volume,self.effects_enabled,self.effects_volume,self.fullscreen,self.show_zone_entry,
             self.show_minimap,self.minimap_range,self.tree_wind_strength,self.client_tree_wind_preview,self.regional_tree_lighting,self.grass_distance_fade,self.grass_wind_enabled,self.grass_wind_amplitude,self.streamed_regions,self.area_grass_lightmaps,self.vegetation_authored_mips,self.celestial_discs,self.celestial_brightness,self.ignore_celestial_flags,self.cloud_detail,self.sharpen,self.resolution_scale,
             self.upscaling.token(),self.upscale_quality.token(),self.frame_generation.token(),self.frame_multiplier.token(),self.fsr1_sharpness,self.fsr3_sharpness,self.dlss_sharpness,self.xess_sharpness,self.upscale_sdk_dir,self.raywatcher.replace('\n', "\\n"),self.latency.token(),
@@ -854,6 +886,11 @@ mod tests {
         s.time_pass_speed = 30.;
         s.all_to_vram = true;
         s.whole_world = true;
+        s.world_hiz_culling = false;
+        s.world_meshopt_lods = true;
+        s.world_gpu_cache_upload = true;
+        s.world_page_vertices = 6_000_000;
+        s.world_upload_budget_ms = 125;
         s.water_reflections = !s.water_reflections;
         s.world_effects = !s.world_effects;
         s.atmospheric_fog = true;
@@ -1266,6 +1303,11 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(s.time_pass_speed, 42.);
         assert!(s.all_to_vram);
         assert!(s.whole_world);
+        assert!(s.world_hiz_culling);
+        assert!(!s.world_meshopt_lods);
+        assert!(!s.world_gpu_cache_upload);
+        assert_eq!(s.world_page_vertices, 2_000_000);
+        assert_eq!(s.world_upload_budget_ms, 40);
         assert!(!s.water_reflections);
         assert!(!s.world_effects);
         assert!(s.atmospheric_fog);
