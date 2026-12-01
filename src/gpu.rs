@@ -1452,7 +1452,7 @@ fn build(
         )
     };
     let ornament_count = t.objects.ornaments.len();
-    let ornament_ids: Vec<usize> = nearby
+    let mut ornament_ids: Vec<usize> = nearby
         .iter()
         .copied()
         .filter(|&i| {
@@ -1460,6 +1460,15 @@ fn build(
                 && crate::terrain_cutoff::contains(resident_bounds, t.objects.ornaments[i].position)
         })
         .collect();
+    // Build order is independent of draw order, which remains keyed by the
+    // original ornament index. Grouping source paths lets repeated placements
+    // reuse their meshlet/LOD preprocessing.
+    ornament_ids.sort_by(|&a, &b| {
+        t.objects.ornaments[a]
+            .path
+            .cmp(&t.objects.ornaments[b].path)
+            .then_with(|| a.cmp(&b))
+    });
     // One unreadable prop must not blank the map. `load_ids` already resolves
     // each model independently and negative-caches the ones it cannot, so an
     // error here is about the set, not about one model; report it and draw what
@@ -1602,7 +1611,17 @@ fn build(
         crate::diag!(TimingLoad, "Local scenery: {line}");
         eprintln!("{line}");
     }
+    let mut local_meshlet_cache_path = String::new();
+    let mut local_meshlet_cache = HashMap::<
+        (usize, crate::world_objects::MeshOptimizationMode),
+        Option<Arc<Vec<crate::world_objects::MeshletLodData>>>,
+    >::new();
     for id in ornament_ids {
+        let model_path = &t.objects.ornaments[id].path;
+        if local_meshlet_cache_path.as_str() != model_path.as_str() {
+            local_meshlet_cache.clear();
+            local_meshlet_cache_path.clone_from(model_path);
+        }
         let Some(model) = t.objects.get(id) else {
             continue;
         };
@@ -1613,6 +1632,10 @@ fn build(
         let z = basis(model.direction);
         let y = basis(model.up);
         let x = y.cross(z).normalize_or_zero();
+        let lod_error_scale =
+            crate::world_objects::conservative_transform_scale(x, y, z, model.scale);
+        let lod_transform_valid =
+            lod_error_scale.is_finite() && model.position.iter().all(|value| value.is_finite());
         for (mesh_index, mesh) in model.meshes.iter().enumerate() {
             let key = mesh.texture.to_lowercase();
             let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
@@ -1642,8 +1665,6 @@ fn build(
             let oy = slot.y as f32 / ATLAS as f32;
             let sx = slot.w as f32 / ATLAS as f32;
             let sy = slot.h as f32 / ATLAS as f32;
-            let mut world_positions = Vec::with_capacity(mesh.vertices.len());
-            let mut world_attributes: Vec<[f32; 13]> = Vec::with_capacity(mesh.vertices.len());
             for vert in &mesh.vertices {
                 let p = Vec3::from_array(model.position)
                     + x * (vert.position[0] * model.scale[0])
@@ -1651,23 +1672,7 @@ fn build(
                     + z * (vert.position[2] * model.scale[2]);
                 let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
                     .normalize_or_zero();
-                world_positions.push(p.to_array());
-                let unpack = |packed: u32| {
-                    [
-                        (packed & 0xff) as f32 / 255.0,
-                        ((packed >> 8) & 0xff) as f32 / 255.0,
-                        ((packed >> 16) & 0xff) as f32 / 255.0,
-                        ((packed >> 24) & 0xff) as f32 / 255.0,
-                    ]
-                };
-                let day = unpack(vert.day_diffuse);
-                let night = unpack(vert.night_diffuse);
-                // UVs are part of the simplifier's attribute metric. This
-                // discourages collapses across atlas texture-coordinate seams.
-                world_attributes.push([
-                    n.x, n.y, n.z, vert.uv[0], vert.uv[1], day[0], day[1], day[2], day[3],
-                    night[0], night[1], night[2], night[3],
-                ]);
+
                 page.vertices.push(Vertex {
                     pos: p.to_array(),
                     normal: n.to_array(),
@@ -1681,17 +1686,23 @@ fn build(
 
             let source_indices: Vec<u32> = mesh.indices.iter().map(|&index| index as u32).collect();
             let optimization = crate::world_objects::MeshOptimizationMode::from_baked_kind(kind);
-            let clusters = crate::world_objects::build_bmd_meshlet_lods(
-                &world_positions,
-                &world_attributes,
-                &source_indices,
-                optimization,
-            );
+            let cache_key = (mesh_index, optimization);
+            if !local_meshlet_cache.contains_key(&cache_key) {
+                let built =
+                    crate::world_objects::build_bmd_meshlet_lods_for_mesh(mesh, optimization)
+                        .map(Arc::new);
+                local_meshlet_cache.insert(cache_key, built);
+            }
+            let clusters = local_meshlet_cache
+                .get(&cache_key)
+                .and_then(|cached| cached.as_deref());
             let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
             if let Some(clusters) = clusters.filter(|clusters| {
-                mesh_index <= u16::MAX as usize && clusters.len() <= u16::MAX as usize + 1
+                lod_transform_valid
+                    && mesh_index <= u16::MAX as usize
+                    && clusters.len() <= u16::MAX as usize + 1
             }) {
-                for (cluster_index, cluster) in clusters.into_iter().enumerate() {
+                for (cluster_index, cluster) in clusters.iter().enumerate() {
                     let order = base_order | cluster_index as u64;
                     let start = page.indices.len() as u32;
                     page.indices
@@ -1706,7 +1717,7 @@ fn build(
                         geometric_error: 0.0,
                     };
                     let mut lod1 = lod0;
-                    if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
+                    if let Some((indices, error)) = cluster.lod1.as_ref().filter(|(indices, error)| {
                         !indices.is_empty() && error.is_finite() && *error >= 0.0
                     }) {
                         let lod_start = page.indices.len() as u32;
@@ -1715,11 +1726,11 @@ fn build(
                         lod1 = crate::world_objects::LodRange {
                             start: lod_start,
                             end: page.indices.len() as u32,
-                            geometric_error: error,
+                            geometric_error: *error * lod_error_scale,
                         };
                     }
                     let lod2 = if let Some((indices, error)) =
-                        cluster.lod2.filter(|(indices, error)| {
+                        cluster.lod2.as_ref().filter(|(indices, error)| {
                             !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                         let lod_start = page.indices.len() as u32;
@@ -1728,7 +1739,7 @@ fn build(
                         crate::world_objects::LodRange {
                             start: lod_start,
                             end: page.indices.len() as u32,
-                            geometric_error: error.max(lod1.geometric_error),
+                            geometric_error: (*error * lod_error_scale).max(lod1.geometric_error),
                         }
                     } else {
                         lod1
