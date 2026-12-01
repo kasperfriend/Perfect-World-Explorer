@@ -29,21 +29,25 @@ modified and this PR is not merged.
 
 ## World placement visibility and temporal history
 
-The `draw_opaque` path renders terrain first, preserves the terrain-only depth
-copy for the water-edge reader when needed, builds the current view's Hi-Z
-hierarchy, then dispatches whole-world placement culling before opening the
-opaque page render pass. This ordering ensures the depth attachment has
-finished writing before the compute shader samples it.
+The `draw_opaque` path renders terrain first, then culls whole-world
+placements against the *previous completed main-view frame's* Hi-Z hierarchy.
+It does not sample the depth attachment while that attachment is being written.
+After the opaque scenery and world-page pass finishes, the renderer builds a
+new hierarchy from the completed main-view depth and publishes it for the next
+frame. Camera cuts, world-list replacement, and render-target resize invalidate
+the hierarchy before it can be reused.
 
-**Occluder boundary:** the hierarchy at this point contains terrain depth, not
-depth from other whole-world BMD placements. Consequently, current Hi-Z tests
-can reject a placement hidden by terrain and remain conservative around clear
-holes; buildings and other BMD placements do not yet occlude one another.
-Water, SDR curtains, particles and dynamic receiving-model effects are not
-used as occluders.
+**Occluder boundary:** the previous-frame hierarchy includes terrain and opaque
+world-page placements that wrote depth in that frame. It can therefore reject
+a placement hidden by terrain or another opaque BMD placement. Transparent
+SDR curtains, water, particles, and dynamic receiving-model effects are not
+treated as occluders. Clear-depth holes and uncertain projections fail open.
 
-- Main, reflection, and refraction use the hierarchy for the active view.
-  Minimap/full-map use the frustum-only route.
+- Main/Fog use the previous main-view hierarchy. Reflection, refraction, and
+  map views use their own persistent culling-history slots but currently take
+  the frustum/LOD route; a main-view depth hierarchy is never reused with a
+  different view-projection matrix. Minimap/full-map also use frustum-only
+  culling.
 - Candidate world-space AABBs are transformed with the active view-projection
   matrix. Bounds crossing the near plane, invalid/non-finite projections,
   invalid depth values and uncertain rectangles fail open.
