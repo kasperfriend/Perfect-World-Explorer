@@ -4460,6 +4460,7 @@ fn main() {
             Some(&element),
             location.as_ref(),
             host_window,
+            !host_child,
         ))
     } else {
         None
