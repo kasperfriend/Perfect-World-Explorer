@@ -5,7 +5,7 @@
 implementation in this branch, not a general proposal. The base branch is not
 modified and this PR is not merged.
 
-## Reversed-Z depth and single-dispatch hierarchy
+## Reversed-Z depth and hierarchical reduction
 
 - The renderer's scene depth targets are single-sampled `Depth32Float`, clear
   to **0.0**, and use reversed-Z comparisons (`Greater` / `GreaterEqual`).
@@ -13,16 +13,21 @@ modified and this PR is not merged.
   placement culling. The base layer takes the minimum of each source 2x2
   footprint; later levels use floor-halved extents, with the final texel on
   every odd edge absorbing the remaining source row or column.
-- A single compute dispatch writes every hierarchy level into a separate
-  array layer. Each output texel reduces its complete region directly from the
-  current depth texture. This avoids cross-workgroup synchronization and
-  guarantees each destination texel has one writer. Clear depth, NaN and
-  out-of-range depth become zero, so uncertainty propagates conservatively.
-- This is a genuine one-dispatch hierarchy build. It is not yet the optimized
-  tiled/shared-memory, atomic-counter form of SPD: directly reducing each
-  level from source depth trades implementation simplicity and race freedom
-  for redundant depth reads. Profile before describing it as a performance
-  win or replacing it with a more complex SPD implementation.
+- The base layer is generated from the scene depth in one compute dispatch.
+  Production uses a half-resolution base and takes the minimum of each 2x2
+  source-depth footprint.
+- Each later array layer is generated in its own dispatch from the immediately
+  preceding layer. The dispatch boundary makes the previous layer's writes
+  visible to the next reduction without cross-workgroup synchronization.
+  Each base-depth texel is read once; coarser passes read only their preceding
+  2x2 footprints rather than rescanning full-resolution depth.
+- Floor-halved extents absorb odd right/bottom source edges into the final
+  output texel. Clear depth, NaN and out-of-range depth become zero, so
+  uncertainty propagates conservatively.
+- This is a sequence of simple 2x2 reductions, not yet a tiled/shared-memory,
+  atomic-counter SPD implementation. It trades several small dispatches for
+  substantially less source-depth bandwidth than the former direct-rescan
+  shader. Runtime GPU timing is still required.
 - `src/bin/hiz-gpu-check.rs` covers full- and half-resolution outputs,
   array-layer indexing, Depth32Float input, and odd-edge clear-hole
   propagation. The PR workflow invokes it on software Vulkan.
@@ -88,9 +93,15 @@ treated as occluders. Clear-depth holes and uncertain projections fail open.
   diagonal and stored with each LOD range. A missing/invalid simplified range
   aliases the closest valid LOD instead of producing an empty draw.
 
-Meshlets become individual placement draw records, so existing per-placement
-AABB culling and indirect submission operate at meshlet granularity without
-requiring mesh shaders (which are not exposed by the pinned `wgpu 0.19` API).
+Meshlets are an offline partitioning/simplification format, not individual
+draw records. Their LOD0/LOD1/LOD2 indices are concatenated into one set of
+contiguous ranges per original BMD mesh. Each combined lower-detail range uses
+the simplified indices where valid and falls back to the higher-detail meshlet
+indices otherwise. The combined geometric error is the maximum transformed
+meshlet error, so the projected-error threshold remains conservative. The GPU
+culler therefore operates on one bounds/indirect record per source mesh rather
+than one record per meshlet, without requiring mesh shaders (not exposed by the
+pinned `wgpu 0.19` API).
 
 ## Projected-error LOD selection
 
@@ -108,7 +119,7 @@ The page-cache format was bumped to version 13 and now serializes/validates
 both LOD index ranges and finite non-negative geometric errors. This prevents
 older cache layouts from being interpreted as the expanded page representation.
 
-## Verification and known limits
+## Verification, diagnostics and known limits
 
 - The branch includes CPU tests for odd-edge reversed-Z reduction, clear-hole
   conservatism, meshlet triangle coverage, alpha-cutout non-simplification,
@@ -118,9 +129,16 @@ older cache layouts from being interpreted as the expanded page representation.
 - The PR's `PR checks and Windows build` workflow is the authoritative compile,
   unit-test, GPU-regression and Windows-build check. At the time this
   document was updated, that workflow had started but had not completed.
-- No performance claim is made. In particular, the direct-source single
-  dispatch may have higher depth bandwidth than a tiled SPD implementation,
-  and terrain-only occlusion limits which placements can be rejected.
+- The GPU path logs total page triangles and per-view mesh draw-record counts,
+  plus whether multi-draw indirect is enabled. Cold builds also log meshopt
+  build/reuse counts and preprocessing time. These counters distinguish a
+  draw-command explosion from a culling/Hi-Z GPU bottleneck.
+- Set PW_WORLD_HIZ=0 before launching to disable only Hi-Z allocation,
+  sampling and per-frame reduction while retaining GPU frustum culling and
+  projected-error LOD. Comparing this run with the default isolates the
+  hierarchy's contribution to frame time.
+- No measured runtime speedup is claimed until the updated path is profiled on
+  representative hardware and a complete world.
 - This change deliberately preserves existing CPU fallbacks, blended curtain
   order, alpha-sensitive topology, animated model handling, and native-derived
   scenery distance/reflect/refract gates.
