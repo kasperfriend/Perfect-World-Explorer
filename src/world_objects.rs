@@ -415,13 +415,13 @@ fn selected_lod_range(
     view_projection: glam::Mat4,
     render_height: u32,
 ) -> (u32, u32) {
-    if cmd.lod2.geometric_error > 0.0
+    if (cmd.lod2.start != cmd.start || cmd.lod2.end != cmd.end)
         && projected_geometric_error_pixels(
             cmd.lod2.geometric_error, cmd.min, cmd.max, view_projection, render_height
         ) <= 1.0
     {
         (cmd.lod2.start, cmd.lod2.end)
-    } else if cmd.lod1.geometric_error > 0.0
+    } else if (cmd.lod1.start != cmd.start || cmd.lod1.end != cmd.end)
         && projected_geometric_error_pixels(
             cmd.lod1.geometric_error, cmd.min, cmd.max, view_projection, render_height
         ) <= 1.0
@@ -1257,7 +1257,7 @@ fn run(
                         let mut lod1 = lod0;
                         let mut lod2 = lod0;
                         if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error > 0.0
+                            !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                             let lod_start = page.indices.len() as u32;
                             page.indices.extend(indices.iter().map(|&index| base + index));
@@ -1268,7 +1268,7 @@ fn run(
                             };
                         }
                         if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
-                            !indices.is_empty() && error.is_finite() && *error > 0.0
+                            !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                             let lod_start = page.indices.len() as u32;
                             page.indices.extend(indices.iter().map(|&index| base + index));
@@ -1820,8 +1820,11 @@ fn in_frustum(b: Bounds) -> bool {
 // resolution. The minimum clip-w over the AABB corners makes perspective
 // selection conservative for the nearest part of the placement.
 fn projected_error_pixels(error: f32, b: Bounds) -> f32 {
-    if !finite(error) || error <= 0.0 || p.viewport.y == 0u {
+    if !finite(error) || error < 0.0 || p.viewport.y == 0u {
         return 1.0e30;
+    }
+    if error == 0.0 {
+        return 0.0;
     }
     var nearest_w = 1.0e30;
     for (var corner = 0u; corner < 8u; corner += 1u) {
@@ -1940,12 +1943,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     args[index].first_index = b.lod0.x;
     if p.count.w != 0u {
         let error_lod2 = projected_error_pixels(b.errors.z, b);
-        if b.errors.z > 0.0 && error_lod2 <= 1.0 {
+        if (b.lod2.x != b.lod0.x || b.lod2.y != b.lod0.y) && error_lod2 <= 1.0 {
             args[index].index_count = b.lod2.y - b.lod2.x;
             args[index].first_index = b.lod2.x;
         } else {
             let error_lod1 = projected_error_pixels(b.errors.y, b);
-            if b.errors.y > 0.0 && error_lod1 <= 1.0 {
+            if (b.lod1.x != b.lod0.x || b.lod1.y != b.lod0.y) && error_lod1 <= 1.0 {
                 args[index].index_count = b.lod1.y - b.lod1.x;
                 args[index].first_index = b.lod1.x;
             }
