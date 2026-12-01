@@ -24,10 +24,11 @@ on wgpu's own device, imports it through wgpu 0.19's
 `Device::create_buffer_from_hal`, and submits the page's compressed blocks to
 a DirectStorage queue after checking the runtime's GDeflate GPU support flags.
 After completion, wgpu copies the destination buffer into vertex/index buffers
-and atlas texture mips. Sidecar generation is opt-in with
-`PW_WORLD_GPU_CACHE_UPLOAD=1`: its extra per-page CPU GDeflate encode is not
-charged to every cold build by default. Enable it only when the DirectStorage
-GPU upload path has been measured on the target machine. Any sidecar, queue,
+and atlas texture mips. Sidecar generation is controlled by the persisted
+Settings → World → Advanced world loading and culling checkbox. It defaults off
+because its extra per-page CPU GDeflate encode adds cold-build work; enable it
+only when the DirectStorage GPU upload path has been measured on the target
+machine. Any sidecar, queue,
 destination-buffer or wgpu-copy failure falls back to the already-decoded CPU
 page upload; non-Windows and DirectStorage-absent builds retain that CPU path.
 The whole-world-ready message is also sent before optional cache block
@@ -39,7 +40,8 @@ The new cache namespace leaves older derived page data untouched; cache failures
 
 Whole-world baked BMD scenery has a compute-driven per-mesh frustum/Hi-Z
 visibility path for lists of 64 or more mesh draw records. The static BMD
-builder uses meshoptimizer meshlets only when `PW_WORLD_MESHOPT=1` is set.
+builder uses meshoptimizer meshlets only when the persisted static-mesh LOD
+setting is enabled in Settings → World → Advanced world loading and culling.
 This is opt-in because clustering and simplification run once for every
 eligible unique opaque mesh during a cold world build, while a hardware runtime
 win has not yet been demonstrated. With the default disabled setting, meshes
@@ -65,13 +67,14 @@ predecessor's 2x2 footprints. Clear depth and invalid values propagate
 conservatively, and odd right/bottom edges are absorbed by the last texel.
 Main/Fog uses the previous completed main-view hierarchy; reflection, refraction
 and map views use their own frustum/LOD paths and do not sample the main
-view's depth. PW_WORLD_HIZ=0 is a diagnostic opt-out that keeps GPU frustum
-and LOD culling active while disabling Hi-Z allocation and per-frame reduction.
+view's depth. Hi-Z can be disabled in Settings → World → Advanced world loading
+and culling; GPU frustum culling remains active. Changing the option requires
+restarting the viewer because the depth-pyramid resources are allocated at startup.
 
-When `PW_WORLD_MESHOPT=1` is set, static BMD preprocessing uses
-meshoptimizer meshlets (up to 64 vertices / 124 triangles) only for opaque
-meshes with at least 32 triangles, where simplification can produce lower-detail
-ranges. Normals and day/night diffuse attributes participate in simplification.
+When static-mesh LOD generation is enabled in Settings → World, static BMD
+preprocessing uses meshoptimizer meshlets (up to 64 vertices / 124 triangles)
+only for opaque meshes with at least 32 triangles, where simplification can
+produce lower-detail ranges. Normals and day/night diffuse attributes participate in simplification.
 Small opaque props and textured alpha-cutout meshes retain their original index
 order and exact silhouettes. Blended SDR curtains retain their original
 triangle order; animated/skinned models remain on their separate model path.
@@ -84,10 +87,10 @@ LOD ranges and errors.
 
 The loader logs [WorldCulling] page/triangle/mesh-command totals, GPU indirect
 command count and multi-draw capability, and [WorldMeshopt] build/reuse/time
-totals on cold builds. PW_WORLD_HIZ=0 supports an A/B comparison of the Hi-Z
-cost without turning off frustum/LOD culling. These changes are being compiled
-and GPU-regression-tested in CI; a runtime speedup still needs verification on
-the user's RTX 3060 and representative full world.
+totals on cold builds. The visible Hi-Z checkbox supports an A/B comparison of
+occlusion cost without turning off frustum culling. These paths are being
+compiled and GPU-regression-tested in CI; a runtime speedup still needs
+verification on the target RTX 3060 and a representative full world.
 
 Raywatcher now stores an opt-in `enable_nrd_denoiser` setting in its own module
 section and exposes the requested checkbox. The NVIDIA NRD backend is **not
