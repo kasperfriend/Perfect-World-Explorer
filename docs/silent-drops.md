@@ -6,8 +6,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 |---|---|
 | named | 9 |
 | unreachable | 50 |
-| probe | 56 |
-| fix | 2 |
+| probe | 58 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -116,8 +116,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_objects.rs` | 1270 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
 | `src/world_objects.rs` | 2692 | `ok-question` | **unreachable** | `let count = u32::try_from(list.cmds.len()).ok()?;` |
 | `src/world_page_cache.rs` | 56 | `ok-question` | **probe** | `let root = element.canonicalize().ok()?;` |
-| `src/world_page_cache.rs` | 67 | `ok-question` | **fix** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
-| `src/world_page_cache.rs` | 70 | `ok-question` | **fix** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
+| `src/world_page_cache.rs` | 67 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
+| `src/world_page_cache.rs` | 70 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
 | `src/world_page_cache.rs` | 133 | `unwrap_or_default` | **probe** | `.unwrap_or_default()` |
 | `src/world_page_cache.rs` | 272 | `let-underscore` | **probe** | `let _ = fs::remove_dir_all(&self.temp);` |
 | `src/world_page_cache.rs` | 909 | `ok-question` | **probe** | `let bytes = fs::read(dir.join("manifest.bin")).ok()?;` |
