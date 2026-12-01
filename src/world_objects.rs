@@ -2149,10 +2149,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
     if index >= p.count.x { return; }
     let b = bounds[index];
-    // Restore LOD0 every frame before selecting a lower-detail range. The
-    // indirect records persist across frames and may have selected another LOD.
+    // Restore LOD0 every frame before any early return. The indirect records
+    // persist across frames and may have selected another LOD previously.
     args[index].index_count = b.lod0.y - b.lod0.x;
     args[index].first_index = b.lod0.x;
+
+    // Reject off-screen placements before doing any perspective-corner or
+    // Hi-Z work. They also leave the temporal visible set, so re-entry receives
+    // the usual one-frame grace draw.
+    if !in_frustum(b) {
+        atomicStore(&args[index].instance_count, 0u);
+        visibility_history[index] = 0u;
+        return;
+    }
+
+    // History is tri-state: 0 = not in the previous visible set, 1 = drawn,
+    // 2 = in-frustum but occluded. A newly entering placement gets one grace
+    // draw before Hi-Z can reject it. Once occluded, it is tested against the
+    // current hierarchy every frame; disocclusion immediately restores it.
+    let history_state = visibility_history[index];
+    if history_state != 0u && hiz_occluded(b) {
+        atomicStore(&args[index].instance_count, 0u);
+        visibility_history[index] = 2u;
+        return;
+    }
+    visibility_history[index] = 1u;
+
+    // Projected-error selection is only needed for a placement that will be
+    // drawn. Frustum-rejected and Hi-Z-occluded meshes skip all corner math.
     if p.count.w != 0u {
         let error_lod2 = projected_error_pixels(b.errors.z, b);
         if (b.lod2.x != b.lod0.x || b.lod2.y != b.lod0.y) && error_lod2 <= 1.0 {
@@ -2166,18 +2190,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    let frustum_visible = in_frustum(b);
-    let history_state = visibility_history[index];
-    // History is tri-state: 0 = not in the previous visible set, 1 = drawn,
-    // 2 = in-frustum but occluded. A newly entering placement gets one grace
-    // draw before Hi-Z can reject it. Once occluded, it remains in state 2 and
-    // is tested against the current hierarchy every frame; it never alternates
-    // between a grace draw and an occlusion result. Disocclusion returns it to
-    // state 1 as soon as current Hi-Z no longer proves it hidden.
-    let occluded = frustum_visible && history_state != 0u && hiz_occluded(b);
-    let drawn = frustum_visible && !occluded;
-    atomicStore(&args[index].instance_count, select(0u, 1u, drawn));
-    visibility_history[index] = select(0u, select(2u, 1u, drawn), frustum_visible);
+    atomicStore(&args[index].instance_count, 1u);
 }
 "#;
 
