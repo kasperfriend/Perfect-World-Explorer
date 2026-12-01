@@ -1463,6 +1463,20 @@ const OVERLAY_MAX_ALPHA: f32 = 0.78;
 /// change the default: the picture fills the screen by default.
 const LOADING_WINDOWED_ENV: &str = "PWE_LOADING_WINDOWED";
 
+fn fit_loading_window_size(width: u32, height: u32) -> (u32, u32) {
+    let screen_width = unsafe { GetSystemMetrics(0).max(640) } as u32;
+    let screen_height = unsafe { GetSystemMetrics(1).max(480) } as u32;
+    let max_width = screen_width.saturating_sub(48).max(320);
+    let max_height = screen_height.saturating_sub(96).max(240);
+    let scale = (max_width as f32 / width.max(1) as f32)
+        .min(max_height as f32 / height.max(1) as f32)
+        .min(1.0);
+    (
+        ((width.max(320) as f32 * scale).round() as u32).max(320),
+        ((height.max(240) as f32 * scale).round() as u32).max(240),
+    )
+}
+
 /// Pick the client's random loading screen and decode it for a `width` x
 /// `height` window.
 ///
@@ -1547,7 +1561,8 @@ impl LoadingWindow {
     /// maximised - the same style the viewer window uses - so the picture fills
     /// the screen rather than sitting inside a small frame.
     pub fn start(client: Option<&Path>) -> Self {
-        Self::start_for(client, None)
+        let host = create_shell_window().unwrap_or(0);
+        Self::start_for(client, None, host)
     }
 
     /// Open the loading window for a specific destination.
@@ -1557,6 +1572,7 @@ impl LoadingWindow {
     pub fn start_for(
         client: Option<&Path>,
         location: Option<&crate::loading_screen::Location>,
+        host_window: usize,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
@@ -1568,12 +1584,41 @@ impl LoadingWindow {
         {
             *guard = Some(status_tx);
         }
-        let client = client.map(Path::to_path_buf);
-        let location = location.cloned();
+
+        // Decode and size the host on its owning thread. The loading child has
+        // the exact decoded image size (within the active monitor), not a
+        // separate maximised window or a hard-coded 1280x720 surface.
+        let (mut art, note) = match client {
+            Some(root) => {
+                let element = crate::loading_screen::element_folder(root);
+                loading_background(&element, 1280, 720, location)
+            }
+            None => (
+                None,
+                format!(
+                    "No client folder selected; no {} artwork",
+                    crate::loading_screen::ARCHIVE_NAME
+                ),
+            ),
+        };
+        let source_size = art
+            .as_ref()
+            .map(|picture| picture.source.dimensions())
+            .unwrap_or((1280, 720));
+        let (loading_width, loading_height) =
+            fit_loading_window_size(source_size.0, source_size.1);
+        resize_host_for_loading(host_window, loading_width, loading_height);
+        let (client_width, client_height) = host_client_size(host_window);
+        if let Some(art) = art.as_mut() {
+            if let Err(error) = art.refit(client_width, client_height) {
+                eprintln!("[LoadingWindow] could not fit artwork to the host client area: {error}");
+            }
+        }
+        let host = host_window;
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         let thread = std::thread::spawn(move || unsafe {
             let class = wide("PerfectWorldExplorerLoading");
             let text = wide("Perfect World Explorer — Loading");
-            let instance = GetModuleHandleW(std::ptr::null());
             let wc = WindowClass {
                 style: 0,
                 proc: Some(loading_window_proc),
@@ -1582,8 +1627,6 @@ impl LoadingWindow {
                 instance,
                 icon: std::ptr::null_mut(),
                 cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16),
-                // Black: the artwork covers every pixel, and a resize must not
-                // flash the desktop's default face colour.
                 background: GetStockObject(4),
                 menu_name: std::ptr::null(),
                 class_name: class.as_ptr(),
@@ -1591,23 +1634,6 @@ impl LoadingWindow {
             if RegisterClassW(&wc) == 0 {
                 eprintln!("Loading window: cannot register its window class");
             }
-            // Decode the artwork before the window exists so the first paint is
-            // already the client's picture. The maximised window's client area is
-            // the monitor work area, so a placeholder size is only used if the
-            // artwork is refitted on the first WM_SIZE.
-            let (art, note) = match client.as_deref() {
-                Some(root) => {
-                    let element = crate::loading_screen::element_folder(root);
-                    loading_background(&element, 1280, 720, location.as_ref())
-                }
-                None => (
-                    None,
-                    format!(
-                        "No client folder selected; no {} artwork",
-                        crate::loading_screen::ARCHIVE_NAME
-                    ),
-                ),
-            };
             if let Some(mut guard) = lock_loading_state() {
                 *guard = Some(LoadingWindowState {
                     art,
@@ -1621,68 +1647,45 @@ impl LoadingWindow {
                     phase: 0.0,
                 });
             }
-            let windowed = std::env::var_os(LOADING_WINDOWED_ENV).is_some();
+            if !host_window_exists(host) {
+                eprintln!("[LoadingWindow] the host window was closed before loading could start");
+                let _ = ready_tx.send(());
+                return;
+            }
+            let (width, height) = host_client_size(host);
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
                 text.as_ptr(),
-                0x00c00000 | 0x10000000,
-                0x80000000u32 as i32,
-                0x80000000u32 as i32,
-                1280,
-                720,
-                std::ptr::null_mut(),
+                0x5000_0000, // WS_CHILD | WS_VISIBLE; never a top-level window
+                0,
+                0,
+                width as i32,
+                height as i32,
+                host as Hwnd,
                 std::ptr::null_mut(),
                 instance,
                 std::ptr::null_mut(),
             );
             if hwnd.is_null() {
-                eprintln!("Loading window: cannot create its window");
-                if ready_tx.send(()).is_err() {
-                    eprintln!("[LoadingWindow] startup receiver disconnected after window creation failed");
-                }
+                eprintln!("Loading window: cannot create the loading child");
+                let _ = ready_tx.send(());
                 return;
             }
-            // The first WM_PAINT the show below queues draws the artwork, so the
-            // measurement loop is running before any decode-sized GDI work
-            // happens. The one forced paint is after the state above is
-            // published, so it draws the real picture rather than the
-            // placeholder.
-            ShowWindow(hwnd, if windowed { 5 } else { 3 }); // SW_SHOW / SW_MAXIMIZE
-                                                            // The artwork was decoded against a placeholder size, so fit it once
-                                                            // to the real client area before the first frame is presented. The
-                                                            // WM_SIZE the show above queues would do this too, but doing it here
-                                                            // means the very first paint is already the right size instead of a
-                                                            // briefly mis-scaled picture.
-            let (client_width, client_height) = client_size(hwnd);
-            if let Some(mut guard) = lock_loading_state() {
-                if let Some(art) = guard.as_mut().and_then(|state| state.art.as_mut()) {
-                    if let Err(error) = art.refit(client_width, client_height) {
-                        eprintln!("Loading screen artwork could not be fitted: {error}");
-                    }
-                }
-            }
-            // A replacement process hands this window over before anything in
-            // `gpu::run` runs: the old process reads the handle, hides its own
-            // window and stops fighting this one for the foreground. The paint
-            // is forced first, so the handover never shows an empty window.
-            if crate::world_handoff::is_handoff_child() {
-                UpdateWindow(hwnd);
-                crate::world_handoff::publish_window_handle(hwnd as usize);
-            }
-
+            ShowWindow(hwnd, 5); // SW_SHOW
+            UpdateWindow(hwnd);
             if ready_tx.send(()).is_err() {
-                eprintln!("[LoadingWindow] startup receiver disconnected; closing the unused loading window");
+                eprintln!("[LoadingWindow] startup receiver disconnected; closing its child window");
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                DestroyWindow(hwnd);
-                return;
             }
 
             let mut samples = std::collections::VecDeque::<f64>::with_capacity(32);
             let mut previous_bytes = 0u64;
             let mut last_sample = std::time::Instant::now();
             let mut last_repaint = std::time::Instant::now();
-            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed)
+                && host_window_exists(host)
+            {
                 let mut msg: WinMessage = std::mem::zeroed();
                 while PeekMessageW(&mut msg, hwnd, 0, 0, 1) != 0 {
                     TranslateMessage(&msg);
@@ -1758,12 +1761,6 @@ impl LoadingWindow {
                 if changed {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // The bar's sweep lives in the state, so the window repaints on
-                // its own cadence as well as when a message arrives. Only the
-                // bar strip is invalidated: the artwork and the status lines do
-                // not change between messages, and repainting a full-screen
-                // bitmap 25 times a second is both wasted work and the frame a
-                // composited desktop can catch half-drawn.
                 if now.duration_since(last_repaint) >= std::time::Duration::from_millis(40) {
                     last_repaint = now;
                     if let Some(mut guard) = lock_loading_state() {
@@ -1771,9 +1768,6 @@ impl LoadingWindow {
                             state.phase = (state.phase + 0.10) % std::f32::consts::TAU;
                         }
                     }
-                    // The bar occupies the six rows at `height - 26`; one row of
-                    // slack on each side keeps a rounding difference from
-                    // leaving a stale row behind.
                     let (client_width, client_height) = client_size(hwnd);
                     let bar = WindowRect {
                         left: 0,
@@ -1785,15 +1779,26 @@ impl LoadingWindow {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
-            DestroyWindow(hwnd);
-        });
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!("[LoadingWindow] startup did not report ready within 5 seconds");
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("[LoadingWindow] startup thread exited before reporting ready");
+        });
+        loop {
+            match ready_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    eprintln!("[LoadingWindow] startup thread exited before reporting ready");
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Child-window creation sends synchronous notifications to
+                    // its parent. Keep the host's owning thread pumping while
+                    // the loading thread attaches its child.
+                    if !pump_host_messages() || !host_window_exists(host_window) {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
             }
         }
         Self {
@@ -1801,7 +1806,7 @@ impl LoadingWindow {
             thread: Some(thread),
         }
     }
-}
+}}
 impl Drop for LoadingWindow {
     fn drop(&mut self) {
         if let Some(lock) = LOADING_SENDER.get() {
