@@ -2025,6 +2025,8 @@ struct Renderer {
     models: Option<crate::world_models_gpu::World>,
     model_lights: std::sync::Arc<crate::scene_lights::SceneLights>,
     model_scene: std::sync::Arc<crate::scene::Scene>,
+    /// Per-view reversed-Z hierarchy, rebuilt from the active view's terrain depth.
+    world_hiz: Option<crate::hiz::Pyramid>,
     world_culler: Option<crate::world_objects::GpuCuller>,
     device: std::sync::Arc<wgpu::Device>,
     queue: wgpu::Queue,
@@ -2798,6 +2800,22 @@ impl Renderer {
         // (`sky_id_day = 0`, `sky_id_night = 1` for this build) after the
         // `sky.lst` rows have been loaded. The machine starts on the day set;
         // the first frame's phase drives the native swap.
+        let world_hiz = match crate::hiz::Pyramid::new_half_resolution(&device, w, h) {
+            Ok(pyramid) => Some(pyramid),
+            Err(error) => {
+                crate::diagnostics::session(&format!("[WorldCulling] Hi-Z allocation unavailable; using frustum-only culling: {error}"));
+                None
+            }
+        };
+        let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
+            &device, world_hiz.as_ref().map(|pyramid| pyramid.view()),
+        ) {
+            Ok(culler) => Some(culler),
+            Err(error) => {
+                crate::diagnostics::session(&format!("[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"));
+                None
+            }
+        };
         let mut sky_transition = crate::sky_transition::Machine::new(
             crate::sky_transition::Triple(sky.day_set().min(2) as u8),
         );
@@ -2830,6 +2848,7 @@ impl Renderer {
             models,
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
+            world_hiz,
             terrain_gpu,
             sky,
             weather,
@@ -2842,15 +2861,7 @@ impl Renderer {
             world_width: t.width,
             world_height: t.height,
             world_spacing: t.grid_spacing,
-            world_culler: match crate::world_objects::GpuCuller::new(&device) {
-                Ok(culler) => Some(culler),
-                Err(error) => {
-                    crate::diagnostics::session(&format!(
-                        "[WorldCulling] GPU culling unavailable; retaining CPU culling: {error}"
-                    ));
-                    None
-                }
-            },
+            world_culler,
             device: std::sync::Arc::new(device),
             queue,
             pipeline,
@@ -3532,27 +3543,11 @@ impl Renderer {
         terrain_depth_source: Option<&wgpu::Texture>,
         clear_color: Option<wgpu::Color>,
         frustum: &[[f32; 4]; 6],
+        view_projection: Mat4,
         // The water's extra views are read only by the water surface, inside
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
     ) {
-        // Encode per-command frustum culling before opening the raster pass.
-        // Every water view owns a separate list and dispatch, so each pass
-        // receives counts for its own camera matrix.
-        let world_cull = if self.world_done {
-            let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-            self.world_culler.as_ref().and_then(|culler| {
-                culler.prepare(
-                    &self.device,
-                    &self.queue,
-                    e,
-                    &self.world_draw_cmds[slot],
-                    frustum,
-                )
-            })
-        } else {
-            None
-        };
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3619,6 +3614,32 @@ impl Renderer {
         if let Some(source) = terrain_depth_source {
             self.water.copy_terrain_depth(e, source);
         }
+        // Build the active view's hierarchy only after terrain has finished
+        // writing depth. It is consumed immediately by the following cull pass.
+        let use_hiz = self.world_done
+            && matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction);
+        if use_hiz {
+            if let Some(pyramid) = self.world_hiz.as_ref() {
+                pyramid.encode(&self.device, e, depth);
+            }
+        }
+        let world_cull = if self.world_done {
+            let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
+            self.world_culler.as_ref().and_then(|culler| {
+                let list = &self.world_draw_cmds[slot];
+                if use_hiz {
+                    if let Some(pyramid) = self.world_hiz.as_ref() {
+                        return culler.prepare_with_hiz(
+                            &self.device, &self.queue, e, list, frustum,
+                            view_projection, pyramid,
+                        );
+                    }
+                }
+                culler.prepare(&self.device, &self.queue, e, list, frustum)
+            })
+        } else {
+            None
+        };
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("opaque scenery after terrain"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3988,6 +4009,7 @@ impl Renderer {
             None,
             None,
             &frustum,
+            matrix,
             // The map image is read as a whole, so there is nothing to scissor.
             None,
         );
@@ -5871,6 +5893,7 @@ impl Renderer {
             },
             None,
             &frustum,
+            matrix,
             None,
         );
         let model_target = self.water.scene_raw();
@@ -6173,6 +6196,7 @@ impl Renderer {
                         a: 1.,
                     }),
                     &frustum,
+                    matrix,
                     refraction_scissor,
                 );
                 let model_view = self.water.refraction_raw();
@@ -6229,6 +6253,7 @@ impl Renderer {
                     None,
                     None,
                     &frustum,
+                    matrix,
                     refraction_scissor,
                 );
                 if let Some(cloud) = &self.cloud {
@@ -6378,6 +6403,7 @@ impl Renderer {
                 None,
                 None,
                 &reflected_frustum,
+                matrix * flip,
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
                 water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
