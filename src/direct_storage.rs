@@ -346,7 +346,6 @@ pub(crate) fn gdeflate_compress(_input: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-
 /// Native D3D12 buffer that DirectStorage can write, imported into the same
 /// wgpu device as a COPY_SRC buffer. The D3D12 resource is kept alive because
 /// the DirectStorage request and subsequent wgpu copy both address it.
@@ -377,7 +376,9 @@ pub(crate) fn create_gpu_destination_buffer(
     };
 
     if size == 0 || size > device.limits().max_buffer_size {
-        return Err(format!("DirectStorage destination buffer size {size} is invalid for this device"));
+        return Err(format!(
+            "DirectStorage destination buffer size {size} is invalid for this device"
+        ));
     }
 
     let raw_device = unsafe {
@@ -396,7 +397,10 @@ pub(crate) fn create_gpu_destination_buffer(
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: d3d12_ty::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: d3d12_ty::D3D12_RESOURCE_FLAG_NONE,
     };
@@ -494,9 +498,11 @@ pub(crate) fn gpu_decompress_file_chunks(
     let destination_size = destination.buffer.size();
     let mut ranges = Vec::with_capacity(chunks.len());
     for &(source_offset, source_size, destination_offset, uncompressed_size) in chunks {
-        if source_size == 0 || uncompressed_size == 0
+        if source_size == 0
+            || uncompressed_size == 0
             || destination_offset > destination_size
-            || u64::from(uncompressed_size) > destination_size - destination_offset {
+            || u64::from(uncompressed_size) > destination_size - destination_offset
+        {
             return Err("DirectStorage GPU page block exceeds its destination buffer".into());
         }
         ranges.push(DirectStorageGpuRange {
@@ -510,7 +516,9 @@ pub(crate) fn gpu_decompress_file_chunks(
     let handle = file.as_raw_handle();
     let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
     if needed == 0 || needed > 32767 {
-        return Err("DirectStorage could not resolve the cache file path from its open handle".into());
+        return Err(
+            "DirectStorage could not resolve the cache file path from its open handle".into(),
+        );
     }
     let mut path = vec![0u16; needed as usize + 1];
     let written =
