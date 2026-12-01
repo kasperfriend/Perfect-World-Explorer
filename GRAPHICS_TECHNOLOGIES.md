@@ -33,23 +33,49 @@ The new cache namespace deliberately leaves old v1 data
 untouched; cache failures still invalidate the derived cache and fall back to
 normal world loading.
 
-Whole-world baked BMD scenery now has a compute-driven per-command
-frustum-culling path for lists of 64 or more commands. Immutable per-view
-bounds and index records are retained in persistent GPU slots and refreshed
-when the corresponding world-list generation changes; frustum parameters are
-updated for each view. The shader tests conservative placement AABBs and writes
-the instance counts of indexed indirect records; original command and page
-order are retained. It uses multi-draw indirect only when the adapter exposes
-that feature and otherwise submits the same records individually. If pipeline or buffer creation fails, or command buffers exceed adapter
-storage/workgroup limits, the existing CPU culling/draw path remains the
-fallback. Post-submit device-loss/runtime GPU failure recovery is not implemented
-in this partial path. This path is **Implemented, runtime-unverified**; it is frustum-only, not the
-requested two-phase previous-visible-set/Hi-Z occlusion pipeline.
+Whole-world baked BMD scenery now has a compute-driven per-meshlet
+frustum/Hi-Z visibility path for lists of 64 or more draw commands. Each view
+uses a stable history slot (main, underwater refraction, above-water refraction,
+reflection, and map), so optional water passes cannot shift another view's
+temporal history. Bounds, parameters, indirect arguments and visibility history
+are persistent; the list generation resets history to "newly visible". A
+placement newly entering the frustum gets one grace-frame draw before current
+Hi-Z may reject it. Every frame still tests current-view depth; an old occluded
+bit is never reused as proof of occlusion. The GPU culler writes the indirect
+index range/instance count and preserves page ordering. Multi-draw indirect is
+used only when supported, with one-record indirect submission otherwise.
+Lists below 64 commands, allocation/validation failures, and adapter limits
+retain the CPU culling path. The GPU integration is **implemented; CI/runtime
+verification is pending**.
 
-The existing reversed-Z Hi-Z pyramid is unchanged: there is no SPD-style
-single-dispatch rebuild, meshopt meshlet generation, simplified BMD LOD chain,
-or projected-error 1-pixel selection yet. Native-derived scenery class/pass
-distances and reflect/refract gates remain untouched.
+The reversed-Z hierarchy now builds all levels in a single compute dispatch,
+stored as array layers. The conservative minimum reduction propagates clear
+depth and invalid values and absorbs odd right/bottom edges. Main, reflection
+and refraction views rebuild it from their current depth after terrain; map
+views remain frustum-only. The current depth source is terrain-only at this
+boundary, so it can safely reject placements hidden by terrain but does not yet
+use other world-page placements as occluders. The one-dispatch shader computes
+each level directly from source depth to avoid inter-workgroup synchronization;
+this is a correctness-first single-dispatch design, not yet a tiled
+atomic-counter SPD implementation, and its bandwidth needs profiling.
+
+Static BMD preprocessing now uses meshoptimizer meshlets (up to 64 vertices /
+124 triangles). Opaque geometry gets spatial meshlet partitioning and two
+simplified index LODs with normals and day/night diffuse attributes included
+in simplification. Textured alpha-sensitive geometry is partitioned without
+simplification, retaining exact triangles/silhouettes. Blended SDR curtains
+retain their original triangle order and skip meshlets; animated/skinned models
+remain on their separate model path and are not simplified by the static BMD
+builder. Per-placement LOD ranges and geometric errors are stored in world-page
+cache format 13. GPU and CPU fallback selection use both render-target axes and
+a conservative perspective-projection bound; a simplified LOD is selected
+only when its projected geometric error is at most 1 pixel at the actual
+render resolution. Native-derived scenery pass distances and reflect/refract
+gates remain untouched.
+
+These renderer changes are **implemented in the PR branch; build and GPU
+regressions are being checked by the PR workflow**. No runtime speedup is
+claimed until the checks pass and the path is profiled on representative worlds.
 
 Raywatcher now stores an opt-in `enable_nrd_denoiser` setting in its own module
 section and exposes the requested checkbox. The NVIDIA NRD backend is **not
