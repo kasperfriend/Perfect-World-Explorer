@@ -638,7 +638,7 @@ impl WeatherGpu {
                 entry_point: "cover",
                 targets: &[
                     Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rg16Float,
+                        format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
