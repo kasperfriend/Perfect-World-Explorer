@@ -252,7 +252,11 @@ fn main() {
             wgpu::ImageCopyTexture {
                 texture: half.texture(),
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: index as u32 },
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: index as u32,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::ImageCopyBuffer {
