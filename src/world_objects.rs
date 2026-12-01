@@ -1054,6 +1054,7 @@ impl Builder {
             used_height: self.used_height,
             mips: Vec::new(),
             placements: self.placements,
+            rt_ranges: Vec::new(),
             bounds: Vec::new(),
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
