@@ -30,7 +30,7 @@ fn page_vertex_limit() -> usize {
         .unwrap_or(DEFAULT_MAX_VERTICES)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MeshOptimizationMode {
     /// Fully opaque, baked static geometry: eligible for geometric simplification.
     OpaqueStatic,
@@ -169,7 +169,9 @@ pub(crate) fn build_bmd_meshlet_lods(
             + (maximum[2] - minimum[2]).powi(2))
         .sqrt();
         let simplify_lod = |fraction: f32, allowed_error: f32| {
-            if !mode.supports_simplification() || local_indices.len() < 12 {
+            // Tiny prop meshlets do not benefit from another two topology passes.
+            // Keep them as LOD0; the saved simplification work adds up across a world.
+            if !mode.supports_simplification() || local_indices.len() < 96 {
                 return None;
             }
             let triangles = local_indices.len() / 3;
@@ -228,6 +230,50 @@ pub(crate) fn build_bmd_meshlet_lods(
         });
     }
     Some(output)
+}
+
+/*
+ * Build reusable LOD data in BMD-local space. Placement transforms are applied
+ * when vertices are baked; repeated instances can share the meshlet work.
+ */
+pub(crate) fn build_bmd_meshlet_lods_for_mesh(
+    mesh: &crate::bmd::Mesh,
+    mode: MeshOptimizationMode,
+) -> Option<Vec<MeshletLodData>> {
+    let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|vertex| vertex.position).collect();
+    let attributes: Vec<[f32; 13]> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| {
+            let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
+            let unpack = |packed: u32| {
+                [
+                    (packed & 0xff) as f32 / 255.0,
+                    ((packed >> 8) & 0xff) as f32 / 255.0,
+                    ((packed >> 16) & 0xff) as f32 / 255.0,
+                    ((packed >> 24) & 0xff) as f32 / 255.0,
+                ]
+            };
+            let day = unpack(vertex.day_diffuse);
+            let night = unpack(vertex.night_diffuse);
+            [
+                normal.x,
+                normal.y,
+                normal.z,
+                vertex.uv[0],
+                vertex.uv[1],
+                day[0],
+                day[1],
+                day[2],
+                day[3],
+                night[0],
+                night[1],
+                night[2],
+                night[3],
+            ]
+        })
+        .collect();
+    build_bmd_meshlet_lods(&positions, &attributes, &mesh.indices, mode)
 }
 
 /// One ornament's index range inside a page. The two EC-BSD flags decide
@@ -843,6 +889,19 @@ fn basis(a: [f32; 3]) -> Vec3 {
         v.normalize()
     }
 }
+
+fn conservative_transform_scale(x: Vec3, y: Vec3, z: Vec3, scale: [f32; 3]) -> f32 {
+    let c0 = x * scale[0];
+    let c1 = y * scale[1];
+    let c2 = z * scale[2];
+    let norm_one = (c0.x.abs() + c0.y.abs() + c0.z.abs())
+        .max(c1.x.abs() + c1.y.abs() + c1.z.abs())
+        .max(c2.x.abs() + c2.y.abs() + c2.z.abs());
+    let norm_infinity = (c0.x.abs() + c1.x.abs() + c2.x.abs())
+        .max(c0.y.abs() + c1.y.abs() + c2.y.abs())
+        .max(c0.z.abs() + c1.z.abs() + c2.z.abs());
+    (norm_one * norm_infinity).sqrt()
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TextureKey {
     Content(u64),
@@ -1132,6 +1191,15 @@ fn run(
     let mut drawn_placements = 0usize;
     let mut lossy_gbk_names = 0usize;
     let mut refused_mesh_messages: Vec<String> = Vec::new();
+    // order is path-sorted, so only one source BMD's meshlet output needs to
+    // stay resident at a time. Repeated placements reuse its expensive LOD
+    // work, including when the path group crosses a load batch boundary.
+    let mut meshlet_cache_path = String::new();
+    let mut meshlet_cache =
+        HashMap::<(usize, MeshOptimizationMode), Option<Arc<Vec<MeshletLodData>>>>::new();
+    let mut meshlet_cache_builds = 0usize;
+    let mut meshlet_cache_hits = 0usize;
+    let mut meshlet_build_micros = 0u128;
     let mut pages = 0usize;
     let mut atlas_pages = 0usize;
     let mut atlas_bytes = 0usize;
@@ -1156,6 +1224,11 @@ fn run(
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            let model_path = &objects.ornaments[id].path;
+            if meshlet_cache_path.as_str() != model_path.as_str() {
+                meshlet_cache.clear();
+                meshlet_cache_path.clone_from(model_path);
+            }
             let Some(model) = objects.get(id) else {
                 names_not_resolved += 1;
                 continue;
@@ -1168,6 +1241,7 @@ fn run(
             let z = basis(model.direction);
             let y = basis(model.up);
             let x = y.cross(z).normalize_or_zero();
+            let lod_error_scale = conservative_transform_scale(x, y, z, model.scale);
             for (mesh_index, mesh) in model.meshes.iter().enumerate() {
                 if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
                     lossy_gbk_names += 1;
@@ -1263,30 +1337,13 @@ fn run(
                 let oy = slot.y as f32 / SIDE as f32;
                 let sx = slot.w as f32 / SIDE as f32;
                 let sy = slot.h as f32 / SIDE as f32;
-                let mut world_positions = Vec::with_capacity(mesh.vertices.len());
-                let mut world_attributes: Vec<[f32; 13]> = Vec::with_capacity(mesh.vertices.len());
                 for v in &mesh.vertices {
                     let pos = Vec3::from_array(model.position)
                         + x * (v.position[0] * model.scale[0])
                         + y * (v.position[1] * model.scale[1])
                         + z * (v.position[2] * model.scale[2]);
-                    world_positions.push(pos.to_array());
                     let normal =
                         (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]).normalize_or_zero();
-                    let unpack = |packed: u32| {
-                        [
-                            (packed & 0xff) as f32 / 255.0,
-                            ((packed >> 8) & 0xff) as f32 / 255.0,
-                            ((packed >> 16) & 0xff) as f32 / 255.0,
-                            ((packed >> 24) & 0xff) as f32 / 255.0,
-                        ]
-                    };
-                    let day = unpack(v.day_diffuse);
-                    let night = unpack(v.night_diffuse);
-                    world_attributes.push([
-                        normal.x, normal.y, normal.z, v.uv[0], v.uv[1], day[0], day[1], day[2],
-                        day[3], night[0], night[1], night[2], night[3],
-                    ]);
                     page.vertices.push(Vertex {
                         pos: pos.to_array(),
                         normal: normal.to_array(),
@@ -1303,17 +1360,26 @@ fn run(
                 // from this meshoptimizer pass. Curtains retain source index
                 // order; alpha-cutout meshlets keep their complete silhouettes.
                 let optimization = MeshOptimizationMode::from_baked_kind(kind);
-                let clusters = build_bmd_meshlet_lods(
-                    &world_positions,
-                    &world_attributes,
-                    &mesh.indices,
-                    optimization,
-                );
+                let cache_key = (mesh_index, optimization);
+                if !meshlet_cache.contains_key(&cache_key) {
+                    let build_started = std::time::Instant::now();
+                    let built = build_bmd_meshlet_lods_for_mesh(mesh, optimization).map(Arc::new);
+                    meshlet_build_micros += build_started.elapsed().as_micros();
+                    meshlet_cache_builds += 1;
+                    meshlet_cache.insert(cache_key, built);
+                } else {
+                    meshlet_cache_hits += 1;
+                }
+                let clusters = meshlet_cache
+                    .get(&cache_key)
+                    .and_then(|cached| cached.as_deref());
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
                 if let Some(clusters) = clusters.filter(|clusters| {
-                    mesh_index <= u16::MAX as usize && clusters.len() <= u16::MAX as usize + 1
+                    lod_error_scale.is_finite()
+                        && mesh_index <= u16::MAX as usize
+                        && clusters.len() <= u16::MAX as usize + 1
                 }) {
-                    for (cluster_index, cluster) in clusters.into_iter().enumerate() {
+                    for (cluster_index, cluster) in clusters.iter().enumerate() {
                         let order = base_order | cluster_index as u64;
                         let start = page.indices.len() as u32;
                         page.indices
@@ -1337,7 +1403,7 @@ fn run(
                             lod1 = LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
-                                geometric_error: error,
+                                geometric_error: error * lod_error_scale,
                             };
                         }
                         let lod2 = if let Some((indices, error)) =
@@ -1350,7 +1416,7 @@ fn run(
                             LodRange {
                                 start: lod_start,
                                 end: page.indices.len() as u32,
-                                geometric_error: error.max(lod1.geometric_error),
+                                geometric_error: (error * lod_error_scale).max(lod1.geometric_error),
                             }
                         } else {
                             lod1
@@ -1414,6 +1480,12 @@ fn run(
         }
     }
     let world_draw_cmds = world_culled_commands_from_meta(&world_metadata);
+    eprintln!(
+        "[WorldMeshopt] {} unique model-mesh builds, {} repeated-placement reuses, {:.1} ms spent in meshlet/LOD construction",
+        meshlet_cache_builds,
+        meshlet_cache_hits,
+        meshlet_build_micros as f64 / 1000.0,
+    );
     if pages > 0 {
         if let Some(writer) = cache.take() {
             if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
@@ -4017,6 +4089,50 @@ mod gpu_culler_tests {
         assert_eq!(transition(1, false, false), (false, 0));
         // Re-entry after leaving the frustum gets a new grace draw.
         assert_eq!(transition(0, true, true), (true, 1));
+    }
+
+
+    #[test]
+    fn placement_transform_scale_bound_is_exact_for_diagonal_scale_and_conservative_for_shear() {
+        assert!(
+            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [1.0; 3]) - 1.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (conservative_transform_scale(Vec3::X, Vec3::Y, Vec3::Z, [2.0, 0.5, 3.0]) - 3.0)
+                .abs()
+                < 1e-6
+        );
+        let bound = conservative_transform_scale(
+            Vec3::X,
+            Vec3::new(0.5, 0.8660254, 0.0),
+            Vec3::Z,
+            [1.0; 3],
+        );
+        assert!(bound >= 1.0 && bound.is_finite());
+    }
+
+    #[test]
+    fn very_small_meshlets_skip_expensive_lod_simplification() {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5, 0.0],
+        ];
+        let attributes = vec![[0.0; 13]; positions.len()];
+        let indices = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let meshlets = build_bmd_meshlet_lods(
+            &positions,
+            &attributes,
+            &indices,
+            MeshOptimizationMode::OpaqueStatic,
+        )
+        .expect("small opaque meshlet");
+        assert_eq!(meshlets.len(), 1);
+        assert!(meshlets[0].lod1.is_none());
+        assert!(meshlets[0].lod2.is_none());
     }
 
     #[test]
