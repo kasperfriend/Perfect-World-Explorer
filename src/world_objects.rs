@@ -1216,9 +1216,7 @@ fn run(
     // each enable. This preserves the source array shared by the renderer and
     // keeps the draw-order key tied to the original placement index.
     let mut order: Vec<usize> = (0..ornaments.len()).collect();
-    if std::env::var_os("PW_WORLD_KEEP_ORDER_TEST").is_none() {
-        order.sort_by(|&a, &b| ornaments[a].path.cmp(&ornaments[b].path));
-    }
+    order.sort_by(|&a, &b| ornaments[a].path.cmp(&ornaments[b].path));
     let vertex_limit = options.max_page_vertices;
     let cache_key = crate::world_page_cache::identity(
         &element,
@@ -1316,16 +1314,8 @@ fn run(
         }
     });
     let mut objects = Objects::open(&element, Arc::clone(&ornaments))?;
-    let first = std::env::var("PW_WORLD_TEST_START")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(objects.ornaments.len());
-    let count = std::env::var("PW_WORLD_TEST_LIMIT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(objects.ornaments.len());
-    let limit = first.saturating_add(count).min(objects.ornaments.len());
+    let first = 0usize;
+    let limit = objects.ornaments.len();
     let max_vertices = vertex_limit;
     let mut page = Builder::new();
     let mut world_metadata = Vec::new();
