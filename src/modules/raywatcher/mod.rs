@@ -503,7 +503,7 @@ impl Raywatcher {
             "Enable canopy volumetric fog and sun/moon shafts",
         )
         .on_hover_text(
-            "Optional compute-BVH shaft maps plus a quarter-resolution temporal fog pass. Requires Raywatcher mode Software or Hardware; it does not replace the core RT mode.",
+            "Optional compute-BVH shaft maps and temporal fog. Requires Raywatcher mode Software or Hardware; it does not replace the core RT mode.",
         );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
@@ -520,7 +520,10 @@ impl Raywatcher {
                 });
         });
         ui.checkbox(&mut settings.canopy_moon_shafts, "Moon shafts at night");
-        ui.add(egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=0.20).text("Fog density"));
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=3.0)
+                .text("Fog density (×0.001)"),
+        );
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
                 .text("Fog top height"),
@@ -533,18 +536,20 @@ impl Raywatcher {
             ui.label("Fog resolution");
             egui::ComboBox::from_id_source("raywatcher_canopy_resolution")
                 .selected_text(match settings.canopy_resolution_scale {
+                    1 => "Full (1:1)",
                     2 => "Half (1/2)",
                     8 => "Eighth (1/8)",
                     _ => "Quarter (1/4)",
                 })
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.canopy_resolution_scale, 1, "Full (1:1)");
                     ui.selectable_value(&mut settings.canopy_resolution_scale, 2, "Half (1/2)");
                     ui.selectable_value(&mut settings.canopy_resolution_scale, 4, "Quarter (1/4)");
                     ui.selectable_value(&mut settings.canopy_resolution_scale, 8, "Eighth (1/8)");
                 });
         });
         ui.label(
-            egui::RichText::new("The 512x512 sun map refreshes every 1/2/4 frames by quality; the moon map refreshes every four frames. High uses 16 fog steps.")
+            egui::RichText::new("Sun map refresh: Low every 2 frames; Medium/High every frame. Moon map every 2 frames. Temporal history now gives twice the weight to new frames. High uses 16 fog steps.")
                 .small()
                 .weak(),
         );
@@ -778,6 +783,8 @@ impl Raywatcher {
             self.settings.canopy_fog_density
         )
         .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_fog_density_v2=1")
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_fog_top_height={}",
@@ -891,8 +898,21 @@ impl Raywatcher {
         if let Some(v) = get("canopy_moon_shafts").and_then(parse_flag) {
             s.canopy_moon_shafts = v;
         }
-        if let Some(v) = get("canopy_fog_density").and_then(|v| v.parse().ok()) {
-            s.canopy_fog_density = v;
+        let density_uses_new_units = get("canopy_fog_density_v2")
+            .and_then(parse_flag)
+            .unwrap_or(false);
+        if let Some(v) = get("canopy_fog_density").and_then(|v| v.parse::<f32>().ok()) {
+            // Older files stored the physical coefficient directly. Convert
+            // those values to the new slider units (1.0 == 0.001). Preserve
+            // the old default as the new preferred default rather than turning
+            // every previously-defaulted profile up to the new slider maximum.
+            s.canopy_fog_density = if density_uses_new_units {
+                v
+            } else if (v - 0.035).abs() <= 1e-6 {
+                1.0
+            } else {
+                v * 1000.0
+            };
         }
         if let Some(v) = get("canopy_fog_top_height").and_then(|v| v.parse().ok()) {
             s.canopy_fog_top_height = v;
@@ -1283,6 +1303,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_canopy_density_is_migrated_to_thousandth_slider_units() {
+        let mut m = module();
+        m.decode(|key| match key {
+            "canopy_fog_density" => Some("0.001".into()),
+            "canopy_resolution_scale" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(m.settings().canopy_fog_density, 1.0);
+        assert_eq!(m.settings().canopy_resolution_scale, 1);
+    }
+
+    #[test]
     fn a_corrupt_settings_file_keeps_defaults_and_is_clamped() {
         let mut m = module();
         m.configure(true, (true, true));
@@ -1308,7 +1340,7 @@ mod tests {
         assert_eq!(s.sun_radius_degrees, 0.6);
         assert!(s.effects.shadows, "an unparseable flag keeps the default");
         assert_eq!(s.ambient_strength, 2.);
-        assert_eq!(s.canopy_fog_density, 0.035);
+        assert_eq!(s.canopy_fog_density, 1.0);
         assert_eq!(s.canopy_fog_top_height, 8192.0);
         assert_eq!(s.canopy_shaft_intensity, 0.0);
         assert_eq!(s.canopy_resolution_scale, 4);
