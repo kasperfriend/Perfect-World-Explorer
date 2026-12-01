@@ -2027,6 +2027,8 @@ struct Renderer {
     model_scene: std::sync::Arc<crate::scene::Scene>,
     /// Per-view reversed-Z hierarchy, rebuilt from the active view's terrain depth.
     world_hiz: Option<crate::hiz::Pyramid>,
+    /// Actual depth/render target extent used for projected-pixel LOD selection.
+    world_render_extent: (u32, u32),
     world_culler: Option<crate::world_objects::GpuCuller>,
     device: std::sync::Arc<wgpu::Device>,
     queue: wgpu::Queue,
@@ -2849,6 +2851,7 @@ impl Renderer {
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
             world_hiz,
+            world_render_extent: (w, h),
             terrain_gpu,
             sky,
             weather,
@@ -3635,7 +3638,14 @@ impl Renderer {
                         );
                     }
                 }
-                culler.prepare(&self.device, &self.queue, e, list, frustum)
+                if matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction) {
+                    culler.prepare_with_lod(
+                        &self.device, &self.queue, e, list, frustum,
+                        view_projection, self.world_render_extent,
+                    )
+                } else {
+                    culler.prepare(&self.device, &self.queue, e, list, frustum)
+                }
             })
         } else {
             None
@@ -3702,14 +3712,27 @@ impl Renderer {
                     false,
                 );
             } else {
-                crate::world_objects::GpuPage::draw_world_culled(
-                    &self.world_pages,
-                    &self.world_draw_cmds[slot],
-                    &mut p,
-                    reflected,
-                    frustum,
-                    false,
-                );
+                if matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction) {
+                    crate::world_objects::GpuPage::draw_world_culled_with_lod(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        false,
+                        view_projection,
+                        self.world_render_extent.1,
+                    );
+                } else {
+                    crate::world_objects::GpuPage::draw_world_culled(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        false,
+                    );
+                }
             }
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
@@ -3741,14 +3764,27 @@ impl Renderer {
                     true,
                 );
             } else {
-                crate::world_objects::GpuPage::draw_world_culled(
-                    &self.world_pages,
-                    &self.world_draw_cmds[slot],
-                    &mut p,
-                    reflected,
-                    frustum,
-                    true,
-                );
+                if matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction) {
+                    crate::world_objects::GpuPage::draw_world_culled_with_lod(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        true,
+                        view_projection,
+                        self.world_render_extent.1,
+                    );
+                } else {
+                    crate::world_objects::GpuPage::draw_world_culled(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        true,
+                    );
+                }
             }
         }
     }
