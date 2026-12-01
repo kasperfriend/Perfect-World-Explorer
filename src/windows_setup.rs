@@ -1507,11 +1507,6 @@ const MIN_ART_HEIGHT: u32 = 240;
 const OVERLAY_STRIP_HEIGHT: u32 = 178;
 const OVERLAY_FADE_HEIGHT: u32 = 72;
 const OVERLAY_MAX_ALPHA: f32 = 0.78;
-/// `PWE_LOADING_WINDOWED=1` keeps the loading window in its framed size instead
-/// of maximising it. It exists for diagnostics on multi-monitor desktops, not to
-/// change the default: the picture fills the screen by default.
-const LOADING_WINDOWED_ENV: &str = "PWE_LOADING_WINDOWED";
-
 fn fit_loading_window_size(width: u32, height: u32) -> (u32, u32) {
     let screen_width = unsafe { GetSystemMetrics(0).max(640) } as u32;
     let screen_height = unsafe { GetSystemMetrics(1).max(480) } as u32;
@@ -1611,7 +1606,7 @@ impl LoadingWindow {
     /// the screen rather than sitting inside a small frame.
     pub fn start(client: Option<&Path>) -> Self {
         let host = create_shell_window().unwrap_or(0);
-        Self::start_for(client, None, host)
+        Self::start_for(client, None, host, true)
     }
 
     /// Open the loading window for a specific destination.
@@ -1622,6 +1617,7 @@ impl LoadingWindow {
         client: Option<&Path>,
         location: Option<&crate::loading_screen::Location>,
         host_window: usize,
+        resize_host: bool,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
@@ -1654,9 +1650,11 @@ impl LoadingWindow {
             .as_ref()
             .map(|picture| picture.source.dimensions())
             .unwrap_or((1280, 720));
-        let (loading_width, loading_height) =
-            fit_loading_window_size(source_size.0, source_size.1);
-        resize_host_for_loading(host_window, loading_width, loading_height);
+        if resize_host {
+            let (loading_width, loading_height) =
+                fit_loading_window_size(source_size.0, source_size.1);
+            resize_host_for_loading(host_window, loading_width, loading_height);
+        }
         let (client_width, client_height) = host_client_size(host_window);
         if let Some(art) = art.as_mut() {
             if let Err(error) = art.refit(client_width, client_height) {
