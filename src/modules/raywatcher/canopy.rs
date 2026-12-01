@@ -237,7 +237,7 @@ struct FogParams {
 struct TemporalParams {
     previous_vp_times_current_inverse: [[f32; 4]; 4],
     extents: [u32; 4], // render width/height, fog width/height
-    flags: [u32; 4],   // valid, scale, frame, reserved
+    flags: [u32; 4],   // valid, scale, frame, has_object_motion
 }
 
 #[derive(Clone, Copy)]
@@ -681,6 +681,7 @@ impl CanopyFogGpu {
         scene: &super::super::gpu::SceneBuffers,
         frame: &super::super::frame::FrameParams,
         settings: &super::super::plan::Settings,
+        has_object_motion: bool,
         depth: &wgpu::TextureView,
         motion: &wgpu::TextureView,
         motion_coverage: &wgpu::TextureView,
@@ -815,7 +816,7 @@ impl CanopyFogGpu {
                 u32::from(history_valid),
                 scale,
                 frame.frame,
-                0,
+                u32::from(has_object_motion),
             ],
         };
         queue.write_buffer(
@@ -1053,7 +1054,7 @@ struct FogParams {
 struct TemporalParams {
     previous_vp_times_current_inverse: mat4x4<f32>,
     extents: vec4<u32>,
-    flags: vec4<u32>,
+    flags: vec4<u32>, // valid, scale, frame, has_object_motion
 };
 struct Tri { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, n: vec4<f32>, };
 struct Node { bounds_min: vec4<f32>, bounds_max: vec4<f32>, };
@@ -1363,14 +1364,19 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
 
     if temporal.flags.x != 0u && current_depth > 0.0 {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
-        let motion = textureLoad(src_motion, vec2<i32>(full_pixel), 0);
-        let coverage = textureLoad(src_motion_coverage, vec2<i32>(full_pixel), 0).x;
         var source_pixel = center;
         var expected_depth = current_depth;
-        if coverage >= 0.5 {
-            // The shared object-motion target stores a render-pixel displacement.
-            source_pixel = center - motion.xy;
-        } else {
+        var used_object_motion = false;
+        if temporal.flags.w != 0u {
+            let coverage = textureLoad(src_motion_coverage, vec2<i32>(full_pixel), 0).x;
+            if coverage >= 0.5 {
+                // The shared object-motion target stores a render-pixel displacement.
+                let motion = textureLoad(src_motion, vec2<i32>(full_pixel), 0);
+                source_pixel = center - motion.xy;
+                used_object_motion = true;
+            }
+        }
+        if !used_object_motion {
             let uv = center / vec2<f32>(rw, rh);
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
@@ -1540,6 +1546,15 @@ mod tests {
         assert!(!moon_term_enabled(false, true), "moon is gated while the sun is up");
         assert!(moon_term_enabled(true, true));
         assert!(!moon_term_enabled(true, false));
+    }
+
+    #[test]
+    fn temporal_shader_uses_object_motion_and_camera_reprojection_safely() {
+        assert!(CANOPY_SHADER.contains("temporal.flags.w != 0u"));
+        assert!(CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
+        assert!(CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
+        assert!(CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
+        assert!(CANOPY_SHADER.contains("motion_reprojection_rejected"));
     }
 
     #[test]

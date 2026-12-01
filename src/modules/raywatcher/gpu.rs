@@ -5694,6 +5694,48 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
+        } else if settings.canopy_fog_enabled && has_object_mv {
+            // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
+            // Canopy fog still needs the same current-frame object vectors.
+            let (rw, rh) = self.render_extent;
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion.width()),
+                    height: rh.min(motion.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion_coverage,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_coverage_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion_coverage.width()),
+                    height: rh.min(motion_coverage.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
         }
 
         // Canopy fog runs after the core trace/denoiser and only on this
@@ -5714,6 +5756,7 @@ impl RaywatcherGpu {
                 &self.scene,
                 params,
                 settings,
+                has_object_mv,
                 &self.depth,
                 &self.motion,
                 &self.motion_coverage,
