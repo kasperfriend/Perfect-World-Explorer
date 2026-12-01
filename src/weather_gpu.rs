@@ -814,7 +814,7 @@ impl WeatherGpu {
         }
         // The motion pass: the uniform and bind group still hold this view's
         // particles, so the twin rasterises exactly the geometry the colour pass
-        // just blended, and writes each particle's own previous position.
+        // just blended, writing RG motion and R8 coverage in separate targets.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world precipitation motion"),
             color_attachments: &[
