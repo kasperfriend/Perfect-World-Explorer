@@ -1180,7 +1180,7 @@ impl GpuFrameProfiler {
                     "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_shaft_samples_ms),
                     frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
-                    self.canopy_shaft_samples_ms.last().copied().unwrap_or_default(),
+                    self.canopy_shaft_samples_ms.last().expect("non-empty after branch check"),
                 ).expect("writing canopy timing diagnostic is infallible");
             }
             if !self.canopy_fog_samples_ms.is_empty() {
@@ -1190,7 +1190,7 @@ impl GpuFrameProfiler {
                     "; canopy fog {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_fog_samples_ms),
                     frame_percentile(&self.canopy_fog_samples_ms, 0.95),
-                    self.canopy_fog_samples_ms.last().copied().unwrap_or_default(),
+                    self.canopy_fog_samples_ms.last().expect("non-empty after branch check"),
                 ).expect("writing canopy timing diagnostic is infallible");
             }
             crate::diag!(
@@ -5058,7 +5058,7 @@ impl Renderer {
         destination: &wgpu::Texture,
         timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
-        use crate::modules::raywatcher::frame::{FrameParams, LightingRecord, Sun};
+        use crate::modules::raywatcher::frame::{CelestialShafts, FrameParams, LightingRecord, Sun};
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
             return;
@@ -5703,7 +5703,7 @@ impl Renderer {
                     moon_visible,
                 }
             })
-            .unwrap_or_default();
+            .unwrap_or_else(CelestialShafts::default);
         let mut lighting = lighting;
         lighting.direction = cel_dir;
         lighting.diffuse = cel_col;

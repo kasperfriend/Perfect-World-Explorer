@@ -48,6 +48,8 @@ When the existing `TimingFrame` diagnostics are enabled and the adapter supports
 ## Files changed
 
 - `src/modules/raywatcher/canopy.rs` — CPU references/tests, compute pipelines, shaft maps, fog march, temporal reprojection and bilateral composite.
+- `src/modules/raywatcher/frame.rs` — independent tracked Sun/Moon directions and horizon visibility.
+- `src/modules/raywatcher/shade.rs` — CPU-test fixture updated for the celestial frame fields.
 - `src/modules/raywatcher/plan.rs` — module-owned settings and sanitisation.
 - `src/modules/raywatcher/mod.rs` — settings UI and module-settings serialization.
 - `src/modules/raywatcher/gpu.rs` — lazy feature lifetime and main-view record/composite integration.
