@@ -1038,7 +1038,6 @@ mod gpu {
             );
 
             let mut shaft_cpu_ms = 0.0;
-            let mut shaft_cpu_ms = 0.0;
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_START);
             }
