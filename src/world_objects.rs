@@ -2377,9 +2377,18 @@ impl GpuCuller {
                 }
             };
             let mut upload_static_data = false;
-            if slot_index >= slots.len() {
+            // Explicit view IDs may be used out of numeric order (for example
+            // main + reflection when no refraction pass ran). Fill skipped IDs
+            // with inert generations so indexing the stable slot never panics.
+            while slot_index >= slots.len() {
+                let index = slots.len();
                 let capacity = list.cmds.len().max(GPU_CULL_MIN_COMMANDS);
-                let slot = match self.make_slot(device, capacity, list.generation) {
+                let generation = if index == slot_index {
+                    list.generation
+                } else {
+                    u64::MAX
+                };
+                let slot = match self.make_slot(device, capacity, generation) {
                     Ok(slot) => slot,
                     Err(error) => {
                         if !GPU_CULL_CREATE_FALLBACK_LOGGED
@@ -2393,7 +2402,9 @@ impl GpuCuller {
                     }
                 };
                 slots.push(slot);
-                upload_static_data = true;
+                if index == slot_index {
+                    upload_static_data = true;
+                }
             }
             let slot = &mut slots[slot_index];
             if slot.capacity < list.cmds.len() || slot.generation != list.generation {
