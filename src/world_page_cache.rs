@@ -1305,7 +1305,7 @@ mod tests {
             page_has_sdr: false,
         }
         .finish();
-        let mut writer = Writer::new(key).unwrap();
+        let mut writer = Writer::new(key, false).unwrap();
         writer.write_page(&page).unwrap();
         writer.finish(5, 0, 0, 0).unwrap();
         let mut reader = Reader::open(&key).unwrap();
