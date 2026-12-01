@@ -34,13 +34,6 @@ src/world_handoff.rs:238 unreachable mpsc failure to the UI: a closed receiver m
 src/world_handoff.rs:247 unreachable child.kill on a process we are abandoning
 src/world_handoff.rs:248 unreachable child.wait after kill; the exit status of an abandoned child carries nothing
 src/world_objects.rs probe a command list too large for the u32 indirect record count returns None and retains CPU culling; code: let count = u32::try_from(list.cmds.len()).ok()?;
-src/world_objects.rs:705 unreachable mpsc error to the UI: a closed receiver means the window is gone
-src/world_objects.rs:733 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:743 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:759 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:770 unreachable mpsc invalidate to the UI: a closed receiver means the window is gone
-src/world_objects.rs:776 unreachable mpsc done to the UI: a closed receiver means the window is gone
-src/world_objects.rs:1024 unreachable mpsc done to the UI: a closed receiver means the window is gone
 src/dlss/fg.rs:200 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/fg.rs:305 unreachable an SDK destroy call's status: the context is being torn down
 src/dlss/imp.rs:415 unreachable an SDK destroy call's status: the context is being torn down
@@ -159,3 +152,9 @@ src/world_page_cache.rs:816 probe optional cached GPU sidecar open; a miss falls
 src/world_page_cache.rs:818 probe unreadable cached GPU sidecar header makes the cache miss
 src/world_page_cache.rs:822 probe unavailable cached GPU sidecar metadata prevents cache reuse only
 src/world_page_cache.rs:823 probe absent/corrupt cached page blocks make the cache miss and trigger source rebuild
+# The world worker reports through a window-owned channel. A failed send
+# means the window/receiver has already been torn down; there is no live UI
+# whose progress or final result can be updated.
+src/world_objects.rs unreachable worker error notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Error(e));
+src/world_objects.rs unreachable cache-invalidation notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::CacheInvalid);
+src/world_objects.rs unreachable completed world-page notification to the world-loading UI; a closed receiver means the window is gone; code: let _ = tx.send(Message::Done {
