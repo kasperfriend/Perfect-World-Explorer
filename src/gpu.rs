@@ -2944,7 +2944,9 @@ impl Renderer {
                 }
             }
         } else {
-            crate::diagnostics::session("[WorldCulling] Hi-Z disabled in Settings; GPU frustum/LOD culling remains enabled");
+            crate::diagnostics::session(
+                "[WorldCulling] Hi-Z disabled in Settings; GPU frustum/LOD culling remains enabled",
+            );
             None
         };
         let world_culler = match crate::world_objects::GpuCuller::new_with_hiz(
