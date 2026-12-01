@@ -7530,6 +7530,7 @@ fn signal_handoff_first_frame(signaled: &mut bool, host_window: usize) {
     // The host is shared with every process in the handoff chain. Publish it
     // only after the replacement has presented a complete frame, so the parent
     // never hides the outgoing renderer while this child is still blank.
+    #[cfg(windows)]
     crate::world_handoff::publish_window_handle(host_window);
     crate::world_handoff::publish_progress("First world frame is ready.");
     crate::world_handoff::signal_ready();
@@ -8411,13 +8412,14 @@ pub fn run(
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
     #[cfg(windows)]
     let mut loading = loading;
+    window.set_visible(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window_hwnd(&window) {
-        // Keep the loading child (or the outgoing world's overlay) above the
-        // replacement renderer until its first complete frame is presented.
+        // ShowWindow can place a child at the top of its siblings. Move it to
+        // the bottom immediately afterwards so the loading child (or outgoing
+        // renderer) remains visible until this surface has presented a frame.
         crate::windows_setup::set_child_window_z_order(hwnd as usize, false);
     }
-    window.set_visible(true);
     if crate::world_handoff::is_handoff_child() {
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
