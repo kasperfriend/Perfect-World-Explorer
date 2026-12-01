@@ -30,6 +30,153 @@ fn page_vertex_limit() -> usize {
         .unwrap_or(DEFAULT_MAX_VERTICES)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshOptimizationMode {
+    /// Fully opaque, baked static geometry: eligible for geometric simplification.
+    OpaqueStatic,
+    /// Textured baked geometry uses alpha cutout; topology and silhouettes must remain exact.
+    AlphaCutoutStatic,
+    /// Water/lava curtains use ordered source-over blending and keep original triangles/order.
+    BlendedStatic,
+    /// Skinned/animated models are owned by WorldModelsGpu and never enter the baked-BMD builder.
+    Animated,
+}
+
+impl MeshOptimizationMode {
+    fn from_baked_kind(kind: f32) -> Self {
+        if (2.01..2.03).contains(&kind) || (2.11..2.13).contains(&kind) {
+            Self::BlendedStatic
+        } else if kind > 1.5 && kind < 2.5 {
+            Self::AlphaCutoutStatic
+        } else {
+            Self::OpaqueStatic
+        }
+    }
+
+    fn supports_meshlets(self) -> bool {
+        matches!(self, Self::OpaqueStatic | Self::AlphaCutoutStatic)
+    }
+
+    fn supports_simplification(self) -> bool {
+        matches!(self, Self::OpaqueStatic)
+    }
+}
+
+/// A placement's lower-detail index range. Zero error aliases LOD0 when the
+/// geometry is intentionally retained verbatim (for alpha cutouts/animation).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LodRange {
+    pub start: u32,
+    pub end: u32,
+    /// Conservative world-space geometric error for projected-pixel selection.
+    pub geometric_error: f32,
+}
+
+#[derive(Clone, Debug)]
+struct MeshletLodData {
+    lod0: Vec<u32>,
+    lod1: Option<(Vec<u32>, f32)>,
+    lod2: Option<(Vec<u32>, f32)>,
+}
+
+/// Build source-order meshlets for one static BMD mesh. meshopt's scan builder
+/// partitions contiguous source triangles, which keeps alpha-cutout and
+/// translucent submission ordering deterministic. Only opaque meshes are
+/// simplified; textured cutouts retain identical triangles at every LOD.
+fn build_bmd_meshlet_lods(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    mode: MeshOptimizationMode,
+) -> Option<Vec<MeshletLodData>> {
+    if !mode.supports_meshlets()
+        || positions.is_empty()
+        || indices.is_empty()
+        || indices.len() % 3 != 0
+        || indices.iter().any(|&index| index as usize >= positions.len())
+    {
+        return None;
+    }
+    let meshlets = meshopt::clusterize::build_meshlets_scan(indices, positions.len(), 64, 124);
+    if meshlets.is_empty() {
+        return None;
+    }
+    let mut output = Vec::with_capacity(meshlets.len());
+    for meshlet in meshlets.iter() {
+        if meshlet.vertices.is_empty() || meshlet.triangles.is_empty()
+            || meshlet.triangles.len() % 3 != 0
+            || meshlet.triangles.iter().any(|&index| index as usize >= meshlet.vertices.len())
+        {
+            return None;
+        }
+        let local_indices: Vec<u32> = meshlet.triangles.iter().map(|&index| u32::from(index)).collect();
+        let cluster_positions: Vec<[f32; 3]> = meshlet.vertices
+            .iter()
+            .map(|&index| positions[index as usize])
+            .collect();
+        let mut minimum = [f32::INFINITY; 3];
+        let mut maximum = [f32::NEG_INFINITY; 3];
+        for position in &cluster_positions {
+            for axis in 0..3 {
+                minimum[axis] = minimum[axis].min(position[axis]);
+                maximum[axis] = maximum[axis].max(position[axis]);
+            }
+        }
+        let diagonal = ((maximum[0] - minimum[0]).powi(2)
+            + (maximum[1] - minimum[1]).powi(2)
+            + (maximum[2] - minimum[2]).powi(2)).sqrt();
+        let simplify_lod = |fraction: f32, allowed_error: f32| {
+            if !mode.supports_simplification() || local_indices.len() < 12 {
+                return None;
+            }
+            let triangles = local_indices.len() / 3;
+            let target_triangles = ((triangles as f32 * fraction).floor() as usize).max(1);
+            let target_indices = target_triangles * 3;
+            if target_indices >= local_indices.len() {
+                return None;
+            }
+            let adapter = meshopt::VertexDataAdapter::new(
+                bytemuck::cast_slice(&cluster_positions),
+                std::mem::size_of::<[f32; 3]>(),
+                0,
+            ).ok()?;
+            let mut relative_error = 0.0f32;
+            let simplified = meshopt::simplify::simplify(
+                &local_indices,
+                &adapter,
+                target_indices,
+                allowed_error,
+                meshopt::simplify::SimplifyOptions::None,
+                Some(&mut relative_error),
+            );
+            if simplified.len() < 3
+                || simplified.len() >= local_indices.len()
+                || simplified.len() % 3 != 0
+                || !relative_error.is_finite()
+                || relative_error < 0.0
+            {
+                return None;
+            }
+            let world_error = relative_error * diagonal;
+            if !world_error.is_finite() {
+                return None;
+            }
+            let mapped = simplified.into_iter()
+                .map(|local| meshlet.vertices[local as usize])
+                .collect();
+            Some((mapped, world_error))
+        };
+        let lod0 = local_indices.iter()
+            .map(|&local| meshlet.vertices[local as usize])
+            .collect();
+        output.push(MeshletLodData {
+            lod0,
+            lod1: simplify_lod(0.5, 0.02),
+            lod2: simplify_lod(0.25, 0.08),
+        });
+    }
+    Some(output)
+}
+
 /// One ornament's index range inside a page. The two EC-BSD flags decide
 /// whether this range is submitted in reflection/refraction; the main and map
 /// passes always submit it. `start`/`end` are indices into `Page::indices`.
@@ -37,6 +184,8 @@ fn page_vertex_limit() -> usize {
 pub struct PlacementRange {
     pub start: u32,
     pub end: u32,
+    pub lod1: LodRange,
+    pub lod2: LodRange,
     pub export_id: u32,
     /// Original model/mesh encounter order, independent of storage chunking.
     pub order: u64,
@@ -157,6 +306,8 @@ pub struct WorldDrawCmd {
     pub page: usize,
     pub start: u32,
     pub end: u32,
+    pub lod1: LodRange,
+    pub lod2: LodRange,
     pub min: [f32; 3],
     pub max: [f32; 3],
     pub has_sdr: bool,
@@ -958,11 +1109,13 @@ fn run(
                 let oy = slot.y as f32 / SIDE as f32;
                 let sx = slot.w as f32 / SIDE as f32;
                 let sy = slot.h as f32 / SIDE as f32;
+                let mut world_positions = Vec::with_capacity(mesh.vertices.len());
                 for v in &mesh.vertices {
                     let pos = Vec3::from_array(model.position)
                         + x * (v.position[0] * model.scale[0])
                         + y * (v.position[1] * model.scale[1])
                         + z * (v.position[2] * model.scale[2]);
+                    world_positions.push(pos.to_array());
                     let normal =
                         (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]).normalize_or_zero();
                     page.vertices.push(Vertex {
@@ -975,17 +1128,79 @@ fn run(
                         night_diffuse: v.night_diffuse,
                     });
                 }
-                page.indices
-                    .extend(mesh.indices.iter().map(|&n| base + n as u32));
-                let range_end = page.indices.len() as u32;
-                if range_end > range_start {
-                    page.placements.push(PlacementRange {
-                        start: range_start,
-                        end: range_end,
-                        export_id: objects.ornaments[id].export_id,
-                        order: ((id as u64) << 32) | mesh_index as u64,
-                        visibility,
-                    });
+
+                // WorldPages are the baked/static BMD path. Animated/skinned
+                // meshes remain in WorldModelsGpu and are deliberately excluded
+                // from this meshoptimizer pass. Curtains retain source index
+                // order; alpha-cutout meshlets keep their complete silhouettes.
+                let optimization = MeshOptimizationMode::from_baked_kind(kind);
+                let clusters = build_bmd_meshlet_lods(&world_positions, &mesh.indices, optimization);
+                let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
+                if let Some(clusters) = clusters.filter(|clusters| {
+                    mesh_index <= u16::MAX as usize && clusters.len() <= u16::MAX as usize + 1
+                }) {
+                    for (cluster_index, cluster) in clusters.into_iter().enumerate() {
+                        let order = base_order | cluster_index as u64;
+                        let start = page.indices.len() as u32;
+                        page.indices.extend(cluster.lod0.iter().map(|&index| base + index));
+                        let end = page.indices.len() as u32;
+                        if end <= start {
+                            continue;
+                        }
+                        let lod0 = LodRange { start, end, geometric_error: 0.0 };
+                        let mut lod1 = lod0;
+                        let mut lod2 = lod0;
+                        if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
+                            !indices.is_empty() && error.is_finite() && *error > 0.0
+                        }) {
+                            let lod_start = page.indices.len() as u32;
+                            page.indices.extend(indices.iter().map(|&index| base + index));
+                            lod1 = LodRange {
+                                start: lod_start,
+                                end: page.indices.len() as u32,
+                                geometric_error: error,
+                            };
+                        }
+                        if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
+                            !indices.is_empty() && error.is_finite() && *error > 0.0
+                        }) {
+                            let lod_start = page.indices.len() as u32;
+                            page.indices.extend(indices.iter().map(|&index| base + index));
+                            lod2 = LodRange {
+                                start: lod_start,
+                                end: page.indices.len() as u32,
+                                geometric_error: error.max(lod1.geometric_error),
+                            };
+                        } else {
+                            lod2.geometric_error = lod1.geometric_error;
+                        }
+                        page.placements.push(PlacementRange {
+                            start,
+                            end,
+                            lod1,
+                            lod2,
+                            export_id: objects.ornaments[id].export_id,
+                            order: order,
+                            visibility,
+                        });
+                    }
+                } else {
+                    // Blended curtains and malformed/oversized meshes retain the
+                    // original complete index stream and source submission order.
+                    page.indices.extend(mesh.indices.iter().map(|&n| base + n));
+                    let range_end = page.indices.len() as u32;
+                    if range_end > range_start {
+                        let lod0 = LodRange { start: range_start, end: range_end, geometric_error: 0.0 };
+                        page.placements.push(PlacementRange {
+                            start: range_start,
+                            end: range_end,
+                            lod1: lod0,
+                            lod2: lod0,
+                            export_id: objects.ornaments[id].export_id,
+                            order: base_order,
+                            visibility,
+                        });
+                    }
                 }
             }
             if model_emitted_mesh {
@@ -2820,6 +3035,8 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                     page: page_idx,
                     start: 0,
                     end: page.count,
+                    lod1: LodRange { start: 0, end: page.count, geometric_error: 0.0 },
+                    lod2: LodRange { start: 0, end: page.count, geometric_error: 0.0 },
                     min: page.page_min,
                     max: page.page_max,
                     has_sdr: page.page_has_sdr,
@@ -2847,6 +3064,8 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 page: page_idx,
                 start,
                 end,
+                lod1: range.lod1,
+                lod2: range.lod2,
                 min: bound.min,
                 max: bound.max,
                 has_sdr: bound.has_sdr,
@@ -3096,6 +3315,8 @@ mod page_tests {
         PlacementRange {
             start,
             end,
+            lod1: LodRange { start, end, geometric_error: 0.0 },
+            lod2: LodRange { start, end, geometric_error: 0.0 },
             export_id: 0,
             order,
             visibility: Visibility { reflect, refract },
@@ -3332,6 +3553,8 @@ mod gpu_culler_tests {
                 PlacementRange {
                     start: 0,
                     end: 3,
+                    lod1: LodRange { start: 0, end: 3, geometric_error: 0.0 },
+                    lod2: LodRange { start: 0, end: 3, geometric_error: 0.0 },
                     export_id: 10,
                     order: 0,
                     visibility: Visibility { reflect: true, refract: true },
@@ -3339,6 +3562,8 @@ mod gpu_culler_tests {
                 PlacementRange {
                     start: 3,
                     end: 6,
+                    lod1: LodRange { start: 3, end: 6, geometric_error: 0.0 },
+                    lod2: LodRange { start: 3, end: 6, geometric_error: 0.0 },
                     export_id: 11,
                     order: 1,
                     visibility: Visibility { reflect: true, refract: true },
@@ -3392,6 +3617,8 @@ mod gpu_culler_tests {
                 page: 0,
                 start: index * 3,
                 end: index * 3 + 3,
+                lod1: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
+                lod2: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
                 min,
                 max,
                 has_sdr: false,
