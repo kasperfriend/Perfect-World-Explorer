@@ -17,8 +17,12 @@ use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Fullscreen, WindowBuilder},
+    window::{CursorGrabMode, WindowBuilder},
 };
+#[cfg(not(windows))]
+use winit::window::Fullscreen;
+#[cfg(windows)]
+use winit::platform::windows::WindowBuilderExtWindows;
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
 
@@ -7875,6 +7879,7 @@ fn spawn_world_handoff(
     client_root: &std::path::Path,
     map_id: &str,
     focused: bool,
+    host_window: usize,
 ) -> Result<
     (
         crate::world_handoff::Files,
@@ -7888,7 +7893,13 @@ fn spawn_world_handoff(
     let files = crate::world_handoff::Files::new();
     files.set_focused(focused);
     let mut command = std::process::Command::new(exe);
-    command.arg(client_root).arg("--world").arg(&id);
+    command
+        .arg(client_root)
+        .arg("--world")
+        .arg(&id)
+        .arg("--host-window")
+        .arg(host_window.to_string())
+        .arg("--host-child");
     files.configure(&mut command);
     #[cfg(windows)]
     {
@@ -8080,10 +8091,23 @@ async fn adapter(
         .map_err(|e| e.to_string())?;
     Ok((a, d, q))
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunExit {
+    /// A replacement world has taken over the shared host window. Keep this
+    /// process alive only to let the original host owner pump its close message.
+    HandoffComplete,
+    /// The user closed the viewer or the host window was closed externally.
+    CloseHost,
+}
+
 pub fn run(
     mut t: Terrain,
+    host_window: usize,
+    host_owner: bool,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
-) -> Result<(), String> {
+) -> Result<RunExit, String> {
+    #[cfg(not(windows))]
+    let _ = (host_window, host_owner);
     let current_map = t.map.clone();
     let map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
@@ -8113,11 +8137,20 @@ pub fn run(
     #[cfg(windows)]
     crate::windows_setup::loading_progress("Preparing GPU world and textures...".into());
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let builder = WindowBuilder::new()
+        .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
+        .with_visible(false);
+    #[cfg(windows)]
+    let builder = {
+        let (width, height) = crate::windows_setup::host_client_size(host_window);
+        builder
+            .with_parent_window(host_window as *mut std::ffi::c_void)
+            .with_inner_size(winit::dpi::PhysicalSize::new(width.max(1), height.max(1)))
+    };
+    #[cfg(not(windows))]
+    let builder = builder.with_maximized(true);
     let window = Arc::new(
-        WindowBuilder::new()
-            .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
-            .with_maximized(true)
-            .with_visible(false)
+        builder
             .build(&event_loop)
             .map_err(|e| e.to_string())?,
     );
@@ -8154,10 +8187,13 @@ pub fn run(
     #[cfg(not(windows))]
     let adapter_luid = None;
     let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(adapter_luid);
-    window.set_title(&format!(
+    let app_title = format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name
-    ));
+    );
+    window.set_title(&app_title);
+    #[cfg(windows)]
+    crate::windows_setup::set_host_title(host_window, &app_title);
     let caps = surface.get_capabilities(&adapter);
     let surface_format = *caps
         .formats
@@ -8373,11 +8409,10 @@ pub fn run(
     drop(loading);
     window.set_visible(true);
     if crate::world_handoff::is_handoff_child() {
-        // The child publishes its HWND; only the old foreground process may
-        // activate it. This process must not call SetForegroundWindow itself.
-        if let Ok(hwnd) = window_hwnd(&window) {
-            crate::world_handoff::publish_window_handle(hwnd as usize);
-        }
+        // All renderer children are attached to the same top-level host. Publish
+        // that host (not this child HWND) so the foreground owner activates the
+        // one application window while the old render child is hidden.
+        crate::world_handoff::publish_window_handle(host_window);
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
     let water_areas = t.water.clone();
@@ -8645,7 +8680,7 @@ pub fn run(
     let mut zone_check = Instant::now() - std::time::Duration::from_secs(1);
     let mut zone_banner: Option<(String, Instant)> = None;
     let mut settings_tab = 0usize;
-    let mut fullscreen_applied = false;
+    let mut fullscreen_applied = settings.fullscreen;
     let mut menu_page = MenuPage::Main;
     let mut streaming = false;
     let mut keys = HashSet::new();
@@ -8667,6 +8702,8 @@ pub fn run(
     let mut world_loading_sampler = ThroughputSampler::new();
     let mut handoff_rx: Option<std::sync::mpsc::Receiver<crate::world_handoff::Message>> = None;
     let mut handoff_ready_signaled = false;
+    let handoff_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handoff_completed_signal = handoff_completed.clone();
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
@@ -9491,7 +9528,17 @@ pub fn run(
                         zone_initialized=true;last_zone=zone;
                     }
                     if !settings.show_zone_entry {zone_banner=None;}
-                    if settings.fullscreen!=fullscreen_applied {window.set_fullscreen(if settings.fullscreen{Some(Fullscreen::Borderless(window.current_monitor()))}else{None});fullscreen_applied=settings.fullscreen;}
+                    if settings.fullscreen != fullscreen_applied {
+                        #[cfg(windows)]
+                        crate::windows_setup::set_host_fullscreen(host_window, settings.fullscreen);
+                        #[cfg(not(windows))]
+                        window.set_fullscreen(if settings.fullscreen {
+                            Some(Fullscreen::Borderless(window.current_monitor()))
+                        } else {
+                            None
+                        });
+                        fullscreen_applied = settings.fullscreen;
+                    }
 
                     let want_world=settings.whole_world && !settings.detail.terrain_cutoff && !renderer.detail.terrain_cutoff;
                     if want_world != world_enabled {
@@ -10620,7 +10667,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                 if selected_world_ui.eq_ignore_ascii_case(&current_map.id) {
                                                     world_change_error = Some(format!("{} is already the active world.", current_map.display_name));
                                                 } else {
-                                                    match spawn_world_handoff(&client_root, &selected_world_ui, window_focused) {
+                                                    match spawn_world_handoff(&client_root, &selected_world_ui, window_focused, host_window) {
                                                         Ok((files, rx)) => {
                                                             settings.selected_world = selected_world_ui.to_ascii_lowercase();
                                                             if let Err(error) = settings.save() {
@@ -11013,6 +11060,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
+                #[cfg(windows)]
+                if !crate::windows_setup::host_window_exists(host_window) {
+                    target.exit();
+                    return;
+                }
                 if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
                     memory_monitor.sample();
                     memory_monitor.log("sample");
@@ -11034,11 +11086,10 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 world_loading_status = status;
                             }
                             Ok(crate::world_handoff::Message::WindowShown) => {
-                                // The replacement's own loading window is now on
-                                // screen with the same picture this overlay drew.
-                                // Hiding this window hands the screen over without
-                                // a visible swap, and stops two maximised loading
-                                // screens from fighting over the foreground.
+                                // The replacement renderer is already attached
+                                // to the same host HWND. Hiding this child hands
+                                // the host's client area over without creating or
+                                // activating another top-level window.
                                 window.set_visible(false);
                             }
                             Ok(crate::world_handoff::Message::Ready { activated }) => {
@@ -11055,6 +11106,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 world_loading_active = false;
                                 handoff_files = None;
                                 keys.clear();
+                                handoff_completed_signal.store(true, std::sync::atomic::Ordering::SeqCst);
                                 close_old_window_after_handoff_ready(target, &window);
                                 return;
                             }
@@ -11131,6 +11183,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 window.request_redraw();
             }
             _ => {}
+        })
+        .map(|_| {
+            if handoff_completed.load(std::sync::atomic::Ordering::SeqCst) {
+                RunExit::HandoffComplete
+            } else {
+                RunExit::CloseHost
+            }
         })
         .map_err(|e| e.to_string())
 }
