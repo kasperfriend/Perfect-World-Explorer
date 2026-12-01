@@ -79,9 +79,9 @@ struct MeshletLodData {
     lod2: Option<(Vec<u32>, f32)>,
 }
 
-/// Build meshlets for one static BMD mesh. Opaque geometry uses spatial
-/// clustering; alpha-cutout geometry uses the source-order scan builder and
-/// never changes its silhouette. Blended curtains and animated/skinned models
+/// Build meshlets for one static BMD mesh. Opaque and alpha-cutout geometry
+/// use spatial clustering; alpha-cutout geometry is never simplified and
+/// retains every source triangle. Blended curtains and animated/skinned models
 /// bypass this function. Only opaque meshes are simplified.
 fn build_bmd_meshlet_lods(
     positions: &[[f32; 3]],
@@ -100,17 +100,18 @@ fn build_bmd_meshlet_lods(
     {
         return None;
     }
+    // meshopt 0.6.2 exposes the spatial builder in its safe clusterize API.
+    // Cutout meshlets use the same partitioner but are never simplified; depth-
+    // writing alpha-mask geometry is order-independent, and every source
+    // triangle remains in its original material/meshlet draw set.
+    let adapter = meshopt::VertexDataAdapter::new(
+        bytemuck::cast_slice(positions),
+        std::mem::size_of::<[f32; 3]>(),
+        0,
+    ).ok()?;
     let meshlets = match mode {
-        MeshOptimizationMode::OpaqueStatic => {
-            let adapter = meshopt::VertexDataAdapter::new(
-                bytemuck::cast_slice(positions),
-                std::mem::size_of::<[f32; 3]>(),
-                0,
-            ).ok()?;
+        MeshOptimizationMode::OpaqueStatic | MeshOptimizationMode::AlphaCutoutStatic => {
             meshopt::clusterize::build_meshlets(indices, &adapter, 64, 124, 0.0)
-        }
-        MeshOptimizationMode::AlphaCutoutStatic => {
-            meshopt::clusterize::build_meshlets_scan(indices, positions.len(), 64, 124)
         }
         MeshOptimizationMode::BlendedStatic | MeshOptimizationMode::Animated => return None,
     };
@@ -169,10 +170,7 @@ fn build_bmd_meshlet_lods(
                 0,
             ).ok()?;
             let mut relative_error = 0.0f32;
-            let vertex_locks = vec![
-                meshopt::simplify::SimplifyVertex::None;
-                cluster_positions.len()
-            ];
+            let vertex_locks = vec![false; cluster_positions.len()];
             let attribute_weights = [1.0f32; 11];
             let simplified = meshopt::simplify::simplify_with_attributes_and_locks(
                 &local_indices,
