@@ -1596,8 +1596,13 @@ fn run(
     drop(shared_geometry);
     if pages > 0 {
         if let Some(writer) = cache.take() {
-            if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
-                eprintln!("Whole-world cache publish failed: {error}");
+            let cache_started = std::time::Instant::now();
+            match writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
+                Ok(()) => eprintln!(
+                    "[WorldPageCache] optional cache publication finished after world-ready in {:.1} ms",
+                    cache_started.elapsed().as_secs_f64() * 1000.0
+                ),
+                Err(error) => eprintln!("Whole-world cache publish failed: {error}"),
             }
         }
     }
