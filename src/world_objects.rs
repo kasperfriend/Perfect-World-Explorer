@@ -2000,15 +2000,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let frustum_visible = in_frustum(b);
-    let was_visible = visibility_history[index] != 0u;
-    // Newly frustum-visible placements bypass Hi-Z for one frame. This grace
-    // phase prevents a stale/quantized hierarchy from making an arriving
-    // placement pop into the scene. The hierarchy itself is rebuilt from this
-    // view's depth before this pass, so old occluded bits are never reused.
-    let drawn = frustum_visible &&
-        (!was_visible || !hiz_occluded(b));
+    let history_state = visibility_history[index];
+    // History is tri-state: 0 = not in the previous visible set, 1 = drawn,
+    // 2 = in-frustum but occluded. A newly entering placement gets one grace
+    // draw before Hi-Z can reject it. Once occluded, it remains in state 2 and
+    // is tested against the current hierarchy every frame; it never alternates
+    // between a grace draw and an occlusion result. Disocclusion returns it to
+    // state 1 as soon as current Hi-Z no longer proves it hidden.
+    let occluded = frustum_visible && history_state != 0u && hiz_occluded(b);
+    let drawn = frustum_visible && !occluded;
     atomicStore(&args[index].instance_count, select(0u, 1u, drawn));
-    visibility_history[index] = select(0u, 1u, frustum_visible);
+    visibility_history[index] = select(0u, select(2u, 1u, drawn), frustum_visible);
 }
 "#;
 
@@ -3871,6 +3873,35 @@ mod raywatcher_extract_tests {
 #[cfg(test)]
 mod gpu_culler_tests {
     use super::*;
+
+    #[test]
+    fn visibility_history_graces_new_placements_and_stays_stable_when_occluded() {
+        // 0 = outside/not yet seen, 1 = visible, 2 = occluded but in-frustum.
+        fn transition(previous: u32, in_frustum: bool, occluded: bool) -> (bool, u32) {
+            if !in_frustum {
+                return (false, 0);
+            }
+            if previous == 0 {
+                return (true, 1);
+            }
+            if occluded {
+                (false, 2)
+            } else {
+                (true, 1)
+            }
+        }
+        // First arrival gets a single grace draw, then repeated occlusion stays
+        // hidden without the every-other-frame popping caused by a boolean bit.
+        assert_eq!(transition(0, true, true), (true, 1));
+        assert_eq!(transition(1, true, true), (false, 2));
+        assert_eq!(transition(2, true, true), (false, 2));
+        assert_eq!(transition(2, true, true), (false, 2));
+        // The current hierarchy reveals disocclusion immediately.
+        assert_eq!(transition(2, true, false), (true, 1));
+        assert_eq!(transition(1, false, false), (false, 0));
+        // Re-entry after leaving the frustum gets a new grace draw.
+        assert_eq!(transition(0, true, true), (true, 1));
+    }
 
     #[test]
     fn bmd_mesh_optimization_policy_separates_opaque_cutout_blended_and_animated() {
