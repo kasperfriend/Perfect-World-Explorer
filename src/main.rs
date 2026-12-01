@@ -1604,20 +1604,14 @@ pub enum LatencyMode {
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
     Xell,
-    /// NVIDIA-style low latency without Streamline: the CPU is held back so a
-    /// frame is submitted just before the display is ready for it, instead of a
-    /// frame or two early. Decoupled from frame generation and from the
-    /// upscaler, and it needs no vendor library.
-    Reflex,
 }
 
 impl LatencyMode {
-    pub const ALL: [Self; 3] = [Self::Vsync, Self::Reflex, Self::Xell];
+    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Vsync => "VSync",
-            Self::Reflex => "Reflex (decoupled CPU pacing)",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
         }
     }
@@ -1625,7 +1619,6 @@ impl LatencyMode {
     pub fn token(self) -> &'static str {
         match self {
             Self::Vsync => "vsync",
-            Self::Reflex => "reflex",
             Self::Xell => "xell",
         }
     }
@@ -1634,7 +1627,8 @@ impl LatencyMode {
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "vsync" | "vsync (on)" => Some(Self::Vsync),
-            "reflex" | "reflex (decoupled)" => Some(Self::Reflex),
+            // The experimental CPU pacer was removed; keep old settings safe.
+            "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
             _ => None,
         }
@@ -1649,9 +1643,8 @@ impl LatencyMode {
     /// whenever it changes, so the setting is wired rather than decorative.
     pub fn present_mode(self) -> wgpu::PresentMode {
         match self {
-            // Reflex only moves the CPU wake-up, XeLL needs sync interval 1;
-            // all three latency modes present with vsync.
-            Self::Vsync | Self::Reflex | Self::Xell => wgpu::PresentMode::Fifo,
+            // XeLL requires sync interval 1; VSync is the default path.
+            Self::Vsync | Self::Xell => wgpu::PresentMode::Fifo,
         }
     }
 }
@@ -1675,9 +1668,6 @@ pub enum LatencyOwner {
 pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> LatencyOwner {
     match mode {
         LatencyMode::Vsync => LatencyOwner::Vsync,
-        // Reflex-style pacing is the viewer's own: no vendor library, and no
-        // interaction with the frame generator's own present queue.
-        LatencyMode::Reflex => LatencyOwner::Independent,
         LatencyMode::Xell => match frame_generation {
             FrameGenMethod::Xess => LatencyOwner::FrameGeneration,
             _ => LatencyOwner::Independent,
@@ -1830,18 +1820,6 @@ pub fn support_latency(
 ) -> Support {
     match mode {
         LatencyMode::Vsync => Support::Available("vsync'd present, no latency library"),
-        LatencyMode::Reflex => {
-            if gpu.cpu_fallback {
-                Support::Disabled("Requires a real GPU (software adapter detected)".to_string())
-            } else {
-                // No SDK and no vendor check: the pacer only needs a present
-                // cadence to lock onto, so it works on every GPU, with or
-                // without frame generation, and with any upscaler.
-                Support::Available(
-                    "CPU pacing to the present cadence (NVIDIA's Reflex algorithm, no Streamline)",
-                )
-            }
-        }
         LatencyMode::Xell => {
             if !cfg!(windows) {
                 Support::Disabled(
@@ -3279,34 +3257,6 @@ mod tests {
         .is_available());
     }
 
-    /// Reflex is the viewer's own pacer: independent of the frame generator,
-    /// and available without any vendor library.
-    #[test]
-    fn reflex_is_an_independent_latency_owner() {
-        for frame_generation in FrameGenMethod::ALL {
-            assert_eq!(
-                latency_owner(LatencyMode::Reflex, frame_generation),
-                LatencyOwner::Independent
-            );
-            let support = support_latency(
-                LatencyMode::Reflex,
-                frame_generation,
-                &amd_rx9070(),
-                &no_sdk(),
-            );
-            assert!(support.is_available());
-        }
-        assert!(!support_latency(
-            LatencyMode::Reflex,
-            FrameGenMethod::Off,
-            &software(),
-            &no_sdk()
-        )
-        .is_available());
-        assert_eq!(LatencyMode::parse("reflex"), Some(LatencyMode::Reflex));
-        assert_eq!(LatencyMode::Reflex.token(), "reflex");
-        assert_eq!(LatencyMode::Reflex.present_mode(), wgpu::PresentMode::Fifo);
-    }
 }
 
 // ----------------------------------------------------------------
