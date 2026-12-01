@@ -1394,7 +1394,7 @@ fn run(
                             geometric_error: 0.0,
                         };
                         let mut lod1 = lod0;
-                        if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
+                        if let Some((indices, error)) = cluster.lod1.as_ref().filter(|(indices, error)| {
                             !indices.is_empty() && error.is_finite() && *error >= 0.0
                         }) {
                             let lod_start = page.indices.len() as u32;
@@ -1407,7 +1407,7 @@ fn run(
                             };
                         }
                         let lod2 = if let Some((indices, error)) =
-                            cluster.lod2.filter(|(indices, error)| {
+                            cluster.lod2.as_ref().filter(|(indices, error)| {
                                 !indices.is_empty() && error.is_finite() && *error >= 0.0
                             }) {
                             let lod_start = page.indices.len() as u32;
