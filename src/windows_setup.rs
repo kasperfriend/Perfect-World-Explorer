@@ -583,18 +583,10 @@ struct MonitorInfo {
     flags: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HostWindowSnapshot {
-    placement: HostWindowPlacement,
-    style: i32,
-    ex_style: i32,
-}
 
 #[link(name = "user32")]
 extern "system" {
     fn GetClientRect(window: Hwnd, rect: *mut WindowRect) -> i32;
-    fn GetMessageW(msg: *mut WinMessage, window: Hwnd, min: u32, max: u32) -> i32;
     fn PostQuitMessage(code: i32);
     fn InvalidateRect(window: Hwnd, rect: *const c_void, erase: i32) -> i32;
 }
@@ -792,16 +784,23 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
                 normal_position: WindowRect::default(),
             };
             if GetWindowPlacement(hwnd, &mut placement) != 0 {
-                let snapshot = HostWindowSnapshot {
-                    placement,
+                let snapshot = format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    placement.flags,
+                    placement.show_cmd,
+                    placement.min_position.x,
+                    placement.min_position.y,
+                    placement.max_position.x,
+                    placement.max_position.y,
+                    placement.normal_position.left,
+                    placement.normal_position.top,
+                    placement.normal_position.right,
+                    placement.normal_position.bottom,
                     style,
-                    ex_style: GetWindowLongW(hwnd, -20),
-                };
-                let bytes = std::slice::from_raw_parts(
-                    &snapshot as *const HostWindowSnapshot as *const u8,
-                    std::mem::size_of::<HostWindowSnapshot>(),
+                    GetWindowLongW(hwnd, -20),
+                    placement.length,
                 );
-                if let Err(error) = fs::write(&path, bytes) {
+                if let Err(error) = fs::write(&path, snapshot) {
                     eprintln!("[Window] could not save windowed placement {}: {error}", path.display());
                 }
             }
@@ -831,13 +830,14 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
             if !is_popup {
                 return;
             }
-            let snapshot = fs::read(&path).ok().filter(|bytes| bytes.len() == std::mem::size_of::<HostWindowSnapshot>())
-                .map(|bytes| std::ptr::read_unaligned(bytes.as_ptr() as *const HostWindowSnapshot));
-            if let Some(snapshot) = snapshot {
-                SetWindowLongW(hwnd, -16, snapshot.style);
-                SetWindowLongW(hwnd, -20, snapshot.ex_style);
+            let snapshot = fs::read_to_string(&path)
+                .ok()
+                .and_then(|value| parse_host_window_snapshot(&value));
+            if let Some((placement, saved_style, saved_ex_style)) = snapshot {
+                SetWindowLongW(hwnd, -16, saved_style);
+                SetWindowLongW(hwnd, -20, saved_ex_style);
                 SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
-                SetWindowPlacement(hwnd, &snapshot.placement);
+                SetWindowPlacement(hwnd, &placement);
                 let _ = fs::remove_file(&path);
             } else {
                 // No snapshot is expected only for an externally supplied host
@@ -848,6 +848,34 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
             }
         }
     }
+}
+
+fn parse_host_window_snapshot(value: &str) -> Option<(HostWindowPlacement, i32, i32)> {
+    let fields = value
+        .split(',')
+        .map(str::parse::<i32>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if fields.len() != 13 {
+        return None;
+    }
+    Some((
+        HostWindowPlacement {
+            length: fields[12] as u32,
+            flags: fields[0] as u32,
+            show_cmd: fields[1] as u32,
+            min_position: Point { x: fields[2], y: fields[3] },
+            max_position: Point { x: fields[4], y: fields[5] },
+            normal_position: WindowRect {
+                left: fields[6],
+                top: fields[7],
+                right: fields[8],
+                bottom: fields[9],
+            },
+        },
+        fields[10],
+        fields[11],
+    ))
 }
 
 fn host_placement_path(handle: usize) -> PathBuf {
@@ -1806,7 +1834,7 @@ impl LoadingWindow {
             thread: Some(thread),
         }
     }
-}}
+}
 impl Drop for LoadingWindow {
     fn drop(&mut self) {
         if let Some(lock) = LOADING_SENDER.get() {
