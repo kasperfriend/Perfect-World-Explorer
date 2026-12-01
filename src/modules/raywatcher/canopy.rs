@@ -1184,6 +1184,12 @@ struct Tri { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, n: vec4<f32>, };
 struct Node { bounds_min: vec4<f32>, bounds_max: vec4<f32>, };
 struct Material { albedo: vec4<f32>, surface: vec4<f32>, };
 
+// Match the CPU history clamp: reject any reprojection over 64 render pixels.
+// The caller also checks source_pixel bounds, which rejects NaN/Inf coordinates.
+fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
+    return delta_x * delta_x + delta_y * delta_y > 4096.0;
+}
+
 @group(0) @binding(0) var<uniform> shaft: ShaftParams;
 @group(0) @binding(1) var<uniform> fog: FogParams;
 @group(0) @binding(2) var<uniform> temporal: TemporalParams;
@@ -1681,7 +1687,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
         assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
-        assert!(gpu::CANOPY_SHADER.contains("motion_reprojection_rejected"));
+        assert!(gpu::CANOPY_SHADER.contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
+        assert!(gpu::CANOPY_SHADER.contains("motion_reprojection_rejected(displacement.x, displacement.y)"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
