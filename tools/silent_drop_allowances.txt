@@ -34,7 +34,8 @@ src/world_page_cache.rs unreachable removing an evicted cache directory is best-
 # and meshopt preprocessing. These return an explicit "not available" result:
 # cache misses rebuild from source assets; absent optional PKX sidecars are not
 # mounted; meshopt adapter failure falls back to original source indices.
-src/world_objects.rs probe meshopt adapter construction is an optimization probe; None keeps original BMD indices; code: ).ok()?;
+src/world_objects.rs probe meshopt adapter construction is an optimization probe; None keeps original BMD indices; code: .ok()?;
+src/world_objects.rs probe simplifier adapter construction is an optimization probe; None keeps original LOD0 geometry; code: .ok()?;
 
 # fmt::Write into String cannot fail: no I/O or content is discarded.
 src/modules/raywatcher/mod.rs unreachable String implements fmt::Write and write_str is infallible; code: let _ = writeln!(out, "[{SECTION}]");
