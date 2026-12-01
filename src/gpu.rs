@@ -3726,7 +3726,7 @@ impl Renderer {
                         frustum,
                         false,
                         view_projection,
-                        self.world_render_extent.1,
+                        self.world_render_extent,
                     );
                 } else {
                     crate::world_objects::GpuPage::draw_world_culled(
@@ -3778,7 +3778,7 @@ impl Renderer {
                         frustum,
                         true,
                         view_projection,
-                        self.world_render_extent.1,
+                        self.world_render_extent,
                     );
                 } else {
                     crate::world_objects::GpuPage::draw_world_culled(
