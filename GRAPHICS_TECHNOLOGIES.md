@@ -41,10 +41,12 @@ normal world loading.
 
 Whole-world baked BMD scenery has a compute-driven per-mesh frustum/Hi-Z
 visibility path for lists of 64 or more mesh draw records. The static BMD
-builder still uses meshoptimizer meshlets to build LODs, but concatenates the
+builder uses meshoptimizer meshlets only for opaque meshes large enough to
+produce lower-detail geometry (at least 32 triangles), then concatenates the
 meshlets' LOD0/LOD1/LOD2 index ranges into one draw/culling record per original
-BMD mesh. This avoids turning every small meshlet into a separate indirect
-draw while retaining a conservative worst-meshlet geometric-error bound.
+BMD mesh. Small opaque props and alpha-cutout meshes keep their original index
+stream and alias LOD1/LOD2 to LOD0: the renderer does not issue meshlet-level
+draws, and cutouts cannot be simplified without changing their silhouettes.
 Each view uses a stable history slot (main, underwater refraction, above-water
 refraction, reflection, and map), so optional water passes cannot shift another
 view's temporal history. Bounds, parameters, indirect arguments and visibility
@@ -67,17 +69,18 @@ view's depth. PW_WORLD_HIZ=0 is a diagnostic opt-out that keeps GPU frustum
 and LOD culling active while disabling Hi-Z allocation and per-frame reduction.
 
 Static BMD preprocessing uses meshoptimizer meshlets (up to 64 vertices /
-124 triangles). Opaque geometry gets spatial partitioning and two simplified
-index LODs with normals and day/night diffuse attributes included in
-simplification. Textured alpha-sensitive geometry is partitioned without
-simplification, retaining exact triangles/silhouettes. Blended SDR curtains
-retain their original triangle order and skip meshlets; animated/skinned models
-remain on their separate model path and are not simplified by the static BMD
-builder. The page stores one pair of combined lower-detail ranges per BMD mesh;
-LOD1/LOD2 keep unsimplified meshlets verbatim where that meshlet has no valid
-simplified range. Their geometric-error bounds use the worst participating
-meshlet so the one-pixel selection threshold remains conservative. The page
-cache still stores and validates the combined LOD ranges and errors.
+124 triangles) only for opaque meshes with at least 32 triangles, where
+simplification can actually produce lower-detail ranges. Normals and day/night
+diffuse attributes participate in simplification. Small opaque props and
+textured alpha-cutout meshes retain their original index order and exact
+silhouettes; neither path spends time clustering geometry that would still
+render at LOD0. Blended SDR curtains retain their original triangle order;
+animated/skinned models remain on their separate model path. The page stores
+one pair of combined lower-detail ranges per BMD mesh; LOD1/LOD2 keep unsimplified
+meshlets verbatim where a larger meshlet has no valid simplified range. Their
+geometric-error bounds use the worst participating meshlet so the one-pixel
+selection threshold remains conservative. The page cache still stores and
+validates the combined LOD ranges and errors.
 
 The loader logs [WorldCulling] page/triangle/mesh-command totals, GPU indirect
 command count and multi-draw capability, and [WorldMeshopt] build/reuse/time
