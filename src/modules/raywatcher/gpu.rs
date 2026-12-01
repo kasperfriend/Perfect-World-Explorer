@@ -4057,6 +4057,8 @@ pub struct RaywatcherGpu {
     pub traced_last_frame: bool,
     /// Actual backend used for the previous traced frame; switching backends invalidates GI history.
     last_traced_hardware: Option<bool>,
+    /// Optional canopy fog resources are compiled only after the module setting is enabled.
+    canopy: Option<super::canopy::CanopyFogGpu>,
 }
 
 // SAFETY: the initialized value is sent once from its construction worker to
@@ -4556,6 +4558,7 @@ impl RaywatcherGpu {
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
+            canopy: None,
         }
     }
 
@@ -5358,6 +5361,8 @@ impl RaywatcherGpu {
         encoder: &mut wgpu::CommandEncoder,
         params: &FrameParams,
         plan: &super::plan::Plan,
+        settings: &super::plan::Settings,
+        timestamp_queries: Option<&wgpu::QuerySet>,
         hardware_mode: bool,
         transport: &super::shade::TransportConfig,
         config: &DenoiseConfig,
@@ -5861,6 +5866,27 @@ impl RaywatcherGpu {
             },
         );
         self.prev_view_projection = Some(unjittered_vp);
+
+        if settings.canopy_fog_enabled {
+            let canopy = self.canopy.get_or_insert_with(|| {
+                super::canopy::CanopyFogGpu::new(device, self.render_extent, settings.canopy_resolution_scale)
+            });
+            canopy.record(
+                device,
+                queue,
+                encoder,
+                &self.scene,
+                params,
+                settings,
+                &self.depth,
+                &self.motion,
+                &self.motion_coverage,
+                unjittered_vp,
+                timestamp_queries,
+            );
+        } else if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
     }
 
     /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
@@ -6466,6 +6492,9 @@ impl RaywatcherGpu {
     ) {
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.composite(device, encoder, destination, &self.depth);
+            }
             return;
         }
         // For DLSS RR and replace-raster mode, the RT output is already a full
@@ -6545,6 +6574,10 @@ impl RaywatcherGpu {
         rp.set_pipeline(pipe);
         rp.set_bind_group(0, bg, &[]);
         rp.draw(0..3, 0..1);
+        drop(rp);
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.composite(device, encoder, destination, &self.depth);
+        }
     }
 
     /// Copy or blit `self.output` (`Rgba16Float`) into `destination`, converting
