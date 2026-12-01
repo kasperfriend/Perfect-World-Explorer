@@ -4990,6 +4990,12 @@ impl Renderer {
         // flag to avoid creating/submitting an empty Raywatcher command encoder.
         self.raywatcher_frame_plan = plan;
         if !plan.trace {
+            // The GPU object may have to stay alive while a detached DXR worker
+            // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
+            // cannot composite stale fog or reuse light maps from the old session.
+            if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                gpu.invalidate_canopy();
+            }
             // Holding the GPU state would keep a BVH and a dozen targets alive
             // for a module the user turned off. The harvester also signals any
             // detached CPU worker to cancel before dropping its receiver.
@@ -12881,5 +12887,31 @@ mod vendor_frame_time_delta_tests {
         assert_eq!(vendor_frame_time_delta_ms(-1.0), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::NAN), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::INFINITY), 0.1);
+    }
+}
+
+
+#[cfg(test)]
+mod raywatcher_canopy_lifecycle_tests {
+    #[test]
+    fn turning_the_whole_module_off_invalidates_retained_canopy_before_gpu_retention() {
+        let source = include_str!("gpu.rs");
+        let disabled = source
+            .split("if !plan.trace {")
+            .nth(1)
+            .expect("Raywatcher disabled branch")
+            .split("return RasterOverrides::NONE;")
+            .next()
+            .expect("disabled branch body");
+        let invalidation = disabled
+            .find("gpu.invalidate_canopy();")
+            .expect("retained GPU Canopy state must be invalidated while Raywatcher is off");
+        let retention_check = disabled
+            .find("discard_completed_background_work()")
+            .expect("the GPU may be retained while its worker completes");
+        assert!(
+            invalidation < retention_check,
+            "Canopy must be invalidated before deciding whether GPU state can be dropped"
+        );
     }
 }
