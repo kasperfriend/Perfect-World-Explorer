@@ -105,17 +105,17 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
-| `src/world_objects.rs` | 111 | `ok-question` | **unreachable** | `).ok()?;` |
-| `src/world_objects.rs` | 171 | `ok-question` | **unreachable** | `).ok()?;` |
-| `src/world_objects.rs` | 272 | `else-continue` | **named** | `} else {` |
-| `src/world_objects.rs` | 974 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
-| `src/world_objects.rs` | 1002 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 1012 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 1028 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 1039 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
-| `src/world_objects.rs` | 1045 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
-| `src/world_objects.rs` | 1373 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
-| `src/world_objects.rs` | 2367 | `ok-question` | **unreachable** | `let count = u32::try_from(list.cmds.len()).ok()?;` |
+| `src/world_objects.rs` | 114 | `ok-question` | **unreachable** | `.ok()?;` |
+| `src/world_objects.rs` | 186 | `ok-question` | **unreachable** | `.ok()?;` |
+| `src/world_objects.rs` | 289 | `else-continue` | **named** | `} else {` |
+| `src/world_objects.rs` | 1010 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Error(e));` |
+| `src/world_objects.rs` | 1038 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 1048 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 1064 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 1075 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::CacheInvalid);` |
+| `src/world_objects.rs` | 1081 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
+| `src/world_objects.rs` | 1424 | `let-underscore` | **unreachable** | `let _ = tx.send(Message::Done {` |
+| `src/world_objects.rs` | 2468 | `ok-question` | **unreachable** | `let count = u32::try_from(list.cmds.len()).ok()?;` |
 | `src/world_page_cache.rs` | 56 | `ok-question` | **probe** | `let root = element.canonicalize().ok()?;` |
 | `src/world_page_cache.rs` | 65 | `ok-question` | **probe** | `let metadata = fs::metadata(root.join(name)).ok()?;` |
 | `src/world_page_cache.rs` | 68 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;` |
