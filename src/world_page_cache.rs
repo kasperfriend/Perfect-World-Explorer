@@ -1112,6 +1112,10 @@ impl Reader {
         } else {
             Some(usize::try_from(shared).map_err(|_| "shared atlas index overflow")?)
         };
+        let rt_ranges = placements
+            .iter()
+            .map(|placement| (placement.start, placement.end))
+            .collect();
         let page = Page {
             gpu_upload,
             vertices,
@@ -1122,6 +1126,7 @@ impl Reader {
             used_height,
             mips,
             placements,
+            rt_ranges,
             bounds,
             page_min,
             page_max,
@@ -1257,6 +1262,7 @@ mod tests {
             processed: 5,
             used_height: 128,
             mips: Vec::new(),
+            rt_ranges: Vec::new(),
             placements: vec![PlacementRange {
                 start: 0,
                 end: 1,
