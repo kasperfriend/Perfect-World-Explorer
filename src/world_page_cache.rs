@@ -45,16 +45,6 @@ pub(crate) fn identity(
     meshopt_lods: bool,
     gpu_cache_upload: bool,
 ) -> Option<[u8; 32]> {
-    if [
-        "PW_WORLD_KEEP_ORDER_TEST",
-        "PW_WORLD_TEST_START",
-        "PW_WORLD_TEST_LIMIT",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some())
-    {
-        return None;
-    }
     let root = element.canonicalize().ok()?;
     let mut hash = Sha256::new();
     hash.update(b"PWWORLD-FINAL-PAGES-V4");
