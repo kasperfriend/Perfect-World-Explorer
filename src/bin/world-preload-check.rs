@@ -63,7 +63,13 @@ fn main() {
     let (tx, rx) = mpsc::sync_channel(1);
     let count = ornaments.len();
     std::thread::spawn(move || {
-        world_objects::build(root, ornaments, tx, Arc::new(AtomicBool::new(false)))
+        world_objects::build(
+            root,
+            ornaments,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            world_objects::WorldBuildOptions::default(),
+        )
     });
     let (mut pages, mut verts, mut tris) = (0, 0, 0);
     let mut atlas_bytes = 0usize;
