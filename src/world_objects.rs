@@ -2222,7 +2222,21 @@ impl GpuCuller {
         list: &WorldDrawList,
         frustum: &[[f32; 4]; 6],
     ) -> Option<GpuCullBatch> {
-        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None)
+        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None, None)
+    }
+
+    pub fn prepare_at_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        slot: usize,
+    ) -> Option<GpuCullBatch> {
+        self.prepare_internal(
+            device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None, None, Some(slot)
+        )
     }
 
     pub fn prepare_with_hiz(
@@ -2236,7 +2250,28 @@ impl GpuCuller {
         pyramid: &crate::hiz::Pyramid,
     ) -> Option<GpuCullBatch> {
         let extent = pyramid.source_extent();
-        self.prepare_internal(device, queue, encoder, list, frustum, view_projection, Some(pyramid), Some(extent))
+        self.prepare_internal(
+            device, queue, encoder, list, frustum, view_projection,
+            Some(pyramid), Some(extent), None
+        )
+    }
+
+    pub fn prepare_with_hiz_at_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        view_projection: glam::Mat4,
+        pyramid: &crate::hiz::Pyramid,
+        slot: usize,
+    ) -> Option<GpuCullBatch> {
+        let extent = pyramid.source_extent();
+        self.prepare_internal(
+            device, queue, encoder, list, frustum, view_projection,
+            Some(pyramid), Some(extent), Some(slot)
+        )
     }
 
     pub fn prepare_with_lod(
@@ -2250,7 +2285,25 @@ impl GpuCuller {
         render_extent: (u32, u32),
     ) -> Option<GpuCullBatch> {
         self.prepare_internal(
-            device, queue, encoder, list, frustum, view_projection, None, Some(render_extent)
+            device, queue, encoder, list, frustum, view_projection,
+            None, Some(render_extent), None
+        )
+    }
+
+    pub fn prepare_with_lod_at_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        view_projection: glam::Mat4,
+        render_extent: (u32, u32),
+        slot: usize,
+    ) -> Option<GpuCullBatch> {
+        self.prepare_internal(
+            device, queue, encoder, list, frustum, view_projection,
+            None, Some(render_extent), Some(slot)
         )
     }
 
@@ -2264,6 +2317,7 @@ impl GpuCuller {
         view_projection: glam::Mat4,
         pyramid: Option<&crate::hiz::Pyramid>,
         render_extent: Option<(u32, u32)>,
+        fixed_slot: Option<usize>,
     ) -> Option<GpuCullBatch> {
         let count = u32::try_from(list.cmds.len()).ok()?;
         if count < GPU_CULL_MIN_COMMANDS as u32 {
@@ -2305,9 +2359,9 @@ impl GpuCuller {
             ],
             mips,
         };
-        let slot_index = self
-            .next_slot
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot_index = fixed_slot.unwrap_or_else(|| {
+            self.next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        });
         let (args_buffer, bind) = {
             let mut slots = match self.slots.lock() {
                 Ok(slots) => slots,
