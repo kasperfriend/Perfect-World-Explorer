@@ -486,6 +486,18 @@ extern "system" {
     fn TranslateMessage(msg: *const WinMessage) -> i32;
     fn DispatchMessageW(msg: *const WinMessage) -> isize;
     fn DestroyWindow(window: Hwnd) -> i32;
+    fn FindWindowExW(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd;
+    fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    fn IsWindow(window: Hwnd) -> i32;
+    fn PostMessageW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
+    fn SetWindowLongW(window: Hwnd, index: i32, value: i32) -> i32;
+    fn AdjustWindowRectEx(rect: *mut WindowRect, style: u32, menu: i32, ex_style: u32) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn GetWindowPlacement(window: Hwnd, placement: *mut HostWindowPlacement) -> i32;
+    fn SetWindowPlacement(window: Hwnd, placement: *const HostWindowPlacement) -> i32;
+    fn MonitorFromWindow(window: Hwnd, flags: u32) -> Hwnd;
+    fn GetMonitorInfoW(monitor: Hwnd, info: *mut MonitorInfo) -> i32;
 }
 static LOADING_SENDER: std::sync::OnceLock<
     std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -533,8 +545,9 @@ pub(crate) fn directstorage_state(stats: crate::pck::direct_storage::ReadStats) 
 use crate::launcher_ui;
 use crate::launcher_ui::BitmapInfo;
 
-/// Rectangle in client coordinates (`RECT`).
+/// Rectangle in screen or client coordinates (`RECT`).
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct WindowRect {
     left: i32,
     top: i32,
@@ -542,9 +555,46 @@ struct WindowRect {
     bottom: i32,
 }
 
+/// Native `WINDOWPLACEMENT`; retaining the full structure preserves the
+/// window's normal rectangle even when it was maximised before borderless mode.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HostWindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    min_position: Point,
+    max_position: Point,
+    normal_position: WindowRect,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: WindowRect,
+    work: WindowRect,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HostWindowSnapshot {
+    placement: HostWindowPlacement,
+    style: i32,
+    ex_style: i32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn GetClientRect(window: Hwnd, rect: *mut WindowRect) -> i32;
+    fn GetMessageW(msg: *mut WinMessage, window: Hwnd, min: u32, max: u32) -> i32;
     fn PostQuitMessage(code: i32);
     fn InvalidateRect(window: Hwnd, rect: *const c_void, erase: i32) -> i32;
 }
@@ -661,12 +711,7 @@ impl LoadingArt {
 /// Client area of a window, in pixels, with a safe fallback so a window whose
 /// size cannot be queried still gets a usable canvas.
 unsafe fn client_size(window: Hwnd) -> (u32, u32) {
-    let mut rect = WindowRect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut rect = WindowRect::default();
     if GetClientRect(window, &mut rect) == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
         return (1280, 720);
     }
@@ -674,6 +719,231 @@ unsafe fn client_size(window: Hwnd) -> (u32, u32) {
         (rect.right - rect.left) as u32,
         (rect.bottom - rect.top) as u32,
     )
+}
+
+/// The top-level window remains owned by the first process for the whole
+/// session. Loading and rendering HWNDs are children of it; resizing the host
+/// therefore resizes every visible stage without creating another taskbar
+/// window.
+pub fn host_window_exists(handle: usize) -> bool {
+    !handle.eq(&0) && unsafe { IsWindow(handle as Hwnd) != 0 }
+}
+
+pub fn host_client_size(handle: usize) -> (u32, u32) {
+    unsafe { client_size(handle as Hwnd) }
+}
+
+/// Resize the existing host so its *client area* matches the decoded loading
+/// picture. The artwork itself is then drawn one-to-one rather than being
+/// fitted into an arbitrary maximised desktop surface.
+pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
+    if !host_window_exists(handle) {
+        return;
+    }
+    unsafe {
+        let hwnd = handle as Hwnd;
+        ShowWindow(hwnd, 9); // SW_RESTORE
+        let style = GetWindowLongW(hwnd, -16) as u32;
+        let ex_style = GetWindowLongW(hwnd, -20) as u32;
+        let mut frame = WindowRect {
+            left: 0,
+            top: 0,
+            right: width.max(320) as i32,
+            bottom: height.max(240) as i32,
+        };
+        if AdjustWindowRectEx(&mut frame, style, 0, ex_style) == 0 {
+            eprintln!("[Window] could not calculate loading-window frame size");
+            return;
+        }
+        let outer_width = frame.right - frame.left;
+        let outer_height = frame.bottom - frame.top;
+        let screen_width = GetSystemMetrics(0);
+        let screen_height = GetSystemMetrics(1);
+        let x = ((screen_width - outer_width) / 2).max(0);
+        let y = ((screen_height - outer_height) / 2).max(0);
+        // SWP_NOZORDER | SWP_NOACTIVATE. The host stays the same HWND.
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, outer_width, outer_height, 0x0004 | 0x0010);
+    }
+}
+
+/// Switch the host itself to borderless fullscreen or restore the exact
+/// windowed placement captured immediately before entering it. The snapshot is
+/// keyed by HWND in the temp directory so replacement world processes can
+/// toggle the same persistent window without losing its normal rectangle.
+pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
+    if !host_window_exists(handle) {
+        return;
+    }
+    unsafe {
+        let hwnd = handle as Hwnd;
+        let style = GetWindowLongW(hwnd, -16);
+        let is_popup = (style as u32 & 0x8000_0000) != 0;
+        let path = host_placement_path(handle);
+        if fullscreen {
+            if is_popup {
+                return;
+            }
+            let mut placement = HostWindowPlacement {
+                length: std::mem::size_of::<HostWindowPlacement>() as u32,
+                flags: 0,
+                show_cmd: 0,
+                min_position: Point::default(),
+                max_position: Point::default(),
+                normal_position: WindowRect::default(),
+            };
+            if GetWindowPlacement(hwnd, &mut placement) != 0 {
+                let snapshot = HostWindowSnapshot {
+                    placement,
+                    style,
+                    ex_style: GetWindowLongW(hwnd, -20),
+                };
+                let bytes = std::slice::from_raw_parts(
+                    &snapshot as *const HostWindowSnapshot as *const u8,
+                    std::mem::size_of::<HostWindowSnapshot>(),
+                );
+                if let Err(error) = fs::write(&path, bytes) {
+                    eprintln!("[Window] could not save windowed placement {}: {error}", path.display());
+                }
+            }
+            let monitor = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+            let mut info = MonitorInfo {
+                size: std::mem::size_of::<MonitorInfo>() as u32,
+                monitor: WindowRect::default(),
+                work: WindowRect::default(),
+                flags: 0,
+            };
+            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                eprintln!("[Window] could not query the monitor for borderless fullscreen");
+                return;
+            }
+            SetWindowLongW(hwnd, -16, 0x8000_0000u32 as i32); // WS_POPUP
+            let rect = info.monitor;
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                0x0004 | 0x0010 | 0x0020, // NOZORDER | NOACTIVATE | FRAMECHANGED
+            );
+        } else {
+            if !is_popup {
+                return;
+            }
+            let snapshot = fs::read(&path).ok().filter(|bytes| bytes.len() == std::mem::size_of::<HostWindowSnapshot>())
+                .map(|bytes| std::ptr::read_unaligned(bytes.as_ptr() as *const HostWindowSnapshot));
+            if let Some(snapshot) = snapshot {
+                SetWindowLongW(hwnd, -16, snapshot.style);
+                SetWindowLongW(hwnd, -20, snapshot.ex_style);
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
+                SetWindowPlacement(hwnd, &snapshot.placement);
+                let _ = fs::remove_file(&path);
+            } else {
+                // No snapshot is expected only for an externally supplied host
+                // window. Give it a conventional, usable windowed rectangle.
+                SetWindowLongW(hwnd, -16, 0x00ca_0000);
+                SetWindowPos(hwnd, std::ptr::null_mut(), 80, 80, 1280, 800, 0x0004 | 0x0020);
+                ShowWindow(hwnd, 9);
+            }
+        }
+    }
+}
+
+fn host_placement_path(handle: usize) -> PathBuf {
+    std::env::temp_dir().join(format!("pwe-host-window-{handle}.placement"))
+}
+
+pub fn prepare_host_window(handle: usize, fullscreen: bool) {
+    if !host_window_exists(handle) {
+        return;
+    }
+    if fullscreen {
+        set_host_fullscreen(handle, true);
+    } else {
+        // The current renderer's initial non-fullscreen mode is maximised
+        // windowed. After startup this HWND keeps whatever size the user chooses.
+        unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
+    }
+}
+
+pub fn set_host_title(handle: usize, title: &str) {
+    if !host_window_exists(handle) {
+        return;
+    }
+    unsafe {
+        let title = wide(title);
+        SetWindowTextW(handle as Hwnd, title.as_ptr());
+    }
+}
+
+/// Pump messages for the host while the loading thread paints its child. This
+/// keeps the top-level window responsive while terrain is being decoded.
+pub fn pump_host_messages() -> bool {
+    unsafe {
+        let mut message: WinMessage = std::mem::zeroed();
+        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, 1) != 0 {
+            if message.message == 0x0012 { // WM_QUIT
+                return false;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
+}
+
+pub fn request_host_close(handle: usize) {
+    if host_window_exists(handle) {
+        unsafe { PostMessageW(handle as Hwnd, 0x0010, 0, 0) }; // WM_CLOSE
+    }
+}
+
+/// The original process owns and pumps the host HWND. Replacement processes
+/// wait on IsWindow instead of exiting with the renderer they just handed off.
+pub fn wait_for_host_close(handle: usize, owns_host: bool) {
+    if !owns_host {
+        while host_window_exists(handle) {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        return;
+    }
+    while host_window_exists(handle) {
+        let mut message: WinMessage = unsafe { std::mem::zeroed() };
+        let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
+        if result <= 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+pub fn close_host_window(handle: usize) {
+    if host_window_exists(handle) {
+        unsafe { SendMessageW(handle as Hwnd, 0x0010, 0, 0) }; // WM_CLOSE
+    }
+}
+
+fn resize_child_windows(parent: Hwnd) {
+    unsafe {
+        let (width, height) = client_size(parent);
+        let mut child = FindWindowExW(parent, std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
+        while !child.is_null() {
+            SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0x0004 | 0x0010,
+            );
+            child = FindWindowExW(parent, child, std::ptr::null(), std::ptr::null());
+        }
+    }
 }
 
 fn paint_loading_art(dc: *mut c_void, art: &LoadingArt) {
