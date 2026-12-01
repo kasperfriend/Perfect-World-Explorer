@@ -1411,6 +1411,8 @@ pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     multi_draw: bool,
+    hiz_view: wgpu::TextureView,
+    _dummy_hiz: Option<wgpu::Texture>,
     slots: std::sync::Mutex<Vec<GpuCullSlot>>,
     next_slot: std::sync::atomic::AtomicUsize,
 }
@@ -1426,11 +1428,22 @@ struct GpuCullBounds {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuCullParams {
     planes: [[f32; 4]; 6],
+    matrix: [[f32; 4]; 4],
+    /// View width/height followed by the Hi-Z base-layer width/height.
+    viewport: [u32; 4],
+    /// Command count, Hi-Z enabled, mip/layer count, reserved.
     count: [u32; 4],
+    mips: [[u32; 4]; 16],
 }
 
 const GPU_CULL_SHADER: &str = r#"
-struct Params { planes: array<vec4<f32>, 6>, count: vec4<u32> };
+struct Params {
+    planes: array<vec4<f32>, 6>,
+    matrix: mat4x4<f32>,
+    viewport: vec4<u32>,
+    count: vec4<u32>,
+    mips: array<vec4<u32>, 16>,
+};
 struct Bounds { min: vec4<f32>, max: vec4<f32> };
 struct Args {
     index_count: u32,
@@ -1442,20 +1455,25 @@ struct Args {
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> bounds: array<Bounds>;
 @group(0) @binding(2) var<storage, read_write> args: array<Args>;
+@group(0) @binding(3) var hiz: texture_2d_array<f32>;
+@group(0) @binding(4) var<storage, read_write> visibility_history: array<u32>;
 
+fn finite(v: f32) -> bool {
+    return v >= -3.0e38 && v <= 3.0e38;
+}
 fn finite3(v: vec3<f32>) -> bool {
     return all(v >= vec3<f32>(-3.0e38)) && all(v <= vec3<f32>(3.0e38));
 }
 
-fn visible(b: Bounds) -> bool {
-    // Invalid or inverted bounds are fail-open so uncertain asset data can
-    // never make visible scenery disappear.
+fn in_frustum(b: Bounds) -> bool {
+    // Invalid or inverted bounds are fail-open: uncertain source data cannot
+    // make a world placement disappear.
     if !finite3(b.min.xyz) || !finite3(b.max.xyz) || any(b.min.xyz > b.max.xyz) {
         return true;
     }
     for (var i = 0u; i < 6u; i += 1u) {
         let plane = p.planes[i];
-        if !finite3(plane.xyz) || !(plane.w >= -3.0e38 && plane.w <= 3.0e38) {
+        if !finite3(plane.xyz) || !finite(plane.w) {
             return true;
         }
         let support = select(b.min.xyz, b.max.xyz, plane.xyz >= vec3<f32>(0.0));
@@ -1466,11 +1484,105 @@ fn visible(b: Bounds) -> bool {
     return true;
 }
 
+// Returns true only when every Hi-Z cell intersecting the padded screen-space
+// AABB has a strictly nearer reversed-Z depth. Any uncertain projection or
+// depth value is a visible result.
+fn hiz_occluded(b: Bounds) -> bool {
+    if p.count.y == 0u || p.count.z == 0u ||
+       p.viewport.x == 0u || p.viewport.y == 0u ||
+       p.viewport.z == 0u || p.viewport.w == 0u {
+        return false;
+    }
+    var min_pixel = vec2<f32>(1.0e30);
+    var max_pixel = vec2<f32>(-1.0e30);
+    var nearest_depth = 0.0;
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let sign = select(vec3<f32>(-1.0), vec3<f32>(1.0),
+                          vec3<bool>((corner & 1u) != 0u,
+                                     (corner & 2u) != 0u,
+                                     (corner & 4u) != 0u));
+        let world = select(b.min.xyz, b.max.xyz, sign > vec3<f32>(0.0));
+        let clip = p.matrix * vec4<f32>(world, 1.0);
+        if !finite(clip.x) || !finite(clip.y) || !finite(clip.z) ||
+           !finite(clip.w) || clip.w <= 1.0e-4 {
+            return false;
+        }
+        let ndc = clip.xyz / clip.w;
+        if !finite3(ndc) || ndc.z < 0.0 || ndc.z > 1.0 {
+            return false;
+        }
+        let pixel = vec2<f32>(
+            (ndc.x * 0.5 + 0.5) * f32(p.viewport.x),
+            (0.5 - ndc.y * 0.5) * f32(p.viewport.y)
+        );
+        min_pixel = min(min_pixel, pixel);
+        max_pixel = max(max_pixel, pixel);
+        nearest_depth = max(nearest_depth, ndc.z);
+    }
+
+    // Padding covers rasterization and half-resolution base-level quantization.
+    let scale = vec2<f32>(p.viewport.zw) / vec2<f32>(p.viewport.xy);
+    let rect_min_f = min_pixel * scale;
+    let rect_max_f = max_pixel * scale;
+    if rect_max_f.x < 0.0 || rect_max_f.y < 0.0 ||
+       rect_min_f.x >= f32(p.viewport.z) ||
+       rect_min_f.y >= f32(p.viewport.w) {
+        return false;
+    }
+    let max_base = vec2<f32>(p.viewport.zw) - vec2<f32>(1.0);
+    let rect_min = vec2<u32>(clamp(floor(rect_min_f) - vec2<f32>(2.0),
+                                   vec2<f32>(0.0), max_base));
+    let rect_max = vec2<u32>(clamp(ceil(rect_max_f) + vec2<f32>(2.0),
+                                   vec2<f32>(0.0), max_base));
+
+    var selected = p.count.z - 1u;
+    for (var level = 0u; level < p.count.z; level += 1u) {
+        let shift = min(level, 31u);
+        let lo = rect_min >> vec2<u32>(shift);
+        let hi = rect_max >> vec2<u32>(shift);
+        if hi.x - lo.x < 2u && hi.y - lo.y < 2u {
+            selected = level;
+            break;
+        }
+    }
+    let dims = p.mips[selected].xy;
+    if dims.x == 0u || dims.y == 0u {
+        return false;
+    }
+    let shift = min(selected, 31u);
+    let lo = min(rect_min >> vec2<u32>(shift), dims - vec2<u32>(1u));
+    let hi = min(rect_max >> vec2<u32>(shift), dims - vec2<u32>(1u));
+    let threshold = nearest_depth + 0.0015;
+    if !finite(threshold) || threshold >= 1.0 {
+        return false;
+    }
+    for (var y = lo.y; y <= hi.y; y += 1u) {
+        for (var x = lo.x; x <= hi.x; x += 1u) {
+            let depth = textureLoad(hiz, vec2<i32>(i32(x), i32(y)),
+                                    i32(selected), 0).r;
+            if !finite(depth) || depth < 0.0 || depth > 1.0 ||
+               depth <= threshold {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
     if index >= p.count.x { return; }
-    atomicStore(&args[index].instance_count, select(0u, 1u, visible(bounds[index])));
+    let frustum_visible = in_frustum(bounds[index]);
+    let was_visible = visibility_history[index] != 0u;
+    // Newly frustum-visible placements bypass Hi-Z for one frame. This grace
+    // phase prevents a stale/quantized hierarchy from making an arriving
+    // placement pop into the scene. The hierarchy itself is rebuilt from this
+    // view's depth before this pass, so old occluded bits are never reused.
+    let drawn = frustum_visible &&
+        (!was_visible || !hiz_occluded(bounds[index]));
+    atomicStore(&args[index].instance_count, select(0u, 1u, drawn));
+    visibility_history[index] = select(0u, 1u, frustum_visible);
 }
 "#;
 
@@ -1480,6 +1592,7 @@ struct GpuCullSlot {
     bounds: wgpu::Buffer,
     args: std::sync::Arc<wgpu::Buffer>,
     params: wgpu::Buffer,
+    history: wgpu::Buffer,
     bind: std::sync::Arc<wgpu::BindGroup>,
 }
 
@@ -1501,6 +1614,35 @@ impl GpuCullBatch {
 
 impl GpuCuller {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        Self::new_with_hiz(device, None)
+    }
+
+    pub fn new_with_hiz(
+        device: &wgpu::Device,
+        hiz_view: Option<&wgpu::TextureView>,
+    ) -> Result<Self, String> {
+        let (dummy_hiz, hiz_view) = if let Some(view) = hiz_view {
+            (None, view.clone())
+        } else {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("disabled Hi-Z culler fallback"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("disabled Hi-Z D2Array view"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            (Some(texture), view)
+        };
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1528,6 +1670,26 @@ impl GpuCuller {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
@@ -1565,6 +1727,8 @@ impl GpuCuller {
             pipeline,
             layout,
             multi_draw: crate::indirect_args::multi_draw(device),
+            hiz_view,
+            _dummy_hiz: dummy_hiz,
             slots: std::sync::Mutex::new(Vec::new()),
             next_slot: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -1607,6 +1771,12 @@ impl GpuCuller {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let history = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("persistent per-view world visibility history"),
+            size: capacity as u64 * std::mem::size_of::<u32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bind = std::sync::Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("persistent whole-world culling bindings"),
             layout: &self.layout,
@@ -1623,6 +1793,14 @@ impl GpuCuller {
                     binding: 2,
                     resource: args.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.hiz_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: history.as_entire_binding(),
+                },
             ],
         }));
         device.poll(wgpu::Maintain::Wait);
@@ -1637,6 +1815,7 @@ impl GpuCuller {
             bounds,
             args,
             params,
+            history,
             bind,
         })
     }
@@ -1648,6 +1827,32 @@ impl GpuCuller {
         encoder: &mut wgpu::CommandEncoder,
         list: &WorldDrawList,
         frustum: &[[f32; 4]; 6],
+    ) -> Option<GpuCullBatch> {
+        self.prepare_internal(device, queue, encoder, list, frustum, glam::Mat4::IDENTITY, None)
+    }
+
+    pub fn prepare_with_hiz(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        view_projection: glam::Mat4,
+        pyramid: &crate::hiz::Pyramid,
+    ) -> Option<GpuCullBatch> {
+        self.prepare_internal(device, queue, encoder, list, frustum, view_projection, Some(pyramid))
+    }
+
+    fn prepare_internal(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        view_projection: glam::Mat4,
+        pyramid: Option<&crate::hiz::Pyramid>,
     ) -> Option<GpuCullBatch> {
         let count = u32::try_from(list.cmds.len()).ok()?;
         if count < GPU_CULL_MIN_COMMANDS as u32 {
@@ -1671,9 +1876,23 @@ impl GpuCuller {
             }
             return None;
         }
+        let mut mips = [[1, 1, 0, 0]; 16];
+        if let Some(pyramid) = pyramid {
+            mips = pyramid.shader_mips();
+        }
+        let viewport = pyramid.map(crate::hiz::Pyramid::source_extent).unwrap_or((1, 1));
+        let base = pyramid.map(crate::hiz::Pyramid::extent).unwrap_or((1, 1));
         let params = GpuCullParams {
             planes: *frustum,
-            count: [count, 0, 0, 0],
+            matrix: view_projection.to_cols_array_2d(),
+            viewport: [viewport.0, viewport.1, base.0, base.1],
+            count: [
+                count,
+                u32::from(pyramid.is_some()),
+                pyramid.map_or(0, |h| h.levels().len() as u32),
+                0,
+            ],
+            mips,
         };
         let slot_index = self
             .next_slot
@@ -1747,6 +1966,11 @@ impl GpuCuller {
                     .collect();
                 queue.write_buffer(&slot.bounds, 0, bytemuck::cast_slice(&bounds));
                 queue.write_buffer(&slot.args, 0, bytemuck::cast_slice(&args));
+                // A new world-list generation has no trustworthy temporal
+                // visibility: every new placement enters the newly-visible
+                // phase and is submitted once before Hi-Z can reject it.
+                let initial_history = vec![0u32; list.cmds.len()];
+                queue.write_buffer(&slot.history, 0, bytemuck::cast_slice(&initial_history));
             }
             queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
             (
@@ -1756,7 +1980,11 @@ impl GpuCuller {
         };
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("whole-world GPU frustum culling"),
+                label: Some(if pyramid.is_some() {
+                    "whole-world frustum and Hi-Z visibility"
+                } else {
+                    "whole-world GPU frustum culling"
+                }),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
