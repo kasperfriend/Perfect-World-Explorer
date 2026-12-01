@@ -2612,31 +2612,9 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
             }
             counters.drawn += 1;
             let bound = page.bounds[range_idx];
-            if let Some(previous) = out.last_mut() {
-                if previous.page == page_idx && previous.end == start {
-                    let min = [
-                        previous.min[0].min(bound.min[0]),
-                        previous.min[1].min(bound.min[1]),
-                        previous.min[2].min(bound.min[2]),
-                    ];
-                    let max = [
-                        previous.max[0].max(bound.max[0]),
-                        previous.max[1].max(bound.max[1]),
-                        previous.max[2].max(bound.max[2]),
-                    ];
-                    if max[0] - min[0] <= 128.0
-                        && max[1] - min[1] <= 128.0
-                        && max[2] - min[2] <= 128.0
-                    {
-                        previous.end = end;
-                        previous.min = min;
-                        previous.max = max;
-                        previous.has_sdr |= bound.has_sdr;
-                        counters.merged_contiguous += 1;
-                        continue;
-                    }
-                }
-            }
+            // Keep one indirect command per placement mesh. Merging adjacent
+            // ranges here collapses independent object bounds into a single AABB,
+            // preventing the GPU culler from rejecting individual instances.
             out.push(WorldDrawCmd {
                 page: page_idx,
                 start,
@@ -3117,6 +3095,42 @@ mod raywatcher_extract_tests {
 #[cfg(test)]
 mod gpu_culler_tests {
     use super::*;
+
+    #[test]
+    fn gpu_world_draw_list_keeps_one_command_per_placement_mesh() {
+        let page = WorldPageMeta {
+            count: 6,
+            placements: vec![
+                PlacementRange {
+                    start: 0,
+                    end: 3,
+                    export_id: 10,
+                    order: 0,
+                    visibility: Visibility { reflect: true, refract: true },
+                },
+                PlacementRange {
+                    start: 3,
+                    end: 6,
+                    export_id: 11,
+                    order: 1,
+                    visibility: Visibility { reflect: true, refract: true },
+                },
+            ],
+            bounds: vec![
+                PlacementBounds { min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0], has_sdr: false },
+                PlacementBounds { min: [100.0, 0.0, 0.0], max: [101.0, 1.0, 1.0], has_sdr: false },
+            ],
+            page_min: [0.0, 0.0, 0.0],
+            page_max: [101.0, 1.0, 1.0],
+            page_has_sdr: false,
+        };
+        let lists = world_culled_commands_from_meta(&[page]);
+        assert_eq!(lists[0].cmds.len(), 2, "each placement must remain independently cullable");
+        assert_eq!((lists[0].cmds[0].start, lists[0].cmds[0].end), (0, 3));
+        assert_eq!((lists[0].cmds[1].start, lists[0].cmds[1].end), (3, 6));
+        assert_eq!(lists[0].cmds[0].min, [0.0, 0.0, 0.0]);
+        assert_eq!(lists[0].cmds[1].min, [100.0, 0.0, 0.0]);
+    }
 
     #[test]
     #[ignore = "requires a software Vulkan adapter; run in the dedicated CI regression step"]
