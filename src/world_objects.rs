@@ -4149,5 +4149,131 @@ mod gpu_culler_tests {
         }
         drop(mapped);
         readback.unmap();
+
+        // Exercise the production Hi-Z path and its persistent per-view history.
+        // The reversed-Z depth plane is nearer (0.8) than the test placements
+        // (0.4), so a stable placement is occluded after its newly-visible grace
+        // frame. Clearing the depth to zero then proves disocclusion is restored.
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world culler synthetic reversed-Z depth"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&Default::default());
+        let pyramid = crate::hiz::Pyramid::new_half_resolution(&device, 16, 16)
+            .expect("world culler Hi-Z pyramid");
+        let hiz_culler = GpuCuller::new_with_hiz(&device, Some(pyramid.texture()))
+            .expect("world culler Hi-Z compute pipeline");
+        let mut occlusion_list = WorldDrawList::default();
+        for index in 0..64u32 {
+            occlusion_list.cmds.push(WorldDrawCmd {
+                page: 0,
+                start: index * 3,
+                end: index * 3 + 3,
+                lod1: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
+                lod2: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
+                min: [-0.25, -0.25, 0.4],
+                max: [0.25, 0.25, 0.4],
+                has_sdr: false,
+            });
+        }
+        let identity_frustum = [
+            [1.0, 0.0, 0.0, 10.0],
+            [-1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ];
+        let read_first_visibility = |encoder: wgpu::CommandEncoder, batch: GpuCullBatch| {
+            let byte_len = u64::from(batch.count()) * crate::indirect_args::DRAW_ARGS;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("world culler Hi-Z visibility readback"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = encoder;
+            encoder.copy_buffer_to_buffer(batch.args_buffer(), 0, &buffer, 0, byte_len);
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+            device.poll(wgpu::Maintain::Wait);
+            rx.recv().expect("Hi-Z readback callback").expect("Hi-Z visibility map");
+            let bytes = slice.get_mapped_range();
+            let value = u32::from_le_bytes(bytes[4..8].try_into().expect("instance count"));
+            drop(bytes);
+            buffer.unmap();
+            value
+        };
+        let encode_depth = |clear: f32, encoder: &mut wgpu::CommandEncoder| {
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world culler synthetic depth clear"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            pyramid.encode(&device, encoder, &depth_view);
+        };
+
+        // A placement never seen in this view is submitted once even though
+        // the current hierarchy would otherwise reject it.
+        let mut first = device.create_command_encoder(&Default::default());
+        encode_depth(0.8, &mut first);
+        let first_batch = hiz_culler.prepare_with_hiz_at_slot(
+            &device, &queue, &mut first, &occlusion_list, &identity_frustum,
+            glam::Mat4::IDENTITY, &pyramid, 0,
+        ).expect("first Hi-Z cull batch");
+        assert_eq!(read_first_visibility(first, first_batch), 1,
+            "newly visible placement must receive a grace draw");
+
+        // The same view now has trustworthy history, so the nearer depth
+        // occludes the placement on the following frame.
+        let mut second = device.create_command_encoder(&Default::default());
+        encode_depth(0.8, &mut second);
+        let second_batch = hiz_culler.prepare_with_hiz_at_slot(
+            &device, &queue, &mut second, &occlusion_list, &identity_frustum,
+            glam::Mat4::IDENTITY, &pyramid, 0,
+        ).expect("second Hi-Z cull batch");
+        assert_eq!(read_first_visibility(second, second_batch), 0,
+            "previously visible placement should be rejected by conservative Hi-Z");
+
+        // Disocclusion in the new hierarchy must immediately restore the
+        // placement instead of leaving it stuck in the occluded history state.
+        let mut third = device.create_command_encoder(&Default::default());
+        encode_depth(0.0, &mut third);
+        let third_batch = hiz_culler.prepare_with_hiz_at_slot(
+            &device, &queue, &mut third, &occlusion_list, &identity_frustum,
+            glam::Mat4::IDENTITY, &pyramid, 0,
+        ).expect("third Hi-Z cull batch");
+        assert_eq!(read_first_visibility(third, third_batch), 1,
+            "disoccluded placement must become visible again");
+
+        // A second view owns a different history slot. It must receive its own
+        // newly-visible grace even though view zero has already occluded it.
+        let mut other_view = device.create_command_encoder(&Default::default());
+        encode_depth(0.8, &mut other_view);
+        let other_batch = hiz_culler.prepare_with_hiz_at_slot(
+            &device, &queue, &mut other_view, &occlusion_list, &identity_frustum,
+            glam::Mat4::IDENTITY, &pyramid, 1,
+        ).expect("independent view Hi-Z cull batch");
+        assert_eq!(read_first_visibility(other_view, other_batch), 1,
+            "visibility history must be independent per view");
     }
 }
