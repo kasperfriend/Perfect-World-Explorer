@@ -1858,7 +1858,7 @@ fn extract_rt_triangles(
                                 // Raster alpha-test (`tex.a < 0.5`) discards 100% of this triangle;
                                 // drop it instead of emitting an unmasked speckled quad.
                                 diag.dropped_transparent_tris += 1;
-                                t += 1;
+                                index_offset += 3;
                                 continue;
                             }
                             if m_hits > 0 && m_hits < 49 {
