@@ -9,7 +9,7 @@ the selected one.
 
 ## World-page GDeflate, GPU culling and NRD status
 
-The world-page cache now writes a version-2 GDeflate block stream under `cache/world-pages-v1`.
+The world-page cache writes versioned GDeflate blocks under `cache/world-pages-v2`. The manifest/identity format was bumped with the opaque-only meshlet policy so older derived pages cannot mask the updated builder.
 On Windows builds with the optional DirectStorage 1.4 runtime and SDK, blocks
 are GDeflate-compressed when the codec is available and produces a smaller
 payload; otherwise they are stored uncompressed. Blocks are checksummed and
@@ -35,9 +35,7 @@ compression and final fsync/publication, so cache housekeeping does not delay
 the visible page hand-off. This GPU sidecar/upload path is
 **Implemented, runtime-unverified**. The ordinary CPU page stream remains
 the authoritative integrity/fallback representation; no speedup is claimed.
-The new cache namespace deliberately leaves old v1 data
-untouched; cache failures still invalidate the derived cache and fall back to
-normal world loading.
+The new cache namespace leaves older derived page data untouched; cache failures still invalidate the derived cache and fall back to normal world loading.
 
 Whole-world baked BMD scenery has a compute-driven per-mesh frustum/Hi-Z
 visibility path for lists of 64 or more mesh draw records. The static BMD
