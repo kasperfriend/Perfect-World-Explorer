@@ -190,7 +190,7 @@ pub fn should_refresh_map(
 }
 
 /// Reject stale fog history at cuts, invalid history, sky/depth discontinuities,
-/// or a relative depth mismatch above the renderer's five-percent threshold.
+/// or a relative depth mismatch above the renderer's two-percent threshold.
 pub fn history_rejected(
     current_depth: f32,
     expected_previous_depth: f32,
