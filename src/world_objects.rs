@@ -120,10 +120,12 @@ pub(crate) fn build_bmd_meshlet_lods(
     )
     .ok()?;
     let meshlets = match mode {
-        MeshOptimizationMode::OpaqueStatic | MeshOptimizationMode::AlphaCutoutStatic => {
+        MeshOptimizationMode::OpaqueStatic => {
             meshopt::clusterize::build_meshlets(indices, &adapter, 64, 124, 0.0)
         }
-        MeshOptimizationMode::BlendedStatic | MeshOptimizationMode::Animated => return None,
+        MeshOptimizationMode::AlphaCutoutStatic
+        | MeshOptimizationMode::BlendedStatic
+        | MeshOptimizationMode::Animated => return None,
     };
     if meshlets.is_empty() {
         return None;
@@ -1469,10 +1471,9 @@ fn run(
                     });
                 }
 
-                // WorldPages are the baked/static BMD path. Animated/skinned
-                // meshes remain in WorldModelsGpu and are deliberately excluded
-                // from this meshoptimizer pass. Curtains retain source index
-                // order; alpha-cutout meshlets keep their complete silhouettes.
+                // WorldPages are the baked/static BMD path. Only opaque
+                // meshes with enough triangles enter meshoptimizer; animated,
+                // cutout and blended geometry keeps its original index stream.
                 let optimization = MeshOptimizationMode::from_baked_kind(kind);
                 let cache_key = (mesh_index, optimization);
                 if !meshlet_cache.contains_key(&cache_key) {
@@ -1609,7 +1610,7 @@ fn run(
             let cache_started = std::time::Instant::now();
             match writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
                 Ok(()) => eprintln!(
-                    "[WorldPageCache] optional cache publication finished after world-ready in {:.1} ms",
+                    "[WorldPageCache] cache publication finished after page hand-off in {:.1} ms",
                     cache_started.elapsed().as_secs_f64() * 1000.0
                 ),
                 Err(error) => eprintln!("Whole-world cache publish failed: {error}"),
