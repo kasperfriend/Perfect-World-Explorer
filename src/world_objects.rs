@@ -1928,6 +1928,7 @@ pub struct GpuCuller {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     multi_draw: bool,
+    hiz_available: bool,
     hiz_view: wgpu::TextureView,
     _dummy_hiz: Option<wgpu::Texture>,
     slots: std::sync::Mutex<Vec<GpuCullSlot>>,
@@ -2215,6 +2216,7 @@ impl GpuCuller {
         device: &wgpu::Device,
         hiz_texture: Option<&wgpu::Texture>,
     ) -> Result<Self, String> {
+        let hiz_available = hiz_texture.is_some();
         let (dummy_hiz, hiz_view) = if let Some(texture) = hiz_texture {
             let extent = texture.size();
             (
@@ -2338,6 +2340,7 @@ impl GpuCuller {
             pipeline,
             layout,
             multi_draw: crate::indirect_args::multi_draw(device),
+            hiz_available,
             hiz_view,
             _dummy_hiz: dummy_hiz,
             slots: std::sync::Mutex::new(Vec::new()),
@@ -2606,8 +2609,9 @@ impl GpuCuller {
         }
         if !GPU_CULL_PATH_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let line = format!(
-                "[WorldCulling] GPU indirect path: {count} mesh draw records, {workgroups} workgroups, multi_draw={}, Hi-Z={}",
+                "[WorldCulling] GPU indirect path: {count} mesh draw records, {workgroups} workgroups, multi_draw={}, Hi-Z available={}, sampled this dispatch={}",
                 self.multi_draw,
+                self.hiz_available,
                 pyramid.is_some(),
             );
             eprintln!("{line}");
@@ -2806,7 +2810,7 @@ fn log_world_submission_summary(
 ) {
     let triangles: u64 = pages.iter().map(|page| u64::from(page.count / 3)).sum();
     let line = format!(
-        "[WorldCulling] {source}: {} pages, {:.2}M source triangles, mesh draw records main={} reflection={} refraction={}",
+        "[WorldCulling] {source}: {} pages, {:.2}M stored index triangles (all LODs), mesh draw records main={} reflection={} refraction={}",
         pages.len(),
         triangles as f64 / 1_000_000.0,
         lists[0].cmds.len(),
