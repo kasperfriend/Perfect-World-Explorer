@@ -1584,6 +1584,17 @@ fn run(
         world_draw_cmds,
     });
     let _ = tx.send(done);
+    // The remaining task is only disk-cache publication. Release the decoded
+    // archive/resolver, placement metadata and meshlet working sets before
+    // spending CPU on compression so the renderer does not compete with
+    // otherwise-dead world-build memory and model data.
+    drop(objects);
+    drop(world_metadata);
+    drop(order);
+    drop(meshlet_cache);
+    drop(shared_slots);
+    drop(shared_geometry);
+    drop(page);
     if pages > 0 {
         if let Some(writer) = cache.take() {
             if let Err(error) = writer.finish(limit, skipped, atlas_pages, atlas_bytes) {
