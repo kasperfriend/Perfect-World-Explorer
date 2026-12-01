@@ -1823,10 +1823,24 @@ mod tests {
             .split("let fog_layout")
             .next()
             .expect("dedicated shaft layouts");
-        assert!(!shaft_layouts.contains("texture_entry(8"));
-        assert!(!shaft_layouts.contains("texture_entry(9"));
+        assert!(
+            !shaft_layouts.contains("texture_entry("),
+            "shaft dispatch layouts must not expose sampled textures"
+        );
         assert!(shaft_layouts.contains("storage_entry(15"));
         assert!(shaft_layouts.contains("storage_entry(16"));
+
+        let fog_layout = source
+            .split("let fog_layout")
+            .nth(1)
+            .expect("dedicated fog layout")
+            .split("let temporal_layout")
+            .next()
+            .expect("fog layout body");
+        assert!(fog_layout.contains("texture_entry("));
+        assert!(fog_layout.contains("storage_entry(17"));
+        assert!(!fog_layout.contains("storage_entry(15"));
+        assert!(!fog_layout.contains("storage_entry(16"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
