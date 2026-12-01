@@ -1555,7 +1555,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-    const CANOPY_COMPOSITE_SHADER: &str = r#"
+    pub(super) const CANOPY_COMPOSITE_SHADER: &str = r#"
 @group(0) @binding(0) var fog_layer: texture_2d<f32>;
 @group(0) @binding(1) var fog_depth: texture_2d<f32>;
 @group(0) @binding(2) var src_depth: texture_depth_2d;
@@ -1564,13 +1564,26 @@ struct VOut { @builtin(position) pos: vec4<f32>, };
 
 @vertex
 fn vs(@builtin(vertex_index) index: u32) -> VOut {
-    let p = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(3.0, 1.0),
-        vec2<f32>(-1.0, 1.0)
-    );
+    // Avoid dynamically indexing a function-local constant array. Naga/wgpu
+    // 0.19 only permits constant indexing for this expression in a vertex
+    // entry point, so select the fullscreen-triangle corner explicitly.
+    var position = vec2<f32>(-1.0, 1.0);
+    switch index {
+        case 0u: {
+            position = vec2<f32>(-1.0, -3.0);
+        }
+        case 1u: {
+            position = vec2<f32>(3.0, 1.0);
+        }
+        case 2u: {
+            position = vec2<f32>(-1.0, 1.0);
+        }
+        default: {
+            position = vec2<f32>(0.0, 0.0);
+        }
+    }
     var out: VOut;
-    out.pos = vec4<f32>(p[index], 0.0, 1.0);
+    out.pos = vec4<f32>(position, 0.0, 1.0);
     return out;
 }
 
@@ -1693,15 +1706,22 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn canopy_shader_wgsl_parses_and_validates() {
-        let module = naga::front::wgsl::parse_str(gpu::CANOPY_SHADER)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(gpu::CANOPY_SHADER)));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("Canopy WGSL must pass Naga validation before runtime pipeline creation");
+    fn all_canopy_wgsl_shaders_parse_and_validate() {
+        // CanopyFogGpu::new creates both modules together. Keep both shader
+        // sources in this test so either module fails before runtime use.
+        for (label, source) in [
+            ("canopy transmittance/fog compute", gpu::CANOPY_SHADER),
+            ("canopy bilateral composite", gpu::CANOPY_COMPOSITE_SHADER),
+        ] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{label} WGSL parse failed: {}", error.emit_to_string(source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
+        }
     }
 
     #[test]
