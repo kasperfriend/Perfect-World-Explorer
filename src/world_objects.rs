@@ -43,9 +43,7 @@ impl Default for WorldBuildOptions {
 impl WorldBuildOptions {
     fn sanitized(self) -> Self {
         Self {
-            max_page_vertices: self
-                .max_page_vertices
-                .clamp(1_000_000, MAX_PAGE_VERTICES),
+            max_page_vertices: self.max_page_vertices.clamp(1_000_000, MAX_PAGE_VERTICES),
             ..self
         }
     }
@@ -779,8 +777,11 @@ impl Page {
         // index buffer. Placements are discarded after world-page metadata is
         // frozen, but the RT extractor still needs only the original LOD0 spans.
         if self.rt_ranges.is_empty() {
-            self.rt_ranges
-                .extend(self.placements.iter().map(|placement| (placement.start, placement.end)));
+            self.rt_ranges.extend(
+                self.placements
+                    .iter()
+                    .map(|placement| (placement.start, placement.end)),
+            );
         }
         self.rt_ranges.shrink_to_fit();
         self.bounds = Vec::with_capacity(self.placements.len());
@@ -1306,11 +1307,13 @@ fn run(
             }
         }
     }
-    let mut cache = cache_key.and_then(|key| match crate::world_page_cache::Writer::new(key, options.gpu_cache_upload) {
-        Ok(writer) => Some(writer),
-        Err(error) => {
-            eprintln!("Whole-world cache unavailable: {error}");
-            None
+    let mut cache = cache_key.and_then(|key| {
+        match crate::world_page_cache::Writer::new(key, options.gpu_cache_upload) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                eprintln!("Whole-world cache unavailable: {error}");
+                None
+            }
         }
     });
     let mut objects = Objects::open(&element, Arc::clone(&ornaments))?;
@@ -1765,9 +1768,7 @@ fn extract_rt_triangles(
     for &(range_start, range_end) in ranges {
         let mut index_offset = (range_start as usize).min(indices.len());
         let end_index = (range_end as usize).min(indices.len());
-        while index_offset.saturating_add(2) < end_index
-            && out.len() < MAX_RT_TRIS_PER_PAGE
-        {
+        while index_offset.saturating_add(2) < end_index && out.len() < MAX_RT_TRIS_PER_PAGE {
             let i0 = indices[index_offset] as usize;
             let i1 = indices[index_offset + 1] as usize;
             let i2 = indices[index_offset + 2] as usize;
@@ -1793,17 +1794,17 @@ fn extract_rt_triangles(
                     let sy = v0.normal[1] + v1.normal[1] + v2.normal[1];
                     let sz = v0.normal[2] + v1.normal[2] + v2.normal[2];
                     let slen2 = sx * sx + sy * sy + sz * sz;
-                    let smooth_n = if slen2 > 1e-4 && sx.is_finite() && sy.is_finite() && sz.is_finite()
-                    {
-                        let sinv = slen2.sqrt().recip();
-                        let mut n = [sx * sinv, sy * sinv, sz * sinv];
-                        if n[0] * geo_n[0] + n[1] * geo_n[1] + n[2] * geo_n[2] < 0.0 {
-                            n = [-n[0], -n[1], -n[2]];
-                        }
-                        n
-                    } else {
-                        geo_n
-                    };
+                    let smooth_n =
+                        if slen2 > 1e-4 && sx.is_finite() && sy.is_finite() && sz.is_finite() {
+                            let sinv = slen2.sqrt().recip();
+                            let mut n = [sx * sinv, sy * sinv, sz * sinv];
+                            if n[0] * geo_n[0] + n[1] * geo_n[1] + n[2] * geo_n[2] < 0.0 {
+                                n = [-n[0], -n[1], -n[2]];
+                            }
+                            n
+                        } else {
+                            geo_n
+                        };
                     // Average baked vertex diffuse RGB (0xAARRGGBB) into linear albedo.
                     let decode = |d: u32| -> [f32; 3] {
                         [
@@ -1881,9 +1882,9 @@ fn extract_rt_triangles(
                                         v0.uv[0] * bw + v1.uv[0] * bx + v2.uv[0] * by,
                                         v0.uv[1] * bw + v1.uv[1] * bx + v2.uv[1] * by,
                                     ];
-                                    if let Some((c, a)) =
-                                        sample_atlas_rgba(atlas, atlas_w, atlas_h, v0.color, kind, su)
-                                    {
+                                    if let Some((c, a)) = sample_atlas_rgba(
+                                        atlas, atlas_w, atlas_h, v0.color, kind, su,
+                                    ) {
                                         if a > m_max_a {
                                             m_max_a = a;
                                         }
@@ -1930,7 +1931,8 @@ fn extract_rt_triangles(
                                 (tex_rgb[2] / tex_rgb_w).clamp(0.06, 0.95),
                             ]
                         } else {
-                            let has_rgb = ((v0.diffuse | v1.diffuse | v2.diffuse) & 0x00ff_ffff) != 0;
+                            let has_rgb =
+                                ((v0.diffuse | v1.diffuse | v2.diffuse) & 0x00ff_ffff) != 0;
                             if has_rgb {
                                 let c0 = decode(v0.diffuse);
                                 let c1 = decode(v1.diffuse);
@@ -4245,14 +4247,24 @@ mod raywatcher_extract_tests {
             night_diffuse: 0xffff_ffff,
         };
         let verts = vec![
-            v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]),
-            v([2.0, 0.0, 0.0]), v([3.0, 0.0, 0.0]), v([2.0, 1.0, 0.0]),
-            v([4.0, 0.0, 0.0]), v([5.0, 0.0, 0.0]), v([4.0, 1.0, 0.0]),
+            v([0.0, 0.0, 0.0]),
+            v([1.0, 0.0, 0.0]),
+            v([0.0, 1.0, 0.0]),
+            v([2.0, 0.0, 0.0]),
+            v([3.0, 0.0, 0.0]),
+            v([2.0, 1.0, 0.0]),
+            v([4.0, 0.0, 0.0]),
+            v([5.0, 0.0, 0.0]),
+            v([4.0, 1.0, 0.0]),
         ];
         // Three appended ranges stand for LOD0, LOD1 and LOD2.
         let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8];
         let (tris, _) = extract_rt_triangles(&verts, &indices, &[(0, 3)], &[], 0, 0, false);
-        assert_eq!(tris.len(), 1, "alternate LOD triangles must not be duplicated into RT");
+        assert_eq!(
+            tris.len(),
+            1,
+            "alternate LOD triangles must not be duplicated into RT"
+        );
     }
 
     #[test]
@@ -4275,7 +4287,8 @@ mod raywatcher_extract_tests {
             v([4.0, 0.0, 0.0], 0x0000_0000, 2.0),
             v([0.0, 4.0, 0.0], 0x0000_0000, 2.0),
         ];
-        let (tris, _diag) = extract_rt_triangles(&verts, &[0, 1, 2, 3, 4, 5], &[], &[], 0, 0, false);
+        let (tris, _diag) =
+            extract_rt_triangles(&verts, &[0, 1, 2, 3, 4, 5], &[], &[], 0, 0, false);
         assert_eq!(tris.len(), 2);
         assert!(
             (tris[0].opacity - 1.0).abs() < 1e-5,
@@ -4469,15 +4482,13 @@ mod gpu_culler_tests {
         // Alpha-cutout geometry is never simplified, and this renderer does
         // not issue meshlet-level draws/culling. The original mesh index stream
         // is therefore the exact and cheaper representation.
-        assert!(
-            build_bmd_meshlet_lods(
-                &positions,
-                &[],
-                &indices,
-                MeshOptimizationMode::AlphaCutoutStatic,
-            )
-            .is_none()
-        );
+        assert!(build_bmd_meshlet_lods(
+            &positions,
+            &[],
+            &indices,
+            MeshOptimizationMode::AlphaCutoutStatic,
+        )
+        .is_none());
 
         let opaque = build_bmd_meshlet_lods(
             &positions,
