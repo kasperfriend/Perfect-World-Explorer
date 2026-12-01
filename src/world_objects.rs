@@ -282,6 +282,76 @@ pub(crate) fn build_bmd_meshlet_lods_for_mesh(
     build_bmd_meshlet_lods(&positions, &attributes, &mesh.indices, mode)
 }
 
+
+/// Append meshlet LODs as contiguous per-mesh ranges. Meshlets are an offline
+/// clustering format here, not individual GPU workgroups/draw records.
+pub(crate) fn append_meshlet_lods(
+    page_indices: &mut Vec<u32>,
+    base_vertex: u32,
+    clusters: &[MeshletLodData],
+    transform_scale: f32,
+) -> (LodRange, LodRange, LodRange) {
+    let lod0_start = page_indices.len() as u32;
+    for cluster in clusters {
+        page_indices.extend(cluster.lod0.iter().map(|&index| base_vertex + index));
+    }
+    let lod0 = LodRange { start: lod0_start, end: page_indices.len() as u32, geometric_error: 0.0 };
+
+    let has_lod1 = clusters.iter().any(|cluster| {
+        cluster.lod1.as_ref().is_some_and(|(indices, error)| {
+            !indices.is_empty() && error.is_finite() && *error >= 0.0
+        })
+    });
+    let lod1 = if has_lod1 {
+        let start = page_indices.len() as u32;
+        let mut error_bound = 0.0f32;
+        for cluster in clusters {
+            if let Some((indices, error)) = cluster.lod1.as_ref().filter(|(indices, error)| {
+                !indices.is_empty() && error.is_finite() && *error >= 0.0
+            }) {
+                page_indices.extend(indices.iter().map(|&index| base_vertex + index));
+                error_bound = error_bound.max(*error * transform_scale);
+            } else {
+                page_indices.extend(cluster.lod0.iter().map(|&index| base_vertex + index));
+            }
+        }
+        LodRange { start, end: page_indices.len() as u32, geometric_error: error_bound }
+    } else {
+        lod0
+    };
+
+    let has_lod2 = clusters.iter().any(|cluster| {
+        cluster.lod2.as_ref().is_some_and(|(indices, error)| {
+            !indices.is_empty() && error.is_finite() && *error >= 0.0
+        })
+    });
+    let lod2 = if has_lod2 {
+        let start = page_indices.len() as u32;
+        let mut error_bound = 0.0f32;
+        for cluster in clusters {
+            let candidate = cluster.lod2.as_ref().filter(|(indices, error)| {
+                !indices.is_empty() && error.is_finite() && *error >= 0.0
+            }).or_else(|| cluster.lod1.as_ref().filter(|(indices, error)| {
+                !indices.is_empty() && error.is_finite() && *error >= 0.0
+            }));
+            if let Some((indices, error)) = candidate {
+                page_indices.extend(indices.iter().map(|&index| base_vertex + index));
+                error_bound = error_bound.max(*error * transform_scale);
+            } else {
+                page_indices.extend(cluster.lod0.iter().map(|&index| base_vertex + index));
+            }
+        }
+        LodRange {
+            start,
+            end: page_indices.len() as u32,
+            geometric_error: error_bound.max(lod1.geometric_error),
+        }
+    } else {
+        lod1
+    };
+    (lod0, lod1, lod2)
+}
+
 /// One ornament's index range inside a page. The two EC-BSD flags decide
 /// whether this range is submitted in reflection/refraction; the main and map
 /// passes always submit it. `start`/`end` are indices into `Page::indices`.
@@ -1383,62 +1453,22 @@ fn run(
                     .and_then(|cached| cached.as_deref());
                 let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
                 if let Some(clusters) = clusters.filter(|clusters| {
-                    lod_transform_valid
-                        && mesh_index <= u16::MAX as usize
-                        && clusters.len() <= u16::MAX as usize + 1
+                    lod_transform_valid && mesh_index <= u16::MAX as usize
                 }) {
-                    for (cluster_index, cluster) in clusters.iter().enumerate() {
-                        let order = base_order | cluster_index as u64;
-                        let start = page.indices.len() as u32;
-                        page.indices
-                            .extend(cluster.lod0.iter().map(|&index| base + index));
-                        let end = page.indices.len() as u32;
-                        if end <= start {
-                            continue;
-                        }
-                        let lod0 = LodRange {
-                            start,
-                            end,
-                            geometric_error: 0.0,
-                        };
-                        let mut lod1 = lod0;
-                        if let Some((indices, error)) =
-                            cluster.lod1.as_ref().filter(|(indices, error)| {
-                                !indices.is_empty() && error.is_finite() && *error >= 0.0
-                            })
-                        {
-                            let lod_start = page.indices.len() as u32;
-                            page.indices
-                                .extend(indices.iter().map(|&index| base + index));
-                            lod1 = LodRange {
-                                start: lod_start,
-                                end: page.indices.len() as u32,
-                                geometric_error: *error * lod_error_scale,
-                            };
-                        }
-                        let lod2 = if let Some((indices, error)) =
-                            cluster.lod2.as_ref().filter(|(indices, error)| {
-                                !indices.is_empty() && error.is_finite() && *error >= 0.0
-                            }) {
-                            let lod_start = page.indices.len() as u32;
-                            page.indices
-                                .extend(indices.iter().map(|&index| base + index));
-                            LodRange {
-                                start: lod_start,
-                                end: page.indices.len() as u32,
-                                geometric_error: (*error * lod_error_scale)
-                                    .max(lod1.geometric_error),
-                            }
-                        } else {
-                            lod1
-                        };
+                    let (lod0, lod1, lod2) = append_meshlet_lods(
+                        &mut page.indices,
+                        base,
+                        clusters,
+                        lod_error_scale,
+                    );
+                    if lod0.end > lod0.start {
                         page.placements.push(PlacementRange {
-                            start,
-                            end,
+                            start: lod0.start,
+                            end: lod0.end,
                             lod1,
                             lod2,
                             export_id: objects.ornaments[id].export_id,
-                            order: order,
+                            order: base_order,
                             visibility,
                         });
                     }
@@ -4100,6 +4130,33 @@ mod gpu_culler_tests {
         assert_eq!(transition(1, false, false), (false, 0));
         // Re-entry after leaving the frustum gets a new grace draw.
         assert_eq!(transition(0, true, true), (true, 1));
+    }
+
+
+    #[test]
+    fn meshlet_lods_are_coalesced_into_one_mesh_draw_record() {
+        let clusters = vec![
+            MeshletLodData {
+                lod0: vec![0, 1, 2, 0, 2, 3],
+                lod1: Some((vec![0, 1, 2], 0.1)),
+                lod2: Some((vec![0, 1, 2], 0.2)),
+            },
+            MeshletLodData {
+                lod0: vec![4, 5, 6, 4, 6, 7],
+                lod1: None,
+                lod2: None,
+            },
+        ];
+        let mut indices = Vec::new();
+        let (lod0, lod1, lod2) = append_meshlet_lods(&mut indices, 10, &clusters, 2.0);
+        assert_eq!((lod0.start, lod0.end), (0, 12));
+        assert_eq!((lod1.start, lod1.end), (12, 21));
+        assert_eq!((lod2.start, lod2.end), (21, 30));
+        assert_eq!(lod1.geometric_error, 0.2);
+        assert_eq!(lod2.geometric_error, 0.4);
+        assert_eq!(&indices[0..12], &[10, 11, 12, 10, 12, 13, 14, 15, 16, 14, 16, 17]);
+        assert_eq!(&indices[12..21], &[10, 11, 12, 14, 15, 16, 14, 16, 17]);
+        assert_eq!(&indices[21..30], &[10, 11, 12, 14, 15, 16, 14, 16, 17]);
     }
 
     #[test]
