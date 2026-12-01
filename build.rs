@@ -71,7 +71,6 @@ fn compile_dxr_shader(manifest_dir: &Path, out: &Path) {
     println!("cargo:rustc-cfg=pwe_dxr_shader");
 }
 
-
 fn compile_portable_gdeflate_decoder(manifest_dir: &Path) {
     let vendor = manifest_dir.join("vendor/gdeflate");
     let lib = vendor.join("lib");
