@@ -393,7 +393,7 @@ uses integer nearest-neighbor blits instead of per-pixel floating-point
 sampling, and small mip levels avoid repeatedly spawning worker teams. Geometry
 batches default to 2 million vertices (from 1 million) to reduce GPU buffer/page
 bookkeeping; `PW_WORLD_PAGE_VERTICES=1000000..8000000` tunes that tradeoff.
-Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v1/` (or beneath
+Finished CPU pages are persisted under `<viewer root>/cache/world-pages-v2/` (or beneath
 `PW_CACHE_DIR`, resolved relative to the viewer root when it is not absolute) and reused on later runs, including with **All to VRAM** enabled.
 The cache is keyed from the world placements and source archive metadata, has
 per-page checksums, and is published atomically only after a complete build.
