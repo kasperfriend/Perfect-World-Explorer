@@ -4090,38 +4090,71 @@ mod gpu_culler_tests {
         }
 
         let cutout = build_bmd_meshlet_lods(
-            &positions, &attributes, &indices, MeshOptimizationMode::AlphaCutoutStatic
-        ).expect("textured cutout meshlets");
-        assert!(cutout.len() > 1, "the source mesh should be partitioned into meshlets");
-        let cutout_indices: Vec<u32> = cutout.iter()
+            &positions,
+            &attributes,
+            &indices,
+            MeshOptimizationMode::AlphaCutoutStatic,
+        )
+        .expect("textured cutout meshlets");
+        assert!(
+            cutout.len() > 1,
+            "the source mesh should be partitioned into meshlets"
+        );
+        let cutout_indices: Vec<u32> = cutout
+            .iter()
             .flat_map(|meshlet| meshlet.lod0.iter().copied())
             .collect();
-        assert_eq!(canonical_triangles(&cutout_indices), canonical_triangles(&indices));
-        assert!(cutout.iter().all(|meshlet| {
-            meshlet.lod1.is_none() && meshlet.lod2.is_none()
-        }), "alpha-sensitive geometry must keep exact LOD0 triangles");
+        assert_eq!(
+            canonical_triangles(&cutout_indices),
+            canonical_triangles(&indices)
+        );
+        assert!(
+            cutout
+                .iter()
+                .all(|meshlet| { meshlet.lod1.is_none() && meshlet.lod2.is_none() }),
+            "alpha-sensitive geometry must keep exact LOD0 triangles"
+        );
 
         let opaque = build_bmd_meshlet_lods(
-            &positions, &attributes, &indices, MeshOptimizationMode::OpaqueStatic
-        ).expect("opaque meshlets");
-        let opaque_indices: Vec<u32> = opaque.iter()
+            &positions,
+            &attributes,
+            &indices,
+            MeshOptimizationMode::OpaqueStatic,
+        )
+        .expect("opaque meshlets");
+        let opaque_indices: Vec<u32> = opaque
+            .iter()
             .flat_map(|meshlet| meshlet.lod0.iter().copied())
             .collect();
-        assert_eq!(canonical_triangles(&opaque_indices), canonical_triangles(&indices));
+        assert_eq!(
+            canonical_triangles(&opaque_indices),
+            canonical_triangles(&indices)
+        );
         assert!(opaque.iter().all(|meshlet| {
             meshlet.lod0.len() % 3 == 0
-                && meshlet.lod0.iter().all(|&index| index < positions.len() as u32)
+                && meshlet
+                    .lod0
+                    .iter()
+                    .all(|&index| index < positions.len() as u32)
                 && meshlet.lod1.as_ref().map_or(true, |(lod, error)| {
-                    lod.len() >= 3 && lod.len() < meshlet.lod0.len()
-                        && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
+                    lod.len() >= 3
+                        && lod.len() < meshlet.lod0.len()
+                        && lod.len() % 3 == 0
+                        && error.is_finite()
+                        && *error >= 0.0
                 })
                 && meshlet.lod2.as_ref().map_or(true, |(lod, error)| {
-                    lod.len() >= 3 && lod.len() < meshlet.lod0.len()
-                        && lod.len() % 3 == 0 && error.is_finite() && *error >= 0.0
+                    lod.len() >= 3
+                        && lod.len() < meshlet.lod0.len()
+                        && lod.len() % 3 == 0
+                        && error.is_finite()
+                        && *error >= 0.0
                 })
         }));
         assert!(
-            opaque.iter().any(|meshlet| meshlet.lod1.is_some() || meshlet.lod2.is_some()),
+            opaque
+                .iter()
+                .any(|meshlet| meshlet.lod1.is_some() || meshlet.lod2.is_some()),
             "opaque BMD meshlets should produce at least one simplified LOD"
         );
     }
@@ -4132,7 +4165,11 @@ mod gpu_culler_tests {
             page: 0,
             start: 0,
             end: 3,
-            lod1: LodRange { start: 3, end: 6, geometric_error: 0.004 },
+            lod1: LodRange {
+                start: 3,
+                end: 6,
+                geometric_error: 0.004,
+            },
             lod2: LodRange {
                 start: 6,
                 end: 9,
@@ -4162,32 +4199,66 @@ mod gpu_culler_tests {
                 PlacementRange {
                     start: 0,
                     end: 3,
-                    lod1: LodRange { start: 0, end: 3, geometric_error: 0.0 },
-                    lod2: LodRange { start: 0, end: 3, geometric_error: 0.0 },
+                    lod1: LodRange {
+                        start: 0,
+                        end: 3,
+                        geometric_error: 0.0,
+                    },
+                    lod2: LodRange {
+                        start: 0,
+                        end: 3,
+                        geometric_error: 0.0,
+                    },
                     export_id: 10,
                     order: 0,
-                    visibility: Visibility { reflect: true, refract: true },
+                    visibility: Visibility {
+                        reflect: true,
+                        refract: true,
+                    },
                 },
                 PlacementRange {
                     start: 3,
                     end: 6,
-                    lod1: LodRange { start: 3, end: 6, geometric_error: 0.0 },
-                    lod2: LodRange { start: 3, end: 6, geometric_error: 0.0 },
+                    lod1: LodRange {
+                        start: 3,
+                        end: 6,
+                        geometric_error: 0.0,
+                    },
+                    lod2: LodRange {
+                        start: 3,
+                        end: 6,
+                        geometric_error: 0.0,
+                    },
                     export_id: 11,
                     order: 1,
-                    visibility: Visibility { reflect: true, refract: true },
+                    visibility: Visibility {
+                        reflect: true,
+                        refract: true,
+                    },
                 },
             ],
             bounds: vec![
-                PlacementBounds { min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 1.0], has_sdr: false },
-                PlacementBounds { min: [100.0, 0.0, 0.0], max: [101.0, 1.0, 1.0], has_sdr: false },
+                PlacementBounds {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 1.0, 1.0],
+                    has_sdr: false,
+                },
+                PlacementBounds {
+                    min: [100.0, 0.0, 0.0],
+                    max: [101.0, 1.0, 1.0],
+                    has_sdr: false,
+                },
             ],
             page_min: [0.0, 0.0, 0.0],
             page_max: [101.0, 1.0, 1.0],
             page_has_sdr: false,
         };
         let lists = world_culled_commands_from_meta(&[page]);
-        assert_eq!(lists[0].cmds.len(), 2, "each placement must remain independently cullable");
+        assert_eq!(
+            lists[0].cmds.len(),
+            2,
+            "each placement must remain independently cullable"
+        );
         assert_eq!((lists[0].cmds[0].start, lists[0].cmds[0].end), (0, 3));
         assert_eq!((lists[0].cmds[1].start, lists[0].cmds[1].end), (3, 6));
         assert_eq!(lists[0].cmds[0].min, [0.0, 0.0, 0.0]);
@@ -4226,8 +4297,16 @@ mod gpu_culler_tests {
                 page: 0,
                 start: index * 3,
                 end: index * 3 + 3,
-                lod1: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
-                lod2: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
+                lod1: LodRange {
+                    start: index * 3,
+                    end: index * 3 + 3,
+                    geometric_error: 0.0,
+                },
+                lod2: LodRange {
+                    start: index * 3,
+                    end: index * 3 + 3,
+                    geometric_error: 0.0,
+                },
                 min,
                 max,
                 has_sdr: false,
@@ -4287,7 +4366,11 @@ mod gpu_culler_tests {
         // frame. Clearing the depth to zero then proves disocclusion is restored.
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world culler synthetic reversed-Z depth"),
-            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -4306,8 +4389,16 @@ mod gpu_culler_tests {
                 page: 0,
                 start: index * 3,
                 end: index * 3 + 3,
-                lod1: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
-                lod2: LodRange { start: index * 3, end: index * 3 + 3, geometric_error: 0.0 },
+                lod1: LodRange {
+                    start: index * 3,
+                    end: index * 3 + 3,
+                    geometric_error: 0.0,
+                },
+                lod2: LodRange {
+                    start: index * 3,
+                    end: index * 3 + 3,
+                    geometric_error: 0.0,
+                },
                 min: [-0.25, -0.25, 0.4],
                 max: [0.25, 0.25, 0.4],
                 has_sdr: false,
@@ -4334,9 +4425,13 @@ mod gpu_culler_tests {
             queue.submit(Some(encoder.finish()));
             let slice = buffer.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
             device.poll(wgpu::Maintain::Wait);
-            rx.recv().expect("Hi-Z readback callback").expect("Hi-Z visibility map");
+            rx.recv()
+                .expect("Hi-Z readback callback")
+                .expect("Hi-Z visibility map");
             let bytes = slice.get_mapped_range();
             let value = u32::from_le_bytes(bytes[4..8].try_into().expect("instance count"));
             drop(bytes);
@@ -4367,44 +4462,88 @@ mod gpu_culler_tests {
         // the current hierarchy would otherwise reject it.
         let mut first = device.create_command_encoder(&Default::default());
         encode_depth(0.8, &mut first);
-        let first_batch = hiz_culler.prepare_with_hiz_at_slot(
-            &device, &queue, &mut first, &occlusion_list, &identity_frustum,
-            glam::Mat4::IDENTITY, &pyramid, 0,
-        ).expect("first Hi-Z cull batch");
-        assert_eq!(read_first_visibility(first, first_batch), 1,
-            "newly visible placement must receive a grace draw");
+        let first_batch = hiz_culler
+            .prepare_with_hiz_at_slot(
+                &device,
+                &queue,
+                &mut first,
+                &occlusion_list,
+                &identity_frustum,
+                glam::Mat4::IDENTITY,
+                &pyramid,
+                0,
+            )
+            .expect("first Hi-Z cull batch");
+        assert_eq!(
+            read_first_visibility(first, first_batch),
+            1,
+            "newly visible placement must receive a grace draw"
+        );
 
         // The same view now has trustworthy history, so the nearer depth
         // occludes the placement on the following frame.
         let mut second = device.create_command_encoder(&Default::default());
         encode_depth(0.8, &mut second);
-        let second_batch = hiz_culler.prepare_with_hiz_at_slot(
-            &device, &queue, &mut second, &occlusion_list, &identity_frustum,
-            glam::Mat4::IDENTITY, &pyramid, 0,
-        ).expect("second Hi-Z cull batch");
-        assert_eq!(read_first_visibility(second, second_batch), 0,
-            "previously visible placement should be rejected by conservative Hi-Z");
+        let second_batch = hiz_culler
+            .prepare_with_hiz_at_slot(
+                &device,
+                &queue,
+                &mut second,
+                &occlusion_list,
+                &identity_frustum,
+                glam::Mat4::IDENTITY,
+                &pyramid,
+                0,
+            )
+            .expect("second Hi-Z cull batch");
+        assert_eq!(
+            read_first_visibility(second, second_batch),
+            0,
+            "previously visible placement should be rejected by conservative Hi-Z"
+        );
 
         // Disocclusion in the new hierarchy must immediately restore the
         // placement instead of leaving it stuck in the occluded history state.
         let mut third = device.create_command_encoder(&Default::default());
         encode_depth(0.0, &mut third);
-        let third_batch = hiz_culler.prepare_with_hiz_at_slot(
-            &device, &queue, &mut third, &occlusion_list, &identity_frustum,
-            glam::Mat4::IDENTITY, &pyramid, 0,
-        ).expect("third Hi-Z cull batch");
-        assert_eq!(read_first_visibility(third, third_batch), 1,
-            "disoccluded placement must become visible again");
+        let third_batch = hiz_culler
+            .prepare_with_hiz_at_slot(
+                &device,
+                &queue,
+                &mut third,
+                &occlusion_list,
+                &identity_frustum,
+                glam::Mat4::IDENTITY,
+                &pyramid,
+                0,
+            )
+            .expect("third Hi-Z cull batch");
+        assert_eq!(
+            read_first_visibility(third, third_batch),
+            1,
+            "disoccluded placement must become visible again"
+        );
 
         // A second view owns a different history slot. It must receive its own
         // newly-visible grace even though view zero has already occluded it.
         let mut other_view = device.create_command_encoder(&Default::default());
         encode_depth(0.8, &mut other_view);
-        let other_batch = hiz_culler.prepare_with_hiz_at_slot(
-            &device, &queue, &mut other_view, &occlusion_list, &identity_frustum,
-            glam::Mat4::IDENTITY, &pyramid, 1,
-        ).expect("independent view Hi-Z cull batch");
-        assert_eq!(read_first_visibility(other_view, other_batch), 1,
-            "visibility history must be independent per view");
+        let other_batch = hiz_culler
+            .prepare_with_hiz_at_slot(
+                &device,
+                &queue,
+                &mut other_view,
+                &occlusion_list,
+                &identity_frustum,
+                glam::Mat4::IDENTITY,
+                &pyramid,
+                1,
+            )
+            .expect("independent view Hi-Z cull batch");
+        assert_eq!(
+            read_first_visibility(other_view, other_batch),
+            1,
+            "visibility history must be independent per view"
+        );
     }
 }
