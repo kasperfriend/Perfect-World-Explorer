@@ -5695,6 +5695,35 @@ impl RaywatcherGpu {
                 has_object_mv,
             );
         }
+
+        // Canopy fog runs after the core trace/denoiser and only on this
+        // Raywatcher main-view record path. Reflection/refraction views never
+        // call this method. The setting is opt-in, so pipelines remain lazy.
+        if settings.canopy_fog_enabled {
+            let canopy = self.canopy.get_or_insert_with(|| {
+                super::canopy::CanopyFogGpu::new(
+                    device,
+                    self.render_extent,
+                    settings.canopy_resolution_scale,
+                )
+            });
+            canopy.record(
+                device,
+                queue,
+                encoder,
+                &self.scene,
+                params,
+                settings,
+                &self.depth,
+                &self.motion,
+                &self.motion_coverage,
+                unjittered_vp,
+                timestamp_queries,
+            );
+        } else if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
+
         self.frames = self.frames.saturating_add(1);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
@@ -5866,27 +5895,6 @@ impl RaywatcherGpu {
             },
         );
         self.prev_view_projection = Some(unjittered_vp);
-
-        if settings.canopy_fog_enabled {
-            let canopy = self.canopy.get_or_insert_with(|| {
-                super::canopy::CanopyFogGpu::new(device, self.render_extent, settings.canopy_resolution_scale)
-            });
-            canopy.record(
-                device,
-                queue,
-                encoder,
-                &self.scene,
-                params,
-                settings,
-                &self.depth,
-                &self.motion,
-                &self.motion_coverage,
-                unjittered_vp,
-                timestamp_queries,
-            );
-        } else if let Some(canopy) = self.canopy.as_mut() {
-            canopy.invalidate_history();
-        }
     }
 
     /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
