@@ -22,28 +22,33 @@ pub(crate) const SIDE: usize = 4096;
 const DEFAULT_MAX_VERTICES: usize = 2_000_000;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
 
-fn page_vertex_limit() -> usize {
-    std::env::var("PW_WORLD_PAGE_VERTICES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(1_000_000, MAX_PAGE_VERTICES))
-        .unwrap_or(DEFAULT_MAX_VERTICES)
+/// User-selected options for the whole-world page builder. These are supplied
+/// from persisted viewer settings; normal builds do not depend on process
+/// environment variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorldBuildOptions {
+    pub max_page_vertices: usize,
+    pub meshopt_lods: bool,
+    pub gpu_cache_upload: bool,
 }
-
-/// CPU meshopt preprocessing is opt-in until a representative hardware benchmark
-/// demonstrates that its cold-load cost is repaid by runtime rendering savings.
-pub(crate) fn meshopt_lods_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("PW_WORLD_MESHOPT")
-            .map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
-    })
+impl Default for WorldBuildOptions {
+    fn default() -> Self {
+        Self {
+            max_page_vertices: DEFAULT_MAX_VERTICES,
+            meshopt_lods: false,
+            gpu_cache_upload: false,
+        }
+    }
+}
+impl WorldBuildOptions {
+    fn sanitized(self) -> Self {
+        Self {
+            max_page_vertices: self
+                .max_page_vertices
+                .clamp(1_000_000, MAX_PAGE_VERTICES),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1192,8 +1197,9 @@ pub fn build<O: Into<Arc<[Ornament]>>>(
     ornaments: O,
     tx: SyncSender<Message>,
     cancel: Arc<AtomicBool>,
+    options: WorldBuildOptions,
 ) {
-    let result = run(element, ornaments.into(), &tx, &cancel);
+    let result = run(element, ornaments.into(), &tx, &cancel, options);
     if let Err(e) = result {
         let _ = tx.send(Message::Error(e));
     }
@@ -1203,7 +1209,9 @@ fn run(
     ornaments: Arc<[Ornament]>,
     tx: &SyncSender<Message>,
     cancel: &AtomicBool,
+    options: WorldBuildOptions,
 ) -> Result<(), String> {
+    let options = options.sanitized();
     // Sort compact indices instead of cloning/reordering every Ornament on
     // each enable. This preserves the source array shared by the renderer and
     // keeps the draw-order key tied to the original placement index.
@@ -1211,8 +1219,15 @@ fn run(
     if std::env::var_os("PW_WORLD_KEEP_ORDER_TEST").is_none() {
         order.sort_by(|&a, &b| ornaments[a].path.cmp(&ornaments[b].path));
     }
-    let vertex_limit = page_vertex_limit();
-    let cache_key = crate::world_page_cache::identity(&element, &ornaments, &order, vertex_limit);
+    let vertex_limit = options.max_page_vertices;
+    let cache_key = crate::world_page_cache::identity(
+        &element,
+        &ornaments,
+        &order,
+        vertex_limit,
+        options.meshopt_lods,
+        options.gpu_cache_upload,
+    );
     if let Some(key) = cache_key {
         if let Some(mut reader) = crate::world_page_cache::Reader::open(&key) {
             let mut metadata = Vec::with_capacity(reader.page_count());
@@ -1293,7 +1308,7 @@ fn run(
             }
         }
     }
-    let mut cache = cache_key.and_then(|key| match crate::world_page_cache::Writer::new(key) {
+    let mut cache = cache_key.and_then(|key| match crate::world_page_cache::Writer::new(key, options.gpu_cache_upload) {
         Ok(writer) => Some(writer),
         Err(error) => {
             eprintln!("Whole-world cache unavailable: {error}");
@@ -1494,7 +1509,11 @@ fn run(
                 let cache_key = (mesh_index, optimization);
                 if !meshlet_cache.contains_key(&cache_key) {
                     let build_started = std::time::Instant::now();
-                    let built = build_bmd_meshlet_lods_for_mesh(mesh, optimization).map(Arc::new);
+                    let built = options
+                        .meshopt_lods
+                        .then(|| build_bmd_meshlet_lods_for_mesh(mesh, optimization))
+                        .flatten()
+                        .map(Arc::new);
                     meshlet_build_micros += build_started.elapsed().as_micros();
                     meshlet_cache_builds += 1;
                     meshlet_cache.insert(cache_key, built);
@@ -1573,7 +1592,7 @@ fn run(
     log_world_submission_summary("cold build", &world_metadata, &world_draw_cmds);
     eprintln!(
         "[WorldMeshopt] LOD preprocessing {}; {} unique model-mesh builds, {} repeated-placement reuses, {:.1} ms spent in meshlet/LOD construction",
-        if meshopt_lods_enabled() { "enabled (PW_WORLD_MESHOPT=1)" } else { "disabled (set PW_WORLD_MESHOPT=1 to opt in)" },
+        if options.meshopt_lods { "enabled in Settings" } else { "disabled in Settings" },
         meshlet_cache_builds,
         meshlet_cache_hits,
         meshlet_build_micros as f64 / 1000.0,
