@@ -1768,12 +1768,21 @@ mod tests {
     }
 
     #[test]
+    fn fog_density_slider_maps_one_to_the_preferred_point_zero_zero_one() {
+        assert_eq!(fog_extinction_coefficient(0.0), 0.0);
+        assert!((fog_extinction_coefficient(1.0) - 0.001).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(3.0) - 0.003).abs() < 1e-7);
+        assert_eq!(fog_extinction_coefficient(-1.0), 0.0);
+        assert!((fog_extinction_coefficient(9.0) - 0.003).abs() < 1e-7);
+    }
+
+    #[test]
     fn quality_selects_a_small_bounded_step_and_refresh_budget() {
         assert_eq!(ShaftQuality::Low.fog_steps(), 8);
         assert_eq!(ShaftQuality::Medium.fog_steps(), 12);
         assert_eq!(ShaftQuality::High.fog_steps(), 16);
-        assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 4);
-        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 2);
+        assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 2);
+        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 1);
         assert_eq!(ShaftQuality::High.sun_refresh_frames(), 1);
         assert_eq!(ShaftQuality::parse("HIGH"), Some(ShaftQuality::High));
         assert_eq!(ShaftQuality::parse("unknown"), None);
@@ -1782,10 +1791,10 @@ mod tests {
     #[test]
     fn shaft_map_refresh_obeys_quality_and_wraparound_cadence() {
         assert!(should_refresh_map(10, None, false, 2));
+        assert!(should_refresh_map(11, Some(10), false, 1));
+        assert!(should_refresh_map(12, Some(10), false, 2));
         assert!(!should_refresh_map(11, Some(10), false, 2));
         assert!(should_refresh_map(12, Some(10), false, 2));
-        assert!(!should_refresh_map(13, Some(10), false, 4));
-        assert!(should_refresh_map(14, Some(10), false, 4));
         assert!(should_refresh_map(11, Some(10), true, 4));
         assert!(should_refresh_map(1, Some(u32::MAX), false, 2));
     }
@@ -1866,6 +1875,37 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn disabling_the_feature_prevents_the_retained_composite_from_drawing() {
+        let source = include_str!("canopy.rs");
+        let invalidate = source
+            .split("pub(crate) fn invalidate_history()")
+            .nth(1)
+            .expect("Canopy deactivation path")
+            .split("fn shaft_bind_group(")
+            .next()
+            .expect("Canopy invalidation body");
+        assert!(invalidate.contains("self.active = false"));
+
+        let composite = source
+            .split("pub(crate) fn composite(")
+            .nth(1)
+            .expect("Canopy composite path")
+            .split("fn ensure_composite_pipeline(")
+            .next()
+            .unwrap_or_else(|| source.split("pub(crate) fn composite(").nth(1).unwrap());
+        assert!(composite.contains("if !self.active"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn full_resolution_composite_uses_a_one_to_one_texel_mapping() {
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn all_canopy_wgsl_shaders_parse_and_validate() {
         // CanopyFogGpu::new creates both modules together. Keep both shader
         // sources in this test so either module fails before runtime use.
@@ -1894,7 +1934,8 @@ mod tests {
         assert!(history_rejected(0.5, 0.5, 0.5, true, true));
         assert!(history_rejected(0.5, 0.5, 0.7, true, false));
         assert!(history_rejected(0.0, 0.5, 0.5, true, false));
-        assert!(!history_rejected(0.5, 0.5, 0.52, true, false));
+        assert!(history_rejected(0.5, 0.5, 0.52, true, false));
+        assert!(!history_rejected(0.5, 0.5, 0.51, true, false));
     }
 
     #[test]
