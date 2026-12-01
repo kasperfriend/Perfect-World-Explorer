@@ -115,9 +115,10 @@ its projected geometric error is **at most 1 pixel**; uncertain bounds or
 near-plane crossings stay at LOD0. The renderer passes the actual world depth
 target width and height, not the swapchain's nominal or UI resolution.
 
-The page-cache format was bumped to version 13 and now serializes/validates
-both LOD index ranges and finite non-negative geometric errors. This prevents
-older cache layouts from being interpreted as the expanded page representation.
+The page-cache format is now version 14. It serializes/validates both LOD
+index ranges and finite non-negative geometric errors, and invalidates version
+13 caches that contain one placement record per meshlet. The cache must be
+rebuilt once so the combined per-mesh draw ranges are actually used.
 
 ## Verification, diagnostics and known limits
 
