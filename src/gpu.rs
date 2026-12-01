@@ -3547,6 +3547,9 @@ impl Renderer {
         clear_color: Option<wgpu::Color>,
         frustum: &[[f32; 4]; 6],
         view_projection: Mat4,
+        /// Stable identity for temporal visibility history; independent of
+        /// whether an optional water/reflection pass is executed this frame.
+        visibility_slot: usize,
         // The water's extra views are read only by the water surface, inside
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
@@ -3632,19 +3635,21 @@ impl Renderer {
                 let list = &self.world_draw_cmds[slot];
                 if use_hiz {
                     if let Some(pyramid) = self.world_hiz.as_ref() {
-                        return culler.prepare_with_hiz(
+                        return culler.prepare_with_hiz_at_slot(
                             &self.device, &self.queue, e, list, frustum,
-                            view_projection, pyramid,
+                            view_projection, pyramid, visibility_slot,
                         );
                     }
                 }
                 if matches!(pass_kind, Pass::Main | Pass::Reflection | Pass::Refraction) {
-                    culler.prepare_with_lod(
+                    culler.prepare_with_lod_at_slot(
                         &self.device, &self.queue, e, list, frustum,
-                        view_projection, self.world_render_extent,
+                        view_projection, self.world_render_extent, visibility_slot,
                     )
                 } else {
-                    culler.prepare(&self.device, &self.queue, e, list, frustum)
+                    culler.prepare_at_slot(
+                        &self.device, &self.queue, e, list, frustum, visibility_slot,
+                    )
                 }
             })
         } else {
@@ -4046,6 +4051,7 @@ impl Renderer {
             None,
             &frustum,
             matrix,
+            4, // Map view history is isolated from the scene camera.
             // The map image is read as a whole, so there is nothing to scissor.
             None,
         );
@@ -5930,6 +5936,7 @@ impl Renderer {
             None,
             &frustum,
             matrix,
+            0, // Main camera.
             None,
         );
         let model_target = self.water.scene_raw();
@@ -6233,6 +6240,7 @@ impl Renderer {
                     }),
                     &frustum,
                     matrix,
+                    1, // Underwater refraction view.
                     refraction_scissor,
                 );
                 let model_view = self.water.refraction_raw();
@@ -6290,6 +6298,7 @@ impl Renderer {
                     None,
                     &frustum,
                     matrix,
+                    2, // Above-water refraction view.
                     refraction_scissor,
                 );
                 if let Some(cloud) = &self.cloud {
@@ -6440,6 +6449,7 @@ impl Renderer {
                 None,
                 &reflected_frustum,
                 matrix * flip,
+                3, // Reflection camera.
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
                 water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
