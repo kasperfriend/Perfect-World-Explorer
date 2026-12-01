@@ -35,7 +35,8 @@ pub fn solid_hit_blocks_sample(
         && first_solid_depth < max_distance
         && sample_depth < first_solid_depth
 }
-const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.05;
+const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
+const FOG_DENSITY_UNIT: f32 = 0.001;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShaftQuality {
@@ -82,11 +83,11 @@ impl ShaftQuality {
         }
     }
 
-    /// Sun map cadence. Moon maps deliberately use their own four-frame cadence.
+    /// Sun map cadence. Refreshes were doubled: Low=2, Medium/High=1 frame.
     pub const fn sun_refresh_frames(self) -> u32 {
         match self {
-            Self::Low => 4,
-            Self::Medium => 2,
+            Self::Low => 2,
+            Self::Medium => 1,
             Self::High => 1,
         }
     }
@@ -133,6 +134,12 @@ pub fn accumulate_transmittance(
         transmittance: transmittance.clamp(0.0, 1.0),
         first_solid_depth,
     }
+}
+
+/// Convert the Fog density slider (0..=3) into world-space extinction.
+/// A slider value of 1.0 is the user's preferred coefficient of 0.001.
+pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
+    slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
@@ -699,7 +706,7 @@ mod gpu {
                 targets,
                 render_extent,
                 fog_extent,
-                scale: scale.clamp(2, 8),
+                scale: if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 },
                 history_index: 0,
                 previous_view_projection: None,
                 previous_eye: None,
@@ -714,7 +721,7 @@ mod gpu {
 
         fn resize(&mut self, device: &wgpu::Device, render_extent: (u32, u32), scale: u32) {
             let scale = match scale {
-                2 | 4 | 8 => scale,
+                1 | 2 | 4 | 8 => scale,
                 _ => 4,
             };
             if self.render_extent == render_extent && self.scale == scale {
@@ -735,9 +742,17 @@ mod gpu {
         }
 
         pub(crate) fn invalidate_history(&mut self) {
+            // This is also called when the feature is switched OFF. Clear the
+            // active flag so the retained CanopyFogGpu cannot composite its
+            // previous frame over the scene after the checkbox is disabled.
+            self.active = false;
             self.previous_view_projection = None;
             self.previous_eye = None;
             self.history_index = 0;
+            self.last_sun_refresh = None;
+            self.last_moon_refresh = None;
+            self.sun_map_transform = None;
+            self.moon_map_transform = None;
         }
 
         fn shaft_bind_group(
@@ -926,7 +941,7 @@ mod gpu {
                     quality.sun_refresh_frames(),
                 );
             let moon_refresh = self.moon_map_transform.is_none()
-                || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 4);
+                || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -986,7 +1001,7 @@ mod gpu {
                 moon_map_center: moon_map.center.extend(1.0).to_array(),
                 map_data: [SHAFT_MAP_COVERAGE, SHAFT_MAX_DISTANCE, 0.0, 0.0],
                 fog: [
-                    settings.canopy_fog_density,
+                    fog_extinction_coefficient(settings.canopy_fog_density),
                     settings.canopy_fog_top_height,
                     settings.canopy_shaft_intensity,
                     frame.far.min(SHAFT_MAX_DISTANCE),
@@ -1629,7 +1644,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             );
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
             let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
-            if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.05 {
+            if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -1642,7 +1657,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 let old_value = textureLoad(history_fog, old_pixel, 0);
                 let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
-                result = mix(current, clamped_old, 0.90);
+                result = mix(current, clamped_old, 0.80);
             }
         }
     }
@@ -1689,6 +1704,12 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let fog_dim = vec2<i32>(textureDimensions(fog_layer));
     let pixel = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
     let center_depth = textureLoad(src_depth, pixel, 0);
+    // Full resolution has a one-to-one fog/depth mapping; sample the exact
+    // pixel instead of filtering across neighboring foliage silhouettes.
+    if all(full_dim == fog_dim) {
+        let value = textureLoad(fog_layer, pixel, 0);
+        return vec4<f32>(value.rgb, clamp(1.0 - value.a, 0.0, 1.0));
+    }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
     var scatter = vec3<f32>(0.0);
@@ -1700,7 +1721,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if (center_depth > 0.0 && tap_depth > 0.0) {
                 let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                if dz > 0.05 { continue; }
+                if dz > 0.02 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
@@ -1795,7 +1816,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("temporal.flags.w != 0u"));
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
-        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.05"));
+        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.02"));
         assert!(gpu::CANOPY_SHADER
             .contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
         assert!(gpu::CANOPY_SHADER
