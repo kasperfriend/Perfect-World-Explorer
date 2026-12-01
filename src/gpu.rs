@@ -1613,7 +1613,7 @@ fn build(
         let z = basis(model.direction);
         let y = basis(model.up);
         let x = y.cross(z).normalize_or_zero();
-        for mesh in &model.meshes {
+        for (mesh_index, mesh) in model.meshes.iter().enumerate() {
             let key = mesh.texture.to_lowercase();
             let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
                 continue;
@@ -1638,11 +1638,13 @@ fn build(
             }
             let page = &mut pages[page_id].1;
             let base = page.vertices.len() as u32;
-            let range_start = page.indices.len() as u32;
             let ox = slot.x as f32 / ATLAS as f32;
             let oy = slot.y as f32 / ATLAS as f32;
             let sx = slot.w as f32 / ATLAS as f32;
             let sy = slot.h as f32 / ATLAS as f32;
+            let mut world_positions = Vec::with_capacity(mesh.vertices.len());
+            let mut world_attributes: Vec<[f32; 13]> =
+                Vec::with_capacity(mesh.vertices.len());
             for vert in &mesh.vertices {
                 let p = Vec3::from_array(model.position)
                     + x * (vert.position[0] * model.scale[0])
@@ -1650,6 +1652,23 @@ fn build(
                     + z * (vert.position[2] * model.scale[2]);
                 let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
                     .normalize_or_zero();
+                world_positions.push(p.to_array());
+                let unpack = |packed: u32| [
+                    (packed & 0xff) as f32 / 255.0,
+                    ((packed >> 8) & 0xff) as f32 / 255.0,
+                    ((packed >> 16) & 0xff) as f32 / 255.0,
+                    ((packed >> 24) & 0xff) as f32 / 255.0,
+                ];
+                let day = unpack(vert.day_diffuse);
+                let night = unpack(vert.night_diffuse);
+                // UVs are part of the simplifier's attribute metric. This
+                // discourages collapses across atlas texture-coordinate seams.
+                world_attributes.push([
+                    n.x, n.y, n.z,
+                    vert.uv[0], vert.uv[1],
+                    day[0], day[1], day[2], day[3],
+                    night[0], night[1], night[2], night[3],
+                ]);
                 page.vertices.push(Vertex {
                     pos: p.to_array(),
                     normal: n.to_array(),
@@ -1660,24 +1679,88 @@ fn build(
                     night_diffuse: vert.night_diffuse,
                 });
             }
-            page.indices
-                .extend(mesh.indices.iter().map(|n| base + *n as u32));
-            let range_end = page.indices.len() as u32;
-            if range_end > range_start {
-                let lod0 = crate::world_objects::LodRange {
-                    start: range_start,
-                    end: range_end,
-                    geometric_error: 0.0,
-                };
-                page.placements.push(crate::world_objects::PlacementRange {
-                    start: range_start,
-                    end: range_end,
-                    lod1: lod0,
-                    lod2: lod0,
-                    export_id: t.objects.ornaments[id].export_id,
-                    order: 0,
-                    visibility,
-                });
+
+            let source_indices: Vec<u32> =
+                mesh.indices.iter().map(|&index| index as u32).collect();
+            let optimization =
+                crate::world_objects::MeshOptimizationMode::from_baked_kind(kind);
+            let clusters = crate::world_objects::build_bmd_meshlet_lods(
+                &world_positions,
+                &world_attributes,
+                &source_indices,
+                optimization,
+            );
+            let base_order = ((id as u64) << 32) | ((mesh_index as u64) << 16);
+            if let Some(clusters) = clusters.filter(|clusters| {
+                mesh_index <= u16::MAX as usize && clusters.len() <= u16::MAX as usize + 1
+            }) {
+                for (cluster_index, cluster) in clusters.into_iter().enumerate() {
+                    let order = base_order | cluster_index as u64;
+                    let start = page.indices.len() as u32;
+                    page.indices.extend(cluster.lod0.iter().map(|&index| base + index));
+                    let end = page.indices.len() as u32;
+                    if end <= start {
+                        continue;
+                    }
+                    let lod0 = crate::world_objects::LodRange {
+                        start, end, geometric_error: 0.0,
+                    };
+                    let mut lod1 = lod0;
+                    let mut lod2 = lod0;
+                    if let Some((indices, error)) = cluster.lod1.filter(|(indices, error)| {
+                        !indices.is_empty() && error.is_finite() && *error >= 0.0
+                    }) {
+                        let lod_start = page.indices.len() as u32;
+                        page.indices.extend(indices.iter().map(|&index| base + index));
+                        lod1 = crate::world_objects::LodRange {
+                            start: lod_start,
+                            end: page.indices.len() as u32,
+                            geometric_error: error,
+                        };
+                    }
+                    if let Some((indices, error)) = cluster.lod2.filter(|(indices, error)| {
+                        !indices.is_empty() && error.is_finite() && *error >= 0.0
+                    }) {
+                        let lod_start = page.indices.len() as u32;
+                        page.indices.extend(indices.iter().map(|&index| base + index));
+                        lod2 = crate::world_objects::LodRange {
+                            start: lod_start,
+                            end: page.indices.len() as u32,
+                            geometric_error: error.max(lod1.geometric_error),
+                        };
+                    } else {
+                        lod2 = lod1;
+                    }
+                    page.placements.push(crate::world_objects::PlacementRange {
+                        start,
+                        end,
+                        lod1,
+                        lod2,
+                        export_id: t.objects.ornaments[id].export_id,
+                        order,
+                        visibility,
+                    });
+                }
+            } else {
+                // Blended curtains, unsupported meshes and malformed input keep
+                // their original per-mesh index stream and ordering.
+                let start = page.indices.len() as u32;
+                page.indices.extend(source_indices.iter().map(|&index| base + index));
+                let end = page.indices.len() as u32;
+                if end > start {
+                    let lod0 = crate::world_objects::LodRange {
+                        start, end, geometric_error: 0.0,
+                    };
+                    page.placements.push(crate::world_objects::PlacementRange {
+                        start,
+                        end,
+                        lod1: lod0,
+                        lod2: lod0,
+                        export_id: t.objects.ornaments[id].export_id,
+                        order: base_order,
+                        visibility,
+                    });
+                }
             }
         }
     }
