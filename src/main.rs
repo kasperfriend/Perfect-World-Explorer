@@ -4504,8 +4504,15 @@ fn main() {
                 #[cfg(windows)]
                 drop(loading);
                 #[cfg(windows)]
-                if !world_handoff::is_handoff_child() {
-                    windows_setup::show_error(&error);
+                {
+                    if !host_child {
+                        windows_setup::show_error(&error);
+                    }
+                    if host_owner {
+                        windows_setup::close_host_window(host_window);
+                    } else if host_child && !world_handoff::is_handoff_child() {
+                        windows_setup::request_host_close(host_window);
+                    }
                 }
                 std::process::exit(1);
             }
@@ -4521,21 +4528,32 @@ fn main() {
         }
         eprintln!("{notice}");
         #[cfg(windows)]
-        if !world_handoff::is_handoff_child() {
+        if !host_child {
             windows_setup::show_error(notice);
         }
         world_handoff::publish_progress("Selected map failed; preparing the main world...");
+    }
+    #[cfg(windows)]
+    if viewer_mode && !host_child {
+        // Finish the loading-sized phase by returning the same host window to
+        // the main viewer's saved display mode. The loading child is resized
+        // with it until the renderer is ready to replace that child.
+        windows_setup::prepare_host_window(host_window, saved.fullscreen);
     }
     let run_result = world_load::recoverable_map_operation(move || {
         let mut t = t;
         match args.len() {
             #[cfg(windows)]
-            2 => gpu::run(t, loading),
+            2 => gpu::run(t, host_window, loading),
             #[cfg(not(windows))]
-            2 => gpu::run(t),
-            3 => export_png(&t, Path::new(&args[2])),
-            4 if args[2] == "--preview-3d" => viewer::preview(&mut t, Path::new(&args[3])),
-            4 if args[2] == "--gpu-preview" => gpu::preview(t, Path::new(&args[3]), None),
+            2 => gpu::run(t, 0),
+            3 => export_png(&t, Path::new(&args[2])).map(|_| gpu::RunExit::CloseHost),
+            4 if args[2] == "--preview-3d" => {
+                viewer::preview(&mut t, Path::new(&args[3])).map(|_| gpu::RunExit::CloseHost)
+            }
+            4 if args[2] == "--gpu-preview" => {
+                gpu::preview(t, Path::new(&args[3]), None).map(|_| gpu::RunExit::CloseHost)
+            }
             9 if args[2] == "--gpu-preview-at" => {
                 let mut coords = [0f32; 5];
                 for i in 0..5 {
@@ -4545,6 +4563,7 @@ fn main() {
                         .map_err(|_| "invalid camera number")?;
                 }
                 gpu::preview(t, Path::new(&args[8]), Some(coords))
+                    .map(|_| gpu::RunExit::CloseHost)
             }
             9 if args[2] == "--preview-at" => {
                 let mut coords = [0f32; 5];
@@ -4563,12 +4582,31 @@ fn main() {
                     coords[3],
                     coords[4],
                 )
+                .map(|_| gpu::RunExit::CloseHost)
             }
             _ => Err("invalid arguments".into()),
         }
     })
     .and_then(|result| result);
-    if let Err(error) = run_result {
+    if let Ok(exit) = run_result {
+        #[cfg(windows)]
+        match exit {
+            gpu::RunExit::HandoffComplete => {
+                // This process may be the original HWND owner or an earlier
+                // replacement. The owner pumps messages; descendants wait for
+                // the same host to be destroyed.
+                windows_setup::wait_for_host_close(host_window, host_owner);
+            }
+            gpu::RunExit::CloseHost => {
+                windows_setup::request_host_close(host_window);
+                if host_owner {
+                    windows_setup::wait_for_host_close(host_window, true);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = exit;
+    } else if let Err(error) = run_result {
         if world_load::post_load_failure_decision(&preferred_world, viewer_mode)
             == world_load::PostLoadDecision::RestartMainWorld
         {
@@ -4588,6 +4626,11 @@ fn main() {
                 .and_then(|exe| {
                     let mut command = std::process::Command::new(exe);
                     command.arg(&client_root).arg("--world").arg("world");
+                    #[cfg(windows)]
+                    command
+                        .arg("--host-window")
+                        .arg(host_window.to_string())
+                        .arg("--host-child");
                     world_handoff::clear_child_environment(&mut command);
                     #[cfg(windows)]
                     {
@@ -4609,9 +4652,11 @@ fn main() {
                     world_handoff::publish_progress(&notice);
                     world_handoff::signal_ready();
                     #[cfg(windows)]
-                    if !world_handoff::is_handoff_child() {
+                    if !host_child {
                         windows_setup::show_error(&notice);
                     }
+                    #[cfg(windows)]
+                    windows_setup::wait_for_host_close(host_window, host_owner);
                     return;
                 }
                 Err(restart_error) => {
@@ -4620,8 +4665,15 @@ fn main() {
                     world_handoff::publish_failure(&fatal);
                     eprintln!("Error: {fatal}");
                     #[cfg(windows)]
-                    if !world_handoff::is_handoff_child() {
-                        windows_setup::show_error(&fatal);
+                    {
+                        if !host_child {
+                            windows_setup::show_error(&fatal);
+                        }
+                        if host_owner {
+                            windows_setup::close_host_window(host_window);
+                        } else if host_child && !world_handoff::is_handoff_child() {
+                            windows_setup::request_host_close(host_window);
+                        }
                     }
                     std::process::exit(1);
                 }
@@ -4630,8 +4682,15 @@ fn main() {
         world_handoff::publish_failure(&error);
         eprintln!("Error: {error}");
         #[cfg(windows)]
-        if !world_handoff::is_handoff_child() {
-            windows_setup::show_error(&error);
+        {
+            if !host_child {
+                windows_setup::show_error(&error);
+            }
+            if host_owner {
+                windows_setup::close_host_window(host_window);
+            } else if host_child && !world_handoff::is_handoff_child() {
+                windows_setup::request_host_close(host_window);
+            }
         }
         std::process::exit(1);
     }
