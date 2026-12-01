@@ -2897,7 +2897,10 @@ fn try_gpu_cached_page_upload(
         "DirectStorage GDeflate page staging buffer",
         u64::from(upload.raw_size),
     );
-    device.poll(wgpu::Maintain::Wait);
+    // Buffer import/validation is synchronous with resource creation. Poll the
+    // device to collect scope errors, but do not idle prior frame rendering for
+    // every cached page in the whole-world stream.
+    device.poll(wgpu::Maintain::Poll);
     let validation_error = pollster::block_on(device.pop_error_scope());
     let memory_error = pollster::block_on(device.pop_error_scope());
     let destination = destination_result?;
@@ -2975,8 +2978,11 @@ fn try_gpu_cached_page_upload(
             );
         }
     }
+    // Later page draws are submitted to this same queue, so their resource
+    // reads are already ordered after these copies. Waiting for the copy to
+    // finish on the CPU here serialized every page upload and stalled rendering.
     queue.submit(Some(encoder.finish()));
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::Maintain::Poll);
     let validation_error = pollster::block_on(device.pop_error_scope());
     let memory_error = pollster::block_on(device.pop_error_scope());
     if let Some(error) = validation_error.or(memory_error) {
