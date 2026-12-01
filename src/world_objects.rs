@@ -342,6 +342,71 @@ impl Default for WorldDrawList {
     }
 }
 
+/// Project a world-space geometric deviation into pixels using the current
+/// render view's vertical resolution. The closest AABB corner supplies the
+/// worst-case perspective divisor; uncertain/clipped bounds stay at LOD0.
+fn projected_geometric_error_pixels(
+    error: f32,
+    min: [f32; 3],
+    max: [f32; 3],
+    view_projection: glam::Mat4,
+    render_height: u32,
+) -> f32 {
+    if !error.is_finite() || error < 0.0 || render_height == 0 {
+        return f32::INFINITY;
+    }
+    if error == 0.0 {
+        return 0.0;
+    }
+    if min.iter().chain(max.iter()).any(|value| !value.is_finite())
+        || (0..3).any(|axis| min[axis] > max[axis])
+    {
+        return f32::INFINITY;
+    }
+    let mut nearest_w = f32::INFINITY;
+    for corner in 0..8 {
+        let world = glam::Vec3::new(
+            if corner & 1 == 0 { min[0] } else { max[0] },
+            if corner & 2 == 0 { min[1] } else { max[1] },
+            if corner & 4 == 0 { min[2] } else { max[2] },
+        );
+        let clip = view_projection * world.extend(1.0);
+        if !clip.w.is_finite() || clip.w <= 1.0e-4 {
+            return f32::INFINITY;
+        }
+        nearest_w = nearest_w.min(clip.w);
+    }
+    let vertical_scale = glam::Vec3::new(
+        view_projection.x_axis.y,
+        view_projection.y_axis.y,
+        view_projection.z_axis.y,
+    ).length();
+    let pixels = error * vertical_scale * render_height as f32 / (2.0 * nearest_w);
+    if pixels.is_finite() && pixels >= 0.0 { pixels } else { f32::INFINITY }
+}
+
+fn selected_lod_range(
+    cmd: &WorldDrawCmd,
+    view_projection: glam::Mat4,
+    render_height: u32,
+) -> (u32, u32) {
+    if cmd.lod2.geometric_error > 0.0
+        && projected_geometric_error_pixels(
+            cmd.lod2.geometric_error, cmd.min, cmd.max, view_projection, render_height
+        ) <= 1.0
+    {
+        (cmd.lod2.start, cmd.lod2.end)
+    } else if cmd.lod1.geometric_error > 0.0
+        && projected_geometric_error_pixels(
+            cmd.lod1.geometric_error, cmd.min, cmd.max, view_projection, render_height
+        ) <= 1.0
+    {
+        (cmd.lod1.start, cmd.lod1.end)
+    } else {
+        (cmd.start, cmd.end)
+    }
+}
+
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
     let r0 = [m[0], m[4], m[8], m[12]];
     let r1 = [m[1], m[5], m[9], m[13]];
@@ -1172,7 +1237,7 @@ fn run(
                                 geometric_error: error.max(lod1.geometric_error),
                             };
                         } else {
-                            lod2.geometric_error = lod1.geometric_error;
+                            lod2 = lod1;
                         }
                         page.placements.push(PlacementRange {
                             start,
@@ -2177,9 +2242,9 @@ impl GpuCuller {
             viewport: [viewport.0, viewport.1, base.0, base.1],
             count: [
                 count,
-                u32::from(pyramid.is_some()),
+                if pyramid.is_some() { 1 } else { 0 },
                 pyramid.map_or(0, |h| h.levels().len() as u32),
-                u32::from(render_extent.is_some()),
+                if render_extent.is_some() { 1 } else { 0 },
             ],
             mips,
         };
@@ -2949,6 +3014,21 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        Self::draw_world_culled_with_lod(
+            pages, list, pass, reflected, frustum, sdr_only, glam::Mat4::IDENTITY, 0
+        );
+    }
+
+    pub fn draw_world_culled_with_lod<'a>(
+        pages: &'a [Self],
+        list: &WorldDrawList,
+        pass: &mut wgpu::RenderPass<'a>,
+        reflected: bool,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+        view_projection: glam::Mat4,
+        render_height: u32,
+    ) {
         let mut bound = None;
         let mut pending: Option<(usize, u32, u32)> = None;
         let mut counters = PlacementCounters::default();
@@ -2967,9 +3047,11 @@ impl GpuPage {
                     continue;
                 }
                 counters.drawn += 1;
+                let (selected_start, selected_end) =
+                    selected_lod_range(cmd, view_projection, render_height);
                 if let Some((cur_page, cur_start, cur_end)) = pending {
-                    if cur_page == cmd.page && cur_end == cmd.start {
-                        pending = Some((cur_page, cur_start, cmd.end));
+                    if cur_page == cmd.page && cur_end == selected_start {
+                        pending = Some((cur_page, cur_start, selected_end));
                         counters.merged_contiguous += 1;
                         continue;
                     }
@@ -2986,7 +3068,7 @@ impl GpuPage {
                     }
                     pass.draw_indexed(cur_start..cur_end, 0, 0..1);
                 }
-                pending = Some((cmd.page, cmd.start, cmd.end));
+                pending = Some((cmd.page, selected_start, selected_end));
             }
         }
         if let Some((cur_page, cur_start, cur_end)) = pending {
