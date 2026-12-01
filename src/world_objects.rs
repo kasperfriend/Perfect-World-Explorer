@@ -890,7 +890,7 @@ fn basis(a: [f32; 3]) -> Vec3 {
     }
 }
 
-fn conservative_transform_scale(x: Vec3, y: Vec3, z: Vec3, scale: [f32; 3]) -> f32 {
+pub(crate) fn conservative_transform_scale(x: Vec3, y: Vec3, z: Vec3, scale: [f32; 3]) -> f32 {
     let c0 = x * scale[0];
     let c1 = y * scale[1];
     let c2 = z * scale[2];
