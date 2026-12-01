@@ -7893,13 +7893,14 @@ fn spawn_world_handoff(
     let files = crate::world_handoff::Files::new();
     files.set_focused(focused);
     let mut command = std::process::Command::new(exe);
+    command.arg(client_root).arg("--world").arg(&id);
+    #[cfg(windows)]
     command
-        .arg(client_root)
-        .arg("--world")
-        .arg(&id)
         .arg("--host-window")
         .arg(host_window.to_string())
         .arg("--host-child");
+    #[cfg(not(windows))]
+    let _ = host_window;
     files.configure(&mut command);
     #[cfg(windows)]
     {
@@ -8103,11 +8104,10 @@ pub enum RunExit {
 pub fn run(
     mut t: Terrain,
     host_window: usize,
-    host_owner: bool,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
 ) -> Result<RunExit, String> {
     #[cfg(not(windows))]
-    let _ = (host_window, host_owner);
+    let _ = host_window;
     let current_map = t.map.clone();
     let map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
