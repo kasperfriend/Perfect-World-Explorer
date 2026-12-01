@@ -9094,7 +9094,7 @@ pub fn run(
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
                                 renderer.world_done = true;
-                                    renderer.world_hiz_valid = false;
+                                renderer.world_hiz_valid = false;
                                 let elapsed = world_started_at
                                     .take()
                                     .map(|started| started.elapsed().as_secs_f64());
@@ -10670,7 +10670,7 @@ pub fn preview(
                     renderer.local_pages.shrink_to_fit();
                     renderer.local_page_keys.clear();
                     renderer.world_done = true;
-                                    renderer.world_hiz_valid = false;
+                    renderer.world_hiz_valid = false;
                     break;
                 }
                 crate::world_objects::Message::Error(e) => return Err(e),
