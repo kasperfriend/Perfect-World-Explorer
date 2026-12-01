@@ -1456,15 +1456,15 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             );
             assert_eq!(ViewSettings::decode(&encoded).latency, mode);
         }
-        // Reflex remains a supported present mode and both persisted spellings
-        // are accepted. Near-miss values remain invalid and fall back to VSync.
+        // The retired experimental CPU pacer migrates safely to VSync.
+        // Near-miss values remain invalid and also fall back to VSync.
         assert_eq!(
             ViewSettings::decode("latency=reflex\n").latency,
-            LatencyMode::Reflex
+            LatencyMode::Vsync
         );
         assert_eq!(
             ViewSettings::decode("latency=reflex (decoupled)\n").latency,
-            LatencyMode::Reflex
+            LatencyMode::Vsync
         );
         for junk in [
             "latency=\n",
