@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-/// Shallow DXGI proxy queue used by the waitable FSR and DLSS presenters.
-/// FSR requires room for its real/generated pair; XeSS manages its own queue
-/// and deliberately clears the waitable-object flag.
+/// Fixed shallow DXGI queue used by the waitable FSR proxy.
+/// DLSS derives its queue depth from its output multiplier; XeSS manages its own
+/// queue and deliberately clears the waitable-object flag.
 pub(crate) const DXGI_MAX_FRAME_LATENCY: u32 = 2;
 
 /// Optional NVIDIA NVAPI probe for the currently active display's VRR state.
