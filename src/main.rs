@@ -265,34 +265,6 @@ struct TileDecode {
 /// when the decode succeeded, the `grid * grid` arrays.
 type BlockPayload = (usize, Result<(Vec<f32>, Vec<[i8; 3]>), String>);
 
-#[derive(Default)]
-struct DecodeWindow {
-    next: usize,
-    next_expected: usize,
-    cancelled: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum DecodeClaim {
-    Block(usize),
-    Wait,
-    Done,
-}
-
-impl DecodeWindow {
-    fn claim(&mut self, blocks: usize, window: usize) -> DecodeClaim {
-        if self.cancelled || self.next >= blocks {
-            return DecodeClaim::Done;
-        }
-        if self.next >= self.next_expected.saturating_add(window) {
-            return DecodeClaim::Wait;
-        }
-        let block = self.next;
-        self.next += 1;
-        DecodeClaim::Block(block)
-    }
-}
-
 
 /// One queued block decode. Tile data is shared and remains alive until every
 /// submitted block has returned its result to the ordered loader.
@@ -448,6 +420,11 @@ fn decode_block_owned(
 /// slow. `insert` runs on the calling thread, so the builder needs no locking.
 /// `PW_TERRAIN_THREADS=1` restores the plain loop.
 
+/// Exclusive upper bound for submitted-but-not-yet-inserted block indices.
+fn terrain_decode_window_end(next_expected: usize, window: usize, blocks: usize) -> usize {
+    next_expected.saturating_add(window).min(blocks)
+}
+
 fn decode_blocks<F>(tile: &TileDecode, threads: usize, mut insert: F) -> Result<(), String>
 where
     F: FnMut(usize, &[f32], &[[i8; 3]]) -> Result<(), String>,
@@ -466,7 +443,7 @@ where
 
     // Initialize the process-wide pool only once. It retains BlockScratch
     // capacity across all tiles; the current tile only owns its result channel.
-    let pool = match DecodeWorkerPool::global(threads) {
+    let pool = match DecodeWorkerPool::global(threads.min(tile.blocks)) {
         Ok(pool) => pool,
         Err(error) => {
             eprintln!("[TerrainDecode] {error}; decoding this tile sequentially");
@@ -503,7 +480,7 @@ where
         // already-submitted jobs so their shared tile data is released safely.
         while first_error.is_none()
             && scheduled < tile.blocks
-            && scheduled < next_expected.saturating_add(window)
+            && scheduled < terrain_decode_window_end(next_expected, window, tile.blocks)
         {
             let block = scheduled;
             pool.submit(DecodeTask {
@@ -4857,17 +4834,11 @@ fn main() {
 #[cfg(test)]
 mod ram_export_tests {
     #[test]
-    fn terrain_decode_window_bounds_work_ahead_and_releases_in_order() {
-        let mut window = super::DecodeWindow::default();
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(0));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(1));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(2));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Wait);
-
-        window.next_expected = 2;
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(3));
-        window.cancelled = true;
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Done);
+    fn terrain_decode_window_bounds_work_ahead() {
+        assert_eq!(super::terrain_decode_window_end(0, 3, 10), 3);
+        assert_eq!(super::terrain_decode_window_end(2, 3, 10), 5);
+        assert_eq!(super::terrain_decode_window_end(8, 3, 10), 10);
+        assert_eq!(super::terrain_decode_window_end(usize::MAX, 3, 10), 10);
     }
 
     #[test]
