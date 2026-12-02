@@ -1584,37 +1584,21 @@ impl FrameGenMethod {
     }
 }
 
-/// The pacing strategy chosen in Settings → Graphics → **Latency**.
+/// Presentation/latency strategy for Settings → Graphics → Latency.
 ///
-/// The modes are exclusive because they decide how frame presentation is paced:
+/// Auto (the default) queries NVIDIA NVAPI for the current display's VRR state.
+/// A positive result enables the FSR/XeSS tearing-present path only when the
+/// selected provider and window mode support it. Unknown or disabled results
+/// keep fixed-refresh FIFO pacing. VSync always forces that fixed-refresh path.
+/// XeLL lets Intel's low-latency runtime schedule CPU submission while keeping
+/// sync interval 1. The explicit VRR option is available for supported FSR/XeSS
+/// proxy swapchains on AMD/Intel systems where NVIDIA's detection API is absent.
 ///
-/// * [`LatencyMode::Vsync`] — the display paces presents and nothing else is
-///   involved (wgpu `PresentMode::Fifo`). This is what every build before this
-///   setting did, so it is the default.
-/// * [`LatencyMode::Xell`] — Intel Xe Low Latency (`libxell.dll`) decides:
-///   `xellSleep` holds the CPU back until the GPU queue is nearly empty and the
-///   per-frame markers report simulation / render-submit / present timing, so
-///   the frame is submitted as late as possible without losing throughput.
-///   Present stays vsync'd with sync interval 1 — Intel requires exactly that
-///   while low-latency mode is on — so this is a latency improvement *relative
-///   to VSync*, not a replacement for it. Standalone mode is Intel-Arc-only;
-///   XeSS-FG owns the same required context on supported non-Intel GPUs too.
-///
-/// * [`LatencyMode::Vrr`] — explicit VRR presentation for FSR/XeSS proxy
-///   swapchains only; it requests the DXGI tearing flag and sync interval 0.
-///   DLSS remains on FIFO because this direct NGX path has no documented
-///   equivalent proxy-present contract.
-///
-/// Standalone XeLL is Intel Arc-only when Frame Generation is Off. XeSS-FG
-/// owns its required XeLL context on Intel and supported non-Intel SM 6.4
-/// devices. FSR/DLSS frame generation are not combined with a separate XeLL
-/// wait. [`support_latency`] and [`latency_owner`] encode these rules.
-///
-/// The former experimental "Reflex" option was removed: it was a fixed-rate
-/// CPU sleep layered on top of VSync, not NVIDIA Reflex/Streamline. Its guessed
-/// 60 Hz period and present-return timing were wrong for high-refresh displays
-/// and multi-present frame-generation groups. Legacy "reflex" settings migrate
-/// to VSync rather than silently retaining that extra wait.
+/// The ordinary wgpu surface remains FIFO in every mode. The system-wide DXGI
+/// tearing-capability query is not treated as proof that the current monitor
+/// has VRR enabled. Standalone XeLL is Intel-Arc-only; XeSS-FG owns its required
+/// XeLL context on supported Intel and non-Intel devices. FSR/DLSS frame
+/// generation are not combined with a separate XeLL wait.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LatencyMode {
     /// Probe NVIDIA's active-display VRR state; fall back conservatively.
