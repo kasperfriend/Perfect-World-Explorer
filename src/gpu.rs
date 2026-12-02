@@ -7904,7 +7904,7 @@ fn spawn_world_handoff(
         .arg(host_window.to_string())
         .arg("--host-child");
     #[cfg(not(windows))]
-    let _ = host_window;
+    let _host_window = host_window;
     files.configure(&mut command);
     #[cfg(windows)]
     {
@@ -8111,7 +8111,7 @@ pub fn run(
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
 ) -> Result<RunExit, String> {
     #[cfg(not(windows))]
-    let _ = host_window;
+    let _host_window = host_window;
     let current_map = t.map.clone();
     let map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
