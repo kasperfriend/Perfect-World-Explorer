@@ -660,8 +660,7 @@ pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
 /// Resolve the independently tracked shaft sources from their actual elevations.
 /// A moon can only become a source after the sun has crossed the horizon gate.
 pub fn celestial_shaft_visibility(sun_elevation: f32, moon_elevation: f32) -> (bool, bool) {
-    let sun_visible = sun_elevation.is_finite()
-        && sun_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
+    let sun_visible = sun_elevation.is_finite() && sun_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
     let moon_visible = !sun_visible
         && moon_elevation.is_finite()
         && moon_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
