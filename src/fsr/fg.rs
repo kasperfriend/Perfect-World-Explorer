@@ -745,39 +745,39 @@ impl FrameGeneration {
                 {
                     let _ffx_guard = ffx_frame_generation_context_lock();
                     unsafe {
-                    let mut disable = FfxConfigureDescFrameGeneration {
-                        header: FfxApiHeader::new(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION),
-                        swap_chain: proxy,
-                        present_callback: std::ptr::null_mut(),
-                        present_callback_user_context: std::ptr::null_mut(),
-                        frame_generation_callback: std::ptr::null_mut(),
-                        frame_generation_callback_user_context: std::ptr::null_mut(),
-                        frame_generation_enabled: false,
-                        allow_async_workloads: false,
-                        hudless_color: FfxApiResource::EMPTY,
-                        flags: 0,
-                        only_present_generated: false,
-                        generation_rect: FfxApiRect2D {
-                            left: 0,
-                            top: 0,
-                            width: width as i32,
-                            height: height as i32,
-                        },
-                        frame_id: 0,
-                    };
-                    let configure_rc = (loader.configure)(&mut fg, &mut disable.header);
-                    if configure_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] disabling partial frame-generation context failed (0x{configure_rc:x})"));
-                    }
-                    let fg_destroy_rc = (loader.destroy_context)(&mut fg, std::ptr::null());
-                    if fg_destroy_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] destroying partial frame-generation context failed (0x{fg_destroy_rc:x})"));
-                    }
-                    let sc_destroy_rc = (loader.destroy_context)(&mut sc, std::ptr::null());
-                    if sc_destroy_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
-                    }
-                    (*(proxy as *mut IDXGISwapChain4)).Release();
+                        let mut disable = FfxConfigureDescFrameGeneration {
+                            header: FfxApiHeader::new(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION),
+                            swap_chain: proxy,
+                            present_callback: std::ptr::null_mut(),
+                            present_callback_user_context: std::ptr::null_mut(),
+                            frame_generation_callback: std::ptr::null_mut(),
+                            frame_generation_callback_user_context: std::ptr::null_mut(),
+                            frame_generation_enabled: false,
+                            allow_async_workloads: false,
+                            hudless_color: FfxApiResource::EMPTY,
+                            flags: 0,
+                            only_present_generated: false,
+                            generation_rect: FfxApiRect2D {
+                                left: 0,
+                                top: 0,
+                                width: width as i32,
+                                height: height as i32,
+                            },
+                            frame_id: 0,
+                        };
+                        let configure_rc = (loader.configure)(&mut fg, &mut disable.header);
+                        if configure_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] disabling partial frame-generation context failed (0x{configure_rc:x})"));
+                        }
+                        let fg_destroy_rc = (loader.destroy_context)(&mut fg, std::ptr::null());
+                        if fg_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] destroying partial frame-generation context failed (0x{fg_destroy_rc:x})"));
+                        }
+                        let sc_destroy_rc = (loader.destroy_context)(&mut sc, std::ptr::null());
+                        if sc_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
+                        }
+                        (*(proxy as *mut IDXGISwapChain4)).Release();
                     }
                 }
                 return Err(error);
