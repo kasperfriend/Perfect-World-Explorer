@@ -942,8 +942,15 @@ impl Objects {
             let workers = asset_worker_count(jobs.len());
             let chunk_size = (jobs.len() + workers - 1) / workers;
             let decoded: Vec<Vec<(String, Result<Texture, String>)>> = {
-                let litfile = self.litfile.as_ref();
-                let texfile = self.texfile.as_ref();
+                // Clone archive part handles once per asset batch, not once per
+                // 16-texture sub-batch in every worker. PCK payload reads are
+                // positional, so workers can safely share these handles.
+                let lit_parts = self.litfile.as_ref().map(|file| file.package().part_list());
+                let tex_parts = self.texfile.as_ref().map(|file| file.package().part_list());
+                let lit_layout = self.litfile.as_ref().map(|file| file.package().layout().clone());
+                let tex_layout = self.texfile.as_ref().map(|file| file.package().layout().clone());
+                let lit_available = lit_parts.is_some();
+                let tex_available = tex_parts.is_some();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
@@ -956,7 +963,8 @@ impl Objects {
                                     for job in jobs_batch {
                                         if let ResolvedJob::Archive { key, mount, entry } = job {
                                             let file = if *mount == 0 { litfile } else { texfile };
-                                            if file.is_none() {
+                                            let available = if *mount == 0 { lit_available } else { tex_available };
+                                            if !available {
                                                 let archive = if *mount == 0 {
                                                     "litmodels.pck"
                                                 } else {
@@ -975,23 +983,24 @@ impl Objects {
                                             }
                                         }
                                     }
-                                    for (file, archive_jobs) in
-                                        [(litfile, lit_jobs), (texfile, tex_jobs)]
-                                    {
-                                        let Some(file) = file else { continue };
+                                    for (mount, archive_jobs) in [(0usize, lit_jobs), (1usize, tex_jobs)] {
                                         if archive_jobs.is_empty() {
                                             continue;
                                         }
+                                        let (parts, layout) = if mount == 0 {
+                                            (lit_parts.as_ref(), lit_layout.as_ref())
+                                        } else {
+                                            (tex_parts.as_ref(), tex_layout.as_ref())
+                                        };
+                                        let (Some(parts), Some(layout)) = (parts, layout) else {
+                                            continue;
+                                        };
                                         let read = {
                                             let entries: Vec<&pck::Entry> = archive_jobs
                                                 .iter()
                                                 .map(|(_, entry)| entry)
                                                 .collect();
-                                            pck::read_entries_in(
-                                                &file.package().part_list(),
-                                                file.package().layout(),
-                                                &entries,
-                                            )
+                                            pck::read_entries_in(parts, layout, &entries)
                                         };
                                         match read {
                                             Ok(bytes) => {
