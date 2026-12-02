@@ -2335,11 +2335,12 @@ mod tests {
     #[test]
     fn dynamic_occlusion_uses_current_posed_character_and_populator_triangles() {
         let integration = include_str!("gpu.rs");
+        let canopy = include_str!("canopy.rs");
         let host = include_str!("../../gpu.rs");
         assert!(integration.contains("walker_rt_verts,"));
-        assert!(integration.contains("draw_dynamic_occluder_map("));
-        assert!(integration.contains("dynamic_sun_depth_view"));
-        assert!(integration.contains("dynamic_moon_depth_view"));
+        assert!(canopy.contains("fn draw_dynamic_occluder_map("));
+        assert!(canopy.contains("dynamic_sun_depth_view"));
+        assert!(canopy.contains("dynamic_moon_depth_view"));
         assert!(host.contains("walker_rt_triangles"));
         assert!(host.contains("populator_rt_triangles"));
         assert!(host.contains("raywatcher_dyn_rt_verts"));
