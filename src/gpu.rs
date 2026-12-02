@@ -633,14 +633,14 @@ struct FramePacingBudget {
     last_redraw: Option<Instant>,
     frames: u32,
     valid_intervals: u32,
-    /// Interval, pacing wait, whole-world uploads, scene, raywatcher,
-    /// upscaler, FG prepare, surface acquire, present, and total redraw.
-    totals_ms: [f64; 10],
+    /// Interval, all pacing waits, automatic frame-cap wait, world uploads,
+    /// scene, raywatcher, upscaler, FG prepare, surface acquire, present, total.
+    totals_ms: [f64; 11],
     worst_total_ms: f64,
     max_interval_ms: f64,
     max_wait_ms: f64,
-    /// Maximum single-frame duration for each CPU-side phase (excluding interval).
-    phase_max_ms: [f64; 8],
+    /// Maximum single-frame duration for each CPU-side phase (excluding interval and total).
+    phase_max_ms: [f64; 9],
     interval_samples: Vec<f64>,
     total_samples: Vec<f64>,
 }
@@ -652,11 +652,11 @@ impl Default for FramePacingBudget {
             last_redraw: None,
             frames: 0,
             valid_intervals: 0,
-            totals_ms: [0.0; 10],
+            totals_ms: [0.0; 11],
             worst_total_ms: 0.0,
             max_interval_ms: 0.0,
             max_wait_ms: 0.0,
-            phase_max_ms: [0.0; 8],
+            phase_max_ms: [0.0; 9],
             interval_samples: Vec::with_capacity(256),
             total_samples: Vec::with_capacity(256),
         }
@@ -728,6 +728,7 @@ impl FramePacingBudget {
         &mut self,
         interval_ms: f64,
         wait_ms: f64,
+        frame_cap_wait_ms: f64,
         world_upload_ms: f64,
         scene_ms: f64,
         raywatcher_ms: f64,
@@ -747,6 +748,7 @@ impl FramePacingBudget {
         let values = [
             if valid_interval { interval_ms } else { 0.0 },
             wait_ms,
+            frame_cap_wait_ms,
             world_upload_ms,
             scene_ms,
             raywatcher_ms,
@@ -762,7 +764,7 @@ impl FramePacingBudget {
         for (maximum, value) in self
             .phase_max_ms
             .iter_mut()
-            .zip(values[1..9].iter().copied())
+            .zip(values[1..10].iter().copied())
         {
             *maximum = maximum.max(value);
         }
@@ -800,7 +802,7 @@ impl FramePacingBudget {
             let interval_p99 = frame_percentile(&self.interval_samples, 0.99);
             let total_p95 = frame_percentile(&self.total_samples, 0.95);
             let total_p99 = frame_percentile(&self.total_samples, 0.99);
-            let other_cpu_ms = (self.totals_ms[9]
+            let other_cpu_ms = (self.totals_ms[10]
                 - self.totals_ms[1]
                 - self.totals_ms[2]
                 - self.totals_ms[3]
@@ -808,12 +810,13 @@ impl FramePacingBudget {
                 - self.totals_ms[5]
                 - self.totals_ms[6]
                 - self.totals_ms[7]
-                - self.totals_ms[8])
+                - self.totals_ms[8]
+                - self.totals_ms[9])
                 .max(0.0)
                 / n;
             crate::diag!(
                 TimingFrame,
-                "End-to-end pacing: {:.1} application-rendered FPS; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms avg / {:.2} max; scene CPU {:.2} ms avg / {:.2} max; raywatcher CPU {:.2} ms avg / {:.2} max; upscaler CPU {:.2} ms avg / {:.2} max; FG prepare CPU {:.2} ms avg / {:.2} max; surface acquire CPU {:.2} ms avg / {:.2} max; FG finish/present CPU {:.2} ms avg / {:.2} max; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
+                "End-to-end pacing: {:.1} application-rendered FPS; interval {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max; all pacing waits {:.2} ms avg / {:.2} max; automatic base-cap wait {:.2} ms avg / {:.2} max; world upload CPU {:.2} ms avg / {:.2} max; scene CPU {:.2} ms avg / {:.2} max; raywatcher CPU {:.2} ms avg / {:.2} max; upscaler CPU {:.2} ms avg / {:.2} max; FG prepare CPU {:.2} ms avg / {:.2} max; surface acquire CPU {:.2} ms avg / {:.2} max; FG finish/present CPU {:.2} ms avg / {:.2} max; other CPU {:.2} ms; redraw CPU {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} worst",
                 base_fps,
                 self.totals_ms[0] / self.valid_intervals.max(1) as f64,
                 interval_p95,
@@ -835,8 +838,10 @@ impl FramePacingBudget {
                 self.phase_max_ms[6],
                 self.totals_ms[8] / n,
                 self.phase_max_ms[7],
-                other_cpu_ms,
                 self.totals_ms[9] / n,
+                self.phase_max_ms[8],
+                other_cpu_ms,
+                self.totals_ms[10] / n,
                 total_p95,
                 total_p99,
                 self.worst_total_ms
@@ -8906,7 +8911,7 @@ pub fn run(
                     // explicitly selects VRR, FSR/XeSS use their documented
                     // proxy-swapchain tearing path only if DXGI accepted a
                     // tearing-enabled descriptor. DLSS remains FIFO.
-                    let _frame_pacer_wait_ms = frame_pacer.wait();
+                    let frame_cap_wait_ms = frame_pacer.wait();
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -11058,6 +11063,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             frame_pacing.add(
                                 frame_interval_ms,
                                 pacing_wait_ms,
+                                frame_cap_wait_ms,
                                 world_upload_cpu_ms,
                                 scene_cpu_ms,
                                 raywatcher_cpu_ms,
