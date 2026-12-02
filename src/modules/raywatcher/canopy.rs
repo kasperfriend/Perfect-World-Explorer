@@ -179,10 +179,7 @@ pub const fn sun_term_enabled(sun_visible: bool) -> bool {
 
 /// A change between day, night, or a no-celestial-light state invalidates the
 /// fog history so old sunlight cannot linger after the Sun drops below horizon.
-pub fn celestial_sources_changed(
-    previous: Option<(bool, bool)>,
-    current: (bool, bool),
-) -> bool {
+pub fn celestial_sources_changed(previous: Option<(bool, bool)>, current: (bool, bool)) -> bool {
     previous.is_some_and(|old| old != current)
 }
 
@@ -703,7 +700,11 @@ mod gpu {
             });
             let pipeline_compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
 
-            let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };
+            let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) {
+                scale
+            } else {
+                4
+            };
             let (targets, fog_extent) = make_targets(device, render_extent, allocation_scale);
             let shaft_sun_params = uniform_buffer::<ShaftParams>(device, "canopy sun shaft params");
             let shaft_moon_params =
@@ -733,7 +734,11 @@ mod gpu {
                 targets,
                 render_extent,
                 fog_extent,
-                scale: if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 },
+                scale: if matches!(scale, 1 | 2 | 4 | 8) {
+                    scale
+                } else {
+                    4
+                },
                 history_index: 0,
                 previous_view_projection: None,
                 previous_eye: None,
@@ -1063,9 +1068,8 @@ mod gpu {
             let history_read = self.history_index;
             let history_write = 1 - history_read;
             let camera_reset = frame.history_valid == 0 || moved_far;
-            let history_valid = self.previous_view_projection.is_some()
-                && !camera_reset
-                && !celestial_changed;
+            let history_valid =
+                self.previous_view_projection.is_some() && !camera_reset && !celestial_changed;
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
@@ -1902,10 +1906,22 @@ mod tests {
     #[test]
     fn celestial_source_switches_invalidate_fog_history() {
         assert!(!celestial_sources_changed(None, (true, false)));
-        assert!(!celestial_sources_changed(Some((true, false)), (true, false)));
-        assert!(celestial_sources_changed(Some((true, false)), (false, true)));
-        assert!(celestial_sources_changed(Some((true, false)), (false, false)));
-        assert!(celestial_sources_changed(Some((false, true)), (false, false)));
+        assert!(!celestial_sources_changed(
+            Some((true, false)),
+            (true, false)
+        ));
+        assert!(celestial_sources_changed(
+            Some((true, false)),
+            (false, true)
+        ));
+        assert!(celestial_sources_changed(
+            Some((true, false)),
+            (false, false)
+        ));
+        assert!(celestial_sources_changed(
+            Some((false, true)),
+            (false, false)
+        ));
     }
 
     #[test]
@@ -2006,7 +2022,9 @@ mod tests {
     #[test]
     fn shaft_map_visibility_uses_subtexel_bilinear_filtering() {
         assert!(gpu::CANOPY_SHADER.contains("fn map_texel_visibility("));
-        assert!(gpu::CANOPY_SHADER.contains("let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5)"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5)")
+        );
         assert!(gpu::CANOPY_SHADER.contains("mix(top, bottom, frac.y)"));
         assert!(gpu::CANOPY_SHADER.contains("sample_depth < shaft_data.y"));
     }
@@ -2066,16 +2084,25 @@ mod tests {
     #[test]
     fn fog_shader_hoists_constant_phase_and_skips_inactive_map_projection() {
         let shader = gpu::CANOPY_SHADER;
-        let loop_start = shader.find("for (var step = 0u; step < steps").expect("fog march loop");
+        let loop_start = shader
+            .find("for (var step = 0u; step < steps")
+            .expect("fog march loop");
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
         assert!(before_loop.contains("sun_phase = phase_hg("));
         assert!(before_loop.contains("moon_phase = phase_hg("));
-        assert!(!loop_body.contains("phase_hg("), "HG phase is constant per pixel ray");
+        assert!(
+            !loop_body.contains("phase_hg("),
+            "HG phase is constant per pixel ray"
+        );
         let sun_branch = loop_body.find("if sun_on {").expect("sun branch");
-        assert!(loop_body[sun_branch..].find("let sun_uv = map_uv(").is_some());
+        assert!(loop_body[sun_branch..]
+            .find("let sun_uv = map_uv(")
+            .is_some());
         let moon_branch = loop_body.find("if moon_on {").expect("moon branch");
-        assert!(loop_body[moon_branch..].find("let moon_uv = map_uv(").is_some());
+        assert!(loop_body[moon_branch..]
+            .find("let moon_uv = map_uv(")
+            .is_some());
         assert!(before_loop.contains("if max_distance <= 0.0"));
     }
 

@@ -12890,7 +12890,6 @@ mod vendor_frame_time_delta_tests {
     }
 }
 
-
 #[cfg(test)]
 mod raywatcher_canopy_lifecycle_tests {
     #[test]
