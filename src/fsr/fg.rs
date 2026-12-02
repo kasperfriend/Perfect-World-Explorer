@@ -772,6 +772,10 @@ impl FrameGeneration {
             }
         };
 
+        super::diag(&format!(
+            "[FSR FG] context initialization complete; async workloads supported; waitable object active={}",
+            frame_latency_waitable.is_some()
+        ));
         Ok(FrameGeneration {
             loader,
             raw_device,
@@ -1144,6 +1148,12 @@ impl FrameGeneration {
         queue.submit(Some(encoder.finish()));
 
         // --- Native FFX prepare on the same queue, right after wgpu's submit.
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare begin (async workloads enabled)",
+                self.frame_index
+            ));
+        }
         let slot_index = self.ring.acquire("FSR FG")?;
         let list = &mut self.ring.slot_mut(slot_index).list;
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
@@ -1210,6 +1220,12 @@ impl FrameGeneration {
             camera_forward,
         };
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut prepare.header) };
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare dispatch returned 0x{rc:x}",
+                self.frame_index
+            ));
+        }
         let restore = [
             barrier(
                 &self.depth.resource,
@@ -1241,6 +1257,13 @@ impl FrameGeneration {
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} finish begin (VRR active={}, async workloads enabled)",
+                self.frame_index,
+                self.allow_tearing
+            ));
+        }
         // Only the legacy in-composition path registers a UI resource for the
         // swapchain to blend; the default path hands FFX `HUDLessColor` and lets
         // it extract the UI from the presented frame instead.
@@ -1358,7 +1381,20 @@ impl FrameGeneration {
 
         // --- Configure frame generation for this frame.
         let mut config = self.configure_desc(true);
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} configure begin (allow_async_workloads={})",
+                self.frame_index,
+                config.allow_async_workloads
+            ));
+        }
         let rc = unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) };
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} configure returned 0x{rc:x}",
+                self.frame_index
+            ));
+        }
         if rc != super::imp::FFX_API_RETURN_OK {
             return Err(format!("ffxConfigure frame generation failed (0x{rc:x})"));
         }
@@ -1422,8 +1458,21 @@ impl FrameGeneration {
             frame_id: self.frame_index,
         };
         let dispatch_started = std::time::Instant::now();
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} interpolation dispatch begin",
+                self.frame_index
+            ));
+        }
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} interpolation dispatch returned 0x{rc:x} in {:.2} ms",
+                self.frame_index,
+                dispatch_ms
+            ));
+        }
         if dispatch_ms >= 5.0 {
             crate::diag!(
                 TimingFrame,
@@ -1444,6 +1493,14 @@ impl FrameGeneration {
         };
         let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         let present_started = timing_enabled.then(std::time::Instant::now);
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} proxy Present begin (sync interval {}, flags 0x{:x})",
+                self.frame_index,
+                sync_interval,
+                present_flags
+            ));
+        }
         let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
         if hr < 0 && self.allow_tearing {
             super::diag(&format!(
@@ -1479,6 +1536,12 @@ impl FrameGeneration {
             }
         }
         drop(backbuffer);
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} proxy Present completed successfully",
+                self.frame_index
+            ));
+        }
         self.frame_index += 1;
         Ok(())
     }
