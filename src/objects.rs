@@ -962,7 +962,6 @@ impl Objects {
                                     let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                     for job in jobs_batch {
                                         if let ResolvedJob::Archive { key, mount, entry } = job {
-                                            let file = if *mount == 0 { litfile } else { texfile };
                                             let available = if *mount == 0 { lit_available } else { tex_available };
                                             if !available {
                                                 let archive = if *mount == 0 {
