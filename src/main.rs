@@ -1586,8 +1586,7 @@ impl FrameGenMethod {
 
 /// The pacing strategy chosen in Settings → Graphics → **Latency**.
 ///
-/// The two options are exclusive because they answer the same question — who
-/// decides when this frame's CPU work and its present happen:
+/// The modes are exclusive because they decide how frame presentation is paced:
 ///
 /// * [`LatencyMode::Vsync`] — the display paces presents and nothing else is
 ///   involved (wgpu `PresentMode::Fifo`). This is what every build before this
@@ -1600,6 +1599,11 @@ impl FrameGenMethod {
 ///   while low-latency mode is on — so this is a latency improvement *relative
 ///   to VSync*, not a replacement for it. Standalone mode is Intel-Arc-only;
 ///   XeSS-FG owns the same required context on supported non-Intel GPUs too.
+///
+/// * [`LatencyMode::Vrr`] — explicit VRR presentation for FSR/XeSS proxy
+///   swapchains only; it requests the DXGI tearing flag and sync interval 0.
+///   DLSS remains on FIFO because this direct NGX path has no documented
+///   equivalent proxy-present contract.
 ///
 /// Standalone XeLL is Intel Arc-only when Frame Generation is Off. XeSS-FG
 /// owns its required XeLL context on Intel and supported non-Intel SM 6.4
@@ -2914,7 +2918,10 @@ mod tests {
             LatencyMode::parse("reflex (decoupled)"),
             Some(LatencyMode::Vsync)
         );
-        assert_eq!(LatencyMode::ALL, [LatencyMode::Vsync, LatencyMode::Xell]);
+        assert_eq!(
+            LatencyMode::ALL,
+            [LatencyMode::Vsync, LatencyMode::Xell, LatencyMode::Vrr]
+        );
         // VSync never involves XeLL, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
             assert_eq!(latency_owner(LatencyMode::Vsync, fg), LatencyOwner::Vsync);
