@@ -2139,12 +2139,18 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
                     + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
                 let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
-                let visibility = pow(
-                    map_visibility(sun_map, sun_uv, sun_sample_depth)
-                        * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
-                    max(fog.fog.z, 0.001),
-                );
-                directional_source += fog.sun_colour.rgb * sun_phase * visibility;
+                let static_visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
+                // A fully blocked static sample makes combined visibility exactly
+                // zero, so avoid four dynamic-depth loads and the exponentiation.
+                if static_visibility > 0.0 {
+                    let dynamic_visibility =
+                        dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+                    let visibility = pow(
+                        static_visibility * dynamic_visibility,
+                        max(fog.fog.z, 0.001),
+                    );
+                    directional_source += fog.sun_colour.rgb * sun_phase * visibility;
+                }
             }
             if moon_on {
                 let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
@@ -2152,12 +2158,18 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
                     + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
                 let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
-                let visibility = pow(
-                    map_visibility(moon_map, moon_uv, moon_sample_depth)
-                        * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
-                    max(fog.fog.z, 0.001),
-                );
-                directional_source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+                let static_visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
+                // Same exact-zero early-out as the Sun path.
+                if static_visibility > 0.0 {
+                    let dynamic_visibility =
+                        dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+                    let visibility = pow(
+                        static_visibility * dynamic_visibility,
+                        max(fog.fog.z, 0.001),
+                    );
+                    directional_source +=
+                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+                }
             }
             let shaft_attenuation = exp(-shaft_density * segment);
             shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation)
@@ -2774,8 +2786,9 @@ mod tests {
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
         assert!(rust_source.contains("settings.canopy_shaft_density"));
         assert!(rust_source.contains("settings.canopy_shaft_brightness"));
-        assert!(shader.contains("pow(\n                    map_visibility(sun_map"));
-        assert!(shader.contains("pow(\n                    map_visibility(moon_map"));
+        assert!(shader.contains("let static_visibility = map_visibility(sun_map"));
+        assert!(shader.contains("let static_visibility = map_visibility(moon_map"));
+        assert!(shader.contains("if static_visibility > 0.0"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;"
