@@ -2426,6 +2426,7 @@ mod tests {
     #[test]
     fn fog_shader_hoists_constant_phase_and_skips_inactive_map_projection() {
         let shader = gpu::CANOPY_SHADER;
+        let rust_source = include_str!("canopy.rs");
         let loop_start = shader
             .find("for (var step = 0u; step < steps")
             .expect("fog march loop");
@@ -2456,7 +2457,7 @@ mod tests {
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
-        assert!(shader.contains("ambient_colour: frame.lighting.environment()"));
+        assert!(rust_source.contains("ambient_colour: frame.lighting.environment()"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shaft_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
