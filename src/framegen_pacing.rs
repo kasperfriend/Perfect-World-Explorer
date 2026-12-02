@@ -192,6 +192,18 @@ pub(crate) struct FramePacer {
     next_deadline: Option<Instant>,
 }
 
+fn next_deadline_after(deadline: Instant, now: Instant, period: Duration) -> Instant {
+    let fallback = now.checked_add(period).unwrap_or(now);
+    let mut next = deadline.checked_add(period).unwrap_or(fallback);
+    while next <= now {
+        let Some(candidate) = next.checked_add(period) else {
+            return fallback;
+        };
+        next = candidate;
+    }
+    next
+}
+
 impl FramePacer {
     /// Set the target real-frame rate. Invalid or non-positive values disable
     /// the limiter. A changed target starts a fresh interval, avoiding a burst
@@ -232,12 +244,10 @@ impl FramePacer {
             }
         }
         let finished = Instant::now();
-        let candidate = deadline + period;
-        self.next_deadline = Some(if candidate > finished {
-            candidate
-        } else {
-            finished + period
-        });
+        // Advance on the original cadence and skip every expired slot.
+        // Anchoring the next slot at finished + period would unnecessarily
+        // add a full interval after a single slow frame and shift the phase.
+        self.next_deadline = Some(next_deadline_after(deadline, finished, period));
         finished.duration_since(now).as_secs_f64() * 1000.0
     }
 }
@@ -343,6 +353,15 @@ mod tests {
             20.0 - schedule[2],
         ];
         assert!(judder_stddev(&intervals) < 1e-9);
+    }
+
+    #[test]
+    fn slow_frames_skip_deadlines_without_rebasing_the_cadence() {
+        let start = Instant::now();
+        let period = Duration::from_millis(10);
+        let finished = start + Duration::from_millis(35);
+        let next = next_deadline_after(start, finished, period);
+        assert_eq!(next.duration_since(start), Duration::from_millis(40));
     }
 
     #[test]
