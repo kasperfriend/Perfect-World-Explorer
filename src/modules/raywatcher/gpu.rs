@@ -5765,6 +5765,7 @@ impl RaywatcherGpu {
                 params,
                 settings,
                 has_object_mv,
+                walker_rt_verts,
                 &self.depth,
                 &self.motion,
                 &self.motion_coverage,
