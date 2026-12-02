@@ -1776,7 +1776,7 @@ impl WorldPageMeta {
         }
     }
 }
-fn framegen_world_upload_diag(frame_id: Option<usize>, stage: &str) {
+fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
     if let Some(frame_id) = frame_id.filter(|&id| id < 3) {
         crate::fsr::diag(&format!(
             "[FSR FG] frame {frame_id} world GPU page upload: {stage}"
@@ -1829,7 +1829,7 @@ impl GpuPage {
         normal: &wgpu::Buffer,
         reflected: &wgpu::Buffer,
         page: Page,
-        diagnostic_frame: Option<usize>,
+        diagnostic_frame: Option<u64>,
     ) -> Self {
         framegen_world_upload_diag(
             diagnostic_frame,
@@ -2022,7 +2022,7 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         existing: &[Self],
         page: Page,
-        diagnostic_frame: Option<usize>,
+        diagnostic_frame: Option<u64>,
     ) -> Self {
         framegen_world_upload_diag(
             diagnostic_frame,
@@ -2098,7 +2098,7 @@ impl GpuPage {
         mut atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
-        diagnostic_frame: Option<usize>,
+        diagnostic_frame: Option<u64>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         framegen_world_upload_diag(
