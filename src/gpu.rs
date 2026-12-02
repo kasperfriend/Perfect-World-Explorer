@@ -12403,6 +12403,14 @@ mod handoff_exit_tests {
             windows_code.contains("[\"PerfectWorldExplorerLoading\", \"Window Class\"]"),
             "host resizes must target render surfaces without stretching launcher controls"
         );
+        assert!(
+            windows_code.contains("const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000;"),
+            "the retained host must use the viewer's resizable overlapped-window style"
+        );
+        assert!(
+            windows_code.contains("prepare_host_windowed_style(hwnd);"),
+            "client selection must promote the same host to the viewer frame"
+        );
         let loading_raise = windows_code
             .find("SetWindowPos(\n                hwnd,\n                std::ptr::null_mut(), // HWND_TOP")
             .expect("the loading child is raised above launcher controls");
