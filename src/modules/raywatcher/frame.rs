@@ -578,7 +578,7 @@ fn region_direction(light: &crate::environment::RegionalLight) -> Option<Vec3> {
 
 /// Resolve the active directional shadow-caster from the client's tracked
 /// sky clock (`sky_time::evaluate` + `sky_celestial::direction`):
-/// - During the day (`sun_elevation > 0.03`), tracks the visible **Sun** disc.
+/// - Solar light stops when the native Sun billboard's centre crosses the horizon.
 /// - During the night (`moon_elevation > 0.03`), tracks the visible **Moon** disc
 ///   with soft cool moonlight so the moon casts real shadows while keeping GI dark.
 /// Returns `(direction_toward_light, colour, intensity, is_moon)`.
@@ -592,11 +592,12 @@ pub fn tracked_celestial_light(
     let Some(state) = crate::sky_time::evaluate(hour, authored) else {
         return (fallback.direction, fallback.diffuse, daylight, false);
     };
-    if state.sun_elevation > 0.03 {
+    let sun_horizon = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS;
+    if state.sun_elevation > sun_horizon {
         let raw = crate::sky_celestial::direction(state.sun_elevation, state.azimuth);
         let dir = Vec3::from_array(raw).normalize_or_zero();
-        let elev_fade = ((state.sun_elevation - 0.03) / 0.14).clamp(0.0, 1.0);
-        let elev_norm = ((state.sun_elevation - 0.03) / 0.85).clamp(0.0, 1.0);
+        let elev_fade = ((state.sun_elevation - sun_horizon) / 0.14).clamp(0.0, 1.0);
+        let elev_norm = ((state.sun_elevation - sun_horizon) / 0.85).clamp(0.0, 1.0);
         let noon_t = (elev_norm / 0.55).clamp(0.0, 1.0);
         let smooth_noon = noon_t * noon_t * (3.0 - 2.0 * noon_t);
         // Dramatic physically-inspired solar colour & strength curve across the day:
@@ -651,16 +652,17 @@ impl Default for CelestialShafts {
     }
 }
 
-/// Minimum elevation used by Canopy's direct-light sources and the client's
-/// tracked celestial visibility. Directions are unit vectors with +Y above
-/// the horizon, so the matching Y threshold is sin(0.03 radians).
+/// Moon-source horizon threshold. Solar sources use the billboard-centre
+/// horizon in `sky_celestial`, derived from the native 10-unit top-edge hang.
 pub const CELESTIAL_SHAFT_HORIZON_RADIANS: f32 = 0.03;
 pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
+pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.099_503_72;
 
-/// Resolve the independently tracked shaft sources from their actual elevations.
-/// A moon can only become a source after the sun has crossed the horizon gate.
+/// Resolve independently tracked shaft sources from their actual elevations.
+/// The solar term stops once the Sun's visible billboard centre has set.
 pub fn celestial_shaft_visibility(sun_elevation: f32, moon_elevation: f32) -> (bool, bool) {
-    let sun_visible = sun_elevation.is_finite() && sun_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
+    let sun_visible = sun_elevation.is_finite()
+        && sun_elevation > crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS;
     let moon_visible = !sun_visible
         && moon_elevation.is_finite()
         && moon_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
@@ -763,15 +765,26 @@ mod tests {
             (false, false),
             "neither source should leak through in this below-horizon evening sample"
         );
+        let sun_horizon = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS;
         assert_eq!(
-            celestial_shaft_visibility(CELESTIAL_SHAFT_HORIZON_RADIANS, 0.5),
+            celestial_shaft_visibility(sun_horizon, 0.5),
             (false, true),
-            "the sun is strictly off at the horizon threshold"
+            "solar light switches off when the Sun's centre reaches the horizon"
         );
         assert_eq!(
-            celestial_shaft_visibility(CELESTIAL_SHAFT_HORIZON_RADIANS + 0.001, 0.5),
+            celestial_shaft_visibility(sun_horizon - 0.001, 0.0),
+            (false, false),
+            "no solar shaft may leak while the disc centre is below the horizon"
+        );
+        assert_eq!(
+            celestial_shaft_visibility(sun_horizon + 0.001, 0.5),
             (true, false),
-            "the sun is on just above the threshold and suppresses the moon source"
+            "the Sun becomes the active source just above its centre-horizon cutoff"
+        );
+        assert_eq!(
+            celestial_shaft_visibility(0.0, CELESTIAL_SHAFT_HORIZON_RADIANS + 0.001),
+            (false, true),
+            "moon shafts use their own elevation after sunset"
         );
         assert_eq!(celestial_shaft_visibility(f32::NAN, 0.5), (false, true));
     }
@@ -1403,6 +1416,21 @@ mod tests {
             moon_int > 0.0 && moon_col.z > moon_col.x,
             "moonlight should be cool-tinted"
         );
+    }
+
+    #[test]
+    fn direct_sun_light_stops_when_the_sun_disc_centre_has_set() {
+        let authored = [0.6, -0.4, 0.8];
+        let twilight = crate::sky_time::evaluate(20.5, authored).unwrap();
+        assert!(twilight.sun_elevation > 0.0);
+        assert!(
+            twilight.sun_elevation < crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS
+        );
+        let (_, colour, intensity, is_moon) =
+            tracked_celestial_light(20.5, authored, None);
+        assert!(is_moon, "the solar source must already be off");
+        assert_eq!(intensity, 0.02);
+        assert_eq!(colour, Vec3::new(0.01, 0.015, 0.025));
     }
 
     #[test]
