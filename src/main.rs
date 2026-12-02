@@ -4440,12 +4440,10 @@ fn main() {
     // the window on its plain background and says so, instead of failing the
     // load over artwork.
     //
-    // The window also opens for a handoff child, because a world change from the
-    // Teleport List used to leave nothing on screen but the old process's name.
-    // The child runs this window on its own thread while it loads terrain, so
-    // the picture and the DirectStorage readout stay live during the part of the
-    // change that actually takes the time. The old process hides its own copy as
-    // soon as the child publishes its HWND.
+    // A normal handoff child skips this child window: the outgoing renderer
+    // draws the destination picture in the same host while the replacement loads.
+    // A recovery restart without a handoff watcher may still show the loading
+    // child, but it leaves the already active host mode and size unchanged.
     #[cfg(windows)]
     let loading = if viewer_mode && !world_handoff::is_handoff_child() {
         let resolved = world_catalog::resolve(&path, Some(&selected_world)).ok();
