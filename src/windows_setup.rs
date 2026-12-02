@@ -1728,6 +1728,18 @@ impl LoadingWindow {
                 let _ = ready_tx.send(());
                 return;
             }
+            // Child windows are created at the bottom of their parent's
+            // z-order. Raise the loading surface explicitly so it covers the
+            // launcher's retained controls until the renderer takes over.
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(), // HWND_TOP
+                0,
+                0,
+                0,
+                0,
+                0x0001 | 0x0002 | 0x0010, // NOSIZE | NOMOVE | NOACTIVATE
+            );
             ShowWindow(hwnd, 5); // SW_SHOW
             UpdateWindow(hwnd);
             if ready_tx.send(()).is_err() {
