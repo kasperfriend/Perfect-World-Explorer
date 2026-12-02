@@ -659,7 +659,7 @@ fn prefetch_terrain_map(
     }
     let width = cols.checked_mul(grid).ok_or("terrain width overflow")?;
     let height = rows.checked_mul(grid).ok_or("terrain height overflow")?;
-    if width < 2 || height < 2 || width.checked_mul(height).is_none_or(|cells| cells > 100_000_000) {
+    if width < 2 || height < 2 || width.checked_mul(height).map_or(true, |cells| cells > 100_000_000) {
         return Err(format!("{}: invalid terrain dimensions", terrain_path.display()));
     }
     let mut position = list_offset.checked_add(4).ok_or("terrain name offset overflow")?;

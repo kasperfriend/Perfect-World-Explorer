@@ -1305,6 +1305,19 @@ mod tests {
         assert_eq!(p.normals, n);
     }
     #[test]
+    fn source_identity_cancellation_returns_before_touching_map_files() {
+        let dir = Temp::new();
+        let error = source_identity_with_cancel(
+            b"header",
+            &dir.0,
+            &["not-present".to_string()],
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(error, "terrain prefetch superseded");
+    }
+
+    #[test]
     fn source_identity_separates_identical_bytes_in_different_map_folders() {
         let a = Temp::new();
         let b = Temp::new();
