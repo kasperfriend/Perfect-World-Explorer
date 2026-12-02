@@ -117,7 +117,7 @@ impl ShaftQuality {
     }
 
     /// Shared volumetric integration steps. High is the 16-step reference path.
-    pub const fn fog_steps(self) -> u32 {
+    pub const fn volume_steps(self) -> u32 {
         match self {
             Self::Low => 8,
             Self::Medium => 12,
