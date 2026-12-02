@@ -266,6 +266,13 @@ pub struct DlssFrameGeneration {
     camera_forward: [f32; 3],
     frame_index: u64,
     presents: u64,
+    /// One-second DXGI Present() CPU-time summaries for real vs generated buffers.
+    last_present_timing_report: std::time::Instant,
+    real_present_cpu_ms: f64,
+    generated_present_cpu_ms: f64,
+    real_present_calls: u64,
+    generated_present_calls: u64,
+    max_present_cpu_ms: f64,
 }
 
 impl Drop for DlssFrameGeneration {
@@ -572,6 +579,12 @@ impl DlssFrameGeneration {
             camera_forward: [0.0, 0.0, -1.0],
             frame_index: 0,
             presents: 0,
+            last_present_timing_report: std::time::Instant::now(),
+            real_present_cpu_ms: 0.0,
+            generated_present_cpu_ms: 0.0,
+            real_present_calls: 0,
+            generated_present_calls: 0,
+            max_present_cpu_ms: 0.0,
         })
     }
 
@@ -1006,7 +1019,16 @@ impl DlssFrameGeneration {
         // get coalesced away and the result judders — which is exactly what
         // "stutters when frame generation is on" looks like.
         let sc = self.swapchain as *mut IDXGISwapChain;
+        let timing_enabled =
+            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let real_present_started = timing_enabled.then(std::time::Instant::now);
         let hr = unsafe { (*sc).Present(1, 0) };
+        if let Some(started) = real_present_started {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.real_present_cpu_ms += elapsed_ms;
+            self.real_present_calls += 1;
+            self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+        }
         if hr < 0 {
             return Err(format!("DLSS FG Present(real) failed (HRESULT 0x{hr:08x})"));
         }
@@ -1018,13 +1040,39 @@ impl DlssFrameGeneration {
             ));
         }
         for step in 0..generated.len() {
+            let generated_present_started = timing_enabled.then(std::time::Instant::now);
             let hr = unsafe { (*sc).Present(1, 0) };
+            if let Some(started) = generated_present_started {
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.generated_present_cpu_ms += elapsed_ms;
+                self.generated_present_calls += 1;
+                self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+            }
             if hr < 0 {
                 return Err(format!(
                     "DLSS FG Present(generated {}) failed (HRESULT 0x{hr:08x})",
                     step + 1
                 ));
             }
+        }
+        if timing_enabled
+            && self.last_present_timing_report.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            crate::diag!(
+                TimingFrame,
+                "[DLSS FG] DXGI Present(1, 0) CPU time (not display timestamps): real {:.2} ms avg/call ({} calls); generated {:.2} ms avg/call ({} calls); maximum {:.2} ms",
+                self.real_present_cpu_ms / self.real_present_calls.max(1) as f64,
+                self.real_present_calls,
+                self.generated_present_cpu_ms / self.generated_present_calls.max(1) as f64,
+                self.generated_present_calls,
+                self.max_present_cpu_ms,
+            );
+            self.last_present_timing_report = std::time::Instant::now();
+            self.real_present_cpu_ms = 0.0;
+            self.generated_present_cpu_ms = 0.0;
+            self.real_present_calls = 0;
+            self.generated_present_calls = 0;
+            self.max_present_cpu_ms = 0.0;
         }
         self.presents += 1;
         Ok(())
