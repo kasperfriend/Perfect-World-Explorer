@@ -9830,6 +9830,28 @@ pub fn run(
                                     ),
                                 );
                                 let upload_started = std::time::Instant::now();
+                                // FSR's disable configuration waits for prior
+                                // proxy presents to finish using its async resources.
+                                // Drain those workloads before wgpu allocates the new page.
+                                let suspend_result = framegen
+                                    .as_mut()
+                                    .map(|fg| fg.configure_for_frame(false));
+                                if let Some(Err(error)) = suspend_result {
+                                    fsr_framegen_detail_diag(
+                                        framegen.as_ref(),
+                                        &format!(
+                                            "could not drain FSR proxy work before world upload: {error}"
+                                        ),
+                                    );
+                                    world_upload_failure = Some(format!(
+                                        "FSR could not quiesce before world-page GPU upload: {error}"
+                                    ));
+                                    break;
+                                }
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "FSR configured disabled for this frame; proxy presents drained before world GPU upload",
+                                );
                                 fsr_framegen_detail_diag(
                                     framegen.as_ref(),
                                     "GpuPage::upload_world call entered",
@@ -10551,22 +10573,24 @@ pub fn run(
                                 let d = camera.direction();
                                 let (yaw_s, yaw_c) = camera.yaw.sin_cos();
                                 let jitter = frame_jitter;
-                                let prepare_result = fg.prepare(
-                                    &renderer.device,
-                                    &renderer.queue,
-                                    &renderer.depth,
-                                    &renderer.object_mv_view,
-                                    &renderer.object_coverage_view,
-                                    &unjittered_vp,
-                                    frame_time_ms,
-                                    camera_jumped,
-                                    jitter,
-                                    camera.lens(),
-                                    camera.pos.to_array(),
-                                    d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
-                                    [-yaw_c, 0.0, -yaw_s],
-                                    d.to_array(),
-                                );
+                                let prepare_result = fg.configure_for_frame(true).and_then(|()| {
+                                    fg.prepare(
+                                        &renderer.device,
+                                        &renderer.queue,
+                                        &renderer.depth,
+                                        &renderer.object_mv_view,
+                                        &renderer.object_coverage_view,
+                                        &unjittered_vp,
+                                        frame_time_ms,
+                                        camera_jumped,
+                                        jitter,
+                                        camera.lens(),
+                                        camera.pos.to_array(),
+                                        d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
+                                        [-yaw_c, 0.0, -yaw_s],
+                                        d.to_array(),
+                                    )
+                                });
                                 if let Err(error) = prepare_result {
                                     crate::fsr::diag(&format!("FSR frame generation prepare failed, disabling it: {error}"));
                                     fg_fail_reason = Some(error);
