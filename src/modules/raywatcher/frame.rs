@@ -651,6 +651,23 @@ impl Default for CelestialShafts {
     }
 }
 
+/// Minimum elevation used by Canopy's direct-light sources and the client's
+/// tracked celestial visibility. Directions are unit vectors with +Y above
+/// the horizon, so the matching Y threshold is sin(0.03 radians).
+pub const CELESTIAL_SHAFT_HORIZON_RADIANS: f32 = 0.03;
+pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
+
+/// Resolve the independently tracked shaft sources from their actual elevations.
+/// A moon can only become a source after the sun has crossed the horizon gate.
+pub fn celestial_shaft_visibility(sun_elevation: f32, moon_elevation: f32) -> (bool, bool) {
+    let sun_visible = sun_elevation.is_finite()
+        && sun_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
+    let moon_visible = !sun_visible
+        && moon_elevation.is_finite()
+        && moon_elevation > CELESTIAL_SHAFT_HORIZON_RADIANS;
+    (sun_visible, moon_visible)
+}
+
 /// Everything one ray pass needs that is not in [`LightingRecord`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FrameParams {
@@ -731,6 +748,23 @@ mod tests {
 
     fn lighting() -> LightingRecord {
         LightingRecord::default()
+    }
+
+    #[test]
+    fn canopy_sun_source_is_strictly_gated_by_actual_celestial_elevation() {
+        let night = crate::sky_time::evaluate(22.0, [0.6, -0.4, 0.8]).unwrap();
+        let (sun_visible, moon_visible) =
+            celestial_shaft_visibility(night.sun_elevation, night.moon_elevation);
+        assert!(!sun_visible, "the sun is below the horizon at 22:00");
+        assert!(moon_visible, "the moon is independently above the horizon");
+
+        let sunset = crate::sky_time::evaluate(21.0, [0.6, -0.4, 0.8]).unwrap();
+        assert_eq!(
+            celestial_shaft_visibility(sunset.sun_elevation, sunset.moon_elevation),
+            (false, false),
+            "neither source should leak through at the exact recovered sunset"
+        );
+        assert_eq!(celestial_shaft_visibility(f32::NAN, 0.5), (false, true));
     }
 
     #[test]
