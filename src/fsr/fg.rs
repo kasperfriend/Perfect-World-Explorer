@@ -44,6 +44,7 @@ use super::imp::{
 use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::ffi::c_void;
 use winapi::shared::dxgi::{
     IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
@@ -75,10 +76,6 @@ pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_H
     0x00030006;
 pub(crate) const FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12: u64 =
     0x00030002;
-pub(crate) const FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONCOMMANDLIST_DX12:
-    u64 = 0x00030003;
-pub(crate) const FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONTEXTURE_DX12: u64 =
-    0x00030004;
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12: u64 =
     0x0003000b;
 pub(crate) const FFX_API_RESOURCE_STATE_PRESENT: u32 = 1 << 7;
@@ -200,17 +197,6 @@ struct FfxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 {
 }
 
 #[repr(C)]
-struct FfxQueryDescFrameGenerationSwapChainInterpolationCommandListDX12 {
-    header: FfxApiHeader,
-    p_out_command_list: *mut *mut c_void,
-}
-
-#[repr(C)]
-struct FfxQueryDescFrameGenerationSwapChainInterpolationTextureDX12 {
-    header: FfxApiHeader,
-    p_out_texture: *mut FfxApiResource,
-}
-
 #[repr(C)]
 struct FfxDispatchDescFrameGenerationPrepareV2 {
     header: FfxApiHeader,
@@ -248,6 +234,52 @@ struct FfxDispatchDescFrameGeneration {
     frame_id: u64,
 }
 
+/// Stable callback context retained for the lifetime of the FFX contexts.
+/// The SDK invokes the callback from its proxy-swapchain present path so it can
+/// schedule interpolation on the correct workload queue.
+struct FfxFrameGenerationDispatchCallbackContext {
+    dispatch: super::imp::PfnFfxDispatch,
+    fg_context: *mut c_void,
+    invocation_count: AtomicU64,
+}
+
+/// FFX's swapchain supplies the complete dispatch descriptor, including the
+/// interpolation command list and output texture. Using this callback lets the
+/// SDK place dispatch in its own presentation/async scheduling path instead of
+/// manually dispatching against queried swapchain resources.
+unsafe extern "C" fn frame_generation_dispatch_callback(
+    params: *mut FfxDispatchDescFrameGeneration,
+    user_context: *mut c_void,
+) -> u32 {
+    if params.is_null() || user_context.is_null() {
+        super::diag("[FSR FG] frame-generation dispatch callback received a null parameter");
+        return 1; // FFX_API_RETURN_ERROR
+    }
+    let callback = unsafe {
+        &*(user_context as *const FfxFrameGenerationDispatchCallbackContext)
+    };
+    let frame_id = unsafe { (*params).frame_id };
+    let header = unsafe { &(*params).header };
+    let invocation = callback.invocation_count.fetch_add(1, Ordering::Relaxed);
+    let mut fg_context = callback.fg_context;
+    let started = std::time::Instant::now();
+    let rc = unsafe { (callback.dispatch)(&mut fg_context, header) };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if invocation < 3 || rc != super::imp::FFX_API_RETURN_OK {
+        super::diag(&format!(
+            "[FSR FG] swapchain callback dispatched frame {frame_id} (callback {invocation}) with FFX return 0x{rc:x} in {elapsed_ms:.2} ms"
+        ));
+    }
+    if elapsed_ms >= 5.0 {
+        crate::diag!(
+            TimingFrame,
+            "[FSR FG] callback dispatch CPU {:.2} ms",
+            elapsed_ms
+        );
+    }
+    rc
+}
+
 /// Frame generation pipeline state (Windows + DX12 only).
 pub struct FrameGeneration {
     loader: FfxLoader,
@@ -256,6 +288,7 @@ pub struct FrameGeneration {
     queue: d3d12::CommandQueue,
     ring: super::imp::NativeCommandRing,
     fg_context: *mut c_void,
+    dispatch_callback_context: Box<FfxFrameGenerationDispatchCallbackContext>,
     swapchain_context: *mut c_void,
     /// Proxy `IDXGISwapChain4*` handed out by the swapchain context.
     proxy: *mut c_void,
@@ -274,12 +307,14 @@ pub struct FrameGeneration {
     backbuffer_ffx_format: u32,
     /// FFX surface format describing the UI texture.
     ui_ffx_format: u32,
-    /// Composition target: everything except the UI is drawn here, then it is
-    /// copied into the proxy backbuffer at present time.
-    compose: NativeTexture2D,
-    /// The frame that is presented: a copy of `compose` with the UI drawn on
-    /// top, handed to FFX as `presentColor` while `compose` is handed to it as
-    /// `HUDLessColor` (see [`FrameGeneration::ui_in_composition`]).
+    /// Ping-pong composition targets. FFX may still read the previous frame's
+    /// HUD-less color on its async compute queue while the next frame renders;
+    /// AMD requires this input to be double-buffered when async workloads are
+    /// enabled. The selected slot is keyed to `frame_index`.
+    compose: [NativeTexture2D; 2],
+    /// The frame that is presented: a copy of the active composition with the
+    /// UI drawn on top, handed to FFX as `presentColor` while the matching
+    /// composition slot is handed to it as `HUDLessColor`.
     ui: NativeTexture2D,
     /// Native depth/MV copies at render extent (independent of the FSR
     /// upscaler, so frame generation works with any upscaler or none).
@@ -616,7 +651,10 @@ impl FrameGeneration {
                 flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
                     | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT,
                 display_size: FfxApiDimensions2D { width, height },
-                max_render_size: FfxApiDimensions2D { width, height },
+                max_render_size: FfxApiDimensions2D {
+                width: render_extent.0,
+                height: render_extent.1,
+            },
                 back_buffer_format: ffx_backbuffer_format,
             };
             fg_desc.header.p_next = match override_version.as_mut() {
@@ -666,12 +704,14 @@ impl FrameGeneration {
         // the proxy swapchain before returning, or we leak the hwnd's only
         // swapchain slot and the caller cannot recover.
         let resources = (|| {
-            let compose =
+            let compose_a =
+                unsafe { Self::make_compose(device, &raw_device, display_extent, surface_format)? };
+            let compose_b =
                 unsafe { Self::make_compose(device, &raw_device, display_extent, surface_format)? };
             let ui = unsafe { Self::make_ui(device, &raw_device, display_extent, ui_format)? };
             let depth = unsafe { Self::make_depth(device, &raw_device, render_extent)? };
             let mv = unsafe { Self::make_mv(device, &raw_device, render_extent)? };
-            Ok::<_, String>((compose, ui, depth, mv))
+            Ok::<_, String>(([compose_a, compose_b], ui, depth, mv))
         })();
         let (compose, ui, depth, mv) = match resources {
             Ok(parts) => parts,
@@ -773,9 +813,14 @@ impl FrameGeneration {
         };
 
         super::diag(&format!(
-            "[FSR FG] context initialization complete; async workloads supported; waitable object active={}",
+            "[FSR FG] context initialization complete; async workloads supported; HUD-less input double-buffered; swapchain dispatch callback enabled; waitable object active={}",
             frame_latency_waitable.is_some()
         ));
+        let dispatch_callback_context = Box::new(FfxFrameGenerationDispatchCallbackContext {
+            dispatch: loader.dispatch,
+            fg_context,
+            invocation_count: AtomicU64::new(0),
+        });
         Ok(FrameGeneration {
             loader,
             raw_device,
@@ -927,9 +972,16 @@ impl FrameGeneration {
         )
     }
 
+    /// Index of the HUD-less target for the frame currently being prepared.
+    fn compose_slot(&self) -> usize {
+        (self.frame_index & 1) as usize
+    }
+
     /// View of the composition target everything except the UI is drawn into.
     pub fn compose_view(&self) -> wgpu::TextureView {
-        self.compose.texture.create_view(&Default::default())
+        self.compose[self.compose_slot()]
+            .texture
+            .create_view(&Default::default())
     }
 
     /// View of the surface the UI is drawn into.
@@ -995,8 +1047,16 @@ impl FrameGeneration {
             swap_chain: self.proxy,
             present_callback: std::ptr::null_mut(),
             present_callback_user_context: std::ptr::null_mut(),
-            frame_generation_callback: std::ptr::null_mut(),
-            frame_generation_callback_user_context: std::ptr::null_mut(),
+            frame_generation_callback: if enabled {
+                frame_generation_dispatch_callback as *const () as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            },
+            frame_generation_callback_user_context: if enabled {
+                self.dispatch_callback_context.as_ref() as *const _ as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            },
             frame_generation_enabled: enabled,
             // Enable FFX asynchronous workloads automatically with frame generation.
             // The SDK owns its scheduling; no environment switch is exposed.
@@ -1008,7 +1068,7 @@ impl FrameGeneration {
             // interpolated and never pass through FFX's own blending.
             hudless_color: if enabled && !self.ui_in_composition {
                 FfxApiResource::texture2d(
-                    &self.compose.resource,
+                    &self.compose[self.compose_slot()].resource,
                     self.ui_ffx_format,
                     self.size.0,
                     self.size.1,
@@ -1136,7 +1196,7 @@ impl FrameGeneration {
             // `ui_view()` (`Load`, not `Clear`). FFX gets both images and
             // extracts the UI from the difference.
             encoder.copy_texture_to_texture(
-                self.compose.texture.as_image_copy(),
+                self.compose[self.compose_slot()].texture.as_image_copy(),
                 self.ui.texture.as_image_copy(),
                 wgpu::Extent3d {
                     width: self.size.0,
@@ -1150,8 +1210,8 @@ impl FrameGeneration {
         // --- Native FFX prepare on the same queue, right after wgpu's submit.
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} prepare begin (async workloads enabled)",
-                self.frame_index
+                "[FSR FG] frame {} prepare begin (async workloads enabled; HUD-less buffer {})",
+                self.frame_index, self.compose_slot()
             ));
         }
         let slot_index = self.ring.acquire("FSR FG")?;
@@ -1259,8 +1319,8 @@ impl FrameGeneration {
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} finish begin (VRR active={}, async workloads enabled)",
-                self.frame_index, self.allow_tearing
+                "[FSR FG] frame {} finish begin (VRR active={}, async workloads enabled; HUD-less buffer {})",
+                self.frame_index, self.allow_tearing, self.compose_slot()
             ));
         }
         // Only the legacy in-composition path registers a UI resource for the
@@ -1272,7 +1332,7 @@ impl FrameGeneration {
         // the composition as `HUDLessColor` — no UI resource is registered at
         // all, because that would let FFX blend the UI a second time.
         let present_resource: d3d12::Resource = if self.ui_in_composition {
-            self.compose.resource.clone()
+            self.compose[self.compose_slot()].resource.clone()
         } else {
             self.ui.resource.clone()
         };
@@ -1397,90 +1457,9 @@ impl FrameGeneration {
             return Err(format!("ffxConfigure frame generation failed (0x{rc:x})"));
         }
 
-        // --- Record the interpolation dispatch on the command list FFX hands
-        // back for the interpolation texture.
-        let mut interpolation_command_list: *mut c_void = std::ptr::null_mut();
-        let mut query = FfxQueryDescFrameGenerationSwapChainInterpolationCommandListDX12 {
-            header: FfxApiHeader::new(
-                FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONCOMMANDLIST_DX12,
-            ),
-            p_out_command_list: &mut interpolation_command_list,
-        };
-        let rc = unsafe { (self.loader.query)(&mut self.swapchain_context, &mut query.header) };
-        if rc != super::imp::FFX_API_RETURN_OK || interpolation_command_list.is_null() {
-            return Err(format!(
-                "querying the interpolation command list failed (0x{rc:x})"
-            ));
-        }
-        let mut interpolation_texture = FfxApiResource::EMPTY;
-        let mut query = FfxQueryDescFrameGenerationSwapChainInterpolationTextureDX12 {
-            header: FfxApiHeader::new(
-                FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONTEXTURE_DX12,
-            ),
-            p_out_texture: &mut interpolation_texture,
-        };
-        let rc = unsafe { (self.loader.query)(&mut self.swapchain_context, &mut query.header) };
-        if rc != super::imp::FFX_API_RETURN_OK {
-            return Err(format!(
-                "querying the interpolation texture failed (0x{rc:x})"
-            ));
-        }
-        let present_color = FfxApiResource::texture2d(
-            &backbuffer,
-            self.backbuffer_ffx_format,
-            width,
-            height,
-            super::imp::FFX_API_RESOURCE_USAGE_READ_ONLY,
-            FFX_API_RESOURCE_STATE_PRESENT,
-        );
-        let mut dispatch = FfxDispatchDescFrameGeneration {
-            header: FfxApiHeader::new(FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION),
-            command_list: interpolation_command_list,
-            present_color,
-            outputs: [
-                interpolation_texture,
-                FfxApiResource::EMPTY,
-                FfxApiResource::EMPTY,
-                FfxApiResource::EMPTY,
-            ],
-            num_generated_frames: 1,
-            reset,
-            backbuffer_transfer_function: FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB,
-            min_max_luminance: [0.0, 1000.0],
-            generation_rect: FfxApiRect2D {
-                left: 0,
-                top: 0,
-                width: width as i32,
-                height: height as i32,
-            },
-            frame_id: self.frame_index,
-        };
-        let dispatch_started = std::time::Instant::now();
-        if self.frame_index < 3 {
-            super::diag(&format!(
-                "[FSR FG] frame {} interpolation dispatch begin",
-                self.frame_index
-            ));
-        }
-        let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
-        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
-        if self.frame_index < 3 {
-            super::diag(&format!(
-                "[FSR FG] frame {} interpolation dispatch returned 0x{rc:x} in {:.2} ms",
-                self.frame_index, dispatch_ms
-            ));
-        }
-        if dispatch_ms >= 5.0 {
-            crate::diag!(
-                TimingFrame,
-                "[FSR FG] SDK dispatch CPU {:.2} ms",
-                dispatch_ms
-            );
-        }
-        if rc != super::imp::FFX_API_RETURN_OK {
-            drop(backbuffer);
-            return Err(format!("ffxDispatch frame generation failed (0x{rc:x})"));
-        }
+        // FFX invokes frame_generation_dispatch_callback as part of this proxy
+        // Present. The callback receives the correct per-frame command list,
+        // output texture and frame ID from the swapchain implementation.
 
         // --- Present through the proxy (frame pacing + interpolation).
         let (sync_interval, present_flags) = if self.allow_tearing {
