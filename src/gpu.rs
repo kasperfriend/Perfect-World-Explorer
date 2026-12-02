@@ -8147,7 +8147,7 @@ pub fn run(
     #[cfg(windows)]
     let builder = {
         let (width, height) = crate::windows_setup::host_client_size(host_window);
-        let hwnd = std::ptr::NonNull::new(host_window as *mut std::ffi::c_void)
+        let hwnd = std::num::NonZeroIsize::new(host_window as isize)
             .ok_or_else(|| "The persistent host window handle is null".to_string())?;
         let parent = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
         // SAFETY: the host HWND is validated before entering gpu::run and is
