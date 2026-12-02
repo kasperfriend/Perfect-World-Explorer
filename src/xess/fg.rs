@@ -65,7 +65,8 @@ use crate::fsr::{
 use glam::Mat4;
 use std::ffi::c_void;
 use winapi::shared::dxgi::{
-    IDXGIFactory, IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    IDXGIFactory, IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
@@ -444,6 +445,8 @@ pub struct XessFrameGeneration {
     /// Proxy `IDXGISwapChain*` handed out by the XeSS-FG swap chain.
     proxy: *mut c_void,
     proxy_alive: bool,
+    /// The accepted proxy description includes DXGI's VRR/tearing flag.
+    allow_tearing: bool,
     size: (u32, u32),
     render_extent: (u32, u32),
     compose: NativeTexture2D,
@@ -494,6 +497,10 @@ impl Drop for XessFrameGeneration {
 }
 
 impl XessFrameGeneration {
+    pub(crate) fn uses_vrr(&self) -> bool {
+        self.allow_tearing
+    }
+
     /// Create the frame generation pipeline for `hwnd` at `display_extent`.
     ///
     /// The caller must have destroyed the wgpu surface already: DX12 allows
@@ -514,6 +521,7 @@ impl XessFrameGeneration {
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
         interpolated_frames: u32,
+        prefer_tearing: bool,
     ) -> Result<XessFrameGeneration, String> {
         let interpolated_frames = interpolated_frames.max(1);
         let (raw_device, raw_queue) = raw_dx12(device)?;
@@ -545,8 +553,10 @@ impl XessFrameGeneration {
             display_extent.1,
             backbuffer_format,
             3,
+            prefer_tearing,
         )?;
         let mut desc1 = prepared.desc;
+        let allow_tearing = desc1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
         let mut fullscreen = prepared.fullscreen;
         let handover = prepared.report;
         crate::xess::diag(&format!("[XeSS FG] window hand-over: {handover}"));
@@ -901,6 +911,7 @@ impl XessFrameGeneration {
             ring,
             proxy,
             proxy_alive: true,
+            allow_tearing,
             size: display_extent,
             render_extent,
             compose,
@@ -1407,7 +1418,12 @@ impl XessFrameGeneration {
         if let Some(xell) = self.xell.as_mut() {
             xell.marker(id, XELL_PRESENT_START);
         }
-        let hr = unsafe { (*sc).Present(1, 0) };
+        let (sync_interval, present_flags) = if self.allow_tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1, 0)
+        };
+        let hr = unsafe { (*sc).Present(sync_interval, present_flags) };
         if hr < 0 {
             super::diag(&format!(
                 "[XeSS FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"
