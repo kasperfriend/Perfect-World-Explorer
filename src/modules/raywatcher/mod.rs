@@ -1396,6 +1396,18 @@ mod tests {
     }
 
     #[test]
+    fn changing_independent_shaft_controls_invalidates_temporal_history() {
+        let mut m = module();
+        assert!(m.take_history_reset());
+        let mut settings = m.settings().clone();
+        settings.canopy_shafts_enabled = true;
+        settings.canopy_shaft_density = 1.5;
+        settings.canopy_shaft_brightness = 10.0;
+        m.set_settings(settings);
+        assert!(m.take_history_reset());
+    }
+
+    #[test]
     fn changing_canopy_fog_distance_invalidates_temporal_history() {
         let mut m = module();
         assert!(m.take_history_reset());
@@ -1474,6 +1486,7 @@ mod tests {
         assert_eq!(s.canopy_shaft_brightness, 6.0);
         assert_eq!(s.canopy_resolution_scale, 4);
         assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
+        assert!(!s.canopy_shafts_enabled, "optional light shafts stay off by default");
     }
 
     #[test]
