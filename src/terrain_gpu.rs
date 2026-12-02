@@ -1434,7 +1434,7 @@ fn upload_masks(
     let mut page_id = 0usize;
     let mut stream_offset = 0usize;
     let mut survey_id = 0usize;
-    let flush_page = |page: &[u8], id: usize| {
+    let mut flush_page = |page: &[u8], id: usize| {
         stager.write(
             device,
             queue,
@@ -2182,12 +2182,14 @@ mod tests {
         let mut stager = crate::terrain_upload::TextureStager::new(&device);
         let mut m = crate::material::cutoff_mask_fixture();
         let full = upload_masks(&device, &queue, &mut stager, &m, &[0]).unwrap();
+        stager.flush(&device, &queue);
         // All 400 synthetic masks are single-value planes: they need no R8
         // pixel storage, only one descriptor and one packed palette word each.
         assert_eq!(full.bytes, 16 + 400 * 16 + 400 * 4);
         drop(full);
         let near = m.take_window(Some([2, 3, 5, 6]));
         let compact = upload_masks(&device, &queue, &mut stager, &near, &[0]).unwrap();
+        stager.flush(&device, &queue);
         assert_eq!(compact.bytes, 16 + 9 * 16 + 9 * 4);
         // Read actual GPU records: cold global IDs must be empty, not aliased
         // to a neighbouring area; retained layers must use compact mask slots.
@@ -2258,6 +2260,7 @@ mod tests {
         let mut fixture = crate::material::cutoff_mask_fixture();
         let empty = fixture.take_window(Some([0, 0, 0, 0]));
         let empty_gpu = upload_masks(&device, &queue, &mut stager, &empty, &[0]).unwrap();
+        stager.flush(&device, &queue);
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
         device.poll(wgpu::Maintain::Wait);
         assert!(pollster::block_on(device.pop_error_scope()).is_none());
