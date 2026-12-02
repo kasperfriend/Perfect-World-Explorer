@@ -2868,6 +2868,8 @@ struct Renderer {
     post: crate::post_gpu::PostGpu,
     object_start: u32,
     local_pages: Vec<crate::world_objects::GpuPage>,
+    /// Bounded pool of detached local-scene atlas textures for later page uploads.
+    local_atlas_pool: crate::world_objects::AtlasPagePool,
     /// Layout signature of each element of `local_pages`, so an update can keep
     /// the pages whose content did not change instead of re-uploading them.
     local_page_keys: Vec<u64>,
@@ -3707,6 +3709,7 @@ impl Renderer {
             shore,
             object_start: m.object_start,
             local_pages,
+            local_atlas_pool: crate::world_objects::AtlasPagePool::default(),
             local_page_keys,
             local_scenery_key: m.local_scenery_key,
             world_pages: Vec::new(),
@@ -4274,29 +4277,39 @@ impl Renderer {
             for (key, page) in self.local_page_keys.drain(..).zip(previous) {
                 reused.entry(key).or_default().push(page);
             }
-            let mut local_pages = Vec::with_capacity(m.local_pages.len());
-            for (page, &key) in m.local_pages.into_iter().zip(keys.iter()) {
-                let kept = reused.get_mut(&key).and_then(|pages| pages.pop());
-                local_pages.push(match kept {
+            let mut local_pages: Vec<Option<crate::world_objects::GpuPage>> =
+                (0..m.local_pages.len()).map(|_| None).collect();
+            let mut pending_uploads = Vec::new();
+            for (index, (page, &key)) in m.local_pages.into_iter().zip(keys.iter()).enumerate() {
+                match reused.get_mut(&key).and_then(|pages| pages.pop()) {
                     Some(page) => {
                         kept_pages += 1;
-                        page
+                        local_pages[index] = Some(page);
                     }
-                    None => {
-                        uploaded_pages += 1;
-                        crate::world_objects::GpuPage::upload(
-                            &self.device,
-                            &self.queue,
-                            &self.layout,
-                            &self.sampler,
-                            &self.uniform,
-                            &self.reflected_uniform,
-                            page,
-                        )
-                    }
-                });
+                    None => pending_uploads.push((index, page)),
+                }
             }
-            self.local_pages = local_pages;
+            // Return old unmatched atlas textures before uploading replacements.
+            for page in reused.into_values().flatten() {
+                self.local_atlas_pool.recycle(page);
+            }
+            for (index, page) in pending_uploads {
+                uploaded_pages += 1;
+                local_pages[index] = Some(crate::world_objects::GpuPage::upload_reusing(
+                    &self.device,
+                    &self.queue,
+                    &self.layout,
+                    &self.sampler,
+                    &self.uniform,
+                    &self.reflected_uniform,
+                    page,
+                    &mut self.local_atlas_pool,
+                ));
+            }
+            self.local_pages = local_pages
+                .into_iter()
+                .map(|page| page.expect("every local scenery page was kept or uploaded"))
+                .collect();
             self.local_page_keys = keys;
         }
         self.local_scenery_key = if m.local_scenery_skipped {
