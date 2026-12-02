@@ -1623,7 +1623,9 @@ fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(position) vec4<f32> {
     let relative = world_position - shaft.eye.xyz;
     let ndc_x = dot(relative, shaft.right.xyz) * (2.0 / shaft.map.x);
-    let ndc_y = dot(relative, shaft.up.xyz) * (2.0 / shaft.map.x);
+    // Render-target rows increase downward, while the light-map compute grid
+    // increases with +up, so invert NDC Y to keep the two projections identical.
+    let ndc_y = -dot(relative, shaft.up.xyz) * (2.0 / shaft.map.x);
     let light_distance = dot(relative, shaft.light_dir.xyz);
     let depth = light_distance / max(shaft.map.y, 1.0);
     if abs(ndc_x) > 1.0 || abs(ndc_y) > 1.0 || depth < 0.0 || depth > 1.0 {
@@ -1855,11 +1857,15 @@ fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_dep
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
-    let blocker = vec2<i32>(1);
-    let d00 = textureLoad(map_tex, base, 0);
-    let d10 = textureLoad(map_tex, base + vec2<i32>(1, 0), 0);
-    let d01 = textureLoad(map_tex, base + vec2<i32>(0, 1), 0);
-    let d11 = textureLoad(map_tex, base + vec2<i32>(1, 1), 0);
+    let last = dim - vec2<i32>(1);
+    let c00 = clamp(base, vec2<i32>(0), last);
+    let c10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last);
+    let c01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last);
+    let c11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last);
+    let d00 = textureLoad(map_tex, c00, 0);
+    let d10 = textureLoad(map_tex, c10, 0);
+    let d01 = textureLoad(map_tex, c01, 0);
+    let d11 = textureLoad(map_tex, c11, 0);
     let v00 = select(0.0, 1.0, d00 >= 1.0 || sample_depth >= d00 * fog.map_data.y);
     let v10 = select(0.0, 1.0, d10 >= 1.0 || sample_depth >= d10 * fog.map_data.y);
     let v01 = select(0.0, 1.0, d01 >= 1.0 || sample_depth >= d01 * fog.map_data.y);
@@ -2327,6 +2333,17 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn dynamic_occlusion_uses_current_posed_character_and_populator_triangles() {
+        let integration = include_str!("gpu.rs");
+        assert!(integration.contains("dynamic_vertices: &[[f32; 3]]"));
+        assert!(integration.contains("walker_rt_verts,"));
+        assert!(integration.contains("draw_dynamic_occluder_map("));
+        assert!(integration.contains("dynamic_sun_depth_view"));
+        assert!(integration.contains("dynamic_moon_depth_view"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn all_canopy_wgsl_shaders_parse_and_validate() {
         // CanopyFogGpu::new creates both modules together. Keep both shader
         // sources in this test so either module fails before runtime use.
@@ -2428,6 +2445,8 @@ mod tests {
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
+        assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
+        assert!(shader.contains("let c00 = clamp(base, vec2<i32>(0), last)"));
         assert!(before_loop.contains("if max_distance <= start_distance"));
     }
 
