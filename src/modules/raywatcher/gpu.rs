@@ -5704,7 +5704,7 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
-        } else if settings.canopy_fog_enabled && has_object_mv {
+        } else if (settings.canopy_fog_enabled || settings.canopy_shafts_enabled) && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
             // Canopy fog still needs the same current-frame object vectors.
             let (rw, rh) = self.render_extent;
@@ -5748,10 +5748,10 @@ impl RaywatcherGpu {
             );
         }
 
-        // Canopy fog runs after the core trace/denoiser and only on this
-        // Raywatcher main-view record path. Reflection/refraction views never
-        // call this method. The setting is opt-in, so pipelines remain lazy.
-        if settings.canopy_fog_enabled {
+        // Independent volumetric fog and celestial shafts run after the core trace/denoiser
+        // on this Raywatcher main-view path only. Reflection/refraction views never
+        // call this method. Either layer can activate the shared visibility resources.
+        if settings.canopy_fog_enabled || settings.canopy_shafts_enabled {
             let render_extent = self.render_extent;
             let resolution_scale = settings.canopy_resolution_scale;
             let canopy = self.canopy.get_or_insert_with(|| {
