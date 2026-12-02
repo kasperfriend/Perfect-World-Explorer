@@ -49,19 +49,18 @@ use winapi::shared::dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
 };
-use winapi::shared::dxgi1_5::{IDXGIFactory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING};
-use winapi::shared::minwindef::BOOL;
 use winapi::shared::dxgi1_2::{
     IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
 };
 use winapi::shared::dxgi1_3;
-use winapi::shared::dxgi1_5::IDXGISwapChain4;
+use winapi::shared::dxgi1_5::{IDXGIFactory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGISwapChain4};
 use winapi::shared::dxgiformat::DXGI_FORMAT;
 use winapi::shared::dxgitype::{
     DXGI_MODE_SCALING_UNSPECIFIED, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use winapi::shared::minwindef::BOOL;
 use winapi::um::unknwnbase::IUnknown;
 use winapi::Interface;
 
