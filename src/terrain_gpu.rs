@@ -187,13 +187,9 @@ impl TerrainBlockArena {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[Vertex],
-        indices: &[u32],
-        spans: &mut [crate::terrain_residency::Span],
-    ) -> Result<(usize, usize), String> {
-        use std::hash::{Hash, Hasher};
-
-        let live: std::collections::HashSet<_> = spans.iter().map(|span| span.block).collect();
+        blocks: &[crate::terrain_residency::BlockSnapshot],
+    ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
+        let live: std::collections::HashSet<_> = blocks.iter().map(|block| block.block).collect();
         let removed: Vec<_> = self
             .resident
             .keys()
@@ -209,93 +205,90 @@ impl TerrainBlockArena {
         self.grow(device, queue, live.len())?;
         let mut kept = 0usize;
         let mut uploaded = 0usize;
-        for span in spans {
-            let vertex_start = span.vertex_start as usize;
-            let vertex_count = span.vertex_count as usize;
-            let index_start = span.start as usize;
-            let index_count = span.count as usize;
-            let vertex_end = vertex_start
-                .checked_add(vertex_count)
-                .ok_or("terrain block vertex range overflow")?;
-            let index_end = index_start
-                .checked_add(index_count)
-                .ok_or("terrain block index range overflow")?;
-            let block_vertices = vertices
-                .get(vertex_start..vertex_end)
-                .ok_or_else(|| format!("terrain block {:?} has an invalid vertex range", span.block))?;
-            let block_indices = indices
-                .get(index_start..index_end)
-                .ok_or_else(|| format!("terrain block {:?} has an invalid index range", span.block))?;
+        let mut spans = Vec::with_capacity(blocks.len());
+        let mut rebased = Vec::new();
+
+        for block in blocks {
+            let vertex_count = block.vertices.len();
+            let index_count = block.indices.len();
             if vertex_count > TERRAIN_BLOCK_VERTEX_CAPACITY
                 || index_count > TERRAIN_BLOCK_INDEX_CAPACITY
             {
                 return Err(format!(
                     "terrain block {:?} exceeds its fixed GPU slot ({} vertices, {} indices)",
-                    span.block, vertex_count, index_count
+                    block.block, vertex_count, index_count
+                ));
+            }
+            if block.indices.iter().any(|&index| index as usize >= vertex_count) {
+                return Err(format!(
+                    "terrain block {:?} contains an out-of-range local index",
+                    block.block
                 ));
             }
 
-            // The CPU mesh stores world-local indices. Hash their per-block
-            // values, not their transient concatenation offset, so a camera pan
-            // cannot invalidate a block merely by changing its CPU base index.
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            bytemuck::cast_slice::<Vertex, u8>(block_vertices).hash(&mut hasher);
-            for &index in block_indices {
-                let local = (index as usize)
-                    .checked_sub(vertex_start)
-                    .filter(|&local| local < vertex_count)
-                    .ok_or_else(|| format!("terrain block {:?} contains an out-of-range index", span.block))?;
-                (local as u32).hash(&mut hasher);
-            }
-            let fingerprint = hasher.finish();
-
-            let existing = self.resident.get(&span.block).map(|entry| (entry.slot, entry.fingerprint));
+            let existing = self
+                .resident
+                .get(&block.block)
+                .map(|entry| (entry.slot, entry.fingerprint));
             let slot = match existing {
-                Some((slot, previous)) => {
-                    if previous == fingerprint {
-                        kept += 1;
-                        span.start = (slot * TERRAIN_BLOCK_INDEX_CAPACITY) as u32;
-                        continue;
-                    }
+                Some((slot, previous)) if previous == block.fingerprint => {
+                    kept += 1;
                     slot
                 }
-                None => self.free_slots.pop().ok_or("terrain block arena slot allocator exhausted")?,
+                Some((slot, _)) => slot,
+                None => self
+                    .free_slots
+                    .pop()
+                    .ok_or("terrain block arena slot allocator exhausted")?,
             };
 
-            let vertex_slot = slot * TERRAIN_BLOCK_VERTEX_CAPACITY;
-            let index_slot = slot * TERRAIN_BLOCK_INDEX_CAPACITY;
-            if !block_vertices.is_empty() {
-                queue.write_buffer(
-                    &self.vertex,
-                    (vertex_slot * std::mem::size_of::<Vertex>()) as u64,
-                    bytemuck::cast_slice(block_vertices),
+            let needs_upload =
+                existing.map_or(true, |(_, previous)| previous != block.fingerprint);
+            if needs_upload {
+                let vertex_slot = slot * TERRAIN_BLOCK_VERTEX_CAPACITY;
+                let index_slot = slot * TERRAIN_BLOCK_INDEX_CAPACITY;
+                if !block.vertices.is_empty() {
+                    queue.write_buffer(
+                        &self.vertex,
+                        (vertex_slot * std::mem::size_of::<Vertex>()) as u64,
+                        bytemuck::cast_slice(block.vertices.as_ref()),
+                    );
+                }
+                rebased.clear();
+                rebased.extend(
+                    block
+                        .indices
+                        .iter()
+                        .map(|&index| (vertex_slot + index as usize) as u32),
                 );
-            }
-            let mut rebased = Vec::with_capacity(index_count);
-            for &index in block_indices {
-                let local = index as usize - vertex_start;
-                rebased.push((vertex_slot + local) as u32);
-            }
-            if !rebased.is_empty() {
-                queue.write_buffer(
-                    &self.index,
-                    (index_slot * std::mem::size_of::<u32>()) as u64,
-                    bytemuck::cast_slice(&rebased),
+                if !rebased.is_empty() {
+                    queue.write_buffer(
+                        &self.index,
+                        (index_slot * std::mem::size_of::<u32>()) as u64,
+                        bytemuck::cast_slice(&rebased),
+                    );
+                }
+                self.resident.insert(
+                    block.block,
+                    TerrainArenaEntry {
+                        slot,
+                        fingerprint: block.fingerprint,
+                    },
                 );
+                uploaded += 1;
             }
-            self.resident.insert(
-                span.block,
-                TerrainArenaEntry {
-                    slot,
-                    fingerprint,
-                },
-            );
-            span.start = index_slot as u32;
-            uploaded += 1;
-        }
-        Ok((kept, uploaded))
-    }
 
+            spans.push(crate::terrain_residency::Span {
+                block: block.block,
+                start: (slot * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: index_count as u32,
+                vertex_start: 0,
+                vertex_count: vertex_count as u32,
+                bounds: block.bounds,
+            });
+        }
+        Ok((kept, uploaded, spans))
+    }
     fn mesh(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
         (
             &self.vertex,
@@ -1195,11 +1188,9 @@ impl TerrainGpu {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[Vertex],
-        indices: &[u32],
-        spans: &mut [crate::terrain_residency::Span],
-    ) -> Result<(usize, usize), String> {
-        self.near_arena.update(device, queue, vertices, indices, spans)
+        blocks: &[crate::terrain_residency::BlockSnapshot],
+    ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
+        self.near_arena.update(device, queue, blocks)
     }
 
     /// Buffers used by the terrain shader and the water-edge pass.

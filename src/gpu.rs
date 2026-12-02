@@ -1353,8 +1353,8 @@ struct MeshData {
     tree_center: (f32, f32),
     detail: DetailSettings,
     lod: LodState,
-    /// Resident terrain blocks and the index range each occupies.
-    spans: Vec<crate::terrain_residency::Span>,
+    /// Immutable terrain block snapshots shared with the renderer.
+    terrain_blocks: Vec<crate::terrain_residency::BlockSnapshot>,
     terrain_end: u32,
     object_start: u32,
     water_start: u32,
@@ -1625,11 +1625,11 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
 }
 
 
-/// Content signature for the locally streamed scenery before any atlas rectangle
-/// allocation or world-space vertex expansion. It covers visible instances,
-/// model transforms and mesh payloads, plus the decoded content identity of each
-/// referenced texture. The key is process-local: only compare it with the
-/// renderer's resident local-scene key for this same loaded map.
+/// Content signature for locally streamed scenery before atlas packing.
+/// Models and decoded textures are immutable for this loaded map, so a
+/// process-local key needs placement transforms, model/mesh identifiers and
+/// source texture identities. Avoid walking every mesh vertex and index during
+/// each terrain-window update merely to confirm that the GPU page is unchanged.
 fn local_scenery_source_key(
     t: &Terrain,
     ornament_ids: &[usize],
@@ -1696,22 +1696,10 @@ fn local_scenery_source_key(
                 }
                 None => key.byte(0),
             }
+            // The decoded model payload is immutable during this map session.
+            // Counts distinguish mesh layouts without rehashing the entire mesh.
             key.usize(mesh.vertices.len());
             key.usize(mesh.indices.len());
-            for vertex in &mesh.vertices {
-                for value in vertex.position.into_iter()
-                    .chain(vertex.normal)
-                    .chain(vertex.uv)
-                {
-                    key.bytes(&value.to_bits().to_le_bytes());
-                }
-                key.bytes(&vertex.diffuse.to_le_bytes());
-                key.bytes(&vertex.day_diffuse.to_le_bytes());
-                key.bytes(&vertex.night_diffuse.to_le_bytes());
-            }
-            for &index in &mesh.indices {
-                key.bytes(&index.to_le_bytes());
-            }
         }
     }
     // Zero is reserved for "no valid local-scene cache".
@@ -1869,7 +1857,9 @@ fn build(
             ))
         },
     )?;
-    let spans = residency.append(&win, &mut vertices, &mut indices);
+    // Share resident geometry with the renderer. Avoid concatenating every
+    // block into temporary CPU buffers just to upload a few changed slots.
+    let terrain_blocks = residency.snapshot(&win);
     // A channel line, not `eprintln!`: this runs on every block-window crossing,
     // and a synchronous console write per crossing costs more than the append it
     // reports. `TimingLoad` writes it to the log file when the Logging tab has
@@ -2707,7 +2697,7 @@ fn build(
         tree_center: (cx, cz),
         detail,
         lod: lod_state,
-        spans,
+        terrain_blocks,
         terrain_end,
         object_start,
         water_start,
@@ -3368,17 +3358,8 @@ impl Renderer {
             &uniform,
             &reflected_uniform,
         )?;
-        let (terrain_blocks_kept, terrain_blocks_uploaded) = terrain_gpu.update_block_arena(
-            &device,
-            &queue,
-            &m.vertices,
-            &m.indices,
-            &mut m.spans,
-        )?;
-        let terrain_vertex_end = m.spans.iter()
-            .map(|span| span.vertex_start as usize + span.vertex_count as usize)
-            .max()
-            .unwrap_or(0);
+        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
+            terrain_gpu.update_block_arena(&device, &queue, &m.terrain_blocks)?;
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
@@ -3558,8 +3539,8 @@ impl Renderer {
             multisample: Default::default(),
             multiview: None,
         });
-        // Sized once and kept: a block-window update rewrites the same geometry
-        // through `queue.write_buffer` and only reallocates when the mesh grows.
+        // Only non-terrain geometry (such as streamed water) lives in these
+        // buffers. Terrain blocks upload directly from snapshots into the arena.
         let vertex_capacity =
             world_buffer_capacity(m.vertices.len(), std::mem::size_of::<Vertex>());
         let vertex = crate::mem_stats::TrackedGpuBuffer::new(
@@ -3574,12 +3555,8 @@ impl Renderer {
         // Terrain vertices live in the persistent per-block arena. The shared
         // world buffer starts at the first non-terrain vertex and is only written
         // for scenery/water, leaving its unused terrain prefix untouched.
-        if terrain_vertex_end < m.vertices.len() {
-            queue.write_buffer(
-                &vertex,
-                (terrain_vertex_end * std::mem::size_of::<Vertex>()) as u64,
-                bytemuck::cast_slice(&m.vertices[terrain_vertex_end..]),
-            );
+        if !m.vertices.is_empty() {
+            queue.write_buffer(&vertex, 0, bytemuck::cast_slice(&m.vertices));
         }
         let index_capacity = world_buffer_capacity(m.indices.len(), std::mem::size_of::<u32>());
         let index = crate::mem_stats::TrackedGpuBuffer::new(
@@ -3789,7 +3766,7 @@ impl Renderer {
             object_coverage_view,
             center: m.center,
             lod: m.lod,
-            spans: m.spans,
+            spans,
             terrain_runs: Vec::new(),
             full_terrain_runs: Vec::new(),
             far_terrain_runs: Vec::new(),
@@ -4294,17 +4271,9 @@ impl Renderer {
             )?;
             upload.materials.release_gpu_source();
         }
-        let terrain_vertex_end = m.spans.iter()
-            .map(|span| span.vertex_start as usize + span.vertex_count as usize)
-            .max()
-            .unwrap_or(0);
-        let (terrain_blocks_kept, terrain_blocks_uploaded) = self.terrain_gpu.update_block_arena(
-            &self.device,
-            &self.queue,
-            &m.vertices,
-            &m.indices,
-            &mut m.spans,
-        )?;
+        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
+            self.terrain_gpu
+                .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
@@ -4382,19 +4351,14 @@ impl Renderer {
             m.local_scenery_unchanged,
             grass_atlas_state
         );
-        self.write_world_buffers(
-            &m.vertices,
-            &m.indices,
-            terrain_vertex_end,
-            m.terrain_end as usize,
-        );
+        self.write_world_buffers(&m.vertices, &m.indices);
         self.count = m.indices.len() as u32;
         self.center = m.center;
         self.tree_center = m.tree_center;
         self.detail = m.detail;
         self.lod = m.lod;
         self.local_scenery_skipped = m.local_scenery_skipped;
-        self.spans = m.spans;
+        self.spans = spans;
         self.terrain_end = m.terrain_end;
         self.object_start = m.object_start;
         self.water_start = m.water_start;
@@ -4413,13 +4377,9 @@ impl Renderer {
     /// indices are the same size to within a block, so recreating them meant a
     /// fresh allocation plus a full upload of the world's near geometry for a
     /// change of one block.
-    fn write_world_buffers(
-        &mut self,
-        vertices: &[Vertex],
-        indices: &[u32],
-        terrain_vertex_end: usize,
-        terrain_index_end: usize,
-    ) {
+    /// Upload the non-terrain geometry, growing its buffers only when needed.
+    /// Terrain lives in its separate persistent per-block GPU arena.
+    fn write_world_buffers(&mut self, vertices: &[Vertex], indices: &[u32]) {
         let vertex_bytes = std::mem::size_of_val(vertices) as u64;
         let index_bytes = std::mem::size_of_val(indices) as u64;
         if self.vertex_capacity < vertex_bytes {
@@ -4447,19 +4407,13 @@ impl Renderer {
                 crate::mem_stats::Category::Other,
             );
         }
-        if terrain_vertex_end < vertices.len() {
-            self.queue.write_buffer(
-                &self.vertex,
-                (terrain_vertex_end * std::mem::size_of::<Vertex>()) as u64,
-                bytemuck::cast_slice(&vertices[terrain_vertex_end..]),
-            );
+        if !vertices.is_empty() {
+            self.queue
+                .write_buffer(&self.vertex, 0, bytemuck::cast_slice(vertices));
         }
-        if terrain_index_end < indices.len() {
-            self.queue.write_buffer(
-                &self.index,
-                (terrain_index_end * std::mem::size_of::<u32>()) as u64,
-                bytemuck::cast_slice(&indices[terrain_index_end..]),
-            );
+        if !indices.is_empty() {
+            self.queue
+                .write_buffer(&self.index, 0, bytemuck::cast_slice(indices));
         }
     }
     fn draw_opaque(

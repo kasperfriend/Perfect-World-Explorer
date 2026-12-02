@@ -121,8 +121,10 @@ fn stitch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 pub struct Block {
     level: u8,
     cases: [u8; 4],
-    vertices: Vec<Vertex>,
+    vertices: std::sync::Arc<[Vertex]>,
     indices: std::sync::Arc<[u32]>,
+    /// Computed once when geometry enters residency; reused for GPU slot updates.
+    fingerprint: u64,
     /// World-space `[x0, y0, z0, x1, y1, z1]` of the block surface.
     bounds: [f32; 6],
 }
@@ -160,6 +162,17 @@ pub struct Span {
     pub bounds: [f32; 6],
 }
 
+/// Lightweight row-major snapshots for the renderer. Geometry stays shared
+/// with the residency cache instead of being copied into temporary mesh arrays.
+#[derive(Clone)]
+pub struct BlockSnapshot {
+    pub block: (usize, usize),
+    pub fingerprint: u64,
+    pub vertices: std::sync::Arc<[Vertex]>,
+    pub indices: std::sync::Arc<[u32]>,
+    pub bounds: [f32; 6],
+}
+
 /// Resident block geometry, owned across rebuilds so that entering blocks are
 /// the only ones meshed and evicted blocks release their vertices.
 #[derive(Default)]
@@ -169,6 +182,14 @@ pub struct Residency {
     // this diagnostic by walking the entire resident HashMap after every
     // crossing added a second O(resident blocks) pass to terrain rebuilds.
     triangles: u32,
+}
+
+fn geometry_fingerprint(vertices: &[Vertex], indices: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytemuck::cast_slice::<Vertex, u8>(vertices).hash(&mut hasher);
+    indices.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Residency {
@@ -193,7 +214,10 @@ impl Residency {
         true
     }
 
-    fn insert_block(&mut self, key: (usize, usize), block: Block) {
+    fn insert_block(&mut self, key: (usize, usize), mut block: Block) {
+        // Hash geometry once at insertion/remesh, not again for every resident
+        // block on every camera-window update.
+        block.fingerprint = geometry_fingerprint(&block.vertices, &block.indices);
         let new_triangles = (block.indices.len() / 3) as u32;
         if let Some(previous) = self.blocks.insert(key, block) {
             self.triangles = self
@@ -274,7 +298,7 @@ impl Residency {
                     Block {
                         level,
                         cases,
-                        vertices,
+                        vertices: vertices.into(),
                         indices: indices.into(),
                         bounds,
                     },
@@ -410,7 +434,7 @@ impl Residency {
                     Block {
                         level,
                         cases,
-                        vertices,
+                        vertices: vertices.into(),
                         indices: indices.into(),
                         bounds,
                     },
@@ -430,7 +454,7 @@ impl Residency {
                     Block {
                         level,
                         cases,
-                        vertices,
+                        vertices: vertices.into(),
                         indices: indices.into(),
                         bounds,
                     },
@@ -442,8 +466,33 @@ impl Residency {
         Ok(census)
     }
 
+    /// Snapshot resident blocks in deterministic row-major order without
+    /// concatenating their geometry into temporary CPU vertex/index buffers.
+    pub fn snapshot(&self, window: &crate::terrain_lod::Window) -> Vec<BlockSnapshot> {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for y in window.y0..window.y1 {
+            for x in window.x0..window.x1 {
+                let Some(block) = self.blocks.get(&(x, y)) else {
+                    continue;
+                };
+                if block.indices.is_empty() {
+                    continue;
+                }
+                blocks.push(BlockSnapshot {
+                    block: (x, y),
+                    fingerprint: block.fingerprint,
+                    vertices: std::sync::Arc::clone(&block.vertices),
+                    indices: std::sync::Arc::clone(&block.indices),
+                    bounds: block.bounds,
+                });
+            }
+        }
+        blocks
+    }
+
     /// Append the resident blocks of `window` to the terrain buffers in window
-    /// order and report the index range each one occupies.
+    /// order and report the index range each one occupies. Kept for CPU-only
+    /// callers and tests; production rendering uses `snapshot`.
     pub fn append(
         &self,
         window: &crate::terrain_lod::Window,
@@ -657,6 +706,34 @@ mod tests {
         assert_eq!((spans[0].start, spans[0].count), (0, 3));
         assert_eq!((spans[1].start, spans[1].count), (3, 3));
         assert_eq!(indices, vec![0, 1, 0, 2, 3, 2]);
+    }
+
+    #[test]
+    fn snapshots_share_resident_geometry_and_keep_a_stable_fingerprint() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 2, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+
+        let first = residency.snapshot(&win);
+        assert_eq!(first.len(), 2);
+        for snapshot in &first {
+            let resident = &residency.blocks[&snapshot.block];
+            assert!(std::sync::Arc::ptr_eq(&snapshot.vertices, &resident.vertices));
+            assert!(std::sync::Arc::ptr_eq(&snapshot.indices, &resident.indices));
+            assert_eq!(snapshot.fingerprint, resident.fingerprint);
+        }
+
+        let unchanged = residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| {
+                panic!("unchanged blocks must not be rebuilt")
+            })
+            .unwrap();
+        assert_eq!(unchanged.loaded + unchanged.remeshed, 0);
+        let second = residency.snapshot(&win);
+        assert_eq!(second[0].fingerprint, first[0].fingerprint);
+        assert!(std::sync::Arc::ptr_eq(&second[0].vertices, &first[0].vertices));
     }
 
     #[test]
