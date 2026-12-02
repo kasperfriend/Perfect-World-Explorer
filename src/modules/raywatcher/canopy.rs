@@ -285,7 +285,8 @@ mod gpu {
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
-        fog: [f32; 4],      // density, top height, visibility contrast, max view distance
+        fog: [f32; 4],      // density, top height, shaft occlusion contrast, fog max view distance
+        shaft: [f32; 4],    // independent density, brightness, reserved, reserved
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
@@ -340,7 +341,11 @@ mod gpu {
         dynamic_moon_depth_view: wgpu::TextureView,
         raw: crate::mem_stats::TrackedGpuTexture,
         raw_view: wgpu::TextureView,
+        raw_shafts: crate::mem_stats::TrackedGpuTexture,
+        raw_shafts_view: wgpu::TextureView,
         history: [crate::mem_stats::TrackedGpuTexture; 2],
+        history_shafts: [crate::mem_stats::TrackedGpuTexture; 2],
+        history_shafts_views: [wgpu::TextureView; 2],
         history_views: [wgpu::TextureView; 2],
         history_depth: [crate::mem_stats::TrackedGpuTexture; 2],
         history_depth_views: [wgpu::TextureView; 2],
@@ -446,6 +451,29 @@ mod gpu {
                 wgpu::TextureFormat::Rgba16Float,
             ),
         ];
+        let raw_shafts = tracked_texture(
+            device,
+            "raywatcher canopy directional shafts raw",
+            fog.0,
+            fog.1,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let history_shafts = [
+            tracked_texture(
+                device,
+                "raywatcher canopy directional shafts history A",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            tracked_texture(
+                device,
+                "raywatcher canopy directional shafts history B",
+                fog.0,
+                fog.1,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+        ];
         let history_depth = [
             tracked_texture(
                 device,
@@ -468,6 +496,11 @@ mod gpu {
             dynamic_sun_depth_view: dynamic_sun_depth.create_view(&Default::default()),
             dynamic_moon_depth_view: dynamic_moon_depth.create_view(&Default::default()),
             raw_view: raw.create_view(&Default::default()),
+            raw_shafts_view: raw_shafts.create_view(&Default::default()),
+            history_shafts_views: [
+                history_shafts[0].create_view(&Default::default()),
+                history_shafts[1].create_view(&Default::default()),
+            ],
             history_views: [
                 history[0].create_view(&Default::default()),
                 history[1].create_view(&Default::default()),
@@ -481,7 +514,9 @@ mod gpu {
             dynamic_sun_depth,
             dynamic_moon_depth,
             raw,
+            raw_shafts,
             history,
+            history_shafts,
             history_depth,
         };
         (targets, fog)
@@ -655,6 +690,7 @@ mod gpu {
                         wgpu::TextureSampleType::Depth,
                     ),
                     storage_entry(17, wgpu::TextureFormat::Rgba16Float),
+                    storage_entry(22, wgpu::TextureFormat::Rgba16Float),
                 ],
             });
             let dynamic_layout =
@@ -708,6 +744,9 @@ mod gpu {
                         ),
                         storage_entry(18, wgpu::TextureFormat::Rgba16Float),
                         storage_entry(19, wgpu::TextureFormat::R32Float),
+                        texture_entry(22, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                        texture_entry(23, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                        storage_entry(24, wgpu::TextureFormat::Rgba16Float),
                     ],
                 });
 
@@ -823,6 +862,11 @@ mod gpu {
                             2,
                             wgpu::ShaderStages::FRAGMENT,
                             wgpu::TextureSampleType::Depth,
+                        ),
+                        texture_entry(
+                            3,
+                            wgpu::ShaderStages::FRAGMENT,
+                            wgpu::TextureSampleType::Float { filterable: false },
                         ),
                     ],
                 });
@@ -1011,6 +1055,10 @@ mod gpu {
                         binding: 17,
                         resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_shafts_view),
+                    },
                 ],
             })
         }
@@ -1118,6 +1166,18 @@ mod gpu {
                         resource: wgpu::BindingResource::TextureView(
                             &self.targets.history_depth_views[history_write],
                         ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_shafts_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 23,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_read]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 24,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_write]),
                     },
                 ],
             })
@@ -1263,6 +1323,12 @@ mod gpu {
                     settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
+                shaft: [
+                    fog_extinction_coefficient(settings.canopy_shaft_density),
+                    settings.canopy_shaft_brightness,
+                    0.0,
+                    0.0,
+                ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
                     frame.frame,
@@ -1270,7 +1336,12 @@ mod gpu {
                     u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
-                celestial: [u32::from(sun_active), u32::from(moon_active), 0, 0],
+                celestial: [
+                    u32::from(sun_active),
+                    u32::from(moon_active),
+                    u32::from(settings.canopy_fog_enabled),
+                    u32::from(settings.canopy_shafts_enabled),
+                ],
             };
             queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
 
@@ -1537,6 +1608,10 @@ mod gpu {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(depth),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[self.history_index]),
+                    },
                 ],
             });
             let view = destination.create_view(&Default::default());
@@ -1583,6 +1658,7 @@ struct FogParams {
     moon_map_center: vec4<f32>,
     map_data: vec4<f32>,
     fog: vec4<f32>,
+    shaft: vec4<f32>,
     extents: vec4<u32>,
     quality: vec4<u32>,
     celestial: vec4<u32>,
@@ -1620,10 +1696,14 @@ fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 @group(0) @binding(15) var out_sun: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(16) var out_moon: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(17) var out_raw_fog: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(22) var out_shafts: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_history_fog: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(19) var out_history_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(20) var dynamic_sun_map: texture_depth_2d;
 @group(0) @binding(21) var dynamic_moon_map: texture_depth_2d;
+@group(0) @binding(22) var raw_shafts: texture_2d<f32>;
+@group(0) @binding(23) var history_shafts: texture_2d<f32>;
+@group(0) @binding(24) var out_history_shafts: texture_storage_2d<rgba16float, write>;
 
 @vertex
 fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(position) vec4<f32> {
@@ -1912,6 +1992,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let start_distance = clamp(fog.map_data.z, 0.0, max_distance);
     if max_distance <= start_distance {
         textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }
     let steps = max(fog.quality.y, 1u);
@@ -1919,21 +2000,25 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
     var previous_t = start_distance;
-    var transmittance = 1.0;
-    var scatter = vec3<f32>(0.0);
-    // Strength zero produces no shaft radiance, so avoid all map work in that case.
-    let shaft_enabled = fog.fog.z > 0.0;
-    let sun_on = fog.celestial.x != 0u && shaft_enabled;
-    let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;
-    // The view/light angles are constant for every sample on this pixel's ray.
-    // Evaluate the HG phase once per pixel rather than repeating pow() per step.
+    var fog_transmittance = 1.0;
+    var shaft_transmittance = 1.0;
+    var fog_scatter = vec3<f32>(0.0);
+    var shaft_scatter = vec3<f32>(0.0);
+    // These gates are deliberately independent: shafts do not require fog,
+    // and ambient fog never inherits the directional source's shadow mask.
+    let fog_enabled = fog.celestial.z != 0u;
+    let shafts_enabled = fog.celestial.w != 0u;
+    let sun_on = fog.celestial.x != 0u && shafts_enabled;
+    let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;
+    // A broad phase lobe keeps beams visible from side views, not only when
+    // looking almost directly toward the light source.
     var sun_phase = 0.0;
     if sun_on {
-        sun_phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.6) * 12.5663706;
+        sun_phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.25) * 12.5663706;
     }
     var moon_phase = 0.0;
     if moon_on {
-        moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
+        moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15) * 12.5663706;
     }
     for (var step = 0u; step < steps; step = step + 1u) {
         let u = (f32(step) + jitter) / f32(steps);
@@ -1943,43 +2028,61 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         previous_t = t;
         let world = fog.eye.xyz + ray_dir * t;
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
-        let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
-        if density <= 1e-6 { continue; }
-        // Ambient/environment in-scattering is isotropic and always present.
-        // Directional Sun/Moon terms add shafts but never gate the base fog.
-        var source = fog.ambient_colour.rgb;
-        if sun_on {
-            let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
-            let sun_origin = fog.sun_map_center.xyz
-                + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
-                + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
-            let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
-            let visibility = pow(
-                map_visibility(sun_map, sun_uv, sun_sample_depth)
-                    * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
-            source += fog.sun_colour.rgb * sun_phase * visibility;
+        let medium_noise = hash_noise(world, fog.quality.x);
+        let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);
+        let shaft_density = select(
+            0.0,
+            fog.shaft.x * height * medium_noise,
+            shafts_enabled && (sun_on || moon_on),
+        );
+        if fog_density <= 1e-6 && shaft_density <= 1e-6 { continue; }
+
+        // Fog is a separate isotropic environment layer.
+        if fog_density > 1e-6 {
+            let fog_attenuation = exp(-fog_density * segment);
+            fog_scatter += fog_transmittance * (1.0 - fog_attenuation) * fog.ambient_colour.rgb;
+            fog_transmittance *= fog_attenuation;
         }
-        if moon_on {
-            let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
-            let moon_origin = fog.moon_map_center.xyz
-                + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
-                + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
-            let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
-            let visibility = pow(
-                map_visibility(moon_map, moon_uv, moon_sample_depth)
-                    * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
-            source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+
+        // Directional light is integrated into its own additive radiance layer.
+        // Its density and brightness are independent of the fog controls.
+        if shaft_density > 1e-6 {
+            var directional_source = vec3<f32>(0.0);
+            if sun_on {
+                let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
+                let sun_origin = fog.sun_map_center.xyz
+                    + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
+                    + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
+                let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
+                let visibility = pow(
+                    map_visibility(sun_map, sun_uv, sun_sample_depth)
+                        * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
+                    max(fog.fog.z, 0.001),
+                );
+                directional_source += fog.sun_colour.rgb * sun_phase * visibility;
+            }
+            if moon_on {
+                let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
+                let moon_origin = fog.moon_map_center.xyz
+                    + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
+                    + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
+                let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
+                let visibility = pow(
+                    map_visibility(moon_map, moon_uv, moon_sample_depth)
+                        * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
+                    max(fog.fog.z, 0.001),
+                );
+                directional_source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+            }
+            let shaft_attenuation = exp(-shaft_density * segment);
+            shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation)
+                * directional_source * fog.shaft.y;
+            shaft_transmittance *= shaft_attenuation;
         }
-        let attenuation = exp(-density * segment);
-        scatter += transmittance * (1.0 - attenuation) * source;
-        transmittance *= attenuation;
-        if transmittance < 0.01 { break; }
+        if fog_transmittance < 0.01 && shaft_transmittance < 0.01 { break; }
     }
-    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(scatter, transmittance));
+    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(fog_scatter, fog_transmittance));
+    textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(shaft_scatter, 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1997,7 +2100,9 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     let current_depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
     let current = textureLoad(raw_fog, fog_pixel, 0);
+    let current_shafts = textureLoad(raw_shafts, fog_pixel, 0);
     var result = current;
+    var shaft_result = current_shafts;
 
     if temporal.flags.x != 0u && current_depth > 0.0 {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
@@ -2043,21 +2148,30 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
+                var shaft_lo = vec4<f32>(1e20);
+                var shaft_hi = vec4<f32>(-1e20);
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
                     for (var dx = -1; dx <= 1; dx = dx + 1) {
                         let tap = clamp(fog_pixel + vec2<i32>(dx, dy), vec2<i32>(0), vec2<i32>(i32(fw) - 1, i32(fh) - 1));
                         let sample_value = textureLoad(raw_fog, tap, 0);
+                        let sample_shafts = textureLoad(raw_shafts, tap, 0);
                         lo = min(lo, sample_value);
                         hi = max(hi, sample_value);
+                        shaft_lo = min(shaft_lo, sample_shafts);
+                        shaft_hi = max(shaft_hi, sample_shafts);
                     }
                 }
                 let old_value = textureLoad(history_fog, old_pixel, 0);
+                let old_shafts = textureLoad(history_shafts, old_pixel, 0);
                 let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
+                let clamped_old_shafts = clamp(old_shafts, shaft_lo - vec4<f32>(0.025), shaft_hi + vec4<f32>(0.025));
                 result = mix(current, clamped_old, 0.80);
+                shaft_result = mix(current_shafts, clamped_old_shafts, 0.80);
             }
         }
     }
     textureStore(out_history_fog, fog_pixel, result);
+    textureStore(out_history_shafts, fog_pixel, shaft_result);
     textureStore(out_history_depth, fog_pixel, vec4<f32>(current_depth, 0.0, 0.0, 0.0));
 }
 "#;
@@ -2066,6 +2180,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var fog_layer: texture_2d<f32>;
 @group(0) @binding(1) var fog_depth: texture_2d<f32>;
 @group(0) @binding(2) var src_depth: texture_depth_2d;
+@group(0) @binding(3) var shaft_layer: texture_2d<f32>;
 
 struct VOut { @builtin(position) pos: vec4<f32>, };
 
@@ -2104,11 +2219,13 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     // pixel instead of filtering across neighboring foliage silhouettes.
     if all(full_dim == fog_dim) {
         let value = textureLoad(fog_layer, pixel, 0);
-        return vec4<f32>(value.rgb, clamp(1.0 - value.a, 0.0, 1.0));
+        let shafts = textureLoad(shaft_layer, pixel, 0);
+        return vec4<f32>(value.rgb + shafts.rgb, clamp(1.0 - value.a, 0.0, 1.0));
     }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
     var scatter = vec3<f32>(0.0);
+    var shaft_scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -2128,18 +2245,21 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
+            let shafts = textureLoad(shaft_layer, tap, 0);
             scatter += value.rgb * weight;
+            shaft_scatter += shafts.rgb * weight;
             transmittance += value.a * weight;
             weight_sum += weight;
         }
     }
     if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
     scatter /= weight_sum;
+    shaft_scatter /= weight_sum;
     transmittance /= weight_sum;
     let opacity = clamp(1.0 - transmittance, 0.0, 1.0);
     // Premultiplied output: ONE / ONE_MINUS_SRC_ALPHA blending composes
     // scene*T + in-scatter without converting the accumulated radiance.
-    return vec4<f32>(scatter, opacity);
+    return vec4<f32>(scatter + shaft_scatter, opacity);
 }
 "#;
 }
