@@ -3402,6 +3402,14 @@ impl Renderer {
             .terrain_upload
             .take()
             .ok_or("initial terrain upload missing")?;
+        let terrain_stager = shared
+            .as_ref()
+            .map(|resources| std::sync::Arc::clone(&resources.terrain_stager))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::terrain_upload::TextureStager::new(&device),
+                ))
+            });
         let mut terrain_gpu = crate::terrain_gpu::TerrainGpu::new(
             &device,
             &queue,
@@ -3427,14 +3435,6 @@ impl Renderer {
         t.heights.trim();
         queue.submit(std::iter::empty());
         device.poll(wgpu::Maintain::Wait);
-        let terrain_stager = shared
-            .as_ref()
-            .map(|resources| std::sync::Arc::clone(&resources.terrain_stager))
-            .unwrap_or_else(|| {
-                std::sync::Arc::new(std::sync::Mutex::new(
-                    crate::terrain_upload::TextureStager::new(&device),
-                ))
-            });
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) =
             if let Some(resources) = shared.as_ref() {
                 (
