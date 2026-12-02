@@ -786,8 +786,11 @@ impl Renderer {
         // for index and vertex data on every frame. Recycle the previous frame's
         // chunks so routine UI updates do not keep creating D3D12 resources while
         // streamed world uploads / frame-generation presents are active.
+        // Reclaim chunks completed by prior queue submissions. `recall` uses
+        // async mapping; the normal frame submission drives those callbacks.
+        // Do not force a device-wide poll while building UI buffers, because it
+        // also runs unrelated application readback callbacks in this phase.
         self.staging_belt.recall();
-        let _ = device.poll(wgpu::Maintain::Poll);
 
         let screen_size_in_points = screen_descriptor.screen_size_in_points();
 

@@ -1055,7 +1055,6 @@ impl GpuFrameProfiler {
                     u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
                 });
                 drop(mapped);
-                slot.readback.unmap();
                 if let Some(sample) = gpu_frame_durations(&timestamps, self.timestamp_period_ns) {
                     self.queue_span_samples_ms.push(sample.queue_span_ms);
                     self.scene_samples_ms.push(sample.scene_ms);
@@ -1076,6 +1075,10 @@ impl GpuFrameProfiler {
             } else {
                 self.failed_samples = self.failed_samples.saturating_add(1);
             }
+            // A failed map_async callback can leave wgpu's local map range set.
+            // Reset it on both success and failure before making the slot reusable;
+            // otherwise the next sample can panic with "buffer is already mapped".
+            slot.readback.unmap();
             slot.busy = false;
         }
     }
