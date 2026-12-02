@@ -2970,6 +2970,14 @@ mod tests {
             // The platform gate is checked before the SDK probe, so off Windows
             // even a perfectly good Arc + SDK pair is disabled — and that is the
             // only thing testable here.
+            let vrr_off_platform = support_latency(
+                LatencyMode::Vrr,
+                FrameGenMethod::Fsr,
+                &amd_rx7900xtx(),
+                &full_sdk(),
+            );
+            assert!(!vrr_off_platform.is_available());
+            assert!(vrr_off_platform.reason().unwrap().contains("Windows"));
             let off_platform = support_latency(
                 LatencyMode::Xell,
                 FrameGenMethod::Off,
@@ -2980,6 +2988,30 @@ mod tests {
             assert!(off_platform.reason().unwrap().contains("Windows"));
             return;
         }
+        // Explicit VRR is available only for supported FSR/XeSS FG
+        // contexts; direct NGX keeps the FIFO fallback.
+        assert!(support_latency(
+            LatencyMode::Vrr,
+            FrameGenMethod::Fsr,
+            &amd_rx7900xtx(),
+            &full_sdk(),
+        )
+        .is_available());
+        assert!(support_latency(
+            LatencyMode::Vrr,
+            FrameGenMethod::Xess,
+            &nvidia_rtx4070(),
+            &full_sdk(),
+        )
+        .is_available());
+        assert!(!support_latency(
+            LatencyMode::Vrr,
+            FrameGenMethod::Dlss,
+            &nvidia_rtx4070(),
+            &full_sdk(),
+        )
+        .is_available());
+
         // No libxell.dll -> disabled, and the reason names the file.
         let no_sdk = support_latency(
             LatencyMode::Xell,
