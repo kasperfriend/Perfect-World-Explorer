@@ -182,9 +182,10 @@ impl FrameLatencyWaitable {
                     wait_disabled: Cell::new(false),
                 }
             } else {
-                crate::dlss::diag(
-                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: {})", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
-                );
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: {})",
+                    crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
+                ));
                 Self {
                     handle: Some(handle),
                     wait_disabled: Cell::new(false),
