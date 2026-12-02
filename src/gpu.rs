@@ -1938,6 +1938,10 @@ fn build(
     // than inventing a depth; `density_step` stays the single place that will
     // consume the recovered value.
     let grass_step = crate::grass_wind::density_step(None);
+    // Grass placement heights use the same paged/resident terrain reader as the
+    // terrain mesh builder. The pooled stitching refactor moved that reader into
+    // its worker closure; keep a separate reader for this sequential grass pass.
+    let mut terrain_reader = t.heights.reader();
     for area in &t.grass.areas {
         let half_x = area.width as f32 * area.grid * 0.5;
         let half_z = area.height as f32 * area.grid * 0.5;
