@@ -1846,10 +1846,11 @@ impl GpuPage {
         // to the pool; queue order keeps already-submitted draws ahead of reuse.
         drop(normal);
         drop(reflected);
+        let height = atlas_texture.size().height;
         Some(ReusableAtlas {
             texture: atlas_texture,
             format: atlas_format,
-            height: atlas_texture.size().height,
+            height,
             allocation: atlas_allocation,
         })
     }
