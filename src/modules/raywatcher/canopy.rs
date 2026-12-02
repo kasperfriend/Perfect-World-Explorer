@@ -968,6 +968,8 @@ mod gpu {
             self.sun_map_transform = None;
             self.moon_map_transform = None;
             self.previous_celestial_sources = None;
+            self.previous_fog_contributing = false;
+            self.previous_shafts_contributing = false;
             self.active = false;
         }
 
@@ -2780,6 +2782,17 @@ mod tests {
         ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
+        assert!(shader.contains("if fog.shaft.z > 0.5"));
+        assert!(shader.contains("let direction = shaft.light_dir.xyz;"));
+        assert!(!shader.contains("normalize(shaft.light_dir.xyz)"));
+        let temporal_start = shader
+            .split("fn temporal_fog(")
+            .nth(1)
+            .expect("temporal accumulation shader");
+        assert!(temporal_start.contains("if fog_current_enabled {"));
+        assert!(temporal_start.contains("if shaft_current_enabled {"));
+        assert!(temporal_start.contains("temporal.shaft_flags.y"));
+        assert!(temporal_start.contains("temporal.shaft_flags.z"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
         assert!(shader.contains("Leave off-map coordinates intact"));
