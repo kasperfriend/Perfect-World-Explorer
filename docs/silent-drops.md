@@ -6,8 +6,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 |---|---|
 | named | 9 |
 | unreachable | 0 |
-| probe | 41 |
-| fix | 6 |
+| probe | 44 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -49,12 +49,12 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
-| `src/objects.rs` | 251 | `ok-question` | **fix** | `let mut cache = cache.lock().ok()?;` |
-| `src/objects.rs` | 293 | `ok-question` | **fix** | `let canonical = path.canonicalize().ok()?;` |
-| `src/objects.rs` | 309 | `ok-question` | **fix** | `let metadata = std::fs::metadata(&part).ok()?;` |
-| `src/objects.rs` | 310 | `ok-question` | **fix** | `let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;` |
-| `src/objects.rs` | 320 | `ok-question` | **fix** | `).ok()?;` |
-| `src/objects.rs` | 346 | `ok-question` | **fix** | `let mut cache = cache.lock().ok()?;` |
+
+| `src/objects.rs` | 293 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
+| `src/objects.rs` | 309 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
+| `src/objects.rs` | 310 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;` |
+
+
 | `src/sky_gpu.rs` | 1550 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |

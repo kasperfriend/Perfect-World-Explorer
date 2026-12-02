@@ -248,7 +248,7 @@ static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>>
 
 fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
     let cache = GLOBAL_TEXTURE_CACHE.get()?;
-    let mut cache = cache.lock().ok()?;
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
     cache.touch(key);
     cache.get_shared(key)
@@ -258,10 +258,9 @@ fn global_texture_insert(key: String, texture: Arc<Texture>) {
     let cache = GLOBAL_TEXTURE_CACHE.get_or_init(|| {
         std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET))
     });
-    if let Ok(mut cache) = cache.lock() {
-        cache.begin_batch();
-        cache.store_shared(key, texture);
-    }
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.begin_batch();
+    cache.store_shared(key, texture);
 }
 
 /// One register row for a texture reference the client could not have
@@ -317,7 +316,7 @@ fn model_cache_namespace(path: &Path) -> Option<String> {
             modified.as_secs(),
             modified.subsec_nanos(),
             metadata.is_file() as u8
-        ).ok()?;
+        ).expect("writing a cache namespace to String cannot fail");
     }
     Some(stamp)
 }
@@ -343,7 +342,7 @@ fn parsed_model_size(model: &bmd::Model) -> usize {
 
 fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
     let cache = PARSED_MODEL_CACHE.get()?;
-    let mut cache = cache.lock().ok()?;
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
     let clock = cache.clock;
     let entry = cache.entries.get_mut(key)?;
@@ -361,7 +360,7 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
         bytes: 0,
         clock: 0,
     }));
-    let Ok(mut cache) = cache.lock() else { return; };
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.entries.contains_key(&key) { return; }
     while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
         let Some(oldest) = cache.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) else { break; };
