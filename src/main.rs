@@ -62,6 +62,7 @@ mod environment;
 mod far_trees_gpu;
 mod fog_matrix;
 mod foliage_mips;
+mod framegen_pacing;
 mod fsr;
 mod fsr1_gpu;
 #[allow(dead_code)]
