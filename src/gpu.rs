@@ -8317,6 +8317,9 @@ pub fn run(
     // transient hand-over problem (a swapchain still holding the window, a
     // resize in flight) is retryable without restarting.
     let mut framegen: Option<crate::fsr::FrameGeneration> = None;
+    // Caps application-rendered frames to refresh / effective FG multiplier.
+    // The vendor swapchain remains the only presentation owner.
+    let mut frame_pacer = crate::framegen_pacing::FramePacer::default();
     let mut fg_failed = false;
     let mut fg_fail_reason: Option<String> = None;
     let mut xess_framegen: Option<crate::xess::XessFrameGeneration> = None;
@@ -8816,6 +8819,42 @@ pub fn run(
                         crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
                     let frame_started = timing_enabled.then(Instant::now);
                     let pacing_wait_started = timing_enabled.then(Instant::now);
+                    // Refresh is supplied by winit for the monitor containing
+                    // this window. The selected/effective multiplier is the
+                    // same one passed to the vendor FG context below.
+                    let monitor_refresh_millihertz = window
+                        .current_monitor()
+                        .and_then(|monitor| monitor.refresh_rate_millihertz());
+                    let effective_multiplier = crate::effective_frame_multiplier(
+                        settings.frame_generation,
+                        settings.frame_multiplier,
+                        &gpu_facts,
+                        &sdk_report,
+                        monitor_refresh_millihertz,
+                    );
+                    let frame_generation_running = settings.frame_generation
+                        != crate::FrameGenMethod::Off
+                        && (framegen.is_some()
+                            || xess_framegen.is_some()
+                            || dlss_framegen.is_some());
+                    let target_base_fps = if frame_generation_running {
+                        monitor_refresh_millihertz.map(|refresh_millihz| {
+                            crate::framegen_pacing::max_base_fps(
+                                f64::from(refresh_millihz) / 1000.0,
+                                effective_multiplier.multiplier(),
+                                0.0,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    frame_pacer.set_target_fps(target_base_fps);
+                    // This is an automatic fixed-refresh cap. We deliberately
+                    // do not request tearing: FSR/XeSS own their proxy swapchains
+                    // and their present flags, and DLSS present order is vendor-
+                    // sensitive. Without positive VRR-path support from every
+                    // active SDK, FIFO remains the safe universal fallback.
+                    let _frame_pacer_wait_ms = frame_pacer.wait();
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -9036,9 +9075,6 @@ pub fn run(
                         dlss_fail_reason = None;
                     }
                     let multiplier_changed = settings.frame_multiplier != applied_frame_multiplier;
-                    let monitor_refresh_millihertz = window
-                        .current_monitor()
-                        .and_then(|monitor| monitor.refresh_rate_millihertz());
                     if settings.frame_generation != applied_frame_gen {
                         applied_frame_gen = settings.frame_generation;
                         fg_failed = false;
@@ -9058,13 +9094,6 @@ pub fn run(
                     }
                     // Preserve valid requests and otherwise use the highest
                     // preset this GPU/provider/refresh combination can serve.
-                    let effective_multiplier = crate::effective_frame_multiplier(
-                        settings.frame_generation,
-                        settings.frame_multiplier,
-                        &gpu_facts,
-                        &sdk_report,
-                        monitor_refresh_millihertz,
-                    );
                     let effective_multiplier_changed =
                         effective_multiplier != applied_effective_multiplier;
                     if effective_multiplier_changed {
