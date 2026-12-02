@@ -63,7 +63,7 @@ pub struct TerrainGpu {
     /// drawn as a single call each.
     near_args: crate::mem_stats::TrackedGpuBuffer,
     far_args: crate::mem_stats::TrackedGpuBuffer,
-    stager: crate::terrain_upload::TextureStager,
+    stager: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
     _availability: crate::mem_stats::TrackedGpuBuffer,
     near_capacity: u32,
     far_capacity: u32,
@@ -585,9 +585,12 @@ impl TerrainGpu {
         upload: &TerrainUpload,
         normal: &wgpu::Buffer,
         reflection: &wgpu::Buffer,
+        stager_shared: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
     ) -> Result<Self, String> {
         let m = &upload.materials;
-        let mut stager = crate::terrain_upload::TextureStager::new(device);
+        let mut stager = stager_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if m.textures.is_empty() {
             return Err("terrain has no textures".into());
         }
@@ -865,6 +868,7 @@ impl TerrainGpu {
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
             load_lightmaps(device, queue, &mut stager, t, m, mask_side)?;
         stager.flush(device, queue);
+        drop(stager);
         let settings = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain world settings"),
@@ -1172,7 +1176,7 @@ impl TerrainGpu {
             grass_light_bind,
             near_args: run_args("terrain near run args"),
             far_args: run_args("terrain far run args"),
-            stager,
+            stager: stager_shared,
             _availability: availability,
             near_capacity: 256,
             far_capacity: 256,
@@ -1256,14 +1260,18 @@ impl TerrainGpu {
         reflection: &wgpu::Buffer,
         upload: &TerrainUpload,
     ) -> Result<(), String> {
+        let mut stager = self
+            .stager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let masks = upload_masks(
             device,
             queue,
-            &mut self.stager,
+            &mut stager,
             &upload.materials,
             &self.tex_map,
         )?;
-        self.stager.flush(device, queue);
+        stager.flush(device, queue);
         self.mask_bytes = masks.bytes;
         self.bind = self.resources.bind(device, normal, &masks);
         self.reflect_bind = self.resources.bind(device, reflection, &masks);

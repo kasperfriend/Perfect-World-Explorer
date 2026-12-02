@@ -2769,6 +2769,8 @@ struct RendererShared {
     pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     scenery_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     sdr_blend_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// Device-owned upload buffer reused by every map-specific TerrainGpu.
+    terrain_stager: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
 }
 
 struct Renderer {
@@ -3408,6 +3410,7 @@ impl Renderer {
             &terrain_upload,
             &uniform,
             &reflected_uniform,
+            std::sync::Arc::clone(&terrain_stager),
         )?;
         let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
             terrain_gpu.update_block_arena(&device, &queue, &m.terrain_blocks)?;
@@ -3424,6 +3427,14 @@ impl Renderer {
         t.heights.trim();
         queue.submit(std::iter::empty());
         device.poll(wgpu::Maintain::Wait);
+        let terrain_stager = shared
+            .as_ref()
+            .map(|resources| std::sync::Arc::clone(&resources.terrain_stager))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::terrain_upload::TextureStager::new(&device),
+                ))
+            });
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) =
             if let Some(resources) = shared.as_ref() {
                 (
@@ -3612,6 +3623,7 @@ impl Renderer {
                 pipeline: std::sync::Arc::clone(&pipeline),
                 scenery_pipeline: std::sync::Arc::clone(&scenery_pipeline),
                 sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
+                terrain_stager: std::sync::Arc::clone(&terrain_stager),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
