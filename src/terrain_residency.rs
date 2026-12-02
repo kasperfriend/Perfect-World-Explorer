@@ -701,6 +701,30 @@ mod tests {
     }
 
     #[test]
+    fn persistent_stitch_workers_survive_a_panicking_block_builder() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 4, 1);
+        let failed = residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("fixture stitching panic")
+                },
+            )
+            .unwrap_err();
+        assert!(failed.contains("fixture stitching panic"), "{failed}");
+
+        let built = residency
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| {
+                Ok(block(x as f32))
+            })
+            .unwrap();
+        assert_eq!(built.loaded, 4);
+        assert_eq!(built.triangles, 4);
+    }
+
+    #[test]
     fn neighbor_stitch_changes_invalidate_an_unchanged_level() {
         let mut r = Residency::default();
         let win = window(0, 0, 2, 1);

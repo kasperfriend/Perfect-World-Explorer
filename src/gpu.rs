@@ -1717,7 +1717,6 @@ fn build(
     let terrain_width = t.width;
     let terrain_height = t.height;
     let terrain_spacing = t.grid_spacing;
-    let build_levels = std::sync::Arc::clone(&levels);
 
     // `0x77e250`: the resident set follows the window. Blocks that enter are
     // meshed at the level `0x77e360` picked, blocks whose level changed are
@@ -1764,7 +1763,6 @@ fn build(
                     night_diffuse: 0xffff_ffff,
                 });
             }
-            let _keep_levels_alive = &build_levels;
             Ok((
                 block_vertices,
                 surface.indices,
