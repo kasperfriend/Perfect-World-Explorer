@@ -722,7 +722,7 @@ impl FrameGeneration {
                 // real swapchain and only add latency). Waitable swapchains default
                 // to a one-frame cap, so raise it to two to keep one real/generated
                 // pair in flight without allowing a deeper CPU run-ahead queue.
-                let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+                let latency_hr = (*swapchain2).SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
                 if latency_hr < 0 {
                     // A waitable swapchain defaults to a one-frame latency.
                     // FSR needs room for its real/generated pair, so never wait
@@ -731,13 +731,13 @@ impl FrameGeneration {
                     // to pace. Running without the app-side wait is the safe
                     // fallback; FFX's own presenter continues to pace output.
                     super::diag(&format!(
-                        "[FSR FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); disabling the app-side wait to avoid a one-frame queue deadlock"
+                        "[FSR FG] SetMaximumFrameLatency({}) failed (HRESULT 0x{latency_hr:08x}); disabling the app-side wait to avoid a one-frame queue deadlock", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY
                     ));
                     (*swapchain2).Release();
                     None
                 } else {
                     super::diag(
-                        "[FSR FG] maximum proxy frame latency set to 2 (one generated-frame pair)",
+                        "[FSR FG] maximum proxy frame latency set to {} (one generated-frame pair)", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
                     );
                     let handle = (*swapchain2).GetFrameLatencyWaitableObject();
                     (*swapchain2).Release();
