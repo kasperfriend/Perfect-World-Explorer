@@ -1776,6 +1776,14 @@ impl WorldPageMeta {
         }
     }
 }
+fn framegen_world_upload_diag(frame_id: Option<usize>, stage: &str) {
+    if let Some(frame_id) = frame_id.filter(|&id| id < 3) {
+        crate::fsr::diag(&format!(
+            "[FSR FG] frame {frame_id} world GPU page upload: {stage}"
+        ));
+    }
+}
+
 impl GpuPage {
     pub fn release_cpu_ranges(&mut self) {
         self.placements.clear();
@@ -1810,6 +1818,29 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         page: Page,
     ) -> Self {
+        Self::upload_traced(device, queue, layout, sampler, normal, reflected, page, None)
+    }
+
+    fn upload_traced(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        normal: &wgpu::Buffer,
+        reflected: &wgpu::Buffer,
+        page: Page,
+        diagnostic_frame: Option<usize>,
+    ) -> Self {
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            &format!(
+                "unshared atlas upload entered (vertices={}, indices={}, atlas_bytes={}, used_height={})",
+                page.vertices.len(),
+                page.indices.len(),
+                page.atlas.len(),
+                page.used_height
+            ),
+        );
         assert!(
             page.shared_atlas.is_none(),
             "shared atlas requires upload_world"
@@ -1824,6 +1855,7 @@ impl GpuPage {
             Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
             None => wgpu::TextureFormat::Rgba8Unorm,
         };
+        framegen_world_upload_diag(diagnostic_frame, "atlas texture creation begin");
         let image = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(if compressed.is_some() {
                 "whole-world object atlas (native BC)"
@@ -1842,6 +1874,7 @@ impl GpuPage {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        framegen_world_upload_diag(diagnostic_frame, "atlas texture creation completed; texture writes begin");
         if let Some(compressed) = compressed {
             let block_bytes = compressed.format.bytes_per_block() as u32;
             for (mip_level, level) in compressed.levels.iter().enumerate() {
@@ -1901,6 +1934,7 @@ impl GpuPage {
                 height /= 2;
             }
         }
+        framegen_world_upload_diag(diagnostic_frame, "atlas texture writes completed");
         let atlas_bytes = compressed
             .map(|atlas| atlas.total_bytes)
             .unwrap_or_else(|| page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>());
@@ -1908,6 +1942,7 @@ impl GpuPage {
             crate::mem_stats::Category::ScenerAtlas,
             atlas_bytes as u64,
         ));
+        framegen_world_upload_diag(diagnostic_frame, "atlas allocation accounted; bind-group creation begin");
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1931,6 +1966,7 @@ impl GpuPage {
         };
         let normal = Arc::new(make(normal));
         let reflected = Arc::new(make(reflected));
+        framegen_world_upload_diag(diagnostic_frame, "bind groups created; RT thumbnail preparation begin");
         // Retain mip 2 (1024 x used_height/4, 32x32 px per 128px leaf tile) for
         // shared-atlas RT texture & 7x7 alpha cutout extraction. Only ~22 base atlases
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
@@ -1951,6 +1987,7 @@ impl GpuPage {
             // after extraction instead of duplicating the full RGBA allocation.
             Arc::new((SIDE, page.used_height, Vec::new()))
         };
+        framegen_world_upload_diag(diagnostic_frame, "RT thumbnail prepared; geometry upload begin");
         Self::geometry(
             device,
             page,
@@ -1959,6 +1996,7 @@ impl GpuPage {
             atlas_thumb,
             atlas_format,
             atlas_allocation,
+            diagnostic_frame,
         )
     }
     /// Upload only geometry for a reused atlas. Bind groups keep the exact
@@ -1972,11 +2010,30 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         existing: &[Self],
         page: Page,
+        diagnostic_frame: Option<usize>,
     ) -> Self {
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            &format!(
+                "upload_world entered (shared_atlas={:?}, existing_pages={}, vertices={}, indices={})",
+                page.shared_atlas,
+                existing.len(),
+                page.vertices.len(),
+                page.indices.len()
+            ),
+        );
         if let Some(source) = page.shared_atlas {
+            framegen_world_upload_diag(
+                diagnostic_frame,
+                &format!("shared-atlas lookup begin (source page {source})"),
+            );
             let source = existing
                 .get(source)
                 .expect("shared atlas must precede its geometry");
+            framegen_world_upload_diag(
+                diagnostic_frame,
+                "shared-atlas lookup completed; geometry construction begin",
+            );
             Self::geometry(
                 device,
                 page,
@@ -1985,9 +2042,19 @@ impl GpuPage {
                 Arc::clone(&source.atlas_thumb),
                 source.atlas_format,
                 Arc::clone(&source.atlas_allocation),
+                diagnostic_frame,
             )
         } else {
-            Self::upload(device, queue, layout, sampler, normal, reflected, page)
+            Self::upload_traced(
+                device,
+                queue,
+                layout,
+                sampler,
+                normal,
+                reflected,
+                page,
+                diagnostic_frame,
+            )
         }
     }
     pub fn atlas_format(&self) -> wgpu::TextureFormat {
@@ -2019,8 +2086,10 @@ impl GpuPage {
         mut atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
+        diagnostic_frame: Option<usize>,
     ) -> Self {
         use wgpu::util::DeviceExt;
+        framegen_world_upload_diag(diagnostic_frame, "geometry: ray-tracing triangle extraction begin");
         let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
             let atlas_h = page.atlas.len() / (SIDE * 4);
             extract_rt_triangles(
@@ -2042,6 +2111,10 @@ impl GpuPage {
             )
         };
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            &format!("geometry: ray-tracing triangle extraction completed (triangles={})", rt_triangles.len()),
+        );
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
             atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
@@ -2050,11 +2123,13 @@ impl GpuPage {
                 saved as f64 / (1024.0 * 1024.0)
             );
         }
+        framegen_world_upload_diag(diagnostic_frame, "geometry: vertex-buffer creation begin");
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("whole-world object vertices"),
             contents: bytemuck::cast_slice(&page.vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        framegen_world_upload_diag(diagnostic_frame, "geometry: vertex-buffer creation completed; index-buffer creation begin");
         let index_format = page_index_format(page.vertices.len());
         let (index, index_bytes_saved) = match index_format {
             wgpu::IndexFormat::Uint16 => {
@@ -2079,6 +2154,7 @@ impl GpuPage {
                 0,
             ),
         };
+        framegen_world_upload_diag(diagnostic_frame, "geometry: index-buffer creation completed");
         if index_bytes_saved > 0 {
             eprintln!(
                 "[MEM] scenery page indices u16 saved={:.2} MiB vertices={} indices={}",
@@ -2103,6 +2179,7 @@ impl GpuPage {
         drop(page.atlas);
         drop(page.mips);
         drop(page.compressed_atlas);
+        framegen_world_upload_diag(diagnostic_frame, "geometry: CPU upload-source buffers released");
         let released = vertex_bytes + index_bytes + atlas_bytes;
         if released >= 1024 * 1024 {
             eprintln!(
