@@ -2330,7 +2330,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-        }
+        })
     }
     pub fn index_bytes_saved(&self) -> u64 {
         self.index_bytes_saved
