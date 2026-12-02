@@ -535,17 +535,17 @@ impl Raywatcher {
                 plan::CANOPY_FOG_DISTANCE_RANGE.0..=plan::CANOPY_FOG_DISTANCE_RANGE.1,
             )
             .text("Fog distance (world units)")
-            .step_by(16.0)
-            .on_hover_text(
-                "Maximum camera-to-sample distance. The march still stops at visible geometry and the camera far plane. The 4096 default preserves the previous distance limit.",
-            ),
+            .step_by(16.0),
+        )
+        .on_hover_text(
+            "Maximum camera-to-sample distance. The march still stops at visible geometry and the camera far plane. The 4096 default preserves the previous distance limit.",
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_intensity, 0.0..=8.0)
-                .text("Ray strength")
-                .on_hover_text(
-                    "Higher values make sun/moon shafts brighter through alpha-cutout or translucent foliage. Opaque buildings and terrain remain blockers. Lower values give subtler shafts; bilinear edge smoothing stays enabled.",
-                ),
+                .text("Ray strength"),
+        )
+        .on_hover_text(
+            "Higher values make sun/moon shafts brighter through alpha-cutout or translucent foliage. Opaque buildings and terrain remain blockers. Lower values give subtler shafts; bilinear edge smoothing stays enabled.",
         );
         ui.horizontal(|ui| {
             ui.label("Fog resolution");
