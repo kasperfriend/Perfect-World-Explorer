@@ -44,8 +44,8 @@ use super::imp::{
 use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use winapi::shared::dxgi::{
     IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
 };
@@ -255,9 +255,7 @@ unsafe extern "C" fn frame_generation_dispatch_callback(
         super::diag("[FSR FG] frame-generation dispatch callback received a null parameter");
         return 1; // FFX_API_RETURN_ERROR
     }
-    let callback = unsafe {
-        &*(user_context as *const FfxFrameGenerationDispatchCallbackContext)
-    };
+    let callback = unsafe { &*(user_context as *const FfxFrameGenerationDispatchCallbackContext) };
     let frame_id = unsafe { (*params).frame_id };
     let header = unsafe { &(*params).header };
     let invocation = callback.invocation_count.fetch_add(1, Ordering::Relaxed);
@@ -827,6 +825,7 @@ impl FrameGeneration {
             queue: raw_queue,
             ring,
             fg_context,
+            dispatch_callback_context,
             swapchain_context,
             proxy,
             frame_latency_waitable,
@@ -1211,7 +1210,8 @@ impl FrameGeneration {
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} prepare begin (async workloads enabled; HUD-less buffer {})",
-                self.frame_index, self.compose_slot()
+                self.frame_index,
+                self.compose_slot()
             ));
         }
         let slot_index = self.ring.acquire("FSR FG")?;
