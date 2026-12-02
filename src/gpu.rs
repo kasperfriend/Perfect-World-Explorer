@@ -5114,9 +5114,10 @@ impl Renderer {
             .raywatcher_gpu
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
-        // Canopy shafts still need the compute BVH for their fixed light-space
-        // transmittance maps when the main transport uses DXR.
-        let skip_cpu_bvh = hardware_mode && !hardware_failed && !settings.canopy_fog_enabled;
+        // Either independent volumetric layer needs the compute BVH for its
+        // fixed light-space visibility maps when the main transport uses DXR.
+        let canopy_volumes_enabled = settings.canopy_fog_enabled || settings.canopy_shafts_enabled;
+        let skip_cpu_bvh = hardware_mode && !hardware_failed && !canopy_volumes_enabled;
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
