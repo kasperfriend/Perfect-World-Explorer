@@ -660,14 +660,20 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
   color=mix(fog,color,smoothstep(0.,0.08,d.y));
  }
  let night=clamp(p.sets.w,0.0,1.0);
- color=celestial(color,d,p.celestial,9,11,night);
- color=celestial(color,d,p.celestial2,10,12,night);
- // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
- // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
- // half extent in NDC; the host has already subtracted it (swelled by the night
- // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
- // rather than on the point the quad is emitted from.
- color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
+ // The sky backdrop fills the lower hemisphere with the horizon fog, but
+ // celestial sprites are overlays and must not be composited below the
+ // geometric horizon. Clip the discs, their halos/shine and every flare ghost
+ // against the same world-space horizon used by the sky skirt.
+ if d.y > 0.0 {
+  color=celestial(color,d,p.celestial,9,11,night);
+  color=celestial(color,d,p.celestial2,10,12,night);
+  // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
+  // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
+  // half extent in NDC; the host has already subtracted it (swelled by the night
+  // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
+  // rather than on the point the quad is emitted from.
+  color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
+ }
  return vec4<f32>(color,1.);
 }
 "#;
@@ -1755,6 +1761,8 @@ mod reflection_tests {
         assert!(SHADER.contains("textureSampleLevel(skies,smp,uv,disc,0.)"));
         assert!(SHADER.contains("shine_ramp("));
         assert!(SHADER.contains("if strength>0.0 && el>SUN_SHINE_HORIZON"));
+        assert!(SHADER.contains("if d.y > 0.0 {"));
+        assert!(SHADER.contains("color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(SHADER.contains("p.moon_glow.z>0.5"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
