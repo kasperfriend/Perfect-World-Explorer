@@ -263,7 +263,17 @@ struct TileDecode {
 
 /// One decoded block on its way back from a worker: its index in the tile and,
 /// when the decode succeeded, the `grid * grid` arrays.
-type BlockPayload = (usize, Result<(Vec<f32>, Vec<[i8; 3]>), String>);
+enum BlockOutput {
+    /// Full-precision samples for the explicit all-to-VRAM resident mode.
+    Decoded {
+        heights: Vec<f32>,
+        normals: Vec<[i8; 3]>,
+    },
+    /// Checksummed and compressed cache page; the ordered writer only performs I/O.
+    Encoded(terrain_store::EncodedBlock),
+}
+
+type BlockPayload = (usize, Result<BlockOutput, String>);
 
 
 /// One queued block decode. Tile data is shared and remains alive until every
@@ -271,6 +281,7 @@ type BlockPayload = (usize, Result<(Vec<f32>, Vec<[i8; 3]>), String>);
 struct DecodeTask {
     tile: std::sync::Arc<TileDecode>,
     block: usize,
+    encode_for_cache: bool,
     results: std::sync::mpsc::SyncSender<BlockPayload>,
 }
 
@@ -341,6 +352,14 @@ impl DecodeWorkerPool {
                                     task.tile.name, task.block
                                 )
                             })
+                        })
+                        .and_then(|(heights, normals)| {
+                            prepare_block_output(
+                                heights,
+                                normals,
+                                task.tile.grid,
+                                task.encode_for_cache,
+                            )
                         });
                         let _ = task.results.send((task.block, decoded));
                     }
@@ -409,6 +428,21 @@ fn decode_block_owned(
     ))
 }
 
+/// Compress/checksum a paged-cache block on the decode worker. The caller still
+/// writes the resulting bytes in row-major order, preserving the cache format.
+fn prepare_block_output(
+    heights: Vec<f32>,
+    normals: Vec<[i8; 3]>,
+    grid: usize,
+    encode_for_cache: bool,
+) -> Result<BlockOutput, String> {
+    if encode_for_cache {
+        terrain_store::encode_block(&heights, &normals, grid).map(BlockOutput::Encoded)
+    } else {
+        Ok(BlockOutput::Decoded { heights, normals })
+    }
+}
+
 /// Decode every block of one tile, handing the finished arrays to `insert` in
 /// block order.
 ///
@@ -425,9 +459,14 @@ fn terrain_decode_window_end(next_expected: usize, window: usize, blocks: usize)
     next_expected.saturating_add(window).min(blocks)
 }
 
-fn decode_blocks<F>(tile: &TileDecode, threads: usize, mut insert: F) -> Result<(), String>
+fn decode_blocks<F>(
+    tile: &TileDecode,
+    threads: usize,
+    encode_for_cache: bool,
+    mut insert: F,
+) -> Result<(), String>
 where
-    F: FnMut(usize, &[f32], &[[i8; 3]]) -> Result<(), String>,
+    F: FnMut(usize, BlockOutput) -> Result<(), String>,
 {
     if tile.blocks == 0 {
         return Ok(());
@@ -436,7 +475,13 @@ where
         let mut scratch = BlockScratch::default();
         for bi in 0..tile.blocks {
             decode_block(tile, &mut scratch, bi)?;
-            insert(bi, &scratch.heights, &scratch.normals)?;
+            let output = prepare_block_output(
+                std::mem::take(&mut scratch.heights),
+                std::mem::take(&mut scratch.normals),
+                tile.grid,
+                encode_for_cache,
+            )?;
+            insert(bi, output)?;
         }
         return Ok(());
     }
@@ -450,7 +495,13 @@ where
             let mut scratch = BlockScratch::default();
             for bi in 0..tile.blocks {
                 decode_block(tile, &mut scratch, bi)?;
-                insert(bi, &scratch.heights, &scratch.normals)?;
+                let output = prepare_block_output(
+                    std::mem::take(&mut scratch.heights),
+                    std::mem::take(&mut scratch.normals),
+                    tile.grid,
+                    encode_for_cache,
+                )?;
+                insert(bi, output)?;
             }
             return Ok(());
         }
@@ -460,7 +511,13 @@ where
         let mut scratch = BlockScratch::default();
         for bi in 0..tile.blocks {
             decode_block(tile, &mut scratch, bi)?;
-            insert(bi, &scratch.heights, &scratch.normals)?;
+            let output = prepare_block_output(
+                std::mem::take(&mut scratch.heights),
+                std::mem::take(&mut scratch.normals),
+                tile.grid,
+                encode_for_cache,
+            )?;
+            insert(bi, output)?;
         }
         return Ok(());
     }
@@ -486,6 +543,7 @@ where
             pool.submit(DecodeTask {
                 tile: std::sync::Arc::clone(&tile),
                 block,
+                encode_for_cache,
                 results: result_tx.clone(),
             })?;
             scheduled += 1;
@@ -510,8 +568,8 @@ where
         }
 
         if first_error.is_none() {
-            while let Some((heights, normals)) = pending.remove(&next_expected) {
-                if let Err(error) = insert(next_expected, &heights, &normals) {
+            while let Some(output) = pending.remove(&next_expected) {
+                if let Err(error) = insert(next_expected, output) {
                     first_error = Some(format!(
                         "{} block {}: {error}",
                         tile.name, next_expected
@@ -1068,13 +1126,20 @@ fn terrain(
                 cos_table: std::sync::Arc::clone(&cos_table),
                 blocks: per * per,
             };
-            decode_blocks(&tile, threads, |bi, heights, normals| {
+            decode_blocks(&tile, threads, !all_to_vram, |bi, output| {
                 let br = (si / subs_x) * per + bi / per;
                 let bc = (si % subs_x) * per + bi % per;
-                terrain_pages
+                let builder = terrain_pages
                     .as_mut()
-                    .expect("terrain builder present while parsing blocks")
-                    .block(bc, br, heights, normals)
+                    .expect("terrain builder present while parsing blocks");
+                match output {
+                    BlockOutput::Decoded { heights, normals } => {
+                        builder.block(bc, br, &heights, &normals)
+                    }
+                    BlockOutput::Encoded(encoded) => {
+                        builder.write_encoded_block(bc, br, encoded)
+                    }
+                }
             })?;
             eprintln!("Loaded terrain tile {}/{}: {}", si + 1, count, name);
             #[cfg(windows)]
