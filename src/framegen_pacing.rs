@@ -1,5 +1,5 @@
 //! Pure frame-generation pacing math. No platform or GPU dependencies.
- 
+
 /// Requested pacing policy. `Auto` is resolved once the best-effort VRR
 /// detection result is known.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,7 +27,11 @@ pub(crate) fn max_base_fps(refresh_hz: f64, multiplier: u32, vrr_margin_hz: f64)
     if !refresh_hz.is_finite() || refresh_hz <= 0.0 || multiplier == 0 {
         return 0.0;
     }
-    let margin = if vrr_margin_hz.is_finite() { vrr_margin_hz.max(0.0) } else { 0.0 };
+    let margin = if vrr_margin_hz.is_finite() {
+        vrr_margin_hz.max(0.0)
+    } else {
+        0.0
+    };
     ((refresh_hz - margin).max(0.0)) / f64::from(multiplier)
 }
 
@@ -46,8 +50,14 @@ pub(crate) fn generated_schedule(real_interval_ms: f64, multiplier: u32) -> Vec<
 
 /// Population standard deviation of present intervals, in milliseconds.
 pub(crate) fn judder_stddev(intervals_ms: &[f64]) -> f64 {
-    let values: Vec<f64> = intervals_ms.iter().copied().filter(|v| v.is_finite()).collect();
-    if values.is_empty() { return 0.0; }
+    let values: Vec<f64> = intervals_ms
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if values.is_empty() {
+        return 0.0;
+    }
     let mean = values.iter().sum::<f64>() / values.len() as f64;
     let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
     variance.sqrt()
@@ -56,9 +66,15 @@ pub(crate) fn judder_stddev(intervals_ms: &[f64]) -> f64 {
 /// Linearly interpolated percentile (0..=100); ignores non-finite samples.
 pub(crate) fn percentile(values: &[f64], percentile: f64) -> f64 {
     let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() { return 0.0; }
+    if sorted.is_empty() {
+        return 0.0;
+    }
     sorted.sort_by(f64::total_cmp);
-    let p = if percentile.is_finite() { percentile.clamp(0.0, 100.0) } else { 0.0 };
+    let p = if percentile.is_finite() {
+        percentile.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let rank = (p / 100.0) * (sorted.len() - 1) as f64;
     let low = rank.floor() as usize;
     let high = rank.ceil() as usize;
@@ -94,10 +110,16 @@ mod tests {
     #[test]
     fn auto_requires_positive_vrr_detection() {
         assert_eq!(choose_mode(PacingMode::Auto, Some(true)), PacingMode::Vrr);
-        assert_eq!(choose_mode(PacingMode::Auto, Some(false)), PacingMode::Fixed);
+        assert_eq!(
+            choose_mode(PacingMode::Auto, Some(false)),
+            PacingMode::Fixed
+        );
         assert_eq!(choose_mode(PacingMode::Auto, None), PacingMode::Fixed);
         assert_eq!(choose_mode(PacingMode::Vrr, None), PacingMode::Vrr);
-        assert_eq!(choose_mode(PacingMode::Fixed, Some(true)), PacingMode::Fixed);
+        assert_eq!(
+            choose_mode(PacingMode::Fixed, Some(true)),
+            PacingMode::Fixed
+        );
     }
 
     #[test]
@@ -107,7 +129,12 @@ mod tests {
         assert!((schedule[0] - 5.0).abs() < 1e-9);
         assert!((schedule[1] - 10.0).abs() < 1e-9);
         assert!((schedule[2] - 15.0).abs() < 1e-9);
-        let intervals = [schedule[0], schedule[1] - schedule[0], schedule[2] - schedule[1], 20.0 - schedule[2]];
+        let intervals = [
+            schedule[0],
+            schedule[1] - schedule[0],
+            schedule[2] - schedule[1],
+            20.0 - schedule[2],
+        ];
         assert!(judder_stddev(&intervals) < 1e-9);
     }
 
