@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-
 /// Monotonic base-frame limiter for fixed-refresh frame generation.
 ///
 /// The SDK swapchains remain the presentation owners. This limiter only keeps
@@ -126,7 +125,11 @@ pub(crate) fn judder_stddev(intervals_ms: &[f64]) -> f64 {
         return 0.0;
     }
     let mean = values.iter().sum::<f64>() / values.len() as f64;
-    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+    let variance = values
+        .iter()
+        .map(|v| (v - mean).powi(2))
+        .sum::<f64>()
+        / values.len() as f64;
     variance.sqrt()
 }
 
