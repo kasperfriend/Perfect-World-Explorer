@@ -946,10 +946,9 @@ impl FrameGeneration {
             frame_generation_callback: std::ptr::null_mut(),
             frame_generation_callback_user_context: std::ptr::null_mut(),
             frame_generation_enabled: enabled,
-            allow_async_workloads: enabled
-                && std::env::var("PW_FSRFG_ASYNC")
-                    .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-                    .unwrap_or(false),
+            // Enable FFX asynchronous workloads automatically with frame generation.
+            // The SDK owns its scheduling; no environment switch is exposed.
+            allow_async_workloads: enabled,
             // The scene without the UI. FFX extracts the UI as the difference
             // between it and `presentColor` (the presented frame, which does
             // contain it) and composites that extraction onto generated
