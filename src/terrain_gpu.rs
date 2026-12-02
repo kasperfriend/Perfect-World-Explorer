@@ -62,6 +62,7 @@ pub struct TerrainGpu {
     /// drawn as a single call each.
     near_args: crate::mem_stats::TrackedGpuBuffer,
     far_args: crate::mem_stats::TrackedGpuBuffer,
+    stager: crate::terrain_upload::TextureStager,
     _availability: crate::mem_stats::TrackedGpuBuffer,
     near_capacity: u32,
     far_capacity: u32,
@@ -369,6 +370,7 @@ impl TerrainGpu {
         reflection: &wgpu::Buffer,
     ) -> Result<Self, String> {
         let m = &upload.materials;
+        let mut stager = crate::terrain_upload::TextureStager::new(device);
         if m.textures.is_empty() {
             return Err("terrain has no textures".into());
         }
@@ -562,13 +564,14 @@ impl TerrainGpu {
                 let index = native_n[group];
                 native_n[group] += 1;
                 tex_map.push(index | ((group as u32 + 3) << 28));
-                crate::terrain_upload::upload(queue, &native_textures[group], &img.source, index)?;
-                // A submit bounds upload staging; a wait every eight sources
-                // also caps in-flight allocations on shared-memory adapters.
-                if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
-                    queue.submit(std::iter::empty());
-                    device.poll(wgpu::Maintain::Wait);
-                }
+                crate::terrain_upload::upload(
+                    device,
+                    queue,
+                    &mut stager,
+                    &native_textures[group],
+                    &img.source,
+                    index,
+                )?;
                 continue;
             }
             let (image, base_side, index, kind) = if img.w > 512 || img.h > 512 {
@@ -600,29 +603,25 @@ impl TerrainGpu {
             };
             let mut side = base_side;
             for mip in 0..=base_side.ilog2() {
-                queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: image,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: index,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                stager.write(
+                    device,
+                    queue,
+                    image,
                     &level,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some((side * 4) as u32),
-                        rows_per_image: Some(side as u32),
+                    side * 4,
+                    side,
+                    mip,
+                    wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: index,
                     },
                     wgpu::Extent3d {
                         width: side as u32,
                         height: side as u32,
                         depth_or_array_layers: 1,
                     },
-                );
+                )?;
                 if side <= 1 {
                     break;
                 }
@@ -644,16 +643,11 @@ impl TerrainGpu {
                 };
                 side = next;
             }
-            // wgpu keeps write_texture staging alive until submission. Bound
-            // peak memory even when maximum-quality terrain uses 1024px images.
-            if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
-                queue.submit(std::iter::empty());
-                device.poll(wgpu::Maintain::Wait);
-            }
         }
-        let masks = upload_masks(device, queue, m, &tex_map)?;
+        let masks = upload_masks(device, queue, &mut stager, m, &tex_map)?;
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
-            load_lightmaps(device, queue, t, m, mask_side)?;
+            load_lightmaps(device, queue, &mut stager, t, m, mask_side)?;
+        stager.flush(device, queue);
         let settings = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain world settings"),
@@ -960,6 +954,7 @@ impl TerrainGpu {
             grass_light_bind,
             near_args: run_args("terrain near run args"),
             far_args: run_args("terrain far run args"),
+            stager,
             _availability: availability,
             near_capacity: 256,
             far_capacity: 256,
@@ -1027,7 +1022,14 @@ impl TerrainGpu {
         reflection: &wgpu::Buffer,
         upload: &TerrainUpload,
     ) -> Result<(), String> {
-        let masks = upload_masks(device, queue, &upload.materials, &self.tex_map)?;
+        let masks = upload_masks(
+            device,
+            queue,
+            &mut self.stager,
+            &upload.materials,
+            &self.tex_map,
+        )?;
+        self.stager.flush(device, queue);
         self.mask_bytes = masks.bytes;
         self.bind = self.resources.bind(device, normal, &masks);
         self.reflect_bind = self.resources.bind(device, reflection, &masks);
@@ -1279,6 +1281,7 @@ fn pack_mask(values: &[u8], side: usize, encoding: &MaskEncoding) -> Result<Vec<
 fn upload_masks(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stager: &mut crate::terrain_upload::TextureStager,
     m: &crate::material::Materials,
     tex_map: &[u32],
 ) -> Result<MaskResources, String> {
@@ -1432,29 +1435,25 @@ fn upload_masks(
     let mut stream_offset = 0usize;
     let mut survey_id = 0usize;
     let flush_page = |page: &[u8], id: usize| {
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &masktex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: id as u32,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+        stager.write(
+            device,
+            queue,
+            &masktex,
             page,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(MASK_PAGE as u32),
-                rows_per_image: Some(MASK_PAGE as u32),
+            MASK_PAGE,
+            MASK_PAGE,
+            0,
+            wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: id as u32,
             },
             wgpu::Extent3d {
                 width: MASK_PAGE as u32,
                 height: MASK_PAGE as u32,
                 depth_or_array_layers: 1,
             },
-        );
+        )
     };
 
     let mut areas = Vec::new();
@@ -1490,14 +1489,10 @@ fn upload_masks(
                     src += count;
                     stream_offset += count;
                     if page_fill == page_bytes {
-                        flush_page(&page, page_id);
+                        flush_page(&page, page_id)?;
                         page_id += 1;
                         page.fill(0);
                         page_fill = 0;
-                        if page_id % 2 == 0 {
-                            queue.submit(std::iter::empty());
-                            device.poll(wgpu::Maintain::Wait);
-                        }
                     }
                 }
                 let id = survey_id as u32;
@@ -1518,15 +1513,11 @@ fn upload_masks(
         return Err("terrain packed-mask stream did not consume the surveyed corpus".into());
     }
     if page_fill != 0 {
-        flush_page(&page, page_id);
+        flush_page(&page, page_id)?;
         page_id += 1;
     }
     if page_id != if empty { 0 } else { pages } {
         return Err("terrain packed-mask upload page count mismatch".into());
-    }
-    if page_id != 0 {
-        queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
     }
 
     let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -1656,6 +1647,7 @@ fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEn
 fn load_lightmaps(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stager: &mut crate::terrain_upload::TextureStager,
     t: &Terrain,
     m: &crate::material::Materials,
     side: usize,
@@ -1800,30 +1792,26 @@ fn load_lightmaps(
                 let page = id / per_page + which * pages;
                 let x = (slot % per_row) * side;
                 let y = (slot / per_row) * side;
-                let write_tile = |data: &[u8], bytes_per_row: u32, rows_per_image: u32| {
-                    queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: x as u32,
-                                y: y as u32,
-                                z: page as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                let mut write_tile = |data: &[u8], bytes_per_row: u32, rows_per_image: u32| {
+                    stager.write(
+                        device,
+                        queue,
+                        &texture,
                         data,
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(bytes_per_row),
-                            rows_per_image: Some(rows_per_image),
+                        bytes_per_row as usize,
+                        rows_per_image as usize,
+                        0,
+                        wgpu::Origin3d {
+                            x: x as u32,
+                            y: y as u32,
+                            z: page as u32,
                         },
                         wgpu::Extent3d {
                             width: side as u32,
                             height: side as u32,
                             depth_or_array_layers: 1,
                         },
-                    );
+                    )
                 };
                 let dds = crate::model_dds::Dds::parse(raw)
                     .map_err(|e| format!("lightmap {}: {e}", path.display()))?;
@@ -1851,7 +1839,7 @@ fn load_lightmaps(
                 }
                 // Both upload backends must accept exactly the same records.
                 if bc {
-                    write_tile(dds.mips[0].bytes, (side / 4 * 8) as u32, (side / 4) as u32);
+                    write_tile(dds.mips[0].bytes, (side / 4 * 8) as u32, (side / 4) as u32)?;
                 } else {
                     let img = image::load_from_memory_with_format(raw, image::ImageFormat::Dds)
                         .map_err(|e| format!("lightmap {}: {e}", path.display()))?
@@ -1876,15 +1864,9 @@ fn load_lightmaps(
                             image::imageops::FilterType::Triangle,
                         )
                     };
-                    write_tile(img.as_raw(), (side * 4) as u32, side as u32);
+                    write_tile(img.as_raw(), (side * 4) as u32, side as u32)?;
                 }
             }
-        }
-        // write_texture staging belongs to wgpu until the next submission.
-        // Wait periodically to cap temporary upload memory on slower GPUs.
-        if si % 4 == 3 || si + 1 == t.subterrain_names.len() {
-            queue.submit(std::iter::empty());
-            device.poll(wgpu::Maintain::Wait);
         }
     }
     // An unbound area still owns an atlas slot, so fill it with a neutral tile
@@ -1897,37 +1879,27 @@ fn load_lightmaps(
             for which in 0..2usize {
                 let slot = id % per_page;
                 let page = id / per_page + which * pages;
-                queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: ((slot % per_row) * side) as u32,
-                            y: ((slot / per_row) * side) as u32,
-                            z: page as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                stager.write(
+                    device,
+                    queue,
+                    &texture,
                     &neutral,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(if bc {
-                            (side / 4 * 8) as u32
-                        } else {
-                            (side * 4) as u32
-                        }),
-                        rows_per_image: Some(if bc { (side / 4) as u32 } else { side as u32 }),
+                    if bc { side / 4 * 8 } else { side * 4 },
+                    if bc { side / 4 } else { side },
+                    0,
+                    wgpu::Origin3d {
+                        x: ((slot % per_row) * side) as u32,
+                        y: ((slot / per_row) * side) as u32,
+                        z: page as u32,
                     },
                     wgpu::Extent3d {
                         width: side as u32,
                         height: side as u32,
                         depth_or_array_layers: 1,
                     },
-                );
+                )?;
             }
         }
-        queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
     }
     eprintln!(
         "Loaded {} terrain lightmap areas ({} with authored night maps, {} day-only, {} unbound) at {}px ({})",
@@ -2207,14 +2179,15 @@ mod tests {
         ))
         .unwrap();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut stager = crate::terrain_upload::TextureStager::new(&device);
         let mut m = crate::material::cutoff_mask_fixture();
-        let full = upload_masks(&device, &queue, &m, &[0]).unwrap();
+        let full = upload_masks(&device, &queue, &mut stager, &m, &[0]).unwrap();
         // All 400 synthetic masks are single-value planes: they need no R8
         // pixel storage, only one descriptor and one packed palette word each.
         assert_eq!(full.bytes, 16 + 400 * 16 + 400 * 4);
         drop(full);
         let near = m.take_window(Some([2, 3, 5, 6]));
-        let compact = upload_masks(&device, &queue, &near, &[0]).unwrap();
+        let compact = upload_masks(&device, &queue, &mut stager, &near, &[0]).unwrap();
         assert_eq!(compact.bytes, 16 + 9 * 16 + 9 * 4);
         // Read actual GPU records: cold global IDs must be empty, not aliased
         // to a neighbouring area; retained layers must use compact mask slots.
@@ -2284,7 +2257,7 @@ mod tests {
         // A camera beyond the map has no layers but still needs a valid binding.
         let mut fixture = crate::material::cutoff_mask_fixture();
         let empty = fixture.take_window(Some([0, 0, 0, 0]));
-        let empty_gpu = upload_masks(&device, &queue, &empty, &[0]).unwrap();
+        let empty_gpu = upload_masks(&device, &queue, &mut stager, &empty, &[0]).unwrap();
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
         device.poll(wgpu::Maintain::Wait);
         assert!(pollster::block_on(device.pop_error_scope()).is_none());
