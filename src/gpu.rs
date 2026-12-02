@@ -8682,6 +8682,12 @@ pub fn run(
     let mut last_mem_report = Instant::now();
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
+    // NVAPI is optional. A positive result is used only in Auto mode; if the
+    // driver/API is unavailable or the current monitor cannot be resolved,
+    // the safe fixed-refresh FIFO path remains active.
+    #[cfg(windows)]
+    let mut nvapi_vrr_detector = crate::framegen_pacing::NvidiaVrrDetector::new();
+    let mut last_auto_vrr_report: Option<(String, Option<bool>)> = None;
     event_loop
         .run(move |event, target| match event {
             Event::WindowEvent { event, window_id } if window_id == window.id() => {
@@ -8825,9 +8831,41 @@ pub fn run(
                     // Refresh is supplied by winit for the monitor containing
                     // this window. The selected/effective multiplier is the
                     // same one passed to the vendor FG context below.
-                    let monitor_refresh_millihertz = window
-                        .current_monitor()
+                    let current_monitor = window.current_monitor();
+                    let monitor_refresh_millihertz = current_monitor
+                        .as_ref()
                         .and_then(|monitor| monitor.refresh_rate_millihertz());
+                    let monitor_display_name =
+                        current_monitor.as_ref().and_then(|monitor| monitor.name());
+                    #[cfg(windows)]
+                    let nvapi_vrr_enabled = nvapi_vrr_detector.as_mut().and_then(|detector| {
+                        detector.is_vrr_enabled(monitor_display_name.as_deref())
+                    });
+                    #[cfg(not(windows))]
+                    let nvapi_vrr_enabled: Option<bool> = None;
+                    if settings.latency == crate::LatencyMode::Auto {
+                        let display_key = monitor_display_name
+                            .clone()
+                            .unwrap_or_else(|| "<unknown display>".to_string());
+                        let status = (display_key.clone(), nvapi_vrr_enabled);
+                        if last_auto_vrr_report.as_ref() != Some(&status) {
+                            match nvapi_vrr_enabled {
+                                Some(true) => crate::diag!(
+                                    TimingFrame,
+                                    "Auto latency: NVIDIA NVAPI reports VRR enabled on {display_key}"
+                                ),
+                                Some(false) => crate::diag!(
+                                    TimingFrame,
+                                    "Auto latency: NVIDIA NVAPI reports VRR disabled on {display_key}; using fixed-refresh pacing"
+                                ),
+                                None => crate::diag!(
+                                    TimingFrame,
+                                    "Auto latency: active-display VRR state unavailable for {display_key}; using fixed-refresh pacing"
+                                ),
+                            }
+                            last_auto_vrr_report = Some(status);
+                        }
+                    }
                     let effective_multiplier = crate::effective_frame_multiplier(
                         settings.frame_generation,
                         settings.frame_multiplier,
@@ -8838,7 +8876,10 @@ pub fn run(
                     // VRR is an explicit user choice in Graphics -> Latency.
                     // Only FSR/XeSS expose a documented proxy-swapchain
                     // tearing path; exclusive fullscreen is excluded.
-                    let prefer_vrr = settings.latency == crate::LatencyMode::Vrr
+                    let vrr_requested = settings.latency == crate::LatencyMode::Vrr
+                        || (settings.latency == crate::LatencyMode::Auto
+                            && nvapi_vrr_enabled == Some(true));
+                    let prefer_vrr = vrr_requested
                         && (match settings.frame_generation {
                             // AMD's FSR swapchain documents VRR/tearing only
                             // for fullscreen presentation; borderless qualifies.
