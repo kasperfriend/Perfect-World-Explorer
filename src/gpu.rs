@@ -1833,7 +1833,7 @@ fn build(
             }
         },
         move |x, y, level, cases| {
-            let surface = crate::terrain_lod::block_surface(level, cases);
+            let surface = crate::terrain_lod::block_surface_cached(level, cases);
             let mut terrain_reader = terrain_heights.reader();
             let mut block_vertices = Vec::with_capacity(surface.grid.len());
             let mut low = [f32::INFINITY; 3];
