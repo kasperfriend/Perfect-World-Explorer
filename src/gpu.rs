@@ -678,6 +678,18 @@ fn elapsed_ms(started: Option<Instant>) -> f64 {
     started.map_or(0.0, |at| at.elapsed().as_secs_f64() * 1000.0)
 }
 
+/// Keep early FSR crash reports useful without emitting a line every frame.
+fn fsr_framegen_stage_diag(framegen: Option<&crate::fsr::FrameGeneration>, stage: &str) {
+    if let Some(fg) = framegen {
+        let frame_id = fg.frames_presented();
+        if frame_id < 3 {
+            crate::fsr::diag(&format!(
+                "[FSR FG] frame {frame_id} main-loop stage: {stage}"
+            ));
+        }
+    }
+}
+
 /// Preserve the actual elapsed time for temporal vendor inputs. Camera
 /// motion intentionally uses a shorter capped delta after a hitch so a window
 /// drag or debugger pause cannot teleport the viewer, but temporal upscalers
@@ -8974,6 +8986,7 @@ pub fn run(
                     if let Some(session) = latency.as_mut() {
                         session.begin_frame();
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "resumed after pacing waits");
                     let pacing_wait_ms = elapsed_ms(pacing_wait_started);
                     // The ordinary wgpu surface remains FIFO in every mode.
                     // VRR is applied only to the FSR/XeSS-owned proxy swapchains;
@@ -9417,6 +9430,7 @@ pub fn run(
                             }
                         }
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "frame-generation lifecycle checks complete");
                     // Latency transitions. The owner rule decides whether the
                     // viewer runs XeLL itself, leaves it to XeSS Frame
                     // Generation, or does not run it at all.
@@ -9950,6 +9964,7 @@ pub fn run(
                         None
                     };
                     let surface_acquire_cpu_ms = elapsed_ms(surface_acquire_started);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "render target selection complete");
                     if framegen.is_some() || xess_framegen.is_some() || dlss_framegen.is_some() || frame.is_some() {
                             // Begin both clocks only after a valid render target is
                             // available. Failed redraws must not shorten the next
@@ -10043,6 +10058,7 @@ pub fn run(
                             // stay sharp regardless of the 3D resolution scale.
                             let composed_view=if whole_frame_gamma {Some(display_gamma.as_ref().unwrap().view())} else if let Some(encode)=present_encode.as_ref() {Some(encode.view())} else {None};
                             let scene_view=composed_view.as_ref().unwrap_or(final_view);
+                            fsr_framegen_stage_diag(framegen.as_ref(), "frame render resources selected");
                             // The scaled render target is deliberately lazy. Allocate it
                             // only once a frame is actually being rendered, before either
                             // sRGB or raw views (and any later upscaler/Raywatcher texture)
@@ -10124,6 +10140,7 @@ pub fn run(
                                 camera_jumped,
                             );
                             let scene_cpu_ms = elapsed_ms(scene_cpu_started);
+                            fsr_framegen_stage_diag(framegen.as_ref(), "world renderer completed");
                             let raywatcher_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
                                 profiler.mark(
@@ -10171,6 +10188,7 @@ pub fn run(
                             }
                             let raywatcher_cpu_ms =
                                 raywatcher_plan_cpu_ms + elapsed_ms(raywatcher_cpu_started);
+                            fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
                             let upscaler_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
@@ -10216,6 +10234,7 @@ pub fn run(
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness);
                             }
                             let upscaler_cpu_ms = elapsed_ms(upscaler_cpu_started);
+                            fsr_framegen_stage_diag(framegen.as_ref(), "upscaler phase completed");
                             // When frame generation separates the UI from the scene,
                             // finish any gamma ramp / UNORM encode into `final_view`
                             // (`fg.compose_view()`) *before* `fg.prepare` copies it to
