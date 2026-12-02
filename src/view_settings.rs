@@ -245,12 +245,11 @@ pub struct ViewSettings {
     /// give XeSS the same control the other two providers have is to sharpen
     /// its output ourselves. Applies while `upscaling` is `xess`.
     pub xess_sharpness: f32,
-    /// Graphics: presentation/latency strategy. `vsync` keeps the
-    /// previous FIFO behavior, `xell` enables Intel Xe Low Latency when its
-    /// context can be owned independently (XeSS-FG owns its required context),
-    /// and `vrr` requests DXGI tearing-enabled presentation for FSR/XeSS-FG
-    /// proxy swapchains only. VRR is an explicit user choice because the OS
-    /// does not expose a reliable per-monitor VRR-range query.
+    /// Graphics: presentation/latency strategy. `auto` uses NVIDIA NVAPI
+    /// to positively detect VRR on the active display when available and
+    /// otherwise keeps fixed-refresh FIFO pacing. `vsync` always keeps FIFO,
+    /// `xell` enables Intel Xe Low Latency, and `vrr` is the explicit DXGI
+    /// tearing-present override for supported FSR/XeSS-FG proxy swapchains.
     pub latency: LatencyMode,
     /// Graphics: folder to load the vendor upscaling SDKs from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, or `<exe>\sdk\` beside the viewer. The SDKs are
@@ -354,7 +353,7 @@ impl Default for ViewSettings {
             xess_sharpness: 0.35,
             upscale_sdk_dir: String::new(),
             raywatcher: String::new(),
-            latency: LatencyMode::Vsync,
+            latency: LatencyMode::Auto,
             // Both overrides default to the client's own behaviour; the World
             // tab offers them only so the recovered sets and particle
             // constants can be inspected anywhere.
@@ -1316,7 +1315,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(s.upscale_quality, crate::UpscaleQuality::Quality);
         assert_eq!(s.frame_generation, crate::FrameGenMethod::Off);
         assert_eq!(s.upscale_sdk_dir, "");
-        assert_eq!(s.latency, LatencyMode::Vsync);
+        assert_eq!(s.latency, LatencyMode::Auto);
         let re_encoded = s.encode();
         // `bloom_tint` is the one legacy key whose value is re-encoded in a
         // different spelling (hex input, decimal output).
@@ -1342,7 +1341,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(defaults.upscale_quality, crate::UpscaleQuality::Quality);
         assert_eq!(defaults.frame_generation, crate::FrameGenMethod::Off);
         assert_eq!(defaults.upscale_sdk_dir, "");
-        assert_eq!(defaults.latency, LatencyMode::Vsync);
+        assert_eq!(defaults.latency, LatencyMode::Auto);
         let s = ViewSettings::decode(
             "upscaling=dlss\nupscale_quality=performance\nframe_generation=dlss\n\
              upscale_sdk_dir=D:\\vendor-sdks\n",
@@ -1442,7 +1441,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
     /// its latency setting must not lose its present path).
     #[test]
     fn latency_settings_round_trip() {
-        assert_eq!(ViewSettings::default().latency, LatencyMode::Vsync);
+        assert_eq!(ViewSettings::default().latency, LatencyMode::Auto);
         for mode in LatencyMode::ALL {
             let text = format!("latency={}\n", mode.token());
             let decoded = ViewSettings::decode(&text);
