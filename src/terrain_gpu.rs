@@ -52,6 +52,7 @@ pub struct TerrainGpu {
     bind: wgpu::BindGroup,
     reflect_bind: wgpu::BindGroup,
     far: Option<FarGpu>,
+    near_arena: TerrainBlockArena,
     resources: MaterialBindings,
     tex_map: Vec<u32>,
     mask_bytes: usize,
@@ -83,6 +84,227 @@ pub type FarMesh = (
     Vec<u32>,
     Vec<crate::terrain_residency::Span>,
 );
+
+/// Fixed-size per-block geometry slots. A camera-window crossing keeps every
+/// unchanged block in its existing slot; only entering/remeshed blocks upload.
+/// Indices are rebased once into their slot, so each block remains an independent
+/// indexed draw range without rebuilding a contiguous world mesh on the GPU.
+const TERRAIN_BLOCK_VERTEX_CAPACITY: usize =
+    (crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1);
+const TERRAIN_BLOCK_INDEX_CAPACITY: usize =
+    crate::terrain_lod::CELLS * crate::terrain_lod::CELLS * 6;
+const TERRAIN_ARENA_INITIAL_SLOTS: usize = 128;
+const TERRAIN_ARENA_MAX_SLOTS: usize = 625;
+
+struct TerrainArenaEntry {
+    slot: usize,
+    fingerprint: u64,
+}
+
+struct TerrainBlockArena {
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
+    capacity: usize,
+    free_slots: Vec<usize>,
+    resident: std::collections::HashMap<(usize, usize), TerrainArenaEntry>,
+}
+
+impl TerrainBlockArena {
+    fn new(device: &wgpu::Device, capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, TERRAIN_ARENA_MAX_SLOTS);
+        let vertex = Self::vertex_buffer(device, capacity);
+        let index = Self::index_buffer(device, capacity);
+        Self {
+            vertex,
+            index,
+            capacity,
+            free_slots: (0..capacity).rev().collect(),
+            resident: std::collections::HashMap::new(),
+        }
+    }
+
+    fn vertex_buffer(device: &wgpu::Device, slots: usize) -> crate::mem_stats::TrackedGpuBuffer {
+        crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("persistent terrain block vertex arena"),
+                size: (slots * TERRAIN_BLOCK_VERTEX_CAPACITY
+                    * std::mem::size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        )
+    }
+
+    fn index_buffer(device: &wgpu::Device, slots: usize) -> crate::mem_stats::TrackedGpuBuffer {
+        crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("persistent terrain block index arena"),
+                size: (slots * TERRAIN_BLOCK_INDEX_CAPACITY * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        )
+    }
+
+    fn grow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        required: usize,
+    ) -> Result<(), String> {
+        if required <= self.capacity {
+            return Ok(());
+        }
+        if required > TERRAIN_ARENA_MAX_SLOTS {
+            return Err(format!(
+                "terrain window requires {required} GPU block slots; maximum is {TERRAIN_ARENA_MAX_SLOTS}"
+            ));
+        }
+        let doubled = self.capacity.saturating_mul(2).max(1);
+        let new_capacity = doubled.max(required).min(TERRAIN_ARENA_MAX_SLOTS);
+        let vertex = Self::vertex_buffer(device, new_capacity);
+        let index = Self::index_buffer(device, new_capacity);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("grow persistent terrain block arena"),
+        });
+        encoder.copy_buffer_to_buffer(&self.vertex, 0, &vertex, 0, self.vertex.size());
+        encoder.copy_buffer_to_buffer(&self.index, 0, &index, 0, self.index.size());
+        queue.submit(Some(encoder.finish()));
+        self.vertex = vertex;
+        self.index = index;
+        self.free_slots.extend((self.capacity..new_capacity).rev());
+        self.capacity = new_capacity;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[Vertex],
+        indices: &[u32],
+        spans: &mut [crate::terrain_residency::Span],
+    ) -> Result<(usize, usize), String> {
+        use std::hash::{Hash, Hasher};
+
+        let live: std::collections::HashSet<_> = spans.iter().map(|span| span.block).collect();
+        let removed: Vec<_> = self
+            .resident
+            .keys()
+            .filter(|key| !live.contains(key))
+            .copied()
+            .collect();
+        for key in removed {
+            if let Some(entry) = self.resident.remove(&key) {
+                self.free_slots.push(entry.slot);
+            }
+        }
+
+        self.grow(device, queue, live.len())?;
+        let mut kept = 0usize;
+        let mut uploaded = 0usize;
+        for span in spans {
+            let vertex_start = span.vertex_start as usize;
+            let vertex_count = span.vertex_count as usize;
+            let index_start = span.start as usize;
+            let index_count = span.count as usize;
+            let vertex_end = vertex_start
+                .checked_add(vertex_count)
+                .ok_or("terrain block vertex range overflow")?;
+            let index_end = index_start
+                .checked_add(index_count)
+                .ok_or("terrain block index range overflow")?;
+            let block_vertices = vertices
+                .get(vertex_start..vertex_end)
+                .ok_or_else(|| format!("terrain block {:?} has an invalid vertex range", span.block))?;
+            let block_indices = indices
+                .get(index_start..index_end)
+                .ok_or_else(|| format!("terrain block {:?} has an invalid index range", span.block))?;
+            if vertex_count > TERRAIN_BLOCK_VERTEX_CAPACITY
+                || index_count > TERRAIN_BLOCK_INDEX_CAPACITY
+            {
+                return Err(format!(
+                    "terrain block {:?} exceeds its fixed GPU slot ({} vertices, {} indices)",
+                    span.block, vertex_count, index_count
+                ));
+            }
+
+            // The CPU mesh stores world-local indices. Hash their per-block
+            // values, not their transient concatenation offset, so a camera pan
+            // cannot invalidate a block merely by changing its CPU base index.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytemuck::cast_slice::<Vertex, u8>(block_vertices).hash(&mut hasher);
+            for &index in block_indices {
+                let local = (index as usize)
+                    .checked_sub(vertex_start)
+                    .filter(|&local| local < vertex_count)
+                    .ok_or_else(|| format!("terrain block {:?} contains an out-of-range index", span.block))?;
+                (local as u32).hash(&mut hasher);
+            }
+            let fingerprint = hasher.finish();
+
+            let existing = self.resident.get(&span.block).map(|entry| (entry.slot, entry.fingerprint));
+            let slot = match existing {
+                Some((slot, previous)) => {
+                    if previous == fingerprint {
+                        kept += 1;
+                        span.start = (slot * TERRAIN_BLOCK_INDEX_CAPACITY) as u32;
+                        continue;
+                    }
+                    slot
+                }
+                None => self.free_slots.pop().ok_or("terrain block arena slot allocator exhausted")?,
+            };
+
+            let vertex_slot = slot * TERRAIN_BLOCK_VERTEX_CAPACITY;
+            let index_slot = slot * TERRAIN_BLOCK_INDEX_CAPACITY;
+            if !block_vertices.is_empty() {
+                queue.write_buffer(
+                    &self.vertex,
+                    (vertex_slot * std::mem::size_of::<Vertex>()) as u64,
+                    bytemuck::cast_slice(block_vertices),
+                );
+            }
+            let mut rebased = Vec::with_capacity(index_count);
+            for &index in block_indices {
+                let local = index as usize - vertex_start;
+                rebased.push((vertex_slot + local) as u32);
+            }
+            if !rebased.is_empty() {
+                queue.write_buffer(
+                    &self.index,
+                    (index_slot * std::mem::size_of::<u32>()) as u64,
+                    bytemuck::cast_slice(&rebased),
+                );
+            }
+            self.resident.insert(
+                span.block,
+                TerrainArenaEntry {
+                    slot,
+                    fingerprint,
+                },
+            );
+            span.start = index_slot as u32;
+            uploaded += 1;
+        }
+        Ok((kept, uploaded))
+    }
+
+    fn mesh(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        (
+            &self.vertex,
+            &self.index,
+            (self.capacity * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+        )
+    }
+}
+
 struct FarGpu {
     vertex: crate::mem_stats::TrackedGpuBuffer,
     index: crate::mem_stats::TrackedGpuBuffer,
@@ -947,6 +1169,7 @@ impl TerrainGpu {
             bind: normal_bind,
             reflect_bind,
             far,
+            near_arena: TerrainBlockArena::new(device, TERRAIN_ARENA_INITIAL_SLOTS),
             resources,
             tex_map,
             mask_bytes: masks.bytes,
@@ -966,6 +1189,24 @@ impl TerrainGpu {
             last_far_runs: Vec::new(),
         })
     }
+    /// Refresh stable GPU slots for the resident terrain blocks. Blocks whose
+    /// geometry fingerprint is unchanged retain their slot and upload no bytes.
+    pub fn update_block_arena(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[Vertex],
+        indices: &[u32],
+        spans: &mut [crate::terrain_residency::Span],
+    ) -> Result<(usize, usize), String> {
+        self.near_arena.update(device, queue, vertices, indices, spans)
+    }
+
+    /// Buffers used by the terrain shader and the water-edge pass.
+    pub fn near_mesh(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        self.near_arena.mesh()
+    }
+
     pub fn residency_label(&self) -> String {
         let far_bytes = self
             .far
@@ -1131,9 +1372,6 @@ impl TerrainGpu {
         &'a self,
         p: &mut wgpu::RenderPass<'a>,
         reflected: bool,
-        near_vertex: &'a wgpu::Buffer,
-        near_index: &'a wgpu::Buffer,
-        near_end: u32,
         runs: Option<&[(u32, u32)]>,
         far_runs: Option<&[(u32, u32)]>,
     ) {
@@ -1162,11 +1400,11 @@ impl TerrainGpu {
                 }
             }
         }
-        if (runs.is_none() && near_end > 0) || self.near_records > 0 {
+        if (runs.is_none() && !self.near_arena.resident.is_empty()) || self.near_records > 0 {
             p.set_pipeline(&self.pipeline);
             p.set_bind_group(0, bind, &[]);
-            p.set_vertex_buffer(0, near_vertex.slice(..));
-            p.set_index_buffer(near_index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_vertex_buffer(0, self.near_arena.vertex.slice(..));
+            p.set_index_buffer(self.near_arena.index.slice(..), wgpu::IndexFormat::Uint32);
             match runs {
                 Some(runs) => {
                     if can_multi_draw(self.multi_draw, self.near_records, runs) {
