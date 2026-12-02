@@ -1218,13 +1218,15 @@ mod gpu {
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+            let sun_active = settings.canopy_shafts_enabled
+                && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = moon_term_enabled(
-                frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts,
-            ) && moon_dir.y
-                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            let moon_active = settings.canopy_shafts_enabled
+                && moon_term_enabled(
+                    frame.celestial_shafts.moon_visible,
+                    settings.canopy_moon_shafts,
+                ) && moon_dir.y
+                    > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -2545,52 +2547,36 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn fog_shader_hoists_constant_phase_and_skips_inactive_map_projection() {
+    fn fog_shader_hoists_constant_phase_and_keeps_fog_and_shafts_independent() {
         let shader = gpu::CANOPY_SHADER;
         let rust_source = include_str!("canopy.rs");
         let loop_start = shader
             .find("for (var step = 0u; step < steps")
-            .expect("fog march loop");
+            .expect("volumetric march loop");
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
         assert!(before_loop.contains("sun_phase = phase_hg("));
         assert!(before_loop.contains("moon_phase = phase_hg("));
-        assert!(
-            !loop_body.contains("phase_hg("),
-            "HG phase is constant per pixel ray"
-        );
-        let sun_branch = loop_body.find("if sun_on {").expect("sun branch");
-        assert!(loop_body[sun_branch..]
-            .find("let sun_uv = map_uv(")
-            .is_some());
-        let moon_branch = loop_body.find("if moon_on {").expect("moon branch");
-        assert!(loop_body[moon_branch..]
-            .find("let moon_uv = map_uv(")
-            .is_some());
-        assert!(
-            before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
-        );
-        assert!(before_loop.contains("if max_distance <= start_distance"));
-        assert!(loop_body.contains("let t = start_distance"));
-        assert!(loop_body.contains("pow("));
-        assert!(shader.contains("pow(\n                map_visibility(sun_map"));
-        assert!(shader.contains("pow(\n                map_visibility(moon_map"));
-        assert!(!shader.contains("* fog.fog.z"));
-        assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
-        assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
+        assert!(!loop_body.contains("phase_hg("), "phase is constant per view ray");
+        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.25)"));
+        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15)"));
+        assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
+        assert!(before_loop.contains("let shafts_enabled = fog.celestial.w != 0u;"));
+        assert!(loop_body.contains("let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);"));
+        assert!(loop_body.contains("fog.shaft.x * height * medium_noise"));
+        assert!(loop_body.contains("directional_source * fog.shaft.y"));
+        assert!(loop_body.contains("fog_scatter += fog_transmittance"));
+        assert!(loop_body.contains("shaft_scatter += shaft_transmittance"));
+        assert!(loop_body.contains("textureStore(out_raw_fog"));
+        assert!(loop_body.contains("textureStore(out_shafts"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
-        let ambient_source = shader.find("var source = fog.ambient_colour.rgb;").unwrap();
-        let sun_scatter = shader
-            .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
-            .unwrap();
-        let moon_scatter = shader.find("source += vec3<f32>(0.30, 0.48, 1.0)").unwrap();
-        assert!(
-            ambient_source < sun_scatter && ambient_source < moon_scatter,
-            "isotropic fog radiance must be initialized before either optional celestial contribution"
-        );
-        assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shaft_enabled;"));
+        assert!(rust_source.contains("settings.canopy_shaft_density"));
+        assert!(rust_source.contains("settings.canopy_shaft_brightness"));
+        assert!(shader.contains("pow(\n                    map_visibility(sun_map"));
+        assert!(shader.contains("pow(\n                    map_visibility(moon_map"));
+        assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
-            "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
+            "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;"
         ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
@@ -2598,7 +2584,6 @@ mod tests {
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
         assert!(shader.contains("Leave off-map coordinates intact"));
         assert!(shader.contains("let c00 = clamp(base, vec2<i32>(0), last)"));
-        assert!(before_loop.contains("if max_distance <= start_distance"));
     }
 
     #[test]
