@@ -1260,8 +1260,7 @@ impl FrameGeneration {
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} finish begin (VRR active={}, async workloads enabled)",
-                self.frame_index,
-                self.allow_tearing
+                self.frame_index, self.allow_tearing
             ));
         }
         // Only the legacy in-composition path registers a UI resource for the
@@ -1384,8 +1383,7 @@ impl FrameGeneration {
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} configure begin (allow_async_workloads={})",
-                self.frame_index,
-                config.allow_async_workloads
+                self.frame_index, config.allow_async_workloads
             ));
         }
         let rc = unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) };
@@ -1469,8 +1467,7 @@ impl FrameGeneration {
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} interpolation dispatch returned 0x{rc:x} in {:.2} ms",
-                self.frame_index,
-                dispatch_ms
+                self.frame_index, dispatch_ms
             ));
         }
         if dispatch_ms >= 5.0 {
@@ -1496,9 +1493,7 @@ impl FrameGeneration {
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} proxy Present begin (sync interval {}, flags 0x{:x})",
-                self.frame_index,
-                sync_interval,
-                present_flags
+                self.frame_index, sync_interval, present_flags
             ));
         }
         let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
