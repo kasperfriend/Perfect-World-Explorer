@@ -489,8 +489,10 @@ impl Settings {
             finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
         self.canopy_fog_distance = finite_or(self.canopy_fog_distance, DEFAULT_CANOPY_FOG_DISTANCE)
             .clamp(CANOPY_FOG_DISTANCE_RANGE.0, CANOPY_FOG_DISTANCE_RANGE.1);
-        self.canopy_fog_start_distance = finite_or(self.canopy_fog_start_distance, 0.0)
-            .clamp(CANOPY_FOG_START_DISTANCE_RANGE.0, CANOPY_FOG_START_DISTANCE_RANGE.1);
+        self.canopy_fog_start_distance = finite_or(self.canopy_fog_start_distance, 0.0).clamp(
+            CANOPY_FOG_START_DISTANCE_RANGE.0,
+            CANOPY_FOG_START_DISTANCE_RANGE.1,
+        );
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
