@@ -13,6 +13,7 @@ use std::time::Instant;
 pub const SHAFT_MAP_SIZE: u32 = 512;
 const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
+const MAX_FOG_START_DISTANCE: f32 = 1024.0;
 const MAX_HISTORY_MOTION_PIXELS: f32 = 64.0;
 
 /// The shader rejects reprojects longer than this render-pixel displacement.
@@ -50,6 +51,33 @@ pub fn effective_fog_distance(requested: f32, camera_far: f32) -> f32 {
         SHAFT_MAX_DISTANCE
     };
     requested.min(camera_far).min(SHAFT_MAX_DISTANCE)
+}
+
+/// Clamp the near-camera fog start to both the UI range and the actual ray end.
+pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
+    let requested = if requested.is_finite() {
+        requested.clamp(0.0, MAX_FOG_START_DISTANCE)
+    } else {
+        0.0
+    };
+    let fog_end = if fog_end.is_finite() {
+        fog_end.max(0.0).min(SHAFT_MAX_DISTANCE)
+    } else {
+        0.0
+    };
+    requested.min(fog_end)
+}
+
+/// Increase occlusion contrast without multiplying the fully visible light path.
+/// Values above one darken only partially attenuated map samples; open paths stay
+/// at 1.0 and opaque blockers stay at 0.0.
+pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
+    if !strength.is_finite() || strength <= 0.0 {
+        return 0.0;
+    }
+    visibility
+        .clamp(0.0, 1.0)
+        .powf(strength.clamp(0.0, 8.0))
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const FOG_DENSITY_UNIT: f32 = 0.001;
@@ -257,8 +285,8 @@ mod gpu {
         moon_right: [f32; 4],
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
-        map_data: [f32; 4],  // coverage, unused, unused, unused
-        fog: [f32; 4],       // density, top height, ray strength, view distance
+        map_data: [f32; 4],  // coverage, max shaft distance, minimum camera fog distance, unused
+        fog: [f32; 4],       // density, top height, visibility contrast, max view distance
         extents: [u32; 4],   // render width/height, fog width/height
         quality: [u32; 4],   // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
@@ -962,12 +990,12 @@ mod gpu {
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active =
-                sun_term_enabled(frame.celestial_shafts.sun_visible) && sun_dir.y > 0.0;
+            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+                && sun_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
-            ) && moon_dir.y > 0.0;
+            ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1047,11 +1075,19 @@ mod gpu {
                 moon_right: moon_map.right.extend(0.0).to_array(),
                 moon_up: moon_map.up.extend(0.0).to_array(),
                 moon_map_center: moon_map.center.extend(1.0).to_array(),
-                map_data: [SHAFT_MAP_COVERAGE, SHAFT_MAX_DISTANCE, 0.0, 0.0],
+                map_data: [
+                    SHAFT_MAP_COVERAGE,
+                    SHAFT_MAX_DISTANCE,
+                    effective_fog_start_distance(
+                        settings.canopy_fog_start_distance,
+                        effective_fog_distance(settings.canopy_fog_distance, frame.far),
+                    ),
+                    0.0,
+                ],
                 fog: [
                     fog_extinction_coefficient(settings.canopy_fog_density),
                     settings.canopy_fog_top_height,
-                    settings.canopy_shaft_intensity,
+                    settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
@@ -1614,7 +1650,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         max_distance = min(max_distance, distance(world, fog.eye.xyz));
     }
     max_distance = max(max_distance, 0.0);
-    if max_distance <= 0.0 {
+    // Fog starts at a user-controlled distance from the camera, not at the
+    // camera plane. This keeps nearby/foreground objects crisp and unobscured.
+    let start_distance = clamp(fog.map_data.z, 0.0, max_distance);
+    if max_distance <= start_distance {
         textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -1622,7 +1661,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
-    var previous_t = 0.0;
+    var previous_t = start_distance;
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
     // Strength zero produces no shaft radiance, so avoid all map work in that case.
@@ -1641,7 +1680,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     for (var step = 0u; step < steps; step = step + 1u) {
         let u = (f32(step) + jitter) / f32(steps);
-        let t = max_distance * pow(clamp(u, 0.0, 1.0), 1.65);
+        let t = start_distance
+            + (max_distance - start_distance) * pow(clamp(u, 0.0, 1.0), 1.65);
         let segment = max(t - previous_t, 0.0);
         previous_t = t;
         let world = fog.eye.xyz + ray_dir * t;
@@ -1655,8 +1695,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
                 + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
             let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
-            let visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
-            source += fog.sun_colour.rgb * sun_phase * visibility * fog.fog.z;
+            let visibility = pow(
+                map_visibility(sun_map, sun_uv, sun_sample_depth),
+                max(fog.fog.z, 0.001),
+            );
+            source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
             let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
@@ -1664,8 +1707,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
                 + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
             let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
-            let visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
-            source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility * fog.fog.z);
+            let visibility = pow(
+                map_visibility(moon_map, moon_uv, moon_sample_depth),
+                max(fog.fog.z, 0.001),
+            );
+            source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
         }
         let attenuation = exp(-density * segment);
         scatter += transmittance * (1.0 - attenuation) * source;
@@ -2080,6 +2126,25 @@ mod tests {
         assert_eq!(effective_fog_distance(f32::NAN, 1800.0), 1800.0);
     }
 
+    #[test]
+    fn fog_start_distance_is_bounded_by_the_actual_ray_end() {
+        assert_eq!(effective_fog_start_distance(64.0, 1800.0), 64.0);
+        assert_eq!(effective_fog_start_distance(1024.0, 700.0), 700.0);
+        assert_eq!(effective_fog_start_distance(-5.0, 700.0), 0.0);
+        assert_eq!(effective_fog_start_distance(9000.0, 1800.0), 1024.0);
+        assert_eq!(effective_fog_start_distance(f32::NAN, 1800.0), 0.0);
+    }
+
+    #[test]
+    fn ray_strength_increases_occlusion_contrast_not_open_path_brightness() {
+        assert_eq!(shaft_visibility_with_strength(1.0, 8.0), 1.0);
+        assert_eq!(shaft_visibility_with_strength(0.0, 8.0), 0.0);
+        assert!((shaft_visibility_with_strength(0.5, 1.0) - 0.5).abs() < 1e-6);
+        assert!((shaft_visibility_with_strength(0.5, 2.0) - 0.25).abs() < 1e-6);
+        assert!((shaft_visibility_with_strength(0.5, 4.0) - 0.0625).abs() < 1e-6);
+        assert_eq!(shaft_visibility_with_strength(0.5, 0.0), 0.0);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn fog_shader_hoists_constant_phase_and_skips_inactive_map_projection() {
@@ -2103,7 +2168,14 @@ mod tests {
         assert!(loop_body[moon_branch..]
             .find("let moon_uv = map_uv(")
             .is_some());
-        assert!(before_loop.contains("if max_distance <= 0.0"));
+        assert!(before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)"));
+        assert!(before_loop.contains("if max_distance <= start_distance"));
+        assert!(before_loop.contains("let t = start_distance"));
+        assert!(loop_body.contains("pow("));
+        assert!(shader.contains("pow(\n                map_visibility(sun_map"));
+        assert!(shader.contains("pow(\n                map_visibility(moon_map"));
+        assert!(!shader.contains("* fog.fog.z"));
+        assert!(before_loop.contains("if max_distance <= start_distance"));
     }
 
     #[test]
