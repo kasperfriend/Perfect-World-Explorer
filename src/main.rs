@@ -246,8 +246,8 @@ struct Terrain {
     scenery_placements: Option<std::sync::Arc<Vec<scenery_visibility::Placement>>>,
 }
 
-/// Everything one tile needs to decode its blocks: the tile's own bytes plus the
-/// shared tables. Bundled so a worker only needs a borrow of it.
+/// Everything one tile needs to decode its blocks. Large input arrays are
+/// Arc-backed so queued jobs share them without copying the tile payload.
 #[derive(Clone)]
 struct TileDecode {
     data: std::sync::Arc<[u8]>,
