@@ -2473,8 +2473,6 @@ fn build(
         for list in &mut page_textures {
             list.sort();
         }
-        let mut local_pages = Vec::with_capacity(pages.len());
-        let mut local_page_keys = Vec::with_capacity(pages.len());
         for (index, (_, page)) in pages.into_iter().enumerate() {
             let page = page.finish();
             if page.indices.is_empty() {
