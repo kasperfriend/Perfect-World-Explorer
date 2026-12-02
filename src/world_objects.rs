@@ -1773,7 +1773,7 @@ impl WorldPageMeta {
             page_min: page.page_min,
             page_max: page.page_max,
             page_has_sdr: page.page_has_sdr,
-        })
+        }
     }
 }
 fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
