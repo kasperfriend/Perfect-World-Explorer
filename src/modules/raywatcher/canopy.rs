@@ -2460,7 +2460,9 @@ mod tests {
         assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
         let ambient_source = shader.find("var source = fog.ambient_colour.rgb;").unwrap();
-        let sun_scatter = shader.find("source += fog.sun_colour.rgb * sun_phase * visibility;").unwrap();
+        let sun_scatter = shader
+            .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
+            .unwrap();
         let moon_scatter = shader.find("source += vec3<f32>(0.30, 0.48, 1.0)").unwrap();
         assert!(
             ambient_source < sun_scatter && ambient_source < moon_scatter,
