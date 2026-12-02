@@ -64,9 +64,17 @@ No physical display, GPU, driver, or capture instrumentation is available in thi
 | FSR FG | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED |
 | XeSS FG | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED | NOT MEASURED |
 
-## Static-analysis finding
+## Implementation and remaining constraints
 
-DLSS explicitly queues the real frame and each generated frame as separate sync-interval-1 presents. Each generated frame therefore waits for another refresh interval; it does not use an even sub-refresh schedule. FSR hands one present to its proxy swapchain and leaves generated presentation timing to the FFX implementation. The redraw loop bounds CPU queueing through waitable objects but does not cap the real-frame rate to a refresh/multiplier budget or report generated-present intervals. These are source-level observations only, not a measured diagnosis of any particular GPU/display combination.
+The redraw loop now reads the refresh rate of the monitor containing the window through winit's current-monitor API and resolves the same effective frame multiplier that is passed to the vendor FG context. While a frame-generation context is active, a monotonic `Instant`/QPC-backed limiter caps application-rendered frames to:
+
+`monitor refresh rate / effective presented-frame multiplier`
+
+Examples at 165 Hz: x2 = 82.5 real frames/s, x3 = 55, x4 = 41.25. The limiter resets its deadline when the target changes, discards missed slots rather than catching up in bursts, and is automatically disabled when FG is off or the monitor refresh is unavailable. Timing logging reports the configured base/output ceiling. No CLI or environment flag is required.
+
+This is a **fixed-refresh FIFO pacing path**, not a VRR/tearing path. It deliberately leaves all vendor-owned present calls and their sync intervals unchanged. FSR and XeSS own their proxy-swapchain presentation internally, and the code does not have a documented cross-vendor way to set per-present tearing flags or schedule every generated present. The swapchain candidate's `ALLOW_TEARING` flag alone does not prove that the active SDK path selected it or that the SDK presents with `DXGI_PRESENT_ALLOW_TEARING`. Therefore the automatic path falls back to FIFO rather than guessing that VRR is active. The existing Graphics → Latency selector remains VSync / XeLL; XeLL is a separate latency mechanism and is not repurposed as a VRR toggle.
+
+The existing `TimingFrame` report measures application-rendered frame intervals and CPU/GPU stages. It does not yet measure each internally generated FSR/XeSS present, nor is there a hardware capture proving displayed intervals. DLSS's explicit per-buffer present order remains unchanged pending vendor documentation. These are source-level constraints, not measured results on a particular GPU/display.
 
 ## Measurement procedure for hardware follow-up
 
@@ -76,3 +84,11 @@ Use the viewer's **Timing** logging channel and capture at least 10 seconds per 
 ## Follow-up defaults
 
 FSR's `allow_async_workloads` is enabled automatically while FSR Frame Generation is active. This removes the former environment-variable opt-in. It is compile-time integrated but remains runtime-unverified on AMD hardware; the SDK may still serialize workloads internally depending on its implementation and driver.
+
+
+## Current verification status
+
+- Pure pacing math and target-rate validation have unit tests in `src/framegen_pacing.rs`.
+- The limiter is integrated in `src/gpu.rs` before render work while a vendor FG swapchain is active.
+- GitHub Actions must pass both Linux checks/tests and the Windows x64 build for the current branch head.
+- Physical 165 Hz VRR-on/off testing remains required; no result is claimed without a session log and an external displayed-frame measurement.
