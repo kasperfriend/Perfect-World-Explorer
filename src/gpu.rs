@@ -8419,6 +8419,20 @@ pub fn run(
     mut t: Terrain,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
 ) -> Result<(), String> {
+    let gpu_load_started = Instant::now();
+    let mut last_gpu_load_mark = gpu_load_started;
+    macro_rules! gpu_load_mark {
+        ($phase:literal) => {{
+            let now = Instant::now();
+            eprintln!(
+                "[LoadTiming][gpu] {}: +{:.3}s (total {:.3}s)",
+                $phase,
+                now.duration_since(last_gpu_load_mark).as_secs_f64(),
+                now.duration_since(gpu_load_started).as_secs_f64()
+            );
+            last_gpu_load_mark = now;
+        }};
+    }
     let current_map = t.map.clone();
     let map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
@@ -8478,6 +8492,7 @@ pub fn run(
         }
     }
     let (adapter, device, queue) = adapter_result?;
+    gpu_load_mark!("window, surface, adapter, and device setup");
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     #[cfg(windows)]
     let adapter_luid = crate::fsr::raw_dx12(&device)
@@ -8560,6 +8575,7 @@ pub fn run(
         false,
         0,
     )?;
+    gpu_load_mark!("initial terrain mesh build");
     let mut renderer = Renderer::new(
         device,
         queue,
@@ -8570,6 +8586,7 @@ pub fn run(
         &mut t,
         vegetation_authored_mips,
     )?;
+    gpu_load_mark!("renderer and GPU resource initialization");
     let mut gpu_frame_profiler = GpuFrameProfiler::new(&renderer.device, &renderer.queue);
     if gpu_frame_profiler.is_none() {
         crate::diag!(
@@ -8687,6 +8704,7 @@ pub fn run(
     // Frame generation takes the window over from wgpu, which presupposes
     // that wgpu has presented on it at least once.
     let mut presented_once = false;
+    let mut first_frame_timing_logged = false;
     let mut display_gamma: Option<crate::display_gamma::DisplayGamma> = None;
     // Only allocated for UNORM-only swapchains; None is the normal sRGB route.
     let mut present_encode: Option<crate::present_encode::PresentEncode> =
@@ -11306,6 +11324,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 presented_once = true;
                             }
                             if presented_once {
+                                if !first_frame_timing_logged {
+                                    eprintln!(
+                                        "[LoadTiming][gpu] first presented frame: {:.3}s after gpu::run began",
+                                        gpu_load_started.elapsed().as_secs_f64()
+                                    );
+                                    first_frame_timing_logged = true;
+                                }
                                 signal_handoff_first_frame(&mut handoff_ready_signaled);
                             }
                             if let Some(session) = latency.as_mut() {
