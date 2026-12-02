@@ -1175,6 +1175,30 @@ mod tests {
         b.finish(budget).unwrap()
     }
     #[test]
+    fn intrusive_lru_keeps_the_same_oldest_first_eviction_order() {
+        let page = |id: usize| Arc::new(Page {
+            heights: vec![id as f32],
+            normals: vec![[0, 127, 0]],
+        });
+        let mut hot = Hot {
+            pages: HashMap::new(),
+            oldest: None,
+            newest: None,
+            stats: Stats::default(),
+        };
+        hot.insert_mru(1, page(1));
+        hot.insert_mru(2, page(2));
+        hot.insert_mru(3, page(3));
+        hot.touch(1);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 2.0);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 3.0);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 1.0);
+        assert!(hot.pop_lru().is_none());
+        assert_eq!(hot.oldest, None);
+        assert_eq!(hot.newest, None);
+    }
+
+    #[test]
     fn codec_preserves_all_float_and_signed_normal_bits() {
         let bits = [
             0, 0x80000000, 0x7fc12345, 0x7f800000, 0xff800000, 0x3f800001, 0x00000001, 0xffffffff,
