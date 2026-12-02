@@ -68,14 +68,14 @@ pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
     requested.min(fog_end)
 }
 
-/// Increase occlusion contrast without multiplying the fully visible light path.
-/// Values above one darken only partially attenuated map samples; open paths stay
-/// at 1.0 and opaque blockers stay at 0.0.
+/// Apply the shaft occlusion-contrast exponent without changing open-path radiance.
+/// A zero strength removes occlusion contrast (visibility approaches 1); values
+/// above one darken partially attenuated map samples while preserving hard blockers.
 pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     if !strength.is_finite() || strength <= 0.0 {
-        return 0.0;
+        return 1.0;
     }
-    visibility.clamp(0.0, 1.0).powf(strength.clamp(0.0, 8.0))
+    visibility.clamp(0.0, 1.0).powf(strength.clamp(0.001, 8.0))
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const FOG_DENSITY_UNIT: f32 = 0.001;
@@ -2564,6 +2564,24 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn fog_and_directional_shafts_use_separate_temporal_and_composite_layers() {
+        let source = include_str!("canopy.rs");
+        assert!(source.contains("raw_shafts: crate::mem_stats::TrackedGpuTexture"));
+        assert!(source.contains("history_shafts: [crate::mem_stats::TrackedGpuTexture; 2]"));
+        assert!(gpu::CANOPY_SHADER.contains("@binding(22) var out_shafts"));
+        assert!(gpu::CANOPY_SHADER.contains("@binding(25) var raw_shafts"));
+        assert!(gpu::CANOPY_SHADER.contains("@binding(26) var history_shafts"));
+        assert!(gpu::CANOPY_SHADER.contains("@binding(27) var out_history_shafts"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fn fs_shafts("));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(scatter / weight_sum, 0.0)"));
+        assert!(source.contains("dst_factor: wgpu::BlendFactor::One,"));
+        assert!(source.contains("entry_point: \"fs_shafts\""));
+        assert!(source.contains("shaft_pass.set_pipeline(shaft_pipeline)"));
+        assert!(source.contains("shaft_pass.draw(0..3, 0..1)"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn all_canopy_wgsl_shaders_parse_and_validate() {
         // CanopyFogGpu::new creates both modules together. Keep both shader
         // sources in this test so either module fails before runtime use.
@@ -2623,13 +2641,13 @@ mod tests {
     }
 
     #[test]
-    fn ray_strength_increases_occlusion_contrast_not_open_path_brightness() {
+    fn shaft_occlusion_contrast_never_scales_open_path_brightness() {
         assert_eq!(shaft_visibility_with_strength(1.0, 8.0), 1.0);
         assert_eq!(shaft_visibility_with_strength(0.0, 8.0), 0.0);
         assert!((shaft_visibility_with_strength(0.5, 1.0) - 0.5).abs() < 1e-6);
         assert!((shaft_visibility_with_strength(0.5, 2.0) - 0.25).abs() < 1e-6);
         assert!((shaft_visibility_with_strength(0.5, 4.0) - 0.0625).abs() < 1e-6);
-        assert_eq!(shaft_visibility_with_strength(0.5, 0.0), 0.0);
+        assert!(shaft_visibility_with_strength(0.5, 0.0) > 0.999);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
