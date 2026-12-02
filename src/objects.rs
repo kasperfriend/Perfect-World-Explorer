@@ -450,7 +450,10 @@ pub fn unbounded_textures() -> bool {
 fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
     let mut package = pck::Package::open(path)?;
     match package.directory() {
-        Ok(entries) => return Ok(SceneryArchive::Retail { package, entries }),
+        Ok(entries) => {
+            let parts = package.part_list();
+            return Ok(SceneryArchive::Retail { package, entries, parts });
+        },
         Err(retail) => {
             // `angelica_pck::directory` positions the file itself, but state the
             // precondition rather than inherit the cursor the failed retail read
@@ -464,7 +467,8 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
                         "Scenery archive {} is an Angelica package (retail read said: {retail})",
                         path.display()
                     );
-                    Ok(SceneryArchive::Angelica { package, entries })
+                    let parts = package.part_list();
+                    Ok(SceneryArchive::Angelica { package, entries, parts })
                 }
                 Err(angelica) => Err(format!(
                     "{}: neither container; retail: {retail}; Angelica: {angelica}",
@@ -483,10 +487,12 @@ enum SceneryArchive {
     Retail {
         package: pck::Package,
         entries: Vec<pck::Entry>,
+        parts: Vec<(std::fs::File, u64)>,
     },
     Angelica {
         package: pck::Package,
         entries: Vec<pck::Entry>,
+        parts: Vec<(std::fs::File, u64)>,
     },
 }
 
@@ -507,6 +513,12 @@ impl SceneryArchive {
     fn directory(&self) -> &[pck::Entry] {
         match self {
             Self::Retail { entries, .. } | Self::Angelica { entries, .. } => entries,
+        }
+    }
+
+    fn parts(&self) -> &[(std::fs::File, u64)] {
+        match self {
+            Self::Retail { parts, .. } | Self::Angelica { parts, .. } => parts,
         }
     }
 }
@@ -796,8 +808,8 @@ impl Objects {
                 // Every piece of the package, so a model stored past the first
                 // continuation still reads. A batch is shared by reference and
                 // the reads are positioned, so the threads do not interfere.
-                let parts = litfile.package().part_list();
-                let layout = litfile.package().layout().clone();
+                let parts = litfile.parts();
+                let layout = litfile.package().layout();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = missing_models
                         .chunks(chunk_size)
@@ -805,8 +817,8 @@ impl Objects {
                             // Borrowed for the whole scope: each batch is read
                             // by reference, so no worker takes ownership of the
                             // piece list.
-                            let parts = &parts;
-                            let layout = &layout;
+                            let parts = parts;
+                            let layout = layout;
                             s.spawn(move || {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for batch in chunk.chunks(16) {
@@ -945,10 +957,10 @@ impl Objects {
                 // Clone archive part handles once per asset batch, not once per
                 // 16-texture sub-batch in every worker. PCK payload reads are
                 // positional, so workers can safely share these handles.
-                let lit_parts = self.litfile.as_ref().map(|file| file.package().part_list());
-                let tex_parts = self.texfile.as_ref().map(|file| file.package().part_list());
-                let lit_layout = self.litfile.as_ref().map(|file| file.package().layout().clone());
-                let tex_layout = self.texfile.as_ref().map(|file| file.package().layout().clone());
+                let lit_parts = self.litfile.as_ref().map(SceneryArchive::parts);
+                let tex_parts = self.texfile.as_ref().map(SceneryArchive::parts);
+                let lit_layout = self.litfile.as_ref().map(|file| file.package().layout());
+                let tex_layout = self.texfile.as_ref().map(|file| file.package().layout());
                 let lit_available = lit_parts.is_some();
                 let tex_available = tex_parts.is_some();
                 std::thread::scope(|s| {
