@@ -380,6 +380,9 @@ pub struct Settings {
     pub canopy_fog_density: f32,
     /// World-space ceiling at which the fog density fades out.
     pub canopy_fog_top_height: f32,
+    /// Maximum camera-to-sample fog integration distance in world units.
+    /// 4096 preserves the previous automatic camera-far-plane limit.
+    pub canopy_fog_distance: f32,
     /// Multiplier for sun and moon shaft in-scattering.
     pub canopy_shaft_intensity: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
@@ -434,6 +437,7 @@ impl Default for Settings {
             canopy_moon_shafts: true,
             canopy_fog_density: 1.0,
             canopy_fog_top_height: 420.0,
+            canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_shaft_intensity: 1.0,
             canopy_resolution_scale: 4,
         }
@@ -452,6 +456,11 @@ pub const DEFAULT_RAY_LENGTH: f32 = 1024.0;
 /// Maximum ray length allowed by the UI and sanitizer to keep BVH/BLAS buffers
 /// safely below GPU storage-buffer size limits.
 pub const MAX_RAY_LENGTH: f32 = 4096.0;
+/// Restored Canopy fog distance defaults to the former shader maximum so the
+/// default image remains unchanged.
+pub const DEFAULT_CANOPY_FOG_DISTANCE: f32 = 4096.0;
+/// User-selectable integration distance, in world units.
+pub const CANOPY_FOG_DISTANCE_RANGE: (f32, f32) = (0.0, 4096.0);
 
 impl Settings {
     /// Clamp every numeric field into its advertised range. A settings file is
@@ -473,6 +482,11 @@ impl Settings {
         self.canopy_fog_density = finite_or(self.canopy_fog_density, 1.0).clamp(0.0, 3.0);
         self.canopy_fog_top_height =
             finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
+        self.canopy_fog_distance = finite_or(
+            self.canopy_fog_distance,
+            DEFAULT_CANOPY_FOG_DISTANCE,
+        )
+        .clamp(CANOPY_FOG_DISTANCE_RANGE.0, CANOPY_FOG_DISTANCE_RANGE.1);
         self.canopy_shaft_intensity = finite_or(self.canopy_shaft_intensity, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
