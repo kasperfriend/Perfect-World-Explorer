@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
-
 //! Pure frame-generation pacing math. No platform or GPU dependencies.
+
+use std::time::{Duration, Instant};
 
 
 /// Monotonic base-frame limiter for fixed-refresh frame generation.
@@ -23,7 +23,7 @@ impl FramePacer {
     /// or a long wait after a refresh-rate / multiplier change.
     pub(crate) fn set_target_fps(&mut self, fps: Option<f64>) {
         let period = match fps {
-            Some(value) if value.is_finite() && value > 0.0 => {
+            Some(value) if value.is_finite() && (1.0..=1000.0).contains(&value) => {
                 Some(Duration::from_secs_f64(1.0 / value))
             }
             _ => None,
@@ -211,6 +211,17 @@ mod tests {
         assert_eq!(latency_depth(15), 16);
         assert_eq!(latency_depth(100), 16);
         assert_eq!(latency_depth(u32::MAX), 16);
+    }
+
+    #[test]
+    fn frame_pacer_accepts_valid_rate_and_disables_on_invalid_rate() {
+        let mut pacer = FramePacer::default();
+        pacer.set_target_fps(Some(82.5));
+        assert!(pacer.period.is_some());
+        pacer.set_target_fps(Some(f64::NAN));
+        assert!(pacer.period.is_none());
+        pacer.set_target_fps(Some(0.5));
+        assert!(pacer.period.is_none());
     }
 
     #[test]
