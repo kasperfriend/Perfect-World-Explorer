@@ -981,18 +981,25 @@ pub fn close_host_window(handle: usize) {
 fn resize_child_windows(parent: Hwnd) {
     unsafe {
         let (width, height) = client_size(parent);
-        let mut child = FindWindowExW(parent, std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
-        while !child.is_null() {
-            SetWindowPos(
-                child,
-                std::ptr::null_mut(),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                0x0004 | 0x0010,
-            );
-            child = FindWindowExW(parent, child, std::ptr::null(), std::ptr::null());
+        // Do not resize the launcher's own Button/Edit/Static controls. Only
+        // these two classes are full-client rendering surfaces: our GDI loading
+        // child and winit 0.29's default Windows "Window Class" child.
+        for class_name in ["PerfectWorldExplorerLoading", "Window Class"] {
+            let class = wide(class_name);
+            let mut child =
+                FindWindowExW(parent, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            while !child.is_null() {
+                SetWindowPos(
+                    child,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    0x0004 | 0x0010,
+                );
+                child = FindWindowExW(parent, child, class.as_ptr(), std::ptr::null());
+            }
         }
     }
 }
