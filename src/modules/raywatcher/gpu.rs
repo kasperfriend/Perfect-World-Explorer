@@ -5706,7 +5706,7 @@ impl RaywatcherGpu {
             );
         } else if (settings.canopy_fog_enabled || settings.canopy_shafts_enabled) && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
-            // Canopy fog still needs the same current-frame object vectors.
+            // The volumetric layers still need the same current-frame object vectors.
             let (rw, rh) = self.render_extent;
             encoder.copy_texture_to_texture(
                 wgpu::ImageCopyTexture {
