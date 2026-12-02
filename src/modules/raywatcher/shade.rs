@@ -690,6 +690,7 @@ mod tests {
                 intensity: 1.,
             },
             celestial_shafts: super::super::frame::CelestialShafts::default(),
+            fog_ambient: LightingRecord::default().environment(),
             lighting: LightingRecord::default(),
             bounces: 0,
             samples: 1,
