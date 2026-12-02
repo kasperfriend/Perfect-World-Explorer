@@ -25,6 +25,8 @@ mod pck;
 mod scenery_visibility;
 #[path = "../sky_config.rs"]
 mod sky_config;
+#[path = "../sky_celestial.rs"]
+mod sky_celestial;
 #[path = "../sky_gpu.rs"]
 mod sky_gpu;
 #[path = "../sky_transition.rs"]
