@@ -2595,6 +2595,9 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("@binding(25) var raw_shafts"));
         assert!(gpu::CANOPY_SHADER.contains("@binding(26) var history_shafts"));
         assert!(gpu::CANOPY_SHADER.contains("@binding(27) var out_history_shafts"));
+        assert!(source.contains("shaft_flags: [u32; 4]"));
+        assert!(gpu::CANOPY_SHADER.contains("temporal.shaft_flags.x"));
+        assert!(gpu::CANOPY_SHADER.contains("if temporal.flags.x != 0u {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fn fs_shafts("));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(scatter / weight_sum, 0.0)"));
         assert!(source.contains("dst_factor: wgpu::BlendFactor::One,"));
