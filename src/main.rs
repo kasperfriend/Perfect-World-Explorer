@@ -1619,15 +1619,20 @@ pub enum LatencyMode {
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
     Xell,
+    /// Explicit VRR presentation for the FSR/XeSS frame-generation proxy
+    /// swapchains. Requires a VRR-capable display and a windowed/borderless
+    /// window; unsupported providers retain their safe FIFO path.
+    Vrr,
 }
 
 impl LatencyMode {
-    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
+    pub const ALL: [Self; 3] = [Self::Vsync, Self::Xell, Self::Vrr];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Vsync => "VSync",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
+            Self::Vrr => "VRR (G-Sync / FreeSync)",
         }
     }
 
@@ -1635,6 +1640,7 @@ impl LatencyMode {
         match self {
             Self::Vsync => "vsync",
             Self::Xell => "xell",
+            Self::Vrr => "vrr",
         }
     }
 
@@ -1643,23 +1649,15 @@ impl LatencyMode {
         match text.trim().to_ascii_lowercase().as_str() {
             "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
+            "vrr" | "vrr (g-sync / freesync)" => Some(Self::Vrr),
             _ => None,
         }
     }
 
-    /// Present mode this strategy asks the swapchain for.
-    ///
-    /// Both are `Fifo`: XeLL's latency reduction only engages when DXGI is
-    /// called with sync interval 1, and `Immediate` (tearing) would trade the
-    /// tearing away for the very staleness a latency setting is supposed to
-    /// remove. The choice is still expressed here, and applied to the swapchain
-    /// whenever it changes, so the setting is wired rather than decorative.
+    /// The ordinary wgpu surface remains FIFO. VRR flags are applied only to
+    /// the provider-owned DXGI proxy swapchains, where the SDK contract is known.
     pub fn present_mode(self) -> wgpu::PresentMode {
-        match self {
-            // XeLL requires sync interval 1; ordinary VSync uses the same FIFO
-            // presentation mode without an additional CPU-side wait.
-            Self::Vsync | Self::Xell => wgpu::PresentMode::Fifo,
-        }
+        wgpu::PresentMode::Fifo
     }
 }
 
@@ -1681,7 +1679,7 @@ pub enum LatencyOwner {
 /// Decide who runs XeLL for this settings pair. Pure; unit-tested.
 pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> LatencyOwner {
     match mode {
-        LatencyMode::Vsync => LatencyOwner::Vsync,
+        LatencyMode::Vsync | LatencyMode::Vrr => LatencyOwner::Vsync,
         LatencyMode::Xell => match frame_generation {
             FrameGenMethod::Xess => LatencyOwner::FrameGeneration,
             _ => LatencyOwner::Independent,
@@ -1917,6 +1915,21 @@ pub fn support_latency(
 ) -> Support {
     match mode {
         LatencyMode::Vsync => Support::Available("vsync'd present, no latency library"),
+        LatencyMode::Vrr => {
+            if !cfg!(windows) {
+                Support::Disabled("VRR proxy presentation requires Windows DX12".to_string())
+            } else if !matches!(frame_generation, FrameGenMethod::Fsr | FrameGenMethod::Xess) {
+                Support::Disabled(
+                    "VRR proxy presentation is currently supported for FSR and XeSS Frame Generation; DLSS keeps its documented FIFO path".to_string(),
+                )
+            } else if gpu.cpu_fallback || !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled("VRR proxy presentation requires a real DX12 GPU".to_string())
+            } else {
+                Support::Available(
+                    "Uses DXGI tearing presentation on the FSR/XeSS proxy swapchain; select only on a VRR-capable display",
+                )
+            }
+        }
         LatencyMode::Xell => {
             if !cfg!(windows) {
                 Support::Disabled(
