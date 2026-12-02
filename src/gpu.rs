@@ -847,13 +847,13 @@ impl FramePacingBudget {
                 self.worst_total_ms
             );
         }
-        self.totals_ms = [0.0; 10];
+        self.totals_ms = [0.0; 11];
         self.frames = 0;
         self.valid_intervals = 0;
         self.worst_total_ms = 0.0;
         self.max_interval_ms = 0.0;
         self.max_wait_ms = 0.0;
-        self.phase_max_ms = [0.0; 8];
+        self.phase_max_ms = [0.0; 9];
         self.interval_samples.clear();
         self.total_samples.clear();
         self.since = Some(Instant::now());
