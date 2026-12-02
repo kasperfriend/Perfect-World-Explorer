@@ -127,3 +127,17 @@ The newest hardware capture confirms that frame 0 completes prepare, configure, 
 Diagnostic-only head `7c336200f4ac45316a76d6a7bb22654cb04dde73` adds first-three-frame checkpoints after the latency-owner transition, add-on update, walker audio, camera/input, terrain streaming, LOD scheduling, music, ambience, world audio, zone/fullscreen updates, whole-world load-state transition and upload queue, camera/regional clock, regional fog/lighting, and asynchronous map texture updates. The next session log should reveal the last completed stage. These checkpoints do not disable or change any of those systems.
 
 The FFX context mutex remains in place, but this capture does not prove it fixed the crash. Hardware validation remains outstanding; no root cause or performance improvement is claimed.
+
+## Per-upload disable-configure crash investigation (user capture, 2026-12-03)
+
+The latest capture shows frame 0 completing FSR configuration, PrepareV2, callback dispatch and proxy Present successfully. On frame 1, a whole-world page arrives with 199,293 vertices, 388,998 indices, a 64 MiB RGBA atlas payload and approximately 22.37 MiB of compressed atlas data. The last log entry is:
+
+`configure begin (frame_generation_enabled=false, allow_async_workloads=false)`
+
+There is no matching `configure returned` marker and no `GpuPage::upload_world` entry. This localizes this particular stop to the attempted per-upload disable configuration (or the FFX context-lock wait immediately before the native call), before page texture or geometry allocation. The log does not include a native crash stack or exception code, so it cannot distinguish a native access violation from a blocked call.
+
+AMD's API documentation describes disabling configuration as part of the shutdown sequence and states that this call waits for proxy-swapchain GPU work before the FG context is destroyed. It does not establish the wait as a general per-upload synchronization primitive. The branch therefore removes the per-page `configure_for_frame(false)` attempt. On page arrival, it now requests the normal enabled configuration (`configure_for_frame(true)`) before the upload; the subsequent PrepareV2 call reuses that same once-per-frame configuration. The regular PrepareV2/Present sequence is no longer intentionally skipped on upload frames.
+
+Code commits: `7004626c53ab2eb61610703b9edae3b87a845d6a` (remove per-upload disable configure) and `8add6c5a691df221018c0c0f473e9e5b5f51b2df` (clarify lifecycle comments).
+
+This is a correction to the unsupported barrier, not proof that the underlying post-Present GPU resource-creation failure is resolved. The next hardware run should pass through the enabled configure markers and reach the inner `GpuPage::upload_world` stages. The earlier separate failure reported at `Device::create_buffer` for `whole-world object vertices` remains a distinct unresolved issue if it recurs.
