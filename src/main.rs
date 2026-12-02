@@ -862,6 +862,17 @@ fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String>
         .map_err(|error| format!("could not queue map prefetch: {error}"))
 }
 
+fn timed_load_task<T>(label: &'static str, load: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let result = load();
+    eprintln!(
+        "[LoadTiming][task] {}: {:.3}s",
+        label,
+        started.elapsed().as_secs_f64()
+    );
+    result
+}
+
 fn terrain(
     root: &Path,
     all_to_vram: bool,
@@ -1158,36 +1169,50 @@ fn terrain(
     let (water, materials, (water_normals, water_simple_frames), objects, models, grass, trees) =
         if all_to_vram {
             std::thread::scope(|s| {
-                let water_task =
-                    s.spawn(|| water::load(&world_scene, &dir).map_err(|e| e.to_string()));
-                let materials_task = s.spawn(|| {
-                    material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                        .map_err(|e| e.to_string())
+                let water_task = s.spawn(|| {
+                    timed_load_task("water areas", || {
+                        water::load(&world_scene, &dir).map_err(|e| e.to_string())
+                    })
                 });
-                let water_frames_task = s.spawn(|| -> Result<_, String> {
-                    Ok((
-                        water::load_normals(element).map_err(|e| e.to_string())?,
-                        water::load_simple_frames(element).map_err(|e| e.to_string())?,
-                    ))
+                let materials_task = s.spawn(|| {
+                    timed_load_task("terrain materials and masks", || {
+                        material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
+                            .map_err(|e| e.to_string())
+                    })
+                });
+                let water_frames_task = s.spawn(|| {
+                    timed_load_task("water textures and animation frames", || -> Result<_, String> {
+                        Ok((
+                            water::load_normals(element).map_err(|e| e.to_string())?,
+                            water::load_simple_frames(element).map_err(|e| e.to_string())?,
+                        ))
+                    })
                 });
                 let objects_task = s.spawn(|| {
-                    objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                    timed_load_task("object archive/index open", || {
+                        objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                    })
                 });
-                let models_task =
-                    s.spawn(
-                        || match world_models::Assets::open(element, placements.clone()) {
+                let models_task = s.spawn(|| {
+                    timed_load_task("EC world model assets", || {
+                        match world_models::Assets::open(element, placements.clone()) {
                             Ok(models) => models,
                             Err(e) => {
                                 world_models::Assets::load_with(placements, |_| Err(e.clone()))
                             }
-                        },
-                    );
+                        }
+                    })
+                });
                 let grass_task = s.spawn(|| {
-                    grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    timed_load_task("grass records and textures", || {
+                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    })
                 });
                 let trees_task = s.spawn(|| {
-                    trees::Trees::open(element, &world_scene, &tree_cache)
-                        .map_err(|e| e.to_string())
+                    timed_load_task("tree types and textures", || {
+                        trees::Trees::open(element, &world_scene, &tree_cache)
+                            .map_err(|e| e.to_string())
+                    })
                 });
 
                 Ok::<_, String>((
@@ -1203,20 +1228,29 @@ fn terrain(
         } else {
             let (water, materials, (water_normals, water_simple_frames), objects) =
                 std::thread::scope(|s| {
-                    let water_task =
-                        s.spawn(|| water::load(&world_scene, &dir).map_err(|e| e.to_string()));
-                    let materials_task = s.spawn(|| {
-                        material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                            .map_err(|e| e.to_string())
+                    let water_task = s.spawn(|| {
+                        timed_load_task("water areas", || {
+                            water::load(&world_scene, &dir).map_err(|e| e.to_string())
+                        })
                     });
-                    let water_frames_task = s.spawn(|| -> Result<_, String> {
-                        Ok((
-                            water::load_normals(element).map_err(|e| e.to_string())?,
-                            water::load_simple_frames(element).map_err(|e| e.to_string())?,
-                        ))
+                    let materials_task = s.spawn(|| {
+                        timed_load_task("terrain materials and masks", || {
+                            material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
+                                .map_err(|e| e.to_string())
+                        })
+                    });
+                    let water_frames_task = s.spawn(|| {
+                        timed_load_task("water textures and animation frames", || -> Result<_, String> {
+                            Ok((
+                                water::load_normals(element).map_err(|e| e.to_string())?,
+                                water::load_simple_frames(element).map_err(|e| e.to_string())?,
+                            ))
+                        })
                     });
                     let objects_task = s.spawn(|| {
-                        objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                        timed_load_task("object archive/index open", || {
+                            objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                        })
                     });
 
                     Ok::<_, String>((
@@ -1227,21 +1261,26 @@ fn terrain(
                     ))
                 })?;
             let (models, grass, trees) = std::thread::scope(|s| {
-                let models_task =
-                    s.spawn(
-                        || match world_models::Assets::open(element, placements.clone()) {
+                let models_task = s.spawn(|| {
+                    timed_load_task("EC world model assets", || {
+                        match world_models::Assets::open(element, placements.clone()) {
                             Ok(models) => models,
                             Err(e) => {
                                 world_models::Assets::load_with(placements, |_| Err(e.clone()))
                             }
-                        },
-                    );
+                        }
+                    })
+                });
                 let grass_task = s.spawn(|| {
-                    grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    timed_load_task("grass records and textures", || {
+                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    })
                 });
                 let trees_task = s.spawn(|| {
-                    trees::Trees::open(element, &world_scene, &tree_cache)
-                        .map_err(|e| e.to_string())
+                    timed_load_task("tree types and textures", || {
+                        trees::Trees::open(element, &world_scene, &tree_cache)
+                            .map_err(|e| e.to_string())
+                    })
                 });
 
                 Ok::<_, String>((
