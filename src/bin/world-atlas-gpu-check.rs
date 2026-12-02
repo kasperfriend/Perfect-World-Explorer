@@ -273,7 +273,9 @@ fn main() {
         &reflected,
         &shared,
         page(true, true),
-    );
+        None,
+    )
+    .expect("shared-atlas world page upload failed");
     assert!(second.shares_atlas_with(&shared[0]));
     assert_eq!(
         shared[0].atlas_format(),
