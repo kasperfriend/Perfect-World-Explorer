@@ -30,7 +30,7 @@ All settings are stored in the Raywatcher module's own `[raywatcher]` section. E
 
 ## Temporal stability and composition
 
-Both fog and shaft radiance are reprojected with the existing object motion vectors for moving geometry and the previous view-projection matrix for static geometry. The shared history rejects invalid history, camera teleports, Sun/Moon source changes, off-screen and excessive-motion reprojections (over 64 render pixels), and samples whose previous depth differs by more than two percent. Each layer has a separate colour history and neighbourhood clamp; they share the depth history because both occupy the same view-ray volume.
+Both fog and shaft radiance are reprojected with the existing object motion vectors for moving geometry and the previous view-projection matrix for static geometry. Both histories reject invalid history, camera teleports, off-screen and excessive-motion reprojections (over 64 render pixels), and samples whose previous depth differs by more than two percent. A Sun/Moon source transition invalidates only the shaft history; ambient fog remains independent. Each layer has a separate colour history and neighbourhood clamp; they share the depth history because both occupy the same view-ray volume.
 
 The full-resolution composite uses exact one-to-one texel mapping. Lower resolutions use a 3×3 depth-aware upsample with a two-percent depth threshold. Fog is blended as premultiplied in-scattering plus transmittance. Shafts are then added with an independent ONE/ONE additive blend and zero alpha. This prevents fog transmittance from attenuating the directional beam layer.
 
