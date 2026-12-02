@@ -1709,38 +1709,46 @@ fn build(
     };
     // The loader stores `grid` cells per block and drops each block's last row
     // and column (the neighbour re-supplies them), so a block's offset-`TILE`
-    // vertex clamps to the last stored cell at the world border.
-    let sample = |cell_x: usize, cell_y: usize| {
-        let x = cell_x.min(t.width - 1);
-        let y = cell_y.min(t.height - 1);
-        (x, y, y * t.width + x)
-    };
+    // vertex clamps to the last stored cell at the world border. The heights
+    // handle is cheap to clone (Arc-backed); each pooled worker owns its reader
+    // so disk-page cursor state is never shared between threads.
+    let levels = std::sync::Arc::new(levels);
+    let terrain_heights = t.heights.clone();
+    let terrain_width = t.width;
+    let terrain_height = t.height;
+    let terrain_spacing = t.grid_spacing;
+    let build_levels = std::sync::Arc::clone(&levels);
+
     // `0x77e250`: the resident set follows the window. Blocks that enter are
     // meshed at the level `0x77e360` picked, blocks whose level changed are
-    // re-meshed, and blocks the window leaves release their geometry.
-    let mut terrain_reader = t.heights.reader();
-    let census = residency.update_stitched(
+    // re-meshed, and blocks the window leaves release their geometry. The
+    // persistent stitching pool keeps its worker threads between crossings.
+    let census = residency.update_stitched_parallel(
         &win,
-        |x, y| {
-            (
-                levels.level(x, y),
-                levels.cases[(y - win.y0) * (win.x1 - win.x0) + x - win.x0],
-            )
+        {
+            let levels = std::sync::Arc::clone(&levels);
+            move |x, y| {
+                (
+                    levels.level(x, y),
+                    levels.cases[(y - win.y0) * (win.x1 - win.x0) + x - win.x0],
+                )
+            }
         },
-        |x, y, level| {
-            let cases = levels.cases[(y - win.y0) * (win.x1 - win.x0) + (x - win.x0)];
+        move |x, y, level, cases| {
             let surface = crate::terrain_lod::block_surface(level, cases);
+            let mut terrain_reader = terrain_heights.reader();
             let mut block_vertices = Vec::with_capacity(surface.grid.len());
             let mut low = [f32::INFINITY; 3];
             let mut high = [f32::NEG_INFINITY; 3];
             for g in &surface.grid {
-                let (cell_x, cell_y, at) =
-                    sample(x * TILE + g[0] as usize, y * TILE + g[1] as usize);
+                let cell_x = (x * TILE + g[0] as usize).min(terrain_width - 1);
+                let cell_y = (y * TILE + g[1] as usize).min(terrain_height - 1);
+                let at = cell_y * terrain_width + cell_x;
                 let (height, n) = terrain_reader.cell(at)?;
                 let pos = [
-                    (cell_x as f32 - t.width as f32 * 0.5) * t.grid_spacing,
+                    (cell_x as f32 - terrain_width as f32 * 0.5) * terrain_spacing,
                     height,
-                    (t.height as f32 * 0.5 - cell_y as f32) * t.grid_spacing,
+                    (terrain_height as f32 * 0.5 - cell_y as f32) * terrain_spacing,
                 ];
                 for axis in 0..3 {
                     low[axis] = low[axis].min(pos[axis]);
@@ -1756,6 +1764,7 @@ fn build(
                     night_diffuse: 0xffff_ffff,
                 });
             }
+            let _keep_levels_alive = &build_levels;
             Ok((
                 block_vertices,
                 surface.indices,

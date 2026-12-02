@@ -22,6 +22,100 @@
 use crate::gpu::Vertex;
 use glam::{Mat4, Vec3};
 
+type StitchTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct StitchQueue {
+    tasks: std::collections::VecDeque<StitchTask>,
+    capacity: usize,
+}
+
+/// Process-wide workers for terrain block stitching. Camera-window updates
+/// submit small owned jobs to these workers instead of creating and joining a
+/// fresh set of OS threads on every crossing.
+struct StitchPool {
+    shared: std::sync::Arc<(
+        std::sync::Mutex<StitchQueue>,
+        std::sync::Condvar,
+        std::sync::Condvar,
+    )>,
+}
+
+impl StitchPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<StitchPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+            .min(16);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(StitchQueue {
+                tasks: std::collections::VecDeque::new(),
+                capacity: workers * 2,
+            }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+
+        let mut started = 0usize;
+        for worker in 0..workers {
+            let worker_shared = std::sync::Arc::clone(&shared);
+            let result = std::thread::Builder::new()
+                .name(format!("pwe-terrain-stitch-{worker}"))
+                .spawn(move || loop {
+                    let task = {
+                        let (queue, ready, space) = &*worker_shared;
+                        let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                        while queue.tasks.is_empty() {
+                            queue = ready
+                                .wait(queue)
+                                .unwrap_or_else(|error| error.into_inner());
+                        }
+                        let task = queue.tasks.pop_front().expect("ready queue was non-empty");
+                        space.notify_one();
+                        task
+                    };
+                    task();
+                });
+            if result.is_ok() {
+                started += 1;
+            } else {
+                break;
+            }
+        }
+
+        // A process that cannot create even one worker cannot use the pooled
+        // path. Keep this invariant explicit rather than silently deadlocking.
+        assert!(started > 0, "could not start a terrain stitching worker");
+        Self { shared }
+    }
+
+    fn submit(&self, task: StitchTask) {
+        let (queue, ready, space) = &*self.shared;
+        let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+        while queue.tasks.len() >= queue.capacity {
+            queue = space
+                .wait(queue)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        queue.tasks.push_back(task);
+        ready.notify_one();
+    }
+}
+
+fn stitch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_string()))
+        .unwrap_or_else(|| "unknown panic in terrain stitching worker".to_string())
+}
+
+
 /// One resident block: the geometry built for its level plus the bounds the
 /// per-view visibility test needs.
 pub struct Block {
@@ -199,8 +293,11 @@ impl Residency {
     ) -> Result<Census, String>
     where
         L: Fn(usize, usize) -> (u8, [u8; 4]),
-        B: Fn(usize, usize, u8, [u8; 4]) -> Result<(Vec<Vertex>, I, [f32; 6]), String> + Sync,
-        I: Into<std::sync::Arc<[u32]>> + Send,
+        B: Fn(usize, usize, u8, [u8; 4]) -> Result<(Vec<Vertex>, I, [f32; 6]), String>
+            + Send
+            + Sync
+            + 'static,
+        I: Into<std::sync::Arc<[u32]>> + Send + 'static,
     {
         let mut census = Census::default();
         let before = self.blocks.len();
@@ -233,86 +330,79 @@ impl Residency {
         }
 
         if stale.len() >= 4 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(stale.len())
-                .min(16);
-            if workers > 1 {
-                let chunk_size = stale.len().div_ceil(workers);
-                let built: Vec<(usize, usize, u8, [u8; 4], bool, Vec<Vertex>, I, [f32; 6])> =
-                    std::thread::scope(|s| -> Result<_, String> {
-                        let build_ref = &build;
-                        let handles: Vec<_> = stale
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                s.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len());
-                                    for &(x, y, level, cases, was_present) in chunk {
-                                        let (vertices, indices, bounds) =
-                                            build_ref(x, y, level, cases).map_err(|e| {
-                                                format!(
-                                                    "terrain block ({x},{y}) level {level}: {e}"
-                                                )
-                                            })?;
-                                        local.push((
-                                            x,
-                                            y,
-                                            level,
-                                            cases,
-                                            was_present,
-                                            vertices,
-                                            indices,
-                                            bounds,
-                                        ));
-                                    }
-                                    Ok::<_, String>(local)
-                                })
-                            })
-                            .collect();
-                        let mut out = Vec::with_capacity(stale.len());
-                        for h in handles {
-                            out.extend(h.join().unwrap()?);
-                        }
-                        Ok(out)
-                    })?;
-                for (x, y, level, cases, was_present, vertices, indices, bounds) in built {
-                    if was_present {
-                        census.remeshed += 1;
-                    } else {
-                        census.loaded += 1;
-                    }
-                    self.insert_block(
-                        (x, y),
-                        Block {
+            let build = std::sync::Arc::new(build);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pool = StitchPool::global();
+
+            // Each job owns its callback reference and its input tuple. The
+            // queue is bounded to two jobs per worker, so a large camera jump
+            // cannot turn the persistent pool into an unbounded geometry queue.
+            for (order, (x, y, level, cases, was_present)) in stale.iter().copied().enumerate() {
+                let build = std::sync::Arc::clone(&build);
+                let tx = tx.clone();
+                pool.submit(Box::new(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        build(x, y, level, cases)
+                    }))
+                    .map_err(stitch_panic_message)
+                    .and_then(|result| result)
+                    .map_err(|error| {
+                        format!("terrain block ({x},{y}) level {level}: {error}")
+                    });
+                    let _ = tx.send((order, x, y, level, cases, was_present, result));
+                }));
+            }
+            drop(tx);
+
+            // Workers complete out of order. Reassemble by the original
+            // row-major stale list so vertex/index append order remains stable.
+            let mut built: Vec<
+                Option<(usize, usize, u8, [u8; 4], bool, Vec<Vertex>, I, [f32; 6])>,
+            > = (0..stale.len()).map(|_| None).collect();
+            let mut first_error = None;
+            for _ in 0..stale.len() {
+                let (order, x, y, level, cases, was_present, result) = rx
+                    .recv()
+                    .map_err(|_| "terrain stitching worker pool stopped unexpectedly")?;
+                match result {
+                    Ok((vertices, indices, bounds)) => {
+                        built[order] = Some((
+                            x,
+                            y,
                             level,
                             cases,
+                            was_present,
                             vertices,
-                            indices: indices.into(),
+                            indices,
                             bounds,
-                        },
-                    );
-                }
-            } else {
-                for (x, y, level, cases, was_present) in stale {
-                    let (vertices, indices, bounds) = build(x, y, level, cases)
-                        .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
-                    if was_present {
-                        census.remeshed += 1;
-                    } else {
-                        census.loaded += 1;
+                        ));
                     }
-                    self.insert_block(
-                        (x, y),
-                        Block {
-                            level,
-                            cases,
-                            vertices,
-                            indices: indices.into(),
-                            bounds,
-                        },
-                    );
+                    Err(error) if first_error.is_none() => first_error = Some(error),
+                    Err(_) => {}
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+
+            for item in built {
+                let (x, y, level, cases, was_present, vertices, indices, bounds) =
+                    item.ok_or("terrain stitching worker omitted a block result")?;
+                if was_present {
+                    census.remeshed += 1;
+                } else {
+                    census.loaded += 1;
+                }
+                self.insert_block(
+                    (x, y),
+                    Block {
+                        level,
+                        cases,
+                        vertices,
+                        indices: indices.into(),
+                        bounds,
+                    },
+                );
             }
         } else {
             for (x, y, level, cases, was_present) in stale {
