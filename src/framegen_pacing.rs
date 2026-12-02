@@ -21,17 +21,19 @@ impl FramePacer {
     /// Set the target real-frame rate. Invalid or non-positive values disable
     /// the limiter. A changed target starts a fresh interval, avoiding a burst
     /// or a long wait after a refresh-rate / multiplier change.
-    pub(crate) fn set_target_fps(&mut self, fps: Option<f64>) {
+    pub(crate) fn set_target_fps(&mut self, fps: Option<f64>) -> bool {
         let period = match fps {
             Some(value) if value.is_finite() && (1.0..=1000.0).contains(&value) => {
                 Some(Duration::from_secs_f64(1.0 / value))
             }
             _ => None,
         };
-        if self.period != period {
+        let changed = self.period != period;
+        if changed {
             self.period = period;
             self.next_deadline = None;
         }
+        changed
     }
 
     /// Wait until the next base-frame slot and return the actual wait in ms.
@@ -216,11 +218,11 @@ mod tests {
     #[test]
     fn frame_pacer_accepts_valid_rate_and_disables_on_invalid_rate() {
         let mut pacer = FramePacer::default();
-        pacer.set_target_fps(Some(82.5));
+        assert!(pacer.set_target_fps(Some(82.5)));
         assert!(pacer.period.is_some());
-        pacer.set_target_fps(Some(f64::NAN));
+        assert!(pacer.set_target_fps(Some(f64::NAN)));
         assert!(pacer.period.is_none());
-        pacer.set_target_fps(Some(0.5));
+        assert!(!pacer.set_target_fps(Some(0.5)));
         assert!(pacer.period.is_none());
     }
 
