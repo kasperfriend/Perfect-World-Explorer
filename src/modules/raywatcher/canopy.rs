@@ -2859,6 +2859,12 @@ mod tests {
         assert!(shader.contains("if fog.shaft.z > 0.5"));
         assert!(shader.contains("let direction = shaft.light_dir.xyz;"));
         assert!(!shader.contains("normalize(shaft.light_dir.xyz)"));
+        assert!(shader.contains("struct BvhStackEntry { node_index: u32, near_t: f32, }"));
+        assert!(shader.contains("if entry.near_t > result.t { continue; }"));
+        assert!(shader.contains("stack[sp] = BvhStackEntry(right, rh)"));
+        assert!(shader.contains("let top_crossing = (fog.fog.y - fog.eye.y) / ray_dir.y;"));
+        assert!(shader.contains("max_distance = min(max_distance, max(top_crossing, 0.0));"));
+        assert!(shader.contains("start_distance = max(start_distance, max(top_crossing, 0.0));"));
         let temporal_start = shader
             .split("fn temporal_fog(")
             .nth(1)
