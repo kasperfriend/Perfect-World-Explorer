@@ -1628,9 +1628,8 @@ fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(posit
     let ndc_y = -dot(relative, shaft.up.xyz) * (2.0 / shaft.map.x);
     let light_distance = dot(relative, shaft.light_dir.xyz);
     let depth = light_distance / max(shaft.map.y, 1.0);
-    if abs(ndc_x) > 1.0 || abs(ndc_y) > 1.0 || depth < 0.0 || depth > 1.0 {
-        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    }
+    // Leave off-map coordinates intact so the hardware clipper trims triangles
+    // crossing the orthographic bounds instead of warping their outside vertices.
     return vec4<f32>(ndc_x, ndc_y, depth, 1.0);
 }
 
@@ -2446,6 +2445,7 @@ mod tests {
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
+        assert!(shader.contains("Leave off-map coordinates intact"));
         assert!(shader.contains("let c00 = clamp(base, vec2<i32>(0), last)"));
         assert!(before_loop.contains("if max_distance <= start_distance"));
     }
