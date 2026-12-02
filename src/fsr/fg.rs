@@ -451,8 +451,15 @@ impl FrameGeneration {
         // CreateSwapChainForHwnd until DXGI accepts a description, and returns
         // that description plus a factory parented to our device's adapter.
         let (width, height) = display_extent;
-        let prepared =
-            super::swapchain::prepare(device, hwnd, width, height, backbuffer_format, 2, prefer_tearing)?;
+        let prepared = super::swapchain::prepare(
+            device,
+            hwnd,
+            width,
+            height,
+            backbuffer_format,
+            2,
+            prefer_tearing,
+        )?;
         let factory = prepared.factory;
         let mut desc1 = prepared.desc;
         let allow_tearing = desc1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
