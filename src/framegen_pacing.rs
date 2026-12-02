@@ -133,7 +133,19 @@ mod nvidia_vrr {
                 return self.cached_status;
             }
 
-            let status = CString::new(display_name).ok().and_then(|name| {
+            // Winit returns MONITORINFOEXW.szDevice (normally "\\\\.\\DISPLAY1").
+            // NVIDIA examples also document "\\\\DISPLAY1", so try both
+            // spellings without guessing a display when neither maps.
+            let mut display_names = vec![display_name.to_string()];
+            if let Some(suffix) = display_name.strip_prefix(r"\\.\\") {
+                display_names.push(format!(r"\\{suffix}"));
+            } else if let Some(suffix) = display_name.strip_prefix(r"\\") {
+                if !suffix.starts_with('.') {
+                    display_names.push(format!(r"\\.\\{suffix}"));
+                }
+            }
+            let status = display_names.into_iter().find_map(|display_name| {
+                let name = CString::new(display_name).ok()?;
                 let mut display_id = 0u32;
                 let id_result = unsafe { (self.get_display_id)(name.as_ptr(), &mut display_id) };
                 if id_result != NVAPI_OK {
