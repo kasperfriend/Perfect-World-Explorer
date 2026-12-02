@@ -11573,6 +11573,7 @@ pub fn preview(
         // The preview renders one frame of the local window; it never runs the
         // whole-world preload, so the scenery half stays in the mesh.
         false,
+        0,
     )?;
     let (width, height) = (960u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
