@@ -9909,8 +9909,8 @@ pub fn run(
                                 let uploaded = crate::world_objects::GpuPage::upload_world(
                                     &renderer.device,
                                     &renderer.queue,
-                                    &renderer.layout,
-                                    &renderer.sampler,
+                                    &renderer.shared.layout,
+                                    &renderer.shared.sampler,
                                     &renderer.uniform,
                                     &renderer.reflected_uniform,
                                     &renderer.world_pages,
@@ -11746,8 +11746,8 @@ pub fn preview(
                     let uploaded = crate::world_objects::GpuPage::upload_world(
                         &renderer.device,
                         &renderer.queue,
-                        &renderer.layout,
-                        &renderer.sampler,
+                        &renderer.shared.layout,
+                        &renderer.shared.sampler,
                         &renderer.uniform,
                         &renderer.reflected_uniform,
                         &renderer.world_pages,
