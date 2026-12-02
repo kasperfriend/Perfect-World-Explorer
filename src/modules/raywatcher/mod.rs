@@ -536,14 +536,14 @@ impl Raywatcher {
         ).on_hover_text("Scales directional in-scattered sunlight/moonlight only. Increase this to make warm/cold beams clearly visible without thickening the fog.");
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
-                .text("Fog top height"),
+                .text("Volume top height"),
         );
         ui.add(
             egui::Slider::new(
                 &mut settings.canopy_fog_distance,
                 plan::CANOPY_FOG_DISTANCE_RANGE.0..=plan::CANOPY_FOG_DISTANCE_RANGE.1,
             )
-            .text("Fog max distance (world units)")
+            .text("Volume max distance (world units)")
             .step_by(16.0),
         )
         .on_hover_text(
@@ -554,11 +554,11 @@ impl Raywatcher {
                 &mut settings.canopy_fog_start_distance,
                 plan::CANOPY_FOG_START_DISTANCE_RANGE.0..=plan::CANOPY_FOG_START_DISTANCE_RANGE.1,
             )
-            .text("Fog start distance (world units)")
+            .text("Volume start distance (world units)")
             .step_by(8.0),
         )
         .on_hover_text(
-            "Minimum distance from the camera before fog begins. Increase it to keep nearby objects and the immediate camera space clear; it is capped by the fog max distance.",
+            "Minimum distance from the camera before either volumetric layer begins. Increase it to keep nearby objects and the immediate camera space clear; it is capped by the volume max distance.",
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_strength, 0.0..=8.0)
@@ -568,7 +568,7 @@ impl Raywatcher {
             "Controls only how strongly foliage, terrain, buildings and moving actors occlude the independent light shafts. It does not change shaft brightness or fog density.",
         );
         ui.horizontal(|ui| {
-            ui.label("Fog resolution");
+            ui.label("Volumetric resolution");
             egui::ComboBox::from_id_source("raywatcher_canopy_resolution")
                 .selected_text(match settings.canopy_resolution_scale {
                     1 => "Full (1:1)",
@@ -584,7 +584,7 @@ impl Raywatcher {
                 });
         });
         ui.label(
-            egui::RichText::new("Sun map refresh: Low every 2 frames; Medium/High every frame. Moon map every 2 frames. Temporal history now gives twice the weight to new frames. High uses 16 fog steps.")
+            egui::RichText::new("Sun map refresh: Low every 2 frames; Medium/High every frame. Moon map every 2 frames. Temporal history now gives twice the weight to new frames. High uses 16 volume steps.")
                 .small()
                 .weak(),
         );
