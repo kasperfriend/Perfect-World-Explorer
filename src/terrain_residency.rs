@@ -149,9 +149,16 @@ pub struct Span {
     /// Block coordinates, kept for diagnostics and the tests.
     #[allow(dead_code)]
     pub block: (usize, usize),
-    /// Index-buffer range of this block's triangles.
+    /// Index-buffer range of this block's triangles in the assembled CPU mesh.
+    /// The renderer rewrites this to the stable GPU-arena slot before drawing.
     pub start: u32,
     pub count: u32,
+    /// Vertex range of this block in the assembled CPU mesh, used only while
+    /// populating or refreshing its persistent GPU arena slot.
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+                vertex_start: 0,
+                vertex_count: 0,
     pub bounds: [f32; 6],
 }
 
@@ -473,6 +480,8 @@ impl Residency {
                     block: (x, y),
                     start,
                     count: block.indices.len() as u32,
+                    vertex_start: base,
+                    vertex_count: block.vertices.len() as u32,
                     bounds: block.bounds,
                 });
             }
@@ -883,12 +892,16 @@ mod tests {
                 block: (0, 0),
                 start: 0,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.1, -0.1, 0.1, 0.1, 0.1, 0.9],
             },
             Span {
                 block: (1, 0),
                 start: 6,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [0.6, -0.1, 0.1, 0.8, 0.1, 0.9],
             },
         ];
@@ -904,12 +917,16 @@ mod tests {
                 block: (0, 0),
                 start: 0,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
             Span {
                 block: (1, 0),
                 start: 6,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
             Span {
@@ -917,12 +934,16 @@ mod tests {
                 start: 12,
                 count: 6,
                 // Behind the camera: this block is not submitted.
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, -2., 0.5, 0.5, -1.],
             },
             Span {
                 block: (3, 0),
                 start: 18,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
         ];
@@ -940,12 +961,16 @@ mod tests {
             block: (0, 0),
             start: 0,
             count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
             bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
         };
         let behind = Span {
             block: (1, 0),
             start: 6,
             count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
             bounds: [-0.5, -0.5, -2., 0.5, 0.5, -1.],
         };
         let spans = [visible, behind, visible];
@@ -974,6 +999,8 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
             bounds: [-1., y0, -30., 1., y1, -25.],
         };
         let spans = [
@@ -1007,6 +1034,8 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
             bounds: [x - 32., -500., -32., x + 32., 2000., 32.],
         };
         let spans = [span(0, 0.), span(6, 5000.)];
