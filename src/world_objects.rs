@@ -1778,9 +1778,7 @@ impl WorldPageMeta {
 }
 fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
     if let Some(frame_id) = frame_id.filter(|&id| id < 3) {
-        eprintln!(
-            "[FSR FG] frame {frame_id} world GPU page upload: {stage}"
-        );
+        eprintln!("[FSR FG] frame {frame_id} world GPU page upload: {stage}");
     }
 }
 
@@ -1893,8 +1891,10 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         page: Page,
     ) -> Self {
-        Self::upload_traced(device, queue, layout, sampler, normal, reflected, page, None)
-            .expect("local world GPU page upload failed")
+        Self::upload_traced(
+            device, queue, layout, sampler, normal, reflected, page, None,
+        )
+        .expect("local world GPU page upload failed")
     }
 
     fn upload_traced(
@@ -2206,7 +2206,10 @@ impl GpuPage {
         let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
         framegen_world_upload_diag(
             diagnostic_frame,
-            &format!("geometry: ray-tracing triangle extraction completed (triangles={})", rt_triangles.len()),
+            &format!(
+                "geometry: ray-tracing triangle extraction completed (triangles={})",
+                rt_triangles.len()
+            ),
         );
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
@@ -2235,7 +2238,10 @@ impl GpuPage {
             wgpu::BufferUsages::VERTEX,
             diagnostic_frame,
         )?;
-        framegen_world_upload_diag(diagnostic_frame, "geometry: vertex-buffer creation completed; index-buffer creation begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "geometry: vertex-buffer creation completed; index-buffer creation begin",
+        );
         let index_format = page_index_format(page.vertices.len());
         let (index, index_bytes_saved) = match index_format {
             wgpu::IndexFormat::Uint16 => {
@@ -2250,10 +2256,7 @@ impl GpuPage {
                     wgpu::BufferUsages::INDEX,
                     diagnostic_frame,
                 )?;
-                (
-                    index,
-                    (narrow.len() * std::mem::size_of::<u16>()) as u64,
-                )
+                (index, (narrow.len() * std::mem::size_of::<u16>()) as u64)
             }
             wgpu::IndexFormat::Uint32 => (
                 create_world_geometry_buffer(
