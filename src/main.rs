@@ -357,8 +357,7 @@ impl DecodeWorkerPool {
                                     task.tile.name, task.block
                                 )
                             })
-                        })
-                        ;
+                        });
                         if task.results.send((task.block, decoded)).is_err() {
                             eprintln!(
                                 "[TerrainDecode] result receiver closed while delivering block {} from {}",
@@ -495,12 +494,7 @@ where
         let mut scratch = BlockScratch::default();
         for bi in 0..tile.blocks {
             decode_block(tile, &mut scratch, bi)?;
-            let output = prepare_block_output(
-                std::mem::take(&mut scratch.heights),
-                std::mem::take(&mut scratch.normals),
-                tile.grid,
-                encode_for_cache,
-            )?;
+            let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
             insert(bi, output)?;
         }
         return Ok(());
