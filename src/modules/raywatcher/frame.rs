@@ -762,7 +762,17 @@ mod tests {
         assert_eq!(
             celestial_shaft_visibility(sunset.sun_elevation, sunset.moon_elevation),
             (false, false),
-            "neither source should leak through at the exact recovered sunset"
+            "neither source should leak through in this below-horizon evening sample"
+        );
+        assert_eq!(
+            celestial_shaft_visibility(CELESTIAL_SHAFT_HORIZON_RADIANS, 0.5),
+            (false, true),
+            "the sun is strictly off at the horizon threshold"
+        );
+        assert_eq!(
+            celestial_shaft_visibility(CELESTIAL_SHAFT_HORIZON_RADIANS + 0.001, 0.5),
+            (true, false),
+            "the sun is on just above the threshold and suppresses the moon source"
         );
         assert_eq!(celestial_shaft_visibility(f32::NAN, 0.5), (false, true));
     }
