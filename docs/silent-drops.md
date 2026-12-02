@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 8 |
 | unreachable | 0 |
 | probe | 40 |
-| fix | 1 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -30,7 +30,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1826 | `ok-question` | **probe** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
 | `src/dlss/loader.rs` | 1100 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
-| `src/framegen_pacing.rs` | 148 | `ok-question` | **fix** | `let name = CString::new(display_name).ok()?;` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 1808 | `else-continue` | **named** | `} else {` |
