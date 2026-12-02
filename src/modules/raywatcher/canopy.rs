@@ -2616,7 +2616,7 @@ mod tests {
     fn full_resolution_composite_uses_a_one_to_one_texel_mapping() {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if depth_error > 0.02 { continue; }"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
