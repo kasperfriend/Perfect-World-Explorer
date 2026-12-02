@@ -160,7 +160,8 @@ impl FrameLatencyWaitable {
             // Two presents can be queued at once: enough for a real/generated
             // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
             // are paced by Present back-pressure as the queue drains.
-            let latency_hr = (*swapchain2).SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
+            let latency_hr = (*swapchain2)
+                .SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
             if latency_hr < 0 {
                 crate::dlss::diag(&format!(
                     "[DLSS FG] SetMaximumFrameLatency({}) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY
@@ -1020,8 +1021,7 @@ impl DlssFrameGeneration {
         // get coalesced away and the result judders — which is exactly what
         // "stutters when frame generation is on" looks like.
         let sc = self.swapchain as *mut IDXGISwapChain;
-        let timing_enabled =
-            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         let real_present_started = timing_enabled.then(std::time::Instant::now);
         let hr = unsafe { (*sc).Present(1, 0) };
         if let Some(started) = real_present_started {
