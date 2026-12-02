@@ -1429,14 +1429,22 @@ impl XessFrameGeneration {
         } else {
             (1, 0)
         };
-        let hr = unsafe { (*sc).Present(sync_interval, present_flags) };
-        if hr < 0 {
+        let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
+        if hr < 0 && self.allow_tearing {
             super::diag(&format!(
-                "[XeSS FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"
+                "[XeSS FG] VRR Present failed (HRESULT 0x{hr:08x}); retrying this proxy in FIFO mode"
             ));
+            self.allow_tearing = false;
+            hr = unsafe { (*sc).Present(1, 0) };
         }
         if let Some(xell) = self.xell.as_mut() {
             xell.marker(id, XELL_PRESENT_END);
+        }
+        if hr < 0 {
+            drop(backbuffer);
+            return Err(format!(
+                "XeSS FG Present failed after FIFO fallback (HRESULT 0x{hr:08x})"
+            ));
         }
         drop(backbuffer);
 
