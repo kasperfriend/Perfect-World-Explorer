@@ -1379,11 +1379,7 @@ mod gpu {
                 shaft_cpu_ms += started.elapsed().as_secs_f64() * 1000.0;
                 self.last_moon_refresh = Some(frame.frame);
             }
-            if let Some(queries) = timestamp_queries {
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_END);
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
-            }
-
+            let dynamic_started = Instant::now();
             if sun_active {
                 self.draw_dynamic_occluder_map(
                     device,
@@ -1403,6 +1399,11 @@ mod gpu {
                     dynamic_vertex_count,
                     "raywatcher canopy dynamic moon occluder depth map",
                 );
+            }
+            shaft_cpu_ms += dynamic_started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_END);
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
             }
 
             let fog_started = Instant::now();
