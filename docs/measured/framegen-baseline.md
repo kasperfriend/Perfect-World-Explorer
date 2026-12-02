@@ -36,7 +36,7 @@ Supporting paths checked for ownership and telemetry:
 
 - `src/gpu.rs:8819-8825`: the redraw handler calls `FrameGeneration::wait_for_frame_latency()` before CPU/GPU work.
 - `src/gpu.rs:10928-10948`: the FSR path calls `fg.finish(ui_visible, camera_jumped)`; on error it restores the ordinary surface path.
-- `src/fsr/fg.rs:941-950`: the frame-generation configure descriptor enables `allow_async_workloads` whenever FSR Frame Generation is enabled; the SDK owns its asynchronous scheduling.
+- `src/fsr/fg.rs`: FSR's create-context descriptor now sets both `FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED` and `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`; the per-frame configure descriptor enables `allow_async_workloads` with FSR FG. The creation flag is required for the provider to build its async frame-interpolation backend, so the creation and configure flags now agree.
 - `src/fsr/fg.rs:1193 onward`: `finish` copies/configures/dispatches the interpolation workload and then presents once through the FFX proxy.
 - `src/fsr/fg.rs:1389-1395`: the proxy receives one `Present(1, 0)` call per rendered frame; FFX's proxy/swapchain owns the generated-frame presentation cadence.
 - `src/fsr/fg.rs:255-258, 681-700, 762-783`: the FSR path obtains a frame-latency waitable handle and retains its bounded wait with disable-after-timeout behaviour.
@@ -89,7 +89,7 @@ Use the viewer's **Timing** logging channel and capture at least 10 seconds per 
 
 ## Follow-up defaults
 
-FSR's `allow_async_workloads` is enabled automatically while FSR Frame Generation is active. This removes the former environment-variable opt-in. It is compile-time integrated but remains runtime-unverified on AMD hardware; the SDK may still serialize workloads internally depending on its implementation and driver.
+FSR's asynchronous path is enabled automatically while FSR Frame Generation is active. Both required levels are set: the create-context `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT` flag and the per-frame `allow_async_workloads` setting. This removes the former environment-variable opt-in and avoids asking the provider to schedule async work when its context was created without async support. The provider and driver still determine actual overlap; performance remains runtime-unverified until tested on hardware.
 
 
 ## Current verification status
@@ -108,3 +108,12 @@ FSR's `allow_async_workloads` is enabled automatically while FSR Frame Generatio
 5. Repeat with VRR disabled in the driver, and with borderless/windowed mode as applicable. Confirm that unsupported VRR falls back to FIFO and that the app's Timing report distinguishes the base-cap wait from vendor waits.
 
 Report base FPS, displayed FPS, generated vs application-rendered frame intervals (average/p95/p99), dropped/repeated frames, and input-latency methodology. Do not compare app FPS alone as a proxy for monitor presentation cadence.
+
+
+## FSR initialization crash investigation (user capture, 2026-12-02)
+
+The supplied FSR session log reaches the successful DXGI frame-latency-waitable-object acquisition at approximately 179.429 seconds, after the FFX swapchain and frame-generation contexts have been created. No completed FSR present is shown after that point. Source inspection found that the per-frame FFX configure descriptor enabled `allow_async_workloads`, while the frame-generation create-context flags only requested inverted depth. The FFX SDK contract has a separate `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT` creation flag (bit 0); its provider records that flag as its async-capability state and configures the frame-interpolation backend accordingly. The context now sets that flag too. This is a concrete initialization/configuration mismatch matching the first FSR frame path; it still requires the user's next Windows run to confirm that it was the crash trigger.
+
+The FSR log's former `queue GetDevice hr 0x80004002` diagnostic was also inaccurate: the code had queried `ID3D12Device` directly from an `ID3D12CommandQueue` using QueryInterface, rather than calling the command queue's `GetDevice` method. It now queries the command queue and calls its real `GetDevice` method, so the result is meaningful.
+
+For the next FSR retest, the first three frames emit stage markers for FFX prepare, configure, interpolation dispatch and proxy Present. If a native crash persists, the final emitted stage will narrow down the failing SDK call. These one-time startup markers are not a displayed-frame measurement.
