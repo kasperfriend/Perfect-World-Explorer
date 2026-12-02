@@ -804,7 +804,6 @@ impl FramePacingBudget {
             let total_p99 = frame_percentile(&self.total_samples, 0.99);
             let other_cpu_ms = (self.totals_ms[10]
                 - self.totals_ms[1]
-                - self.totals_ms[2]
                 - self.totals_ms[3]
                 - self.totals_ms[4]
                 - self.totals_ms[5]
@@ -12131,35 +12130,6 @@ mod frame_budget_tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn frame_cap_wait_is_separate_from_vendor_queue_wait() {
-        let mut budget = FramePacingBudget::default();
-        budget.add(
-            16.6,  // rendered-frame interval
-            4.5,   // total pacing waits (cap + DXGI/XeLL)
-            2.5,   // automatic base-FPS cap only
-            1.0,   // world upload
-            3.0,   // scene
-            0.5,   // Raywatcher
-            0.6,   // upscaler
-            0.7,   // frame-generation prepare
-            0.8,   // surface acquire
-            1.2,   // present / finish
-            15.0,  // total redraw
-            true,
-        );
-        assert_eq!(
-            budget.totals_ms,
-            [16.6, 4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2, 15.0]
-        );
-        assert_eq!(
-            budget.phase_max_ms,
-            [4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2]
-        );
-        assert_eq!(budget.frames, 1);
-        assert_eq!(budget.valid_intervals, 1);
-    }
-
     fn sample(visibility: f64, main: f64) -> [f64; STAGE_COUNT] {
         let mut sample = [0.; STAGE_COUNT];
         sample[STAGE_VISIBILITY] = visibility;
@@ -12642,11 +12612,40 @@ mod frame_pacing_budget_tests {
     use std::time::Duration;
 
     #[test]
+    fn frame_cap_wait_is_separate_from_vendor_queue_wait() {
+        let mut budget = FramePacingBudget::default();
+        budget.add(
+            16.6,  // rendered-frame interval
+            4.5,   // total pacing waits (cap + DXGI/XeLL)
+            2.5,   // automatic base-FPS cap only (a subset of all waits)
+            1.0,   // world upload
+            3.0,   // scene
+            0.5,   // Raywatcher
+            0.6,   // upscaler
+            0.7,   // frame-generation prepare
+            0.8,   // surface acquire
+            1.2,   // present / finish
+            15.0,  // total redraw
+            true,
+        );
+        assert_eq!(
+            budget.totals_ms,
+            [16.6, 4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2, 15.0]
+        );
+        assert_eq!(
+            budget.phase_max_ms,
+            [4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2]
+        );
+        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.valid_intervals, 1);
+    }
+
+    #[test]
     fn first_redraw_has_no_sampled_interval() {
         let mut budget = FramePacingBudget::default();
         let first_frame = Instant::now();
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, true);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, true);
         assert_eq!(
             budget.frames, 1,
             "the first rendered frame still counts for FPS"
@@ -12657,7 +12656,7 @@ mod frame_pacing_budget_tests {
 
         let second_frame = first_frame + Duration::from_millis(16);
         assert!((budget.begin_frame(second_frame) - 16.0).abs() < 0.01);
-        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, true);
+        budget.add(16.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, true);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![16.0]);
@@ -12675,14 +12674,14 @@ mod frame_pacing_budget_tests {
         let mut budget = FramePacingBudget::default();
         let first_frame = Instant::now();
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 36.0, false);
+        budget.add(0.0, 1.0, 0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 36.0, false);
         assert_eq!(budget.frames, 0);
-        assert_eq!(budget.totals_ms, [0.0; 10]);
+        assert_eq!(budget.totals_ms, [0.0; 11]);
 
         let next_frame = first_frame + Duration::from_millis(16);
         let interval = budget.begin_frame(next_frame);
         assert!((interval - 16.0).abs() < 0.01);
-        budget.add(interval, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 52.0, true);
+        budget.add(interval, 1.0, 0.25, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 52.0, true);
         assert_eq!(budget.frames, 1);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.totals_ms[0], 16.0);
@@ -12702,7 +12701,7 @@ mod frame_pacing_budget_tests {
         let mut budget = FramePacingBudget::default();
         let start = Instant::now();
         assert_eq!(budget.begin_frame(start), 0.0);
-        budget.add(0.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25, true);
+        budget.add(0.0, 2.0, 0.5, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 16.25, true);
 
         // A redraw that could not acquire a surface is not committed. The next
         // successful render therefore sees the full interval from the first.
@@ -12712,20 +12711,20 @@ mod frame_pacing_budget_tests {
         // No begin_frame call is made for the failed redraw.
         let interval = budget.begin_frame(second_frame);
         assert!((interval - 32.0).abs() < 0.01);
-        budget.add(32.0, 2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25, true);
+        budget.add(32.0, 2.0, 0.5, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0, 32.25, true);
         assert_eq!(budget.frames, 2);
         assert_eq!(budget.valid_intervals, 1);
         assert_eq!(budget.interval_samples, vec![32.0]);
         assert_eq!(
             budget.totals_ms,
-            [32.0, 4.0, 1.0, 8.0, 1.0, 6.0, 2.0, 0.5, 10.0, 48.5]
+            [32.0, 4.0, 1.0, 1.0, 8.0, 1.0, 6.0, 2.0, 0.5, 10.0, 48.5]
         );
         assert_eq!(budget.worst_total_ms, 32.25);
         assert_eq!(budget.max_interval_ms, 32.0);
         assert_eq!(budget.max_wait_ms, 2.0);
         assert_eq!(
             budget.phase_max_ms,
-            [2.0, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]
+            [2.0, 0.5, 0.5, 4.0, 0.5, 3.0, 1.0, 0.25, 5.0]
         );
     }
 
@@ -12735,16 +12734,16 @@ mod frame_pacing_budget_tests {
         let start = Instant::now();
         let first_frame = start;
         assert_eq!(budget.begin_frame(first_frame), 0.0);
-        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true);
+        budget.add(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true);
         let next_frame = start + Duration::from_millis(33);
         let interval = budget.begin_frame(next_frame);
         budget.add(
-            interval, 20.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0, true,
+            interval, 20.0, 3.0, 3.0, 8.0, 0.5, 1.5, 1.0, 0.0, 2.0, 36.0, true,
         );
         assert_eq!(budget.totals_ms[0], 33.0);
         assert_eq!(budget.totals_ms[1], 20.0);
         assert_eq!(budget.totals_ms[2], 3.0);
-        assert_eq!(budget.totals_ms[9], 36.0);
+        assert_eq!(budget.totals_ms[10], 36.0);
     }
 }
 
