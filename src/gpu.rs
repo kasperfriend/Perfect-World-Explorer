@@ -7554,14 +7554,13 @@ fn handoff_ready_exit_plan() -> HandoffReadyExit {
         exit_event_loop: true,
     }
 }
-/// Bring the old window back after a handoff that did not produce a world.
+/// Bring the old renderer child back after a handoff that did not produce a world.
 ///
-/// The child's loading window publishes its handle as soon as it exists, and
-/// the old window hides itself at that point so only one loading screen is on
-/// screen. When the child then fails or its watcher stops, the handoff is over
-/// but the old window is still hidden; without this the error would be reported
-/// to a window the user cannot see. Showing a window that is already visible is
-/// a no-op, and `winit` 0.29 has no `is_visible` getter to check first.
+/// A replacement only publishes the shared host handle after its renderer has
+/// presented a complete frame. If a later watcher or process failure occurs,
+/// the old renderer may already have been hidden; restore it so the error is
+/// reported in the still-live application window. Showing an already visible
+/// window is a no-op, and `winit` 0.29 has no `is_visible` getter to check first.
 fn restore_old_window(window: &winit::window::Window) {
     window.set_visible(true);
     window.focus_window();
@@ -10496,11 +10495,11 @@ pub fn run(
                                     // Recovery events are polled by the event loop,
                                     // never by this overlay.
                                     if world_loading_active {
-                                        // The same UI the standalone loading window
-                                        // shows: the client's picture filling the view,
-                                        // with the DirectStorage readout, throughput
-                                        // graph, totals, an indeterminate bar and the
-                                        // status line over a darkened strip.
+                                        // The same visual content as the embedded
+                                        // startup loading child: the client's picture
+                                        // filling the view, with DirectStorage readout,
+                                        // throughput graph, totals, an indeterminate bar
+                                        // and status line over a darkened strip.
                                         // `input` is the stable accessor across egui
                                         // versions; the viewport's rect is what the
                                         // picture has to cover.
@@ -12372,50 +12371,58 @@ mod handoff_exit_tests {
         assert!(src.contains("fn DeleteObject(obj: Handle) -> i32;"));
     }
 
-    /// The replacement's loading window is the one that has to be on screen.
+    /// The launcher, startup loading art and every renderer share one host HWND.
     ///
-    /// A Teleport List change spawns a separate process. That process opened
-    /// its own loading window for the world being loaded, but published only
-    /// the viewer window it builds later, so the old process kept its own
-    /// overlay on screen on top of the maximised loading window and the two
-    /// fought for the foreground. Publishing the loading window's handle as
-    /// soon as it exists hands the screen over to the window that will become
-    /// the new world.
+    /// World handoffs attach the replacement renderer as a sibling child of
+    /// that host. It remains behind the outgoing renderer until it has presented
+    /// a complete frame, at which point the shared host is published to the old
+    /// process and the previous renderer can be hidden without a black flash.
     #[test]
-    fn the_replacement_publishes_its_loading_window_first() {
-        let src = include_str!("windows_setup.rs");
-        // Only the code, so the assertions cannot match their own text.
-        let src = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        let publish = src
-            .find("crate::world_handoff::publish_window_handle(hwnd as usize);")
-            .expect("the replacement loading window publishes its handle");
-        let show = src
-            .find("ShowWindow(hwnd, if windowed { 5 } else { 3 });")
-            .expect("the loading window is shown");
+    fn the_replacement_reuses_the_host_and_hands_off_after_its_first_frame() {
+        let windows = include_str!("windows_setup.rs");
+        let windows_code = &windows[..windows.find("#[cfg(test)]").unwrap_or(windows.len())];
         assert!(
-            show < publish,
-            "the handle is published only once the window is shown"
+            windows_code.contains("0x5000_0000"),
+            "the loading artwork must be a WS_CHILD | WS_VISIBLE window"
         );
-        // And only once that window has painted, so the handover cannot show a
-        // window that is still empty.
-        let paint = src
-            .find("UpdateWindow(hwnd);")
-            .expect("the first paint is forced before the handover");
         assert!(
-            paint < publish,
-            "the window is painted before it is handed over"
+            windows_code.contains("host as Hwnd"),
+            "the loading artwork must be parented to the persistent host"
         );
-        // Publishing must be conditional, or a normal startup would write a
-        // handle into a file no old process is watching.
-        assert!(src.contains("if crate::world_handoff::is_handoff_child() {"));
+        assert!(
+            !windows_code.contains("publish_window_handle("),
+            "the loading child must not publish a second top-level window"
+        );
+
+        let gpu = include_str!("gpu.rs");
+        assert!(
+            gpu.contains(".with_parent_window(host_window as *mut std::ffi::c_void)"),
+            "the wgpu renderer must be a child of the persistent host"
+        );
+        let present = gpu
+            .find("frame.present();\n                                // The window now has a presentation history")
+            .expect("the first completed surface presentation");
+        let handoff = gpu
+            .find("signal_handoff_first_frame(\n                                    &mut handoff_ready_signaled,\n                                    host_window,\n                                );")
+            .expect("the replacement signals handoff after presentation");
+        assert!(
+            present < handoff,
+            "the old renderer must not be hidden before the replacement presents"
+        );
+        let publish = gpu
+            .find("crate::world_handoff::publish_window_handle(host_window);")
+            .expect("the replacement publishes the existing host HWND");
+        assert!(
+            publish < handoff,
+            "the host handle is published as part of first-frame readiness"
+        );
     }
 
-    /// A failed handoff must not leave the only window invisible.
+    /// A failed handoff must not leave the shared host with no renderer.
     ///
-    /// The old window hides itself as soon as the replacement publishes a
-    /// window handle, which now happens while the replacement is still loading.
-    /// Both ways a handoff can end without a world therefore have to bring it
-    /// back, or the error is reported to a window the user cannot see.
+    /// The outgoing renderer is hidden only after the replacement has presented
+    /// a frame, but a later watcher failure can still arrive after that point.
+    /// Both failure paths must therefore restore the old renderer child.
     #[test]
     fn a_failed_handoff_brings_the_old_window_back() {
         // Only the code above the tests, or these assertions would match
