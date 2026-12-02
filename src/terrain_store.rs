@@ -771,24 +771,68 @@ fn safe_name(name: &str) -> bool {
 /// cached grid. Reading the sources is one sequential pass; it replaces the
 /// per-block zlib decode, XOR plane encode, SHA-256 and write of a cold build.
 pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<String, String> {
+    let map_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut stamp_hash = Sha256::new();
+    stamp_hash.update(b"PWTSRC-STAMP-01");
+    stamp_hash.update(Sha256::digest(header));
+    stamp_hash.update(map_dir.to_string_lossy().as_bytes());
+    let mut metadata_ok = true;
+    for name in names {
+        let path = dir.join(format!("{name}.t2bk"));
+        let metadata = fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+        stamp_hash.update((name.len() as u64).to_le_bytes());
+        stamp_hash.update(name.as_bytes());
+        stamp_hash.update(metadata.len().to_le_bytes());
+        match metadata.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()) {
+            Some(modified) => {
+                stamp_hash.update(modified.as_secs().to_le_bytes());
+                stamp_hash.update(modified.subsec_nanos().to_le_bytes());
+            }
+            None => metadata_ok = false,
+        }
+    }
+    let stamp_signature = stamp_hash.finalize();
+    let stamp_id = hex(stamp_signature.as_slice());
+    let stamp_path = dir.join(format!("{stamp_id}.stamp"));
+    if metadata_ok {
+        if let Ok(stamp) = fs::read(&stamp_path) {
+            if stamp.len() == 96 && stamp[..32] == stamp_signature[..] {
+                return Ok(String::from_utf8_lossy(&stamp[32..]).into_owned());
+            }
+        }
+    }
+
+    // Only a cold or invalidated stamp pays for reading and hashing every source
+    // block. The full digest remains the durable cache identity.
     let mut hash = Sha256::new();
     hash.update(b"PWTSRC01");
     hash.update((header.len() as u64).to_le_bytes());
     hash.update(header);
-    // The same TRN2/T2BK corpus can be copied into two instance folders. Those
-    // are separate coordinate spaces, so their warm caches must not collide.
     hash.update(b"PWTMAPDIR");
-    let map_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     hash.update(map_dir.to_string_lossy().as_bytes());
     for name in names {
-        let bytes =
-            fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
+        let bytes = fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
     }
-    Ok(hex(hash.finalize().as_slice()))
+    let identity = hex(hash.finalize().as_slice());
+    if metadata_ok {
+        let mut stamp = Vec::with_capacity(96);
+        stamp.extend_from_slice(stamp_signature.as_slice());
+        stamp.extend_from_slice(identity.as_bytes());
+        let temp = dir.join(format!("{stamp_id}-{}.stamp.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
+        if fs::write(&temp, &stamp).is_ok() {
+            if let Err(error) = fs::rename(&temp, &stamp_path) {
+                let _ = fs::remove_file(&temp);
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    eprintln!("[TerrainStore] publishing source identity stamp {} failed: {error}", stamp_path.display());
+                }
+            }
+        }
+    }
+    Ok(identity)
 }
 
 fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
