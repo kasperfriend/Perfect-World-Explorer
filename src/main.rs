@@ -611,6 +611,165 @@ fn decode_block(tile: &TileDecode, scratch: &mut BlockScratch, bi: usize) -> Res
 /// the fully decoded terrain grid (no disk paging, no block decode) instead of
 /// the paged cache, which is much faster at load and while flying and uses the
 /// whole grid in RAM.
+
+/// Prepare a selected map's terrain cache in the background. This intentionally
+/// stops after the cache identity/index and a few central hot pages: the real
+/// map loader still owns all terrain decoding and validation.
+fn prefetch_terrain_map(
+    root: &Path,
+    map_id: &str,
+    generation: u64,
+) -> Result<(), String> {
+    let cancelled = || TERRAIN_PREFETCH_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation;
+    if cancelled() {
+        return Ok(());
+    }
+    let map = world_catalog::resolve(root, Some(map_id))?;
+    let dir = map.dir;
+    let terrain_path = world_catalog::data_file(&dir, "trn2");
+    let header = fs::read(&terrain_path).map_err(|error| {
+        format!("{}: {error}", terrain_path.display())
+    })?;
+    if u32at(&header, 0)? != 0x54524e32 || u32at(&header, 4)? > 1 {
+        return Err(format!("{}: unsupported TRN2", terrain_path.display()));
+    }
+    let grid = u32at(&header, 20)? as usize;
+    let rows = u32at(&header, 28)? as usize;
+    let cols = u32at(&header, 32)? as usize;
+    let count = u32at(&header, 52)? as usize;
+    let subgrid = u32at(&header, 64)? as usize;
+    let loader = u32at(&header, 76)?;
+    let list_offset = u32at(&header, 80)? as usize;
+    if loader != 1
+        || grid == 0
+        || grid > 256
+        || subgrid == 0
+        || subgrid % grid != 0
+        || rows == 0
+        || cols == 0
+        || rows > 4096
+        || cols > 4096
+        || count > 10000
+    {
+        return Err(format!("{}: unsupported terrain header", terrain_path.display()));
+    }
+    let per = subgrid / grid;
+    if rows % per != 0 || cols % per != 0 || rows / per * (cols / per) != count {
+        return Err(format!("{}: inconsistent subterrain dimensions", terrain_path.display()));
+    }
+    let width = cols.checked_mul(grid).ok_or("terrain width overflow")?;
+    let height = rows.checked_mul(grid).ok_or("terrain height overflow")?;
+    if width < 2 || height < 2 || width.checked_mul(height).is_none_or(|cells| cells > 100_000_000) {
+        return Err(format!("{}: invalid terrain dimensions", terrain_path.display()));
+    }
+    let mut position = list_offset.checked_add(4).ok_or("terrain name offset overflow")?;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cancelled() {
+            return Ok(());
+        }
+        names.push(read_string(&header, &mut position)?);
+    }
+
+    let identity = terrain_store::source_identity_with_cancel(
+        &header,
+        &dir,
+        &names,
+        cancelled,
+    )?;
+    if cancelled() {
+        return Ok(());
+    }
+    let cache_root = crate::app_paths::cache_root().join("terrain-v1");
+    if let Some((heights, _normals)) = terrain_store::restore(
+        &cache_root,
+        &identity,
+        width,
+        height,
+        grid,
+        terrain_store::budget(),
+    )? {
+        if cancelled() {
+            return Ok(());
+        }
+        // A small 3x3 sample around the spawn-area centre warms the OS file
+        // cache and the terrain store's hot-page LRU before the new viewer starts.
+        // Each point is one grid-page apart and is clamped at map edges.
+        let mut reader = heights.reader();
+        let centre_x = width / 2;
+        let centre_y = height / 2;
+        for dy in [-1isize, 0, 1] {
+            for dx in [-1isize, 0, 1] {
+                if cancelled() {
+                    return Ok(());
+                }
+                let x = (centre_x as isize + dx * grid as isize)
+                    .clamp(0, width as isize - 1) as usize;
+                let y = (centre_y as isize + dy * grid as isize)
+                    .clamp(0, height as isize - 1) as usize;
+                let _ = reader.cell(y * width + x);
+            }
+        }
+        eprintln!("[TerrainPrefetch] {}: cache identity and central pages prepared", map_id);
+    } else {
+        eprintln!("[TerrainPrefetch] {}: source identity prepared; terrain cache is not built yet", map_id);
+    }
+    Ok(())
+}
+
+struct TerrainPrefetchRequest {
+    root: PathBuf,
+    map_id: String,
+    generation: u64,
+}
+
+static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Queue only the latest highlighted map. The single long-lived worker drains
+/// superseded selections and the identity hashing loop checks the generation
+/// between source files.
+fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    static SENDER: std::sync::OnceLock<
+        Result<std::sync::mpsc::Sender<TerrainPrefetchRequest>, String>,
+    > = std::sync::OnceLock::new();
+
+    let generation = TERRAIN_PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TerrainPrefetchRequest>();
+        std::thread::Builder::new()
+            .name("pwe-map-prefetch".into())
+            .spawn(move || {
+                while let Ok(mut request) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        request = newer;
+                    }
+                    if TERRAIN_PREFETCH_GENERATION.load(Ordering::Acquire) != request.generation {
+                        continue;
+                    }
+                    if let Err(error) =
+                        prefetch_terrain_map(&request.root, &request.map_id, request.generation)
+                    {
+                        if error != "terrain prefetch superseded" {
+                            eprintln!("[TerrainPrefetch] {}: {error}", request.map_id);
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("could not start map prefetch worker: {error}"))?;
+        Ok(tx)
+    });
+    let sender = sender.as_ref().map_err(Clone::clone)?;
+    sender
+        .send(TerrainPrefetchRequest {
+            root,
+            map_id,
+            generation,
+        })
+        .map_err(|error| format!("could not queue map prefetch: {error}"))
+}
+
 fn terrain(
     root: &Path,
     all_to_vram: bool,

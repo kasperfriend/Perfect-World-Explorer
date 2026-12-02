@@ -8765,6 +8765,7 @@ pub fn run(
     let mut world_change_notice = startup_notice;
     let mut world_change_error: Option<String> = None;
     let mut selected_world_ui = current_map.id.clone();
+    let mut prefetch_selection = current_map.id.clone();
     let map_zone = current_map.id.clone();
     let mut handoff_files: Option<crate::world_handoff::Files> = None;
     // The picture and DirectStorage readout the in-viewer loading overlay shows
@@ -10723,6 +10724,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         );
                                                     }
                                                 });
+                                            if !selected_world_ui.eq_ignore_ascii_case(&prefetch_selection) {
+                                                prefetch_selection = selected_world_ui.clone();
+                                                if !prefetch_selection.eq_ignore_ascii_case(&current_map.id) {
+                                                    if let Err(error) = crate::request_terrain_prefetch(
+                                                        client_root.clone(),
+                                                        prefetch_selection.clone(),
+                                                    ) {
+                                                        eprintln!("[TerrainPrefetch] {error}");
+                                                    }
+                                                }
+                                            }
                                             let change_requested = ui.button("Change world").clicked();
                                             if change_requested {
                                                 if selected_world_ui.eq_ignore_ascii_case(&current_map.id) {

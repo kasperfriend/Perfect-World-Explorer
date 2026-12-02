@@ -806,6 +806,21 @@ fn safe_name(name: &str) -> bool {
 /// cached grid. Reading the sources is one sequential pass; it replaces the
 /// per-block zlib decode, XOR plane encode, SHA-256 and write of a cold build.
 pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<String, String> {
+    source_identity_with_cancel(header, dir, names, || false)
+}
+
+/// Same source identity calculation with a cooperative cancellation point
+/// between source members. Map prefetch uses this so a newer selection can
+/// supersede an old cold hash without waiting for every archive block to read.
+pub fn source_identity_with_cancel(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
+    }
     let map_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut stamp_hash = Sha256::new();
     stamp_hash.update(b"PWTSRC-STAMP-01");
@@ -813,6 +828,9 @@ pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<St
     stamp_hash.update(map_dir.to_string_lossy().as_bytes());
     let mut metadata_ok = true;
     for name in names {
+        if cancelled() {
+            return Err("terrain prefetch superseded".into());
+        }
         let path = dir.join(format!("{name}.t2bk"));
         let metadata = fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?;
         stamp_hash.update((name.len() as u64).to_le_bytes());
@@ -846,11 +864,17 @@ pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<St
     hash.update(b"PWTMAPDIR");
     hash.update(map_dir.to_string_lossy().as_bytes());
     for name in names {
+        if cancelled() {
+            return Err("terrain prefetch superseded".into());
+        }
         let bytes = fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
+    }
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
     }
     let identity = hex(hash.finalize().as_slice());
     if metadata_ok {
