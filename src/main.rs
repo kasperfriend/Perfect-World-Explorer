@@ -4592,9 +4592,12 @@ fn main() {
             #[cfg(windows)]
             match exit {
                 gpu::RunExit::HandoffComplete => {
-                    // The original process owns the HWND; replacement processes
-                    // stay alive until that same host is closed by the user.
-                    windows_setup::wait_for_host_close(host_window, host_owner);
+                    // Only the original process owns and pumps the host HWND.
+                    // Every replaced renderer process can exit immediately; the
+                    // original host owner remains alive to handle the user's close.
+                    if host_owner {
+                        windows_setup::wait_for_host_close(host_window, true);
+                    }
                 }
                 gpu::RunExit::CloseHost => {
                     windows_setup::request_host_close(host_window);
@@ -4650,7 +4653,9 @@ fn main() {
                             windows_setup::show_error(&notice);
                         }
                         #[cfg(windows)]
-                        windows_setup::wait_for_host_close(host_window, host_owner);
+                        if host_owner {
+                            windows_setup::wait_for_host_close(host_window, true);
+                        }
                         return;
                     }
                     Err(restart_error) => {
