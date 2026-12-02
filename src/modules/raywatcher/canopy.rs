@@ -2628,10 +2628,18 @@ mod tests {
         assert!(shader.contains("best_value = textureLoad(shaft_layer, tap, 0).rgb"));
         assert!(shader.contains("Reuse the nearest valid-depth candidate"));
         let source = include_str!("canopy.rs");
-        assert!(source.contains("raywatcher independent fog and shafts composite"));
-        assert!(source.contains("pass.set_pipeline(fog_pipeline);"));
-        assert!(source.contains("pass.set_pipeline(shaft_pipeline);"));
-        assert!(!source.contains("let mut shaft_pass = encoder.begin_render_pass"));
+        let composite = source
+            .split("pub(crate) fn composite(")
+            .nth(1)
+            .expect("composite function")
+            .split("pub(super) const CANOPY_SHADER")
+            .next()
+            .expect("composite function body");
+        assert!(composite.contains("raywatcher independent fog and shafts composite"));
+        assert!(composite.contains("pass.set_pipeline(fog_pipeline);"));
+        assert!(composite.contains("pass.set_pipeline(shaft_pipeline);"));
+        assert_eq!(composite.matches("encoder.begin_render_pass").count(), 1);
+        assert!(!composite.contains("shaft_pass"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2679,8 +2687,8 @@ mod tests {
         );
         assert!(source.contains("dst_factor: wgpu::BlendFactor::One,"));
         assert!(source.contains("entry_point: \"fs_shafts\""));
-        assert!(source.contains("shaft_pass.set_pipeline(shaft_pipeline)"));
-        assert!(source.contains("shaft_pass.draw(0..3, 0..1)"));
+        assert!(source.contains("pass.set_pipeline(shaft_pipeline);"));
+        assert!(source.contains("pass.draw(0..3, 0..1)"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
