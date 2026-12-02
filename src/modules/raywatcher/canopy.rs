@@ -2557,9 +2557,9 @@ mod tests {
     fn low_resolution_composite_falls_back_to_nearest_depth_at_thin_geometry_edges() {
         let shader = gpu::CANOPY_COMPOSITE_SHADER;
         assert!(shader.contains("best_error = 1e20"));
-        assert!(shader.contains("best_value = textureLoad(fog_layer, tap, 0)"));
-        assert!(shader.contains("best_value = textureLoad(shaft_layer, tap, 0).rgb"));
-        assert!(shader.contains("Reuse the nearest valid-depth candidate"));
+        assert!(shader.contains("best_fog_value = textureLoad(fog_layer, tap, 0)"));
+        assert!(shader.contains("best_shaft_value = textureLoad(shaft_layer, tap, 0).rgb"));
+        assert!(shader.contains("Reuse the nearest valid-depth pair from the primary 3x3 scan"));
         let source = include_str!("canopy.rs");
         let composite = source
             .split("pub(crate) fn composite(")
