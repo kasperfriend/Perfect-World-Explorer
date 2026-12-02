@@ -36,7 +36,7 @@ Supporting paths checked for ownership and telemetry:
 
 - `src/gpu.rs:8819-8825`: the redraw handler calls `FrameGeneration::wait_for_frame_latency()` before CPU/GPU work.
 - `src/gpu.rs:10928-10948`: the FSR path calls `fg.finish(ui_visible, camera_jumped)`; on error it restores the ordinary surface path.
-- `src/fsr/fg.rs:941-950`: the frame-generation configure descriptor sets `allow_async_workloads: false`.
+- `src/fsr/fg.rs:941-950`: the frame-generation configure descriptor enables `allow_async_workloads` whenever FSR Frame Generation is enabled; the SDK owns its asynchronous scheduling.
 - `src/fsr/fg.rs:1193 onward`: `finish` copies/configures/dispatches the interpolation workload and then presents once through the FFX proxy.
 - `src/fsr/fg.rs:1389-1395`: the proxy receives one `Present(1, 0)` call per rendered frame; FFX's proxy/swapchain owns the generated-frame presentation cadence.
 - `src/fsr/fg.rs:255-258, 681-700, 762-783`: the FSR path obtains a frame-latency waitable handle and retains its bounded wait with disable-after-timeout behaviour.
@@ -70,4 +70,9 @@ DLSS explicitly queues the real frame and each generated frame as separate sync-
 
 ## Measurement procedure for hardware follow-up
 
-Use the viewer's **Timing** logging channel (or `PWE_LOG=timing-frame`) and capture at least 10 seconds per case after warm-up. Record GPU/vendor/driver, refresh rate, VRR state, windowed/borderless/fullscreen state, frame-generation mode and multiplier, base FPS, displayed FPS, present interval percentiles, and input-latency measurement method. Every hardware result remains unverified until such logs are attached.
+Use the viewer's **Timing** logging channel and capture at least 10 seconds per case after warm-up. No environment-variable or command-line switch is required. Record GPU/vendor/driver, refresh rate, VRR state, windowed/borderless/fullscreen state, frame-generation mode and multiplier, base FPS, displayed FPS, present interval percentiles, and input-latency measurement method. Every hardware result remains unverified until such logs are attached.
+
+
+## Follow-up defaults
+
+FSR's `allow_async_workloads` is enabled automatically while FSR Frame Generation is active. This removes the former environment-variable opt-in. It is compile-time integrated but remains runtime-unverified on AMD hardware; the SDK may still serialize workloads internally depending on its implementation and driver.
