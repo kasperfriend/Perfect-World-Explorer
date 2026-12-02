@@ -934,7 +934,11 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        terrain_upload::upload(queue, &texture, &source, 0).unwrap();
+        let mut stager = terrain_upload::TextureStager::new(device);
+        terrain_upload::upload(device, queue, &mut stager, &texture, &source, 0).unwrap();
+        // The production uploader batches copies; submit this fixture's batch
+        // before the readback encoder samples the uploaded mip tail.
+        stager.flush(device, queue);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 768,
