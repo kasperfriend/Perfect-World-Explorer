@@ -172,6 +172,7 @@ impl Raywatcher {
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
             || settings.canopy_fog_enabled != self.settings.canopy_fog_enabled
+            || settings.canopy_shafts_enabled != self.settings.canopy_shafts_enabled
             || settings.canopy_sun_quality != self.settings.canopy_sun_quality
             || settings.canopy_moon_shafts != self.settings.canopy_moon_shafts
             || settings.canopy_resolution_scale != self.settings.canopy_resolution_scale
@@ -180,6 +181,8 @@ impl Raywatcher {
             || settings.canopy_fog_distance != self.settings.canopy_fog_distance
             || settings.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
             || settings.canopy_shaft_strength != self.settings.canopy_shaft_strength
+            || settings.canopy_shaft_density != self.settings.canopy_shaft_density
+            || settings.canopy_shaft_brightness != self.settings.canopy_shaft_brightness
         {
             self.pending_reset = true;
         }
@@ -499,14 +502,11 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
-        ui.heading("Canopy-transmittance volumetric fog");
-        ui.checkbox(
-            &mut settings.canopy_fog_enabled,
-            "Enable canopy volumetric fog and sun/moon shafts",
-        )
-        .on_hover_text(
-            "Optional compute-BVH shaft maps and temporal fog. Requires Raywatcher mode Software or Hardware; it does not replace the core RT mode.",
-        );
+        ui.heading("Volumetric lighting (Raywatcher only)");
+        ui.checkbox(&mut settings.canopy_fog_enabled, "Enable volumetric fog")
+            .on_hover_text("Ambient/environment fog only. This can be enabled or disabled independently of celestial light shafts.");
+        ui.checkbox(&mut settings.canopy_shafts_enabled, "Enable volumetric Sun/Moon light shafts")
+            .on_hover_text("Adds visible warm sunlight or cool moonlight beams through the participating medium. Works with fog or on its own; blockers shape the beams but do not provide their brightness.");
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
             egui::ComboBox::from_id_source("raywatcher_canopy_quality")
@@ -526,6 +526,14 @@ impl Raywatcher {
             egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=3.0)
                 .text("Fog density (×0.001)"),
         );
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_shaft_density, 0.0..=3.0)
+                .text("Shaft medium density (×0.001)"),
+        ).on_hover_text("Independent scattering-medium density for the Sun/Moon beams; it does not change the ambient fog density.");
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_shaft_brightness, 0.0..=32.0)
+                .text("Shaft brightness"),
+        ).on_hover_text("Scales directional in-scattered sunlight/moonlight only. Increase this to make warm/cold beams clearly visible without thickening the fog.");
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
                 .text("Fog top height"),
@@ -557,7 +565,7 @@ impl Raywatcher {
                 .text("Ray strength / occlusion contrast"),
         )
         .on_hover_text(
-            "0 disables shafts; 1 preserves the neutral visibility response. Higher values increase contrast between open light paths and partially occluded paths instead of multiplying brightness. Static scene maps are combined with current-frame Walker and nearby NPC depth silhouettes, so moving actors can visibly block the shafts.",
+            "Controls only how strongly foliage, terrain, buildings and moving actors occlude the independent light shafts. It does not change shaft brightness or fog density.",
         );
         ui.horizontal(|ui| {
             ui.label("Fog resolution");
@@ -792,6 +800,8 @@ impl Raywatcher {
             u8::from(self.settings.canopy_fog_enabled)
         )
         .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_shafts_enabled={}", u8::from(self.settings.canopy_shafts_enabled))
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_sun_quality={}",
@@ -836,6 +846,10 @@ impl Raywatcher {
             self.settings.canopy_shaft_strength
         )
         .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_shaft_density={}", self.settings.canopy_shaft_density)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_shaft_brightness={}", self.settings.canopy_shaft_brightness)
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_resolution_scale={}",
@@ -931,6 +945,10 @@ impl Raywatcher {
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;
         }
+        // Backward compatibility: the former combined checkbox enabled both layers.
+        s.canopy_shafts_enabled = get("canopy_shafts_enabled")
+            .and_then(parse_flag)
+            .unwrap_or(s.canopy_fog_enabled);
         if let Some(v) = get("canopy_sun_quality").and_then(|v| canopy::ShaftQuality::parse(&v)) {
             s.canopy_sun_quality = v;
         }
@@ -967,6 +985,12 @@ impl Raywatcher {
             .and_then(|v| v.parse().ok())
         {
             s.canopy_shaft_strength = v;
+        }
+        if let Some(v) = get("canopy_shaft_density").and_then(|v| v.parse().ok()) {
+            s.canopy_shaft_density = v;
+        }
+        if let Some(v) = get("canopy_shaft_brightness").and_then(|v| v.parse().ok()) {
+            s.canopy_shaft_brightness = v;
         }
         if let Some(v) = get("canopy_resolution_scale").and_then(|v| v.parse().ok()) {
             s.canopy_resolution_scale = v;
@@ -1010,6 +1034,7 @@ impl Raywatcher {
             || s.point_light_shadows != self.settings.point_light_shadows
             || s.debug_view != self.settings.debug_view
             || s.canopy_fog_enabled != self.settings.canopy_fog_enabled
+            || s.canopy_shafts_enabled != self.settings.canopy_shafts_enabled
             || s.canopy_sun_quality != self.settings.canopy_sun_quality
             || s.canopy_moon_shafts != self.settings.canopy_moon_shafts
             || s.canopy_resolution_scale != self.settings.canopy_resolution_scale
@@ -1017,7 +1042,9 @@ impl Raywatcher {
             || s.canopy_fog_top_height != self.settings.canopy_fog_top_height
             || s.canopy_fog_distance != self.settings.canopy_fog_distance
             || s.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
-            || s.canopy_shaft_strength != self.settings.canopy_shaft_strength;
+            || s.canopy_shaft_strength != self.settings.canopy_shaft_strength
+            || s.canopy_shaft_density != self.settings.canopy_shaft_density
+            || s.canopy_shaft_brightness != self.settings.canopy_shaft_brightness;
         self.settings = s;
         if reset {
             self.pending_reset = true;
@@ -1331,6 +1358,7 @@ mod tests {
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
         s.canopy_fog_enabled = true;
+        s.canopy_shafts_enabled = true;
         s.canopy_sun_quality = canopy::ShaftQuality::High;
         s.canopy_moon_shafts = false;
         s.canopy_fog_density = 0.082;
@@ -1338,6 +1366,8 @@ mod tests {
         s.canopy_fog_distance = 1536.0;
         s.canopy_fog_start_distance = 96.0;
         s.canopy_shaft_strength = 2.5;
+        s.canopy_shaft_density = 1.7;
+        s.canopy_shaft_brightness = 9.0;
         s.canopy_resolution_scale = 8;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
