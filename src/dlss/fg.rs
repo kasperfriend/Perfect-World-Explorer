@@ -330,6 +330,7 @@ impl DlssFrameGeneration {
             display_extent.1.max(1),
             backbuffer_format,
             generated_frames + 2,
+            false,
         )?;
         if prepared.desc.BufferCount < generated_frames + 2 {
             unsafe { (*prepared.factory).Release() };
