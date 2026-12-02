@@ -327,7 +327,12 @@ impl DecodeWorkerPool {
                         };
                         let decoded = std::panic::catch_unwind(
                             std::panic::AssertUnwindSafe(|| {
-                                decode_block_owned(&task.tile, &mut scratch, task.block)
+                                decode_block(&task.tile, &mut scratch, task.block)?;
+                                prepare_block_output(
+                                    &mut scratch,
+                                    task.tile.grid,
+                                    task.encode_for_cache,
+                                )
                             }),
                         )
                         .map_err(|payload| {
@@ -353,15 +358,13 @@ impl DecodeWorkerPool {
                                 )
                             })
                         })
-                        .and_then(|(heights, normals)| {
-                            prepare_block_output(
-                                heights,
-                                normals,
-                                task.tile.grid,
-                                task.encode_for_cache,
-                            )
-                        });
-                        let _ = task.results.send((task.block, decoded));
+                        ;
+                        if task.results.send((task.block, decoded)).is_err() {
+                            eprintln!(
+                                "[TerrainDecode] result receiver closed while delivering block {} from {}",
+                                task.block, task.tile.name
+                            );
+                        }
                     }
                 }) {
                 Ok(_) => workers += 1,
@@ -415,31 +418,22 @@ impl Default for BlockScratch {
         }
     }
 }
-/// Decode one block and move its two arrays out of the worker's scratch.
-fn decode_block_owned(
-    tile: &TileDecode,
-    scratch: &mut BlockScratch,
-    bi: usize,
-) -> Result<(Vec<f32>, Vec<[i8; 3]>), String> {
-    decode_block(tile, scratch, bi)?;
-    Ok((
-        std::mem::take(&mut scratch.heights),
-        std::mem::take(&mut scratch.normals),
-    ))
-}
-
-/// Compress/checksum a paged-cache block on the decode worker. The caller still
-/// writes the resulting bytes in row-major order, preserving the cache format.
+/// Compress/checksum a paged-cache block directly from worker scratch. This
+/// keeps its height/normal vector capacities for the next block; only resident
+/// mode moves those arrays out because the full grid must be retained.
 fn prepare_block_output(
-    heights: Vec<f32>,
-    normals: Vec<[i8; 3]>,
+    scratch: &mut BlockScratch,
     grid: usize,
     encode_for_cache: bool,
 ) -> Result<BlockOutput, String> {
     if encode_for_cache {
-        terrain_store::encode_block(&heights, &normals, grid).map(BlockOutput::Encoded)
+        terrain_store::encode_block(&scratch.heights, &scratch.normals, grid)
+            .map(BlockOutput::Encoded)
     } else {
-        Ok(BlockOutput::Decoded { heights, normals })
+        Ok(BlockOutput::Decoded {
+            heights: std::mem::take(&mut scratch.heights),
+            normals: std::mem::take(&mut scratch.normals),
+        })
     }
 }
 
@@ -475,12 +469,7 @@ where
         let mut scratch = BlockScratch::default();
         for bi in 0..tile.blocks {
             decode_block(tile, &mut scratch, bi)?;
-            let output = prepare_block_output(
-                std::mem::take(&mut scratch.heights),
-                std::mem::take(&mut scratch.normals),
-                tile.grid,
-                encode_for_cache,
-            )?;
+            let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
             insert(bi, output)?;
         }
         return Ok(());
@@ -495,12 +484,7 @@ where
             let mut scratch = BlockScratch::default();
             for bi in 0..tile.blocks {
                 decode_block(tile, &mut scratch, bi)?;
-                let output = prepare_block_output(
-                    std::mem::take(&mut scratch.heights),
-                    std::mem::take(&mut scratch.normals),
-                    tile.grid,
-                    encode_for_cache,
-                )?;
+                let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
                 insert(bi, output)?;
             }
             return Ok(());
