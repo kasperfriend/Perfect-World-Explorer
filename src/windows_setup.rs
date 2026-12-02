@@ -1610,8 +1610,9 @@ impl LoadingWindow {
     ///
     /// `client` is the client root or element folder that supplies the loading
     /// artwork. The picture is a child of the persistent host window, not another
-    /// top-level window. On the initial load the host is sized to the artwork;
-    /// recovery loads retain the existing host size and display mode.
+    /// top-level window. Initial startup sizes the host to the image; the saved
+    /// app mode is applied after terrain loads. Recovery loads keep the existing
+    /// host size and display mode.
     pub fn start(client: Option<&Path>) -> Self {
         let host = create_shell_window().unwrap_or(0);
         Self::start_for(client, None, host, true)
