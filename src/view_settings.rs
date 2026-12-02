@@ -245,14 +245,12 @@ pub struct ViewSettings {
     /// give XeSS the same control the other two providers have is to sharpen
     /// its output ourselves. Applies while `upscaling` is `xess`.
     pub xess_sharpness: f32,
-    /// Graphics: pacing strategy — `vsync` is the previous behaviour (the
-    /// display paces presents and no latency library is involved), `xell`
-    /// hands the decision to Intel Xe Low Latency (`xellSleep` plus the
-    /// per-frame simulation / render-submit / present markers) while keeping a
-    /// vsync'd, sync-interval-1 present. Independent of the upscaler and of
-    /// frame generation; XeSS Frame Generation owns its own XeLL context, in
-    /// which case that context is the one that runs (see
-    /// `crate::latency_owner`).
+    /// Graphics: presentation/latency strategy. `vsync` keeps the
+    /// previous FIFO behavior, `xell` enables Intel Xe Low Latency when its
+    /// context can be owned independently (XeSS-FG owns its required context),
+    /// and `vrr` requests DXGI tearing-enabled presentation for FSR/XeSS-FG
+    /// proxy swapchains only. VRR is an explicit user choice because the OS
+    /// does not expose a reliable per-monitor VRR-range query.
     pub latency: LatencyMode,
     /// Graphics: folder to load the vendor upscaling SDKs from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, or `<exe>\sdk\` beside the viewer. The SDKs are
