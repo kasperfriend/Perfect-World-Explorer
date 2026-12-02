@@ -2239,6 +2239,8 @@ fn far_indices(
                 block: (px, py),
                 start,
                 count: indices.len() as u32 - start,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [low[0], low[1], low[2], high[0], high[1], high[2]],
             });
         }
