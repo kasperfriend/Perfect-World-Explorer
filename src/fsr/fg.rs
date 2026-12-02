@@ -283,6 +283,12 @@ pub struct FrameGeneration {
     mv_pass: FsrMotionVectorPass,
     prev_view_proj: Option<Mat4>,
     frame_index: u64,
+    /// One-second CPU time summary for the proxy Present that queues the
+    /// real/generated frame group. This is not a displayed-frame timestamp.
+    last_present_timing_report: std::time::Instant,
+    present_cpu_ms: f64,
+    present_calls: u64,
+    max_present_cpu_ms: f64,
     /// Draw the UI into the composition instead of a separate surface.
     ///
     /// Off by default: the UI is drawn into a copy of the composition and the
@@ -777,6 +783,10 @@ impl FrameGeneration {
             mv_pass,
             prev_view_proj: None,
             frame_index: 0,
+            last_present_timing_report: std::time::Instant::now(),
+            present_cpu_ms: 0.0,
+            present_calls: 0,
+            max_present_cpu_ms: 0.0,
             ui_in_composition: std::env::var("PW_FSRFG_UI_COMPOSITION")
                 .map(|value| value.trim() == "1")
                 .unwrap_or(false),
@@ -1419,6 +1429,9 @@ impl FrameGeneration {
         } else {
             (1, 0)
         };
+        let timing_enabled =
+            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let present_started = timing_enabled.then(std::time::Instant::now);
         let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
         if hr < 0 && self.allow_tearing {
             super::diag(&format!(
@@ -1432,6 +1445,26 @@ impl FrameGeneration {
             return Err(format!(
                 "FSR FG Present failed after FIFO fallback (HRESULT 0x{hr:08x})"
             ));
+        }
+        if let Some(started) = present_started {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.present_cpu_ms += elapsed_ms;
+            self.present_calls += 1;
+            self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+            if self.last_present_timing_report.elapsed() >= std::time::Duration::from_secs(1) {
+                crate::diag!(
+                    TimingFrame,
+                    "[FSR FG] proxy Present CPU time (not display timestamps): {:.2} ms avg/call ({} calls), maximum {:.2} ms; tearing active={}",
+                    self.present_cpu_ms / self.present_calls.max(1) as f64,
+                    self.present_calls,
+                    self.max_present_cpu_ms,
+                    self.allow_tearing,
+                );
+                self.last_present_timing_report = std::time::Instant::now();
+                self.present_cpu_ms = 0.0;
+                self.present_calls = 0;
+                self.max_present_cpu_ms = 0.0;
+            }
         }
         drop(backbuffer);
         self.frame_index += 1;
