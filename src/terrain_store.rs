@@ -1318,6 +1318,31 @@ mod tests {
     }
 
     #[test]
+    fn preencoded_block_writes_match_the_normal_paged_builder_path() {
+        let dir = Temp::new();
+        let mut builder = Builder::new(&dir.0, 32, 24, 4).unwrap();
+        // Match the production fast path: workers may finish out of order,
+        // but the writer receives their encoded pages and records them by
+        // their original grid coordinates.
+        for bx in (0..8).rev() {
+            for by in 0..6 {
+                let mut heights = Vec::new();
+                let mut normals = Vec::new();
+                for y in 0..4 {
+                    for x in 0..4 {
+                        heights.push(height(bx * 4 + x, by * 4 + y));
+                        normals.push(normal(bx * 4 + x, by * 4 + y));
+                    }
+                }
+                let encoded = encode_block(&heights, &normals, 4).unwrap();
+                builder.write_encoded_block(bx, by, encoded).unwrap();
+            }
+        }
+        let (heights, normals) = builder.finish(224).unwrap();
+        assert_grid(&heights, &normals);
+    }
+
+    #[test]
     fn codec_preserves_all_float_and_signed_normal_bits() {
         let bits = [
             0, 0x80000000, 0x7fc12345, 0x7f800000, 0xff800000, 0x3f800001, 0x00000001, 0xffffffff,
