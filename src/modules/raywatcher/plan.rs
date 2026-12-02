@@ -383,8 +383,10 @@ pub struct Settings {
     /// Maximum camera-to-sample fog integration distance in world units.
     /// 4096 preserves the previous automatic camera-far-plane limit.
     pub canopy_fog_distance: f32,
-    /// Multiplier for sun and moon shaft in-scattering.
-    pub canopy_shaft_intensity: f32,
+    /// Minimum camera-to-sample distance before volumetric fog begins.
+    pub canopy_fog_start_distance: f32,
+    /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
+    pub canopy_shaft_strength: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
     pub canopy_resolution_scale: u32,
 }
@@ -434,11 +436,12 @@ impl Default for Settings {
             sdk_dir: String::new(),
             canopy_fog_enabled: false,
             canopy_sun_quality: super::canopy::ShaftQuality::Medium,
-            canopy_moon_shafts: true,
+            canopy_moon_shafts: false,
             canopy_fog_density: 1.0,
             canopy_fog_top_height: 420.0,
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
-            canopy_shaft_intensity: 1.0,
+            canopy_fog_start_distance: 0.0,
+            canopy_shaft_strength: 1.0,
             canopy_resolution_scale: 4,
         }
     }
@@ -459,8 +462,10 @@ pub const MAX_RAY_LENGTH: f32 = 4096.0;
 /// Restored Canopy fog distance defaults to the former shader maximum so the
 /// default image remains unchanged.
 pub const DEFAULT_CANOPY_FOG_DISTANCE: f32 = 4096.0;
-/// User-selectable integration distance, in world units.
+/// User-selectable maximum integration distance, in world units.
 pub const CANOPY_FOG_DISTANCE_RANGE: (f32, f32) = (0.0, 4096.0);
+/// User-selectable near-camera fog start distance, in world units.
+pub const CANOPY_FOG_START_DISTANCE_RANGE: (f32, f32) = (0.0, 1024.0);
 
 impl Settings {
     /// Clamp every numeric field into its advertised range. A settings file is
@@ -484,7 +489,9 @@ impl Settings {
             finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
         self.canopy_fog_distance = finite_or(self.canopy_fog_distance, DEFAULT_CANOPY_FOG_DISTANCE)
             .clamp(CANOPY_FOG_DISTANCE_RANGE.0, CANOPY_FOG_DISTANCE_RANGE.1);
-        self.canopy_shaft_intensity = finite_or(self.canopy_shaft_intensity, 1.0).clamp(0.0, 8.0);
+        self.canopy_fog_start_distance = finite_or(self.canopy_fog_start_distance, 0.0)
+            .clamp(CANOPY_FOG_START_DISTANCE_RANGE.0, CANOPY_FOG_START_DISTANCE_RANGE.1);
+        self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
         }
