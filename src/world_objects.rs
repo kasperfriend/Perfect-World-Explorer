@@ -1778,9 +1778,9 @@ impl WorldPageMeta {
 }
 fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
     if let Some(frame_id) = frame_id.filter(|&id| id < 3) {
-        crate::fsr::diag(&format!(
+        eprintln!(
             "[FSR FG] frame {frame_id} world GPU page upload: {stage}"
-        ));
+        );
     }
 }
 
