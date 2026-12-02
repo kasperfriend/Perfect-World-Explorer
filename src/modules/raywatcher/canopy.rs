@@ -289,7 +289,7 @@ mod gpu {
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, shared volume start distance, unused
         fog: [f32; 4], // fog density, shared volume top, shaft occlusion contrast, max view distance
-        shaft: [f32; 4], // independent density, brightness, reserved, reserved
+        shaft: [f32; 4], // independent density, brightness, dynamic occluders present, reserved
         extents: [u32; 4], // render width/height, fog width/height
         quality: [u32; 4], // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, fog enabled, shafts enabled
@@ -302,7 +302,7 @@ mod gpu {
         previous_vp_times_current_inverse: [[f32; 4]; 4],
         extents: [u32; 4],     // render width/height, fog width/height
         flags: [u32; 4],       // fog history valid, scale, frame, has_object_motion
-        shaft_flags: [u32; 4], // shaft history valid, reserved, reserved, reserved
+        shaft_flags: [u32; 4], // shaft history valid, fog active, shafts active, reserved
     }
 
     #[derive(Clone, Copy)]
@@ -623,6 +623,8 @@ mod gpu {
         sun_map_transform: Option<LightMapTransform>,
         moon_map_transform: Option<LightMapTransform>,
         previous_celestial_sources: Option<(bool, bool)>,
+        previous_fog_contributing: bool,
+        previous_shafts_contributing: bool,
         pipeline_compile_ms: f64,
         active: bool,
     }
@@ -939,6 +941,8 @@ mod gpu {
                 sun_map_transform: None,
                 moon_map_transform: None,
                 previous_celestial_sources: None,
+                previous_fog_contributing: false,
+                previous_shafts_contributing: false,
                 pipeline_compile_ms,
                 active: false,
             }
@@ -980,6 +984,8 @@ mod gpu {
             self.sun_map_transform = None;
             self.moon_map_transform = None;
             self.previous_celestial_sources = None;
+            self.previous_fog_contributing = false;
+            self.previous_shafts_contributing = false;
         }
 
         fn shaft_bind_group(
@@ -1227,6 +1233,10 @@ mod gpu {
             let eye = frame.eye;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
+            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
+            let dynamic_occluders_present = dynamic_vertex_count > 0;
+            let fog_contributes_cpu = settings.canopy_fog_enabled
+                && settings.canopy_fog_density > 0.0;
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
             let moved_far = self
@@ -1352,7 +1362,7 @@ mod gpu {
                 shaft: [
                     fog_extinction_coefficient(settings.canopy_shaft_density),
                     settings.canopy_shaft_brightness,
-                    0.0,
+                    f32::from(dynamic_occluders_present),
                     0.0,
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
@@ -1376,8 +1386,16 @@ mod gpu {
             let camera_reset = frame.history_valid == 0 || moved_far;
             // Ambient fog is independent of celestial source changes. Only the
             // directional shaft history is rejected when the Sun/Moon source switches.
-            let fog_history_valid = self.previous_view_projection.is_some() && !camera_reset;
-            let shaft_history_valid = fog_history_valid && !celestial_changed;
+            let shafts_contributing_cpu = sun_active || moon_active;
+            let fog_history_valid = self.previous_view_projection.is_some()
+                && !camera_reset
+                && self.previous_fog_contributing
+                && fog_contributes_cpu;
+            let shaft_history_valid = self.previous_view_projection.is_some()
+                && !camera_reset
+                && !celestial_changed
+                && self.previous_shafts_contributing
+                && shafts_contributing_cpu;
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
@@ -1392,7 +1410,12 @@ mod gpu {
                     frame.frame,
                     u32::from(has_object_motion),
                 ],
-                shaft_flags: [u32::from(shaft_history_valid), 0, 0, 0],
+                shaft_flags: [
+                    u32::from(shaft_history_valid),
+                    u32::from(fog_contributes_cpu),
+                    u32::from(shafts_contributing_cpu),
+                    0,
+                ],
             };
             queue.write_buffer(
                 &self.temporal_params,
@@ -1400,7 +1423,6 @@ mod gpu {
                 bytemuck::bytes_of(&temporal_params),
             );
 
-            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             let required_vertex_bytes =
                 (dynamic_vertex_count as u64) * std::mem::size_of::<[f32; 3]>() as u64;
             if required_vertex_bytes > self.dynamic_vertex_capacity {
@@ -1538,6 +1560,8 @@ mod gpu {
             self.previous_view_projection = Some(unjittered_view_projection);
             self.previous_eye = Some(eye);
             self.previous_celestial_sources = Some(celestial_sources);
+            self.previous_fog_contributing = fog_contributes_cpu;
+            self.previous_shafts_contributing = shafts_contributing_cpu;
             self.active = true;
             if frame.frame % 60 == 0 {
                 eprintln!(
@@ -1860,7 +1884,8 @@ fn alpha_mask_filled(index: u32, bary: vec2<f32>) -> bool {
 }
 
 fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
-    let direction = normalize(shaft.light_dir.xyz);
+    // The CPU light-map transform normalizes and safely falls back to +Y.
+    let direction = shaft.light_dir.xyz;
     var transmission = 1.0;
     var first_solid = shaft.map.y;
     var t_min = 0.04;
@@ -2105,8 +2130,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 // A fully blocked static sample makes combined visibility exactly
                 // zero, so avoid four dynamic-depth loads and the exponentiation.
                 if static_visibility > 0.0 {
-                    let dynamic_visibility =
-                        dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+                    var dynamic_visibility = 1.0;
+                    if fog.shaft.z > 0.5 {
+                        dynamic_visibility =
+                            dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+                    }
                     let visibility = pow(
                         static_visibility * dynamic_visibility,
                         max(fog.fog.z, 0.001),
@@ -2123,8 +2151,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 let static_visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
                 // Same exact-zero early-out as the Sun path.
                 if static_visibility > 0.0 {
-                    let dynamic_visibility =
-                        dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+                    var dynamic_visibility = 1.0;
+                    if fog.shaft.z > 0.5 {
+                        dynamic_visibility =
+                            dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+                    }
                     let visibility = pow(
                         static_visibility * dynamic_visibility,
                         max(fog.fog.z, 0.001),
@@ -2162,8 +2193,18 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let current_depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let current = textureLoad(raw_fog, fog_pixel, 0);
-    let current_shafts = textureLoad(raw_shafts, fog_pixel, 0);
+    let fog_current_enabled = temporal.shaft_flags.y != 0u;
+    let shaft_current_enabled = temporal.shaft_flags.z != 0u;
+    let fog_history_enabled = temporal.flags.x != 0u;
+    let shaft_history_enabled = temporal.shaft_flags.x != 0u;
+    var current = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    var current_shafts = vec4<f32>(0.0);
+    if fog_current_enabled {
+        current = textureLoad(raw_fog, fog_pixel, 0);
+    }
+    if shaft_current_enabled {
+        current_shafts = textureLoad(raw_shafts, fog_pixel, 0);
+    }
     var result = current;
     var shaft_result = current_shafts;
 
@@ -2209,8 +2250,6 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
             let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
             if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
-                let fog_history_enabled = temporal.flags.x != 0u;
-                let shaft_history_enabled = temporal.shaft_flags.x != 0u;
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 var shaft_lo = vec4<f32>(1e20);
