@@ -701,7 +701,7 @@ impl Objects {
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
             missing_models.retain(|(_, name, entry)| {
-                let key = format!("{namespace}|{}|{}|{}", entry.offset, entry.size, entry.compressed);
+                let key = format!("{namespace}|{name}");
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
                     false
@@ -783,7 +783,7 @@ impl Objects {
                         Ok(model) => {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
-                                let key = format!("{namespace}|{}|{}|{}", missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.offset).unwrap_or(0), missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.size).unwrap_or(0), missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.compressed).unwrap_or(0));
+                                let key = format!("{namespace}|{name}");
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
