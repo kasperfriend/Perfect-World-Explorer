@@ -137,11 +137,11 @@ mod nvidia_vrr {
             // NVIDIA examples also document "\\\\DISPLAY1", so try both
             // spellings without guessing a display when neither maps.
             let mut display_names = vec![display_name.to_string()];
-            if let Some(suffix) = display_name.strip_prefix(r"\\.\\") {
+            if let Some(suffix) = display_name.strip_prefix(r"\\.\") {
                 display_names.push(format!(r"\\{suffix}"));
             } else if let Some(suffix) = display_name.strip_prefix(r"\\") {
                 if !suffix.starts_with('.') {
-                    display_names.push(format!(r"\\.\\{suffix}"));
+                    display_names.push(format!(r"\\.\{suffix}"));
                 }
             }
             let status = display_names.into_iter().find_map(|display_name| {
