@@ -22,7 +22,7 @@ use winit::{
 #[cfg(not(windows))]
 use winit::window::Fullscreen;
 #[cfg(windows)]
-use winit::platform::windows::WindowBuilderExtWindows;
+use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
 
@@ -8147,9 +8147,13 @@ pub fn run(
     #[cfg(windows)]
     let builder = {
         let (width, height) = crate::windows_setup::host_client_size(host_window);
-        builder
-            .with_parent_window(host_window as *mut std::ffi::c_void)
-            .with_inner_size(winit::dpi::PhysicalSize::new(width.max(1), height.max(1)))
+        let hwnd = std::ptr::NonNull::new(host_window as *mut std::ffi::c_void)
+            .ok_or_else(|| "The persistent host window handle is null".to_string())?;
+        let parent = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+        // SAFETY: the host HWND is validated before entering gpu::run and is
+        // retained by the original process until every renderer child exits.
+        let builder = unsafe { builder.with_parent_window(Some(parent)) };
+        builder.with_inner_size(winit::dpi::PhysicalSize::new(width.max(1), height.max(1)))
     };
     #[cfg(not(windows))]
     let builder = builder.with_maximized(true);
@@ -12396,7 +12400,7 @@ mod handoff_exit_tests {
 
         let gpu = include_str!("gpu.rs");
         assert!(
-            gpu.contains(".with_parent_window(host_window as *mut std::ffi::c_void)"),
+            gpu.contains("with_parent_window(Some(parent))"),
             "the wgpu renderer must be a child of the persistent host"
         );
         let present = gpu
