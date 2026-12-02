@@ -652,9 +652,9 @@ impl FrameGeneration {
                     | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT,
                 display_size: FfxApiDimensions2D { width, height },
                 max_render_size: FfxApiDimensions2D {
-                width: render_extent.0,
-                height: render_extent.1,
-            },
+                    width: render_extent.0,
+                    height: render_extent.1,
+                },
                 back_buffer_format: ffx_backbuffer_format,
             };
             fg_desc.header.p_next = match override_version.as_mut() {
