@@ -335,9 +335,9 @@ pub struct FrameGeneration {
     mv_pass: FsrMotionVectorPass,
     prev_view_proj: Option<Mat4>,
     frame_index: u64,
-    /// FFX is configured once per frame before PrepareV2. Streamed page uploads
-    /// can configure the current frame disabled, which drains previous proxy
-    /// presents before allocating new D3D12-backed resources.
+    /// FFX is configured once per frame before PrepareV2. World-page uploads
+    /// happen after that configuration, with frame generation left enabled
+    /// so PrepareV2 and proxy Present retain their normal per-frame sequence.
     frame_configured: bool,
     frame_generation_enabled_for_frame: bool,
     /// One-second CPU time summary for the proxy Present that queues the
@@ -891,11 +891,11 @@ impl FrameGeneration {
         })
     }
 
-    /// Configure this frame once, before PrepareV2. AMD documents that
-    /// disabling frame generation also waits for proxy presents to finish, so
-    /// the world uploader uses this as a synchronization point before creating
-    /// streamed GPU resources. A repeated call in the same frame is a no-op:
-    /// the first enabled/disabled choice owns the whole frame.
+    /// Configure this frame once, before PrepareV2. Frame generation can be
+    /// disabled for a deliberate real-frame-only interval, but AMD documents
+    /// the disable-and-drain wait as part of teardown, not as a per-upload GPU
+    /// synchronization primitive. Streamed page uploads keep frame generation
+    /// enabled and let the normal PrepareV2/Present sequence run.
     pub fn configure_for_frame(&mut self, enabled: bool) -> Result<(), String> {
         if self.frame_configured {
             return Ok(());
@@ -1308,10 +1308,10 @@ impl FrameGeneration {
             ));
         }
 
-        // If a streamed page was uploaded this frame, the caller configured
-        // frame generation off and waited for earlier proxy presents. Keep the
-        // WGPU-side motion-vector/UI copy above, but skip native PrepareV2 for
-        // this real-frame-only interval.
+        // The per-frame configuration may explicitly disable interpolation.
+        // Keep the WGPU-side motion-vector/UI copy for a real-frame-only interval,
+        // but skip native PrepareV2 when frame generation is disabled.
+        // Streamed page uploads use the enabled path and do not enter this branch.
         if !self.frame_generation_enabled_for_frame {
             self.prev_view_proj = Some(*unjittered_vp);
             if self.frame_index < 3 {
