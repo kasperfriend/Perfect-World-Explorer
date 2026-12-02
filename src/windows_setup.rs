@@ -1606,22 +1606,21 @@ pub struct LoadingWindow {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl LoadingWindow {
-    /// Open the loading window and start delivering progress.
+    /// Open the embedded loading surface and start delivering progress.
     ///
-    /// `client` is the client root, `element` folder or map directory the user
-    /// selected, or `None` before a folder is known; its `surfaces.pck` supplies
-    /// the artwork, chosen at random for this load. The window is borderless and
-    /// maximised - the same style the viewer window uses - so the picture fills
-    /// the screen rather than sitting inside a small frame.
+    /// `client` is the client root or element folder that supplies the loading
+    /// artwork. The picture is a child of the persistent host window, not another
+    /// top-level window. On the initial load the host is sized to the artwork;
+    /// recovery loads retain the existing host size and display mode.
     pub fn start(client: Option<&Path>) -> Self {
         let host = create_shell_window().unwrap_or(0);
         Self::start_for(client, None, host, true)
     }
 
-    /// Open the loading window for a specific destination.
+    /// Open the embedded loading surface for a specific destination.
     ///
-    /// [`LoadingWindow::start`] is the same call with no destination, which the
-    /// first load uses because the map has not been resolved yet.
+    /// [`LoadingWindow::start`] creates a host and uses this path with no
+    /// destination, before the map has been resolved.
     pub fn start_for(
         client: Option<&Path>,
         location: Option<&crate::loading_screen::Location>,
