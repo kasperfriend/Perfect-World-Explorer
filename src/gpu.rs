@@ -1873,7 +1873,7 @@ fn build(
         census.evicted,
         census.remeshed,
         census.triangles,
-        spans.len()
+        terrain_blocks.len()
     );
     let terrain_end = indices.len() as u32;
     // Trees are now entirely GPU-instanced at three runtime-generated LODs.
