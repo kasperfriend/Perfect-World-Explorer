@@ -1155,6 +1155,13 @@ impl FrameGeneration {
         camera_forward: [f32; 3],
     ) -> Result<(), String> {
         let (rw, rh) = self.render_extent;
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare entered (HUD-less buffer {})",
+                self.frame_index,
+                self.compose_slot()
+            ));
+        }
 
         // --- wgpu side: raw depth copy + MV pass (same math as FSR).
         let inv_vp = unjittered_vp.inverse();
@@ -1247,16 +1254,21 @@ impl FrameGeneration {
             );
         }
         queue.submit(Some(encoder.finish()));
-
-        // --- Native FFX prepare on the same queue, right after wgpu's submit.
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} prepare begin (async workloads enabled; HUD-less buffer {})",
-                self.frame_index,
-                self.compose_slot()
+                "[FSR FG] frame {} prepare WGPU submission completed",
+                self.frame_index
             ));
         }
+
+        // --- Native FFX prepare on the same queue, right after wgpu's submit.
         let slot_index = self.ring.acquire("FSR FG")?;
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare native command list acquired",
+                self.frame_index
+            ));
+        }
         let list = &mut self.ring.slot_mut(slot_index).list;
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(
