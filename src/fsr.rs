@@ -235,6 +235,12 @@ mod fg_stub {
             Err("FSR Frame Generation is only supported on Windows with a DX12 backend".to_string())
         }
 
+        /// The unsupported-platform stub never creates a frame-generation
+        /// session, so the per-frame configuration hook is a harmless no-op.
+        pub fn configure_for_frame(&mut self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+
         /// Mirrors the Windows queue wait; the unsupported-platform stub never runs.
         pub fn wait_for_frame_latency(&self) {}
 
