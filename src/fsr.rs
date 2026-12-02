@@ -213,6 +213,9 @@ mod fg_stub {
     pub struct FrameGeneration;
 
     impl FrameGeneration {
+        pub fn uses_vrr(&self) -> bool { false }
+        pub fn requested_vrr(&self) -> bool { false }
+
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             _device: &wgpu::Device,
@@ -223,6 +226,7 @@ mod fg_stub {
             _display_extent: (u32, u32),
             _surface_format: wgpu::TextureFormat,
             _ui_format: wgpu::TextureFormat,
+            _prefer_tearing: bool,
         ) -> Result<FrameGeneration, String> {
             Err("FSR Frame Generation is only supported on Windows with a DX12 backend".to_string())
         }
