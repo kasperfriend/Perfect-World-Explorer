@@ -8934,10 +8934,9 @@ pub fn run(
                         session.begin_frame();
                     }
                     let pacing_wait_ms = elapsed_ms(pacing_wait_started);
-                    // Graphics -> Latency also answers "who paces presents".
-                    // Both strategies ask for Fifo (XeLL requires sync interval
-                    // 1), but the swapchain is reconfigured when it changes so
-                    // the setting is wired rather than decorative.
+                    // The ordinary wgpu surface remains FIFO in every mode.
+                    // VRR is applied only to the FSR/XeSS-owned proxy swapchains;
+                    // VSync and XeLL keep sync interval 1 on the standard surface.
                     let wanted_present_mode = settings.latency.present_mode();
                     if config.present_mode != wanted_present_mode {
                         config.present_mode = wanted_present_mode;
