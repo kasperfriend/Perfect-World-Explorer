@@ -335,6 +335,10 @@ mod gpu {
         sun_view: wgpu::TextureView,
         moon: crate::mem_stats::TrackedGpuTexture,
         moon_view: wgpu::TextureView,
+        dynamic_sun_depth: crate::mem_stats::TrackedGpuTexture,
+        dynamic_sun_depth_view: wgpu::TextureView,
+        dynamic_moon_depth: crate::mem_stats::TrackedGpuTexture,
+        dynamic_moon_depth_view: wgpu::TextureView,
         raw: crate::mem_stats::TrackedGpuTexture,
         raw_view: wgpu::TextureView,
         history: [crate::mem_stats::TrackedGpuTexture; 2],
@@ -369,6 +373,29 @@ mod gpu {
         )
     }
 
+    fn tracked_depth_texture(
+        device: &wgpu::Device,
+        label: &str,
+    ) -> crate::mem_stats::TrackedGpuTexture {
+        crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: SHAFT_MAP_SIZE,
+                    height: SHAFT_MAP_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::RenderTarget,
+        )
+    }
+
     fn make_targets(
         device: &wgpu::Device,
         render: (u32, u32),
@@ -392,6 +419,10 @@ mod gpu {
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
         );
+        let dynamic_sun_depth =
+            tracked_depth_texture(device, "raywatcher canopy dynamic sun occluders");
+        let dynamic_moon_depth =
+            tracked_depth_texture(device, "raywatcher canopy dynamic moon occluders");
         let raw = tracked_texture(
             device,
             "raywatcher canopy fog raw quarter",
@@ -434,6 +465,8 @@ mod gpu {
         let targets = Targets {
             sun_view: sun.create_view(&Default::default()),
             moon_view: moon.create_view(&Default::default()),
+            dynamic_sun_depth_view: dynamic_sun_depth.create_view(&Default::default()),
+            dynamic_moon_depth_view: dynamic_moon_depth.create_view(&Default::default()),
             raw_view: raw.create_view(&Default::default()),
             history_views: [
                 history[0].create_view(&Default::default()),
@@ -445,6 +478,8 @@ mod gpu {
             ],
             sun,
             moon,
+            dynamic_sun_depth,
+            dynamic_moon_depth,
             raw,
             history,
             history_depth,
@@ -522,8 +557,12 @@ mod gpu {
         shaft_moon_layout: wgpu::BindGroupLayout,
         fog_layout: wgpu::BindGroupLayout,
         temporal_layout: wgpu::BindGroupLayout,
+        dynamic_layout: wgpu::BindGroupLayout,
         shaft_sun_pipeline: wgpu::ComputePipeline,
         shaft_moon_pipeline: wgpu::ComputePipeline,
+        dynamic_pipeline: wgpu::RenderPipeline,
+        dynamic_vertex_buffer: wgpu::Buffer,
+        dynamic_vertex_capacity: u64,
         fog_pipeline: wgpu::ComputePipeline,
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
@@ -605,9 +644,33 @@ mod gpu {
                         wgpu::ShaderStages::COMPUTE,
                         wgpu::TextureSampleType::Float { filterable: false },
                     ),
+                    texture_entry(
+                        20,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Depth,
+                    ),
+                    texture_entry(
+                        21,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::TextureSampleType::Depth,
+                    ),
                     storage_entry(17, wgpu::TextureFormat::Rgba16Float),
                 ],
             });
+            let dynamic_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("raywatcher canopy dynamic occluder vertex bindings"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
             let temporal_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher canopy temporal-only bindings"),
@@ -687,6 +750,48 @@ mod gpu {
                     module: &shader,
                     entry_point: "shaft_map_moon",
                 });
+            let dynamic_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("raywatcher canopy dynamic occluder pipeline layout"),
+                    bind_group_layouts: &[&dynamic_layout],
+                    push_constant_ranges: &[],
+                });
+            let dynamic_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raywatcher canopy dynamic occluder depth pass"),
+                    layout: Some(&dynamic_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: "dynamic_occluder_vs",
+                        buffers: &[wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                        }],
+                    },
+                    fragment: None,
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: true,
+                        depth_compare: wgpu::CompareFunction::LessEqual,
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                });
+            let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
+            let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raywatcher canopy dynamic occluder vertices"),
+                size: dynamic_vertex_capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let fog_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("raywatcher canopy quarter-resolution fog march"),
                 layout: Some(&fog_pipeline_layout),
@@ -748,8 +853,12 @@ mod gpu {
                 shaft_moon_layout,
                 fog_layout,
                 temporal_layout,
+                dynamic_layout,
                 shaft_sun_pipeline,
                 shaft_moon_pipeline,
+                dynamic_pipeline,
+                dynamic_vertex_buffer,
+                dynamic_vertex_capacity,
                 fog_pipeline,
                 temporal_pipeline,
                 composite_layout,
@@ -888,11 +997,70 @@ mod gpu {
                         resource: wgpu::BindingResource::TextureView(&self.targets.moon_view),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 20,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.dynamic_sun_depth_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.dynamic_moon_depth_view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 17,
                         resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
                     },
                 ],
             })
+        }
+
+        fn dynamic_occluder_bind_group(
+            &self,
+            device: &wgpu::Device,
+            params: &wgpu::Buffer,
+        ) -> wgpu::BindGroup {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher canopy dynamic occluder params"),
+                layout: &self.dynamic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                }],
+            })
+        }
+
+        fn draw_dynamic_occluder_map(
+            &self,
+            device: &wgpu::Device,
+            encoder: &mut wgpu::CommandEncoder,
+            params: &wgpu::Buffer,
+            depth_view: &wgpu::TextureView,
+            vertex_count: u32,
+            label: &'static str,
+        ) {
+            let bind_group = self.dynamic_occluder_bind_group(device, params);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if vertex_count > 0 {
+                pass.set_pipeline(&self.dynamic_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_vertex_buffer(0, self.dynamic_vertex_buffer.slice(..));
+                pass.draw(0..vertex_count, 0..1);
+            }
         }
 
         fn temporal_bind_group(
@@ -966,6 +1134,7 @@ mod gpu {
             frame: &super::super::frame::FrameParams,
             settings: &super::super::plan::Settings,
             has_object_motion: bool,
+            dynamic_vertices: &[[f32; 3]],
             depth: &wgpu::TextureView,
             motion: &wgpu::TextureView,
             motion_coverage: &wgpu::TextureView,
@@ -1127,6 +1296,25 @@ mod gpu {
                 bytemuck::bytes_of(&temporal_params),
             );
 
+            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
+            let required_vertex_bytes =
+                (dynamic_vertex_count as u64) * std::mem::size_of::<[f32; 3]>() as u64;
+            if required_vertex_bytes > self.dynamic_vertex_capacity {
+                self.dynamic_vertex_capacity = required_vertex_bytes.next_power_of_two();
+                self.dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("raywatcher canopy dynamic occluder vertices"),
+                    size: self.dynamic_vertex_capacity,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if dynamic_vertex_count > 0 {
+                queue.write_buffer(
+                    &self.dynamic_vertex_buffer,
+                    0,
+                    bytemuck::cast_slice(&dynamic_vertices[..dynamic_vertex_count as usize]),
+                );
+            }
             let bind_fog = self.fog_bind_group(device, depth);
             let bind_temporal = self.temporal_bind_group(
                 device,
@@ -1194,6 +1382,27 @@ mod gpu {
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_END);
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
+            }
+
+            if sun_active {
+                self.draw_dynamic_occluder_map(
+                    device,
+                    encoder,
+                    &self.shaft_sun_params,
+                    &self.targets.dynamic_sun_depth_view,
+                    dynamic_vertex_count,
+                    "raywatcher canopy dynamic sun occluder depth map",
+                );
+            }
+            if moon_active {
+                self.draw_dynamic_occluder_map(
+                    device,
+                    encoder,
+                    &self.shaft_moon_params,
+                    &self.targets.dynamic_moon_depth_view,
+                    dynamic_vertex_count,
+                    "raywatcher canopy dynamic moon occluder depth map",
+                );
             }
 
             let fog_started = Instant::now();
@@ -1407,6 +1616,21 @@ fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 @group(0) @binding(17) var out_raw_fog: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(18) var out_history_fog: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(19) var out_history_depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(20) var dynamic_sun_map: texture_depth_2d;
+@group(0) @binding(21) var dynamic_moon_map: texture_depth_2d;
+
+@vertex
+fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let relative = world_position - shaft.eye.xyz;
+    let ndc_x = dot(relative, shaft.right.xyz) * (2.0 / shaft.map.x);
+    let ndc_y = dot(relative, shaft.up.xyz) * (2.0 / shaft.map.x);
+    let light_distance = dot(relative, shaft.light_dir.xyz);
+    let depth = light_distance / max(shaft.map.y, 1.0);
+    if abs(ndc_x) > 1.0 || abs(ndc_y) > 1.0 || depth < 0.0 || depth > 1.0 {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    return vec4<f32>(ndc_x, ndc_y, depth, 1.0);
+}
 
 fn safe_inv_dir(dir: vec3<f32>) -> vec3<f32> {
     let eps = vec3<f32>(1e-12);
@@ -1623,6 +1847,28 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
 }
 
+fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_depth: f32) -> f32 {
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return 1.0;
+    }
+    let dim = vec2<i32>(textureDimensions(map_tex));
+    let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(sample_pos));
+    let frac = fract(sample_pos);
+    let blocker = vec2<i32>(1);
+    let d00 = textureLoad(map_tex, base, 0);
+    let d10 = textureLoad(map_tex, base + vec2<i32>(1, 0), 0);
+    let d01 = textureLoad(map_tex, base + vec2<i32>(0, 1), 0);
+    let d11 = textureLoad(map_tex, base + vec2<i32>(1, 1), 0);
+    let v00 = select(0.0, 1.0, d00 >= 1.0 || sample_depth >= d00 * fog.map_data.y);
+    let v10 = select(0.0, 1.0, d10 >= 1.0 || sample_depth >= d10 * fog.map_data.y);
+    let v01 = select(0.0, 1.0, d01 >= 1.0 || sample_depth >= d01 * fog.map_data.y);
+    let v11 = select(0.0, 1.0, d11 >= 1.0 || sample_depth >= d11 * fog.map_data.y);
+    let top = mix(v00, v10, frac.x);
+    let bottom = mix(v01, v11, frac.x);
+    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let rw = fog.extents.x;
@@ -1696,7 +1942,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
             let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
             let visibility = pow(
-                map_visibility(sun_map, sun_uv, sun_sample_depth),
+                map_visibility(sun_map, sun_uv, sun_sample_depth)
+                    * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
                 max(fog.fog.z, 0.001),
             );
             source += fog.sun_colour.rgb * sun_phase * visibility;
@@ -1708,7 +1955,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
             let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
             let visibility = pow(
-                map_visibility(moon_map, moon_uv, moon_sample_depth),
+                map_visibility(moon_map, moon_uv, moon_sample_depth)
+                    * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
                 max(fog.fog.z, 0.001),
             );
             source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
@@ -2031,6 +2279,8 @@ mod tests {
             .next()
             .expect("fog layout body");
         assert!(fog_layout.contains("texture_entry("));
+        assert!(fog_layout.contains("texture_entry(20"));
+        assert!(fog_layout.contains("texture_entry(21"));
         assert!(fog_layout.contains("storage_entry(17"));
         assert!(!fog_layout.contains("storage_entry(15"));
         assert!(!fog_layout.contains("storage_entry(16"));
@@ -2175,6 +2425,9 @@ mod tests {
         assert!(shader.contains("pow(\n                map_visibility(sun_map"));
         assert!(shader.contains("pow(\n                map_visibility(moon_map"));
         assert!(!shader.contains("* fog.fog.z"));
+        assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
+        assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
+        assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(before_loop.contains("if max_distance <= start_distance"));
     }
 
