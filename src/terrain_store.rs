@@ -383,7 +383,7 @@ fn decode(mut raw: Vec<u8>, side: usize) -> Page {
     }
     Page { heights, normals }
 }
-/// Pre-compressed and hashed terrain cache block produced on worker threads
+/// Pre-compressed terrain cache block with a fast integrity tag, produced on worker threads
 /// so the sequential writer never blocks on single-threaded zlib/SHA-256.
 pub struct EncodedBlock {
     packed: Vec<u8>,
@@ -1235,6 +1235,16 @@ mod tests {
         assert!(hot.pop_lru().is_none());
         assert_eq!(hot.oldest, None);
         assert_eq!(hot.newest, None);
+    }
+
+    #[test]
+    fn page_crc32_matches_ieee_vector_and_detects_corruption() {
+        assert_eq!(page_crc32(b"123456789"), 0xcbf4_3926);
+        let original = b"terrain page bytes";
+        let expected = page_crc32(original);
+        let mut damaged = original.to_vec();
+        damaged[3] ^= 0x80;
+        assert_ne!(page_crc32(&damaged), expected);
     }
 
     #[test]
