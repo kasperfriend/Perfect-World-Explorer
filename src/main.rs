@@ -2914,8 +2914,9 @@ mod tests {
     /// Frame Generation, or does nothing.
     #[test]
     fn latency_mode_tokens_and_xell_ownership() {
-        // Default is the previous behaviour: vsync'd present, no library.
-        assert_eq!(LatencyMode::default(), LatencyMode::Vsync);
+        // Auto detects an active NVIDIA display VRR state when available;
+        // otherwise the renderer keeps fixed-refresh FIFO pacing.
+        assert_eq!(LatencyMode::default(), LatencyMode::Auto);
         for mode in LatencyMode::ALL {
             assert_eq!(LatencyMode::parse(mode.token()), Some(mode));
             assert_eq!(LatencyMode::parse(&mode.token().to_uppercase()), Some(mode));
@@ -2927,6 +2928,7 @@ mod tests {
         assert_eq!(LatencyMode::parse(""), None);
         // The persisted key round-trips through the settings file (the
         // view_settings tests cover the file format itself).
+        assert_eq!(LatencyMode::parse("auto"), Some(LatencyMode::Auto));
         assert_eq!(LatencyMode::parse("xell"), Some(LatencyMode::Xell));
         assert_eq!(LatencyMode::parse("vsync"), Some(LatencyMode::Vsync));
         // Old settings files used the experimental "reflex" token. It was not
@@ -2938,11 +2940,12 @@ mod tests {
         );
         assert_eq!(
             LatencyMode::ALL,
-            [LatencyMode::Vsync, LatencyMode::Xell, LatencyMode::Vrr]
+            [LatencyMode::Auto, LatencyMode::Vsync, LatencyMode::Xell, LatencyMode::Vrr]
         );
         // VSync and explicit VRR presentation never create a separate XeLL
         // context, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
+            assert_eq!(latency_owner(LatencyMode::Auto, fg), LatencyOwner::Vsync);
             assert_eq!(latency_owner(LatencyMode::Vsync, fg), LatencyOwner::Vsync);
             assert_eq!(latency_owner(LatencyMode::Vrr, fg), LatencyOwner::Vsync);
         }
@@ -2968,6 +2971,13 @@ mod tests {
     /// non-Intel Direct3D 12 devices as well.
     #[test]
     fn latency_support_gate() {
+        assert!(support_latency(
+            LatencyMode::Auto,
+            FrameGenMethod::Off,
+            &amd_rx7900xtx(),
+            &SdkReport::default()
+        )
+        .is_available());
         assert!(support_latency(
             LatencyMode::Vsync,
             FrameGenMethod::Off,
