@@ -80,10 +80,13 @@ mod nvidia_vrr {
 
             let query_symbol =
                 unsafe { GetProcAddress(module, b"nvapi_QueryInterface\0".as_ptr() as *const i8) };
-            let Some(query_symbol) = query_symbol else {
+            // Win32 GetProcAddress returns a nullable FARPROC (raw function
+            // pointer), not an Option. Check the null pointer before converting
+            // it to NVAPI's query-interface signature.
+            if query_symbol.is_null() {
                 unsafe { FreeLibrary(module) };
                 return None;
-            };
+            }
             let query: QueryInterface = unsafe { transmute(query_symbol) };
 
             let initialize_ptr = unsafe { query(NVAPI_INITIALIZE_ID) };
@@ -145,7 +148,16 @@ mod nvidia_vrr {
                 }
             }
             let status = display_names.into_iter().find_map(|display_name| {
-                let name = CString::new(display_name).ok()?;
+                let name = match CString::new(display_name) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        crate::diag!(
+                            TimingFrame,
+                            "NVAPI VRR probe skipped: the Windows display name contains an interior NUL"
+                        );
+                        return None;
+                    }
+                };
                 let mut display_id = 0u32;
                 let id_result = unsafe { (self.get_display_id)(name.as_ptr(), &mut display_id) };
                 if id_result != NVAPI_OK {
