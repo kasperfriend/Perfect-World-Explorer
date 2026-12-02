@@ -60,9 +60,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
 | `src/windows_setup.rs` | 843 | `let-underscore` | **fix** | `let _ = fs::remove_file(&path);` |
 | `src/windows_setup.rs` | 860 | `ok-question` | **probe** | `.ok()?;` |
-| `src/windows_setup.rs` | 1701 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
-| `src/windows_setup.rs` | 1721 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
-| `src/windows_setup.rs` | 1968 | `let-underscore` | **fix** | `let _ = fs::remove_file(host_placement_path(hwnd as usize));` |
+| `src/windows_setup.rs` | 1708 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
+| `src/windows_setup.rs` | 1728 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
+| `src/windows_setup.rs` | 1987 | `let-underscore` | **fix** | `let _ = fs::remove_file(host_placement_path(hwnd as usize));` |
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
