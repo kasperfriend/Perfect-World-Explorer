@@ -27,7 +27,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -110,6 +110,9 @@ pub struct TextureCache {
     /// names next to the hash makes an eviction cost one lookup plus its own
     /// aliases, and the resolved set of names is identical.
     aliases: HashMap<u64, Vec<String>>,
+    /// Ordered `(last_used, content_hash)` keys make eviction O(log n) rather
+    /// than rescanning the entire decoded-texture corpus for every victim.
+    lru: BTreeSet<(u64, u64)>,
     pub stats: ResidencyStats,
 }
 impl TextureCache {
@@ -121,6 +124,7 @@ impl TextureCache {
             by_name: HashMap::new(),
             by_hash: HashMap::new(),
             aliases: HashMap::new(),
+            lru: BTreeSet::new(),
             stats: ResidencyStats {
                 budget_bytes: budget_bytes as u64,
                 ..Default::default()
@@ -148,7 +152,9 @@ impl TextureCache {
     pub fn touch(&mut self, name: &str) {
         if let Some(&hash) = self.by_name.get(name) {
             if let Some(entry) = self.by_hash.get_mut(&hash) {
+                self.lru.remove(&(entry.last_used, hash));
                 entry.last_used = self.clock;
+                self.lru.insert((entry.last_used, hash));
             }
         }
     }
@@ -183,6 +189,7 @@ impl TextureCache {
                 bytes,
             },
         );
+        self.lru.insert((self.clock, hash));
         self.aliases.entry(hash).or_default().push(name.clone());
         self.by_name.insert(name, hash);
         self.stats.resident_bytes += bytes as u64;
@@ -194,18 +201,19 @@ impl TextureCache {
     }
     fn touch_internal(&mut self, hash: u64) {
         if let Some(entry) = self.by_hash.get_mut(&hash) {
+            self.lru.remove(&(entry.last_used, hash));
             entry.last_used = self.clock;
+            self.lru.insert((entry.last_used, hash));
         }
     }
     fn evict_unpinned(&mut self) {
         while self.stats.resident_bytes > self.budget as u64 {
             let victim = self
-                .by_hash
+                .lru
                 .iter()
-                .filter(|(_, e)| e.last_used < self.clock)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(&h, _)| h);
-            let Some(hash) = victim else {
+                .find(|(last_used, _)| *last_used < self.clock)
+                .copied();
+            let Some((last_used, hash)) = victim else {
                 // Counted once per batch, not once per over-budget store.
                 if self.over_budget_clock != self.clock {
                     self.stats.pinned_over_budget += 1;
@@ -213,6 +221,7 @@ impl TextureCache {
                 }
                 return;
             };
+            self.lru.remove(&(last_used, hash));
             let entry = self.by_hash.remove(&hash).unwrap();
             match self.aliases.remove(&hash) {
                 Some(names) => {
