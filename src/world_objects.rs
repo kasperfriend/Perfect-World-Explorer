@@ -1738,7 +1738,7 @@ pub struct ReusableAtlas {
 /// unbounded history of every atlas ever encountered.
 #[derive(Default)]
 pub struct AtlasPagePool {
-    available: Vec<ReusableAtlas>,
+    available: std::collections::VecDeque<ReusableAtlas>,
     bytes: u64,
 }
 
@@ -1749,7 +1749,7 @@ impl AtlasPagePool {
         let index = self.available.iter().position(|entry| {
             entry.format == format && entry.height == height
         })?;
-        let entry = self.available.swap_remove(index);
+        let entry = self.available.remove(index)?;
         self.bytes = self.bytes.saturating_sub(entry.allocation.bytes());
         Some(entry)
     }
@@ -1763,13 +1763,13 @@ impl AtlasPagePool {
             return;
         }
         while self.bytes.saturating_add(bytes) > Self::MAX_BYTES {
-            let Some(oldest) = self.available.pop() else {
+            let Some(oldest) = self.available.pop_front() else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(oldest.allocation.bytes());
         }
         self.bytes = self.bytes.saturating_add(bytes);
-        self.available.push(entry);
+        self.available.push_back(entry);
     }
 }
 
