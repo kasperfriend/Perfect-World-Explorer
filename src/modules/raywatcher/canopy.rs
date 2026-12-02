@@ -1163,7 +1163,8 @@ mod gpu {
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
-            ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            ) && moon_dir.y
+                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1240,7 +1241,7 @@ mod gpu {
                 // A non-directional environment term keeps ordinary volumetric
                 // fog visible across the full camera view. Sun/Moon sources below
                 // add directional shafts on top; they do not create the base fog.
-                ambient_colour: frame.lighting.environment().extend(0.0).to_array(),
+                ambient_colour: frame.fog_ambient.extend(0.0).to_array(),
                 right: sun_map.right.extend(0.0).to_array(),
                 up: sun_map.up.extend(0.0).to_array(),
                 sun_map_center: sun_map.center.extend(1.0).to_array(),
@@ -2457,7 +2458,14 @@ mod tests {
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
-        assert!(rust_source.contains("ambient_colour: frame.lighting.environment()"));
+        assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
+        let ambient_source = shader.find("var source = fog.ambient_colour.rgb;").unwrap();
+        let sun_scatter = shader.find("source += fog.sun_colour.rgb * sun_phase * visibility;").unwrap();
+        let moon_scatter = shader.find("source += vec3<f32>(0.30, 0.48, 1.0)").unwrap();
+        assert!(
+            ambient_source < sun_scatter && ambient_source < moon_scatter,
+            "isotropic fog radiance must be initialized before either optional celestial contribution"
+        );
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shaft_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
