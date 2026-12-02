@@ -356,7 +356,7 @@ pub struct EncodedBlock {
     crc32: u32,
 }
 
-/// Pure per-block XOR plane encoding + SHA-256 + fast zlib compression.
+/// Pure per-block XOR plane encoding + CRC32 integrity tag + fast zlib compression.
 /// Safe to invoke across worker threads before ordered sequential writes.
 pub fn encode_block(
     heights: &[f32],
