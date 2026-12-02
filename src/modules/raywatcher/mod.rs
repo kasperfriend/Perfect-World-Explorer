@@ -813,8 +813,12 @@ impl Raywatcher {
             u8::from(self.settings.canopy_fog_enabled)
         )
         .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_shafts_enabled={}", u8::from(self.settings.canopy_shafts_enabled))
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_shafts_enabled={}",
+            u8::from(self.settings.canopy_shafts_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_sun_quality={}",
@@ -859,10 +863,18 @@ impl Raywatcher {
             self.settings.canopy_shaft_strength
         )
         .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_shaft_density={}", self.settings.canopy_shaft_density)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_shaft_brightness={}", self.settings.canopy_shaft_brightness)
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_shaft_density={}",
+            self.settings.canopy_shaft_density
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_shaft_brightness={}",
+            self.settings.canopy_shaft_brightness
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_resolution_scale={}",
@@ -1499,7 +1511,10 @@ mod tests {
         assert_eq!(s.canopy_shaft_brightness, 6.0);
         assert_eq!(s.canopy_resolution_scale, 4);
         assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
-        assert!(!s.canopy_shafts_enabled, "optional light shafts stay off by default");
+        assert!(
+            !s.canopy_shafts_enabled,
+            "optional light shafts stay off by default"
+        );
     }
 
     #[test]
