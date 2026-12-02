@@ -741,9 +741,13 @@ mod tests {
         }
 
         let unchanged = residency
-            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| {
-                panic!("unchanged blocks must not be rebuilt")
-            })
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("unchanged blocks must not be rebuilt")
+                },
+            )
             .unwrap();
         assert_eq!(unchanged.loaded + unchanged.remeshed, 0);
         let second = residency.snapshot(&win);
