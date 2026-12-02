@@ -190,6 +190,19 @@ pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
+/// Choose a per-ray sample count from the clipped medium path length.
+/// The quality setting is a hard ceiling; short paths retain at least four
+/// samples to avoid coarse integration across the density transition.
+pub fn adaptive_volume_steps(path_length: f32, quality_steps: u32) -> u32 {
+    let quality_steps = quality_steps.max(1);
+    let desired = if path_length.is_finite() {
+        (path_length.max(0.0) / 128.0).ceil() as u32
+    } else {
+        quality_steps
+    };
+    desired.max(4).min(quality_steps)
+}
+
 pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let count = steps.max(1) as f32;
     let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
@@ -2124,7 +2137,12 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }
-    let steps = max(fog.quality.y, 1u);
+    // Scale the per-ray sample count with the actual in-medium path length.
+    // Quality remains a strict upper bound, while short clipped rays avoid
+    // paying for samples that a long view ray needs.
+    let path_length = max_distance - start_distance;
+    let adaptive_steps = u32(ceil(path_length / 128.0));
+    let steps = min(max(adaptive_steps, 4u), max(fog.quality.y, 1u));
     // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
@@ -2472,6 +2490,17 @@ pub(crate) use gpu::CanopyFogGpu;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_volume_steps_scale_with_path_and_respect_quality_caps() {
+        assert_eq!(adaptive_volume_steps(0.0, 12), 4);
+        assert_eq!(adaptive_volume_steps(300.0, 12), 4);
+        assert_eq!(adaptive_volume_steps(640.0, 12), 5);
+        assert_eq!(adaptive_volume_steps(2048.0, 12), 12);
+        assert_eq!(adaptive_volume_steps(2048.0, 16), 16);
+        assert_eq!(adaptive_volume_steps(2048.0, 8), 8);
+        assert_eq!(adaptive_volume_steps(f32::INFINITY, 12), 12);
+    }
 
     #[test]
     fn step_distribution_is_dense_near_and_sparse_far() {
@@ -2865,6 +2894,8 @@ mod tests {
         assert!(shader.contains("let top_crossing = (fog.fog.y - fog.eye.y) / ray_dir.y;"));
         assert!(shader.contains("max_distance = min(max_distance, max(top_crossing, 0.0));"));
         assert!(shader.contains("start_distance = max(start_distance, max(top_crossing, 0.0));"));
+        assert!(shader.contains("let adaptive_steps = u32(ceil(path_length / 128.0));"));
+        assert!(shader.contains("let steps = min(max(adaptive_steps, 4u), max(fog.quality.y, 1u));"));
         let temporal_start = shader
             .split("fn temporal_fog(")
             .nth(1)
