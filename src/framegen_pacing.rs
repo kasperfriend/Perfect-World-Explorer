@@ -68,6 +68,7 @@ impl FramePacer {
 
 /// Requested pacing policy. `Auto` is resolved once the best-effort VRR
 /// detection result is known.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PacingMode {
     Fixed,
@@ -76,6 +77,7 @@ pub(crate) enum PacingMode {
 }
 
 /// Resolve Auto conservatively: VRR is selected only on a positive detection.
+#[cfg(test)]
 pub(crate) fn choose_mode(setting: PacingMode, vrr_detected: Option<bool>) -> PacingMode {
     match setting {
         PacingMode::Auto if vrr_detected == Some(true) => PacingMode::Vrr,
@@ -105,6 +107,7 @@ pub(crate) fn max_base_fps(refresh_hz: f64, multiplier: u32, vrr_margin_hz: f64)
 /// group. `multiplier` is the total displayed/base ratio: x2 has one generated
 /// frame, x3 has two, and so on. The real frame is at t=0; the next real frame
 /// is due at `real_interval_ms`.
+#[cfg(test)]
 pub(crate) fn generated_schedule(real_interval_ms: f64, multiplier: u32) -> Vec<f64> {
     if !real_interval_ms.is_finite() || real_interval_ms <= 0.0 || multiplier <= 1 {
         return Vec::new();
@@ -115,6 +118,7 @@ pub(crate) fn generated_schedule(real_interval_ms: f64, multiplier: u32) -> Vec<
 }
 
 /// Population standard deviation of present intervals, in milliseconds.
+#[cfg(test)]
 pub(crate) fn judder_stddev(intervals_ms: &[f64]) -> f64 {
     let values: Vec<f64> = intervals_ms
         .iter()
@@ -134,6 +138,7 @@ pub(crate) fn judder_stddev(intervals_ms: &[f64]) -> f64 {
 }
 
 /// Linearly interpolated percentile (0..=100); ignores non-finite samples.
+#[cfg(test)]
 pub(crate) fn percentile(values: &[f64], percentile: f64) -> f64 {
     let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.is_empty() {
@@ -152,6 +157,7 @@ pub(crate) fn percentile(values: &[f64], percentile: f64) -> f64 {
 }
 
 /// DXGI queue depth, bounded to a conservative supported range.
+#[cfg(test)]
 pub(crate) fn latency_depth(multiplier: u32) -> u32 {
     multiplier.saturating_add(1).clamp(2, 16)
 }
