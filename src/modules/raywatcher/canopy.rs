@@ -1221,16 +1221,25 @@ mod gpu {
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active = settings.canopy_shafts_enabled
+            let shafts_contribute = settings.canopy_shafts_enabled
+                && settings.canopy_shaft_density > 0.0
+                && settings.canopy_shaft_brightness > 0.0;
+            let sun_active = shafts_contribute
                 && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = settings.canopy_shafts_enabled
+            let moon_active = shafts_contribute
                 && moon_term_enabled(
                     frame.celestial_shafts.moon_visible,
                     settings.canopy_moon_shafts,
                 ) && moon_dir.y
                     > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
+            if !settings.canopy_fog_enabled && !sun_active && !moon_active {
+                // Nothing contributes this frame (for example, shafts enabled
+                // at night with Moon shafts off). Avoid the entire volume march.
+                self.invalidate_history();
+                return;
+            }
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
