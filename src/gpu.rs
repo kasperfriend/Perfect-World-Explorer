@@ -1671,6 +1671,7 @@ fn local_scenery_source_key(
         for value in model.position.into_iter()
             .chain(model.direction)
             .chain(model.up)
+            .chain(model.scale)
         {
             key.bytes(&value.to_bits().to_le_bytes());
         }
@@ -2296,8 +2297,15 @@ fn build(
             }
         }
         let mut requested: Vec<_> = requested.into_iter().collect();
-        requested.sort_by_key(|(_, (w, h))| {
-            std::cmp::Reverse(w.next_power_of_two().max(TEX) * h.next_power_of_two().max(TEX))
+        // Break equal-area ties by texture name as well. A randomized HashMap
+        // iteration order must never change atlas slot assignment: pre-pack reuse
+        // relies on the same inputs producing the same slot layout.
+        requested.sort_by(|(name_a, (wa, ha)), (name_b, (wb, hb))| {
+            let area_a = wa.next_power_of_two().max(TEX)
+                * ha.next_power_of_two().max(TEX);
+            let area_b = wb.next_power_of_two().max(TEX)
+                * hb.next_power_of_two().max(TEX);
+            area_b.cmp(&area_a).then_with(|| name_a.cmp(name_b))
         });
         let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> = HashMap::new();
         let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
@@ -2689,6 +2697,8 @@ fn build(
         grass_atlas_key,
         grass_atlas_changed,
         local_page_keys,
+        local_scenery_key,
+        local_scenery_unchanged,
         center: (bx, by),
         tree_center: (cx, cz),
         detail,
