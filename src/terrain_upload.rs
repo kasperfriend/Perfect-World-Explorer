@@ -10,6 +10,9 @@ pub struct TextureStager {
     buffer: crate::mem_stats::TrackedGpuBuffer,
     capacity: u64,
     offset: u64,
+    /// Reused CPU row-padding storage; Queue::write_buffer copies it before
+    /// returning, so the same allocation can stage the next upload immediately.
+    scratch: Vec<u8>,
     encoder: Option<wgpu::CommandEncoder>,
 }
 
@@ -29,6 +32,7 @@ impl TextureStager {
             ),
             capacity: Self::CAPACITY,
             offset: 0,
+            scratch: Vec::new(),
             encoder: None,
         }
     }
@@ -88,17 +92,18 @@ impl TextureStager {
             self.flush(device, queue);
         }
 
-        let mut padded = vec![0u8; padded_size];
+        self.scratch.resize(padded_size, 0);
+        self.scratch.fill(0);
         for layer in 0..depth {
             for row in 0..rows_per_image {
                 let source = layer * source_layer + row * bytes_per_row;
                 let destination = layer * padded_layer + row * padded_row;
-                padded[destination..destination + bytes_per_row]
+                self.scratch[destination..destination + bytes_per_row]
                     .copy_from_slice(&data[source..source + bytes_per_row]);
             }
         }
         let offset = self.offset;
-        queue.write_buffer(&self.buffer, offset, &padded);
+        queue.write_buffer(&self.buffer, offset, &self.scratch);
         let encoder = self.encoder.get_or_insert_with(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("terrain texture upload batch"),
