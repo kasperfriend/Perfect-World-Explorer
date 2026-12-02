@@ -460,6 +460,8 @@ pub struct XessFrameGeneration {
     frame_id: u64,
     /// Number of frames presented through the proxy.
     frames: u64,
+    /// Last one-second TimingFrame status sample.
+    last_timing_status: std::time::Instant,
     /// `true` when the proxy composites the UI from the tagged UI texture and
     /// the HUD-less colour; `false` (the default) when the caller draws the UI
     /// into [`Self::compose_view`] and XeSS-FG interpolates it with the scene.
@@ -928,6 +930,7 @@ impl XessFrameGeneration {
             prev_view_proj: None,
             frame_id: 1,
             frames: 0,
+            last_timing_status: std::time::Instant::now(),
             ui_composed_by_proxy: ui_in_composition,
             ui_mode,
         })
@@ -1455,6 +1458,23 @@ impl XessFrameGeneration {
             is_frame_gen_enabled: 0,
         };
         let rc = unsafe { (self.loader.get_last_present_status)(self.loader.context, &mut status) };
+        // Intel defines frames_presented as the number of frames queued to
+        // presentation, not a display-side measurement. Sample it at 1 Hz
+        // through TimingFrame so queueing / bypass is visible without flooding
+        // session.log or pretending it is the monitor's displayed cadence.
+        if rc == 0
+            && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+            && self.last_timing_status.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS FG] SDK present status: {} frame(s) queued; frame generation {}; last result {}",
+                status.frames_presented,
+                if status.is_frame_gen_enabled != 0 { "enabled" } else { "disabled" },
+                xefg_result_name(status.frame_gen_result),
+            );
+            self.last_timing_status = std::time::Instant::now();
+        }
         if rc == 0 && status.frame_gen_result != 0 {
             super::diag(&format!(
                 "[XeSS FG] interpolation reported {} on the last present",
