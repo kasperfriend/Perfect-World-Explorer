@@ -96,8 +96,8 @@ FSR's asynchronous path is enabled automatically while FSR Frame Generation is a
 
 ## Current verification status
 
-- The last completed full GitHub Actions run passed **Rust checks and tests (Linux)** and **Windows executable (x64)** on the earlier head `2f43b61a8a9b7c94683fd9156ff4fe60a0f5e592`. It predates the FSR callback and HUD-less double-buffer correction.
-- A new full CI run for corrected head `03f7adad2c10de6fd02fc3928f66278d0396b7bc` is in progress: https://github.com/kasperfriend/Perfect-World-Explorer/actions/runs/46862335947
+- The last completed full GitHub Actions run passed **Rust checks and tests (Linux)** and **Windows executable (x64)** on head `4e99dadb9ab2151eab92482a9769fd8b463ad879`, including the FFX context mutex, prepare-entry instrumentation, and refreshed generated audit report: https://github.com/kasperfriend/Perfect-World-Explorer/actions/runs/46895051614
+- Additional pre-render main-loop checkpoints are on head `7c336200f4ac45316a76d6a7bb22654cb04dde73`; this newer diagnostic-only commit does not yet have a reported CI result.
 - The automatic refresh-aware cap, explicit FSR/XeSS VRR path, FIFO fallback, and Timing diagnostics are integrated in source.
 - Hardware behavior is still **unverified**: no 165 Hz G-Sync/FreeSync display capture, GPU/driver session log, PresentMon trace, or input-latency measurement has been collected.
 - The application does not currently measure every generated frame's actual display timestamp. XeSS exposes a queue-status counter (reported as queued frames); FSR 4.0.0+ can expose real/generated frame types to PresentMon when its documented driver/platform requirements are met. Use an external PresentMon/ETW capture for displayed-frame cadence rather than treating app FPS or SDK queue depth as displayed FPS.
@@ -118,3 +118,12 @@ A deeper contract check found a concrete resource-lifetime hazard in the previou
 The implementation now alternates between two HUD-less composition textures and registers a stable FFX frame-generation dispatch callback. The SDK supplies the per-frame dispatch descriptor and schedules the callback from its proxy-swapchain Present path. The callback invokes the loaded `ffxDispatch` entry point and logs its first three invocations and any errors. This removes the explicit manual query/dispatch path and addresses the identified single-buffer async read/write hazard. It is a source-level correction; a Windows hardware run is still required to confirm whether it resolves the user's crash and whether async overlap improves performance on the target GPU.
 
 The incorrect queue-device diagnostic has also been corrected: the proxy pre-flight calls `ID3D12CommandQueue::GetDevice`, separately from querying `ID3D12CommandQueue` support. The first three FSR frames emit stage markers around prepare, configure, callback dispatch and proxy Present so a remaining native failure can be localized.
+
+
+## Second-frame main-loop crash investigation (user capture, 2026-12-02)
+
+The newest hardware capture confirms that frame 0 completes prepare, configure, callback dispatch, and proxy Present. Frame 1's DXGI waitable-object wait returns `WAIT_OBJECT_0` in 0.72 ms. Execution then reaches `frame-generation lifecycle checks complete`, but the process exits before `render target selection complete`. This localizes the observed failure to the main-loop update work between those checkpoints, before frame-1 world rendering and before the next FSR PrepareV2 call. It does not identify the responsible operation yet.
+
+Diagnostic-only head `7c336200f4ac45316a76d6a7bb22654cb04dde73` adds first-three-frame checkpoints after the latency-owner transition, add-on update, walker audio, camera/input, terrain streaming, LOD scheduling, music, ambience, world audio, zone/fullscreen updates, whole-world load-state transition and upload queue, camera/regional clock, regional fog/lighting, and asynchronous map texture updates. The next session log should reveal the last completed stage. These checkpoints do not disable or change any of those systems.
+
+The FFX context mutex remains in place, but this capture does not prove it fixed the crash. Hardware validation remains outstanding; no root cause or performance improvement is claimed.
