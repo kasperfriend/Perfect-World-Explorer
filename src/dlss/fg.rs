@@ -160,10 +160,10 @@ impl FrameLatencyWaitable {
             // Two presents can be queued at once: enough for a real/generated
             // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
             // are paced by Present back-pressure as the queue drains.
-            let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+            let latency_hr = (*swapchain2).SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
             if latency_hr < 0 {
                 crate::dlss::diag(&format!(
-                    "[DLSS FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
+                    "[DLSS FG] SetMaximumFrameLatency({}) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY
                 ));
                 (*swapchain2).Release();
                 return Self {
@@ -183,7 +183,7 @@ impl FrameLatencyWaitable {
                 }
             } else {
                 crate::dlss::diag(
-                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
+                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: {})", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
                 );
                 Self {
                     handle: Some(handle),
