@@ -248,15 +248,16 @@ struct Terrain {
 
 /// Everything one tile needs to decode its blocks: the tile's own bytes plus the
 /// shared tables. Bundled so a worker only needs a borrow of it.
-struct TileDecode<'a> {
-    data: &'a [u8],
-    name: &'a str,
+#[derive(Clone)]
+struct TileDecode {
+    data: std::sync::Arc<[u8]>,
+    name: std::sync::Arc<str>,
     version: u32,
     flags: u8,
-    layout: &'a terrain_block::Layout,
+    layout: std::sync::Arc<terrain_block::Layout>,
     grid: usize,
-    sin_table: &'a [f32],
-    cos_table: &'a [f32],
+    sin_table: std::sync::Arc<[f32]>,
+    cos_table: std::sync::Arc<[f32]>,
     blocks: usize,
 }
 
@@ -289,6 +290,109 @@ impl DecodeWindow {
         let block = self.next;
         self.next += 1;
         DecodeClaim::Block(block)
+    }
+}
+
+
+/// One queued block decode. Tile data is shared and remains alive until every
+/// submitted block has returned its result to the ordered loader.
+struct DecodeTask {
+    tile: std::sync::Arc<TileDecode>,
+    block: usize,
+    results: std::sync::mpsc::SyncSender<BlockPayload>,
+}
+
+/// Process-wide terrain decoder. Worker threads and their scratch vectors live
+/// across all T2BK tiles rather than being spawned and joined for every tile.
+struct DecodeWorkerPool {
+    sender: std::sync::mpsc::SyncSender<DecodeTask>,
+    workers: usize,
+}
+
+impl DecodeWorkerPool {
+    fn global(requested_workers: usize) -> Result<&'static Self, String> {
+        static POOL: std::sync::OnceLock<Result<DecodeWorkerPool, String>> =
+            std::sync::OnceLock::new();
+        POOL.get_or_init(|| Self::new(requested_workers))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn new(requested_workers: usize) -> Result<Self, String> {
+        let requested_workers = requested_workers.clamp(1, 64);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<DecodeTask>(
+            requested_workers.saturating_mul(2).max(1),
+        );
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        let mut workers = 0usize;
+
+        for worker in 0..requested_workers {
+            let receiver = std::sync::Arc::clone(&receiver);
+            match std::thread::Builder::new()
+                .name(format!("pwe-terrain-decode-{worker}"))
+                .spawn(move || {
+                    let mut scratch = BlockScratch::default();
+                    loop {
+                        let task = {
+                            let receiver = receiver
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            receiver.recv()
+                        };
+                        let Ok(task) = task else {
+                            break;
+                        };
+                        let decoded = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                decode_block_owned(&task.tile, &mut scratch, task.block)
+                            }),
+                        )
+                        .map_err(|payload| {
+                            let message = payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| {
+                                    payload
+                                        .downcast_ref::<&str>()
+                                        .map(|message| (*message).to_string())
+                                })
+                                .unwrap_or_else(|| "unknown panic in terrain decoder".into());
+                            format!(
+                                "{} block {}: decoder panic: {message}",
+                                task.tile.name, task.block
+                            )
+                        })
+                        .and_then(|result| {
+                            result.map_err(|error| {
+                                format!(
+                                    "{} block {}: {error}",
+                                    task.tile.name, task.block
+                                )
+                            })
+                        });
+                        let _ = task.results.send((task.block, decoded));
+                    }
+                }) {
+                Ok(_) => workers += 1,
+                Err(error) => {
+                    eprintln!(
+                        "[TerrainDecode] could not start worker {worker}; continuing with {workers} workers: {error}"
+                    );
+                    break;
+                }
+            }
+        }
+
+        if workers == 0 {
+            return Err("could not start any terrain decode worker".into());
+        }
+        Ok(Self { sender, workers })
+    }
+
+    fn submit(&self, task: DecodeTask) -> Result<(), String> {
+        self.sender
+            .send(task)
+            .map_err(|_| "terrain decode worker pool stopped unexpectedly".to_string())
     }
 }
 
@@ -343,6 +447,7 @@ fn decode_block_owned(
 /// bounds decoded-but-not-yet-inserted memory if an early block is unusually
 /// slow. `insert` runs on the calling thread, so the builder needs no locking.
 /// `PW_TERRAIN_THREADS=1` restores the plain loop.
+
 fn decode_blocks<F>(tile: &TileDecode, threads: usize, mut insert: F) -> Result<(), String>
 where
     F: FnMut(usize, &[f32], &[[i8; 3]]) -> Result<(), String>,
@@ -358,89 +463,96 @@ where
         }
         return Ok(());
     }
-    let worker_count = threads.min(tile.blocks);
-    // Keep only a small window of decoded blocks ahead of the next ordered
-    // insertion. Without this bound, a single slow early block lets every other
-    // worker decode the whole tile into the channel/pending map at once.
+
+    // Initialize the process-wide pool only once. It retains BlockScratch
+    // capacity across all tiles; the current tile only owns its result channel.
+    let pool = match DecodeWorkerPool::global(threads) {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("[TerrainDecode] {error}; decoding this tile sequentially");
+            let mut scratch = BlockScratch::default();
+            for bi in 0..tile.blocks {
+                decode_block(tile, &mut scratch, bi)?;
+                insert(bi, &scratch.heights, &scratch.normals)?;
+            }
+            return Ok(());
+        }
+    };
+    let worker_count = threads.min(tile.blocks).min(pool.workers);
+    if worker_count <= 1 {
+        let mut scratch = BlockScratch::default();
+        for bi in 0..tile.blocks {
+            decode_block(tile, &mut scratch, bi)?;
+            insert(bi, &scratch.heights, &scratch.normals)?;
+        }
+        return Ok(());
+    }
+
+    // Never let more than two worker waves get ahead of ordered insertion.
     let window = worker_count.saturating_mul(2).max(worker_count);
-    let state = std::sync::Mutex::new(DecodeWindow {
-        next: 0,
-        next_expected: 0,
-        cancelled: false,
-    });
-    let wake = std::sync::Condvar::new();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<BlockPayload>(window);
-    std::thread::scope(|scope| -> Result<(), String> {
-        for _ in 0..worker_count {
-            let tx = tx.clone();
-            let state = &state;
-            let wake = &wake;
-            scope.spawn(move || {
-                let mut scratch = BlockScratch::default();
-                loop {
-                    let bi = {
-                        let mut scheduler = state.lock().unwrap();
-                        loop {
-                            match scheduler.claim(tile.blocks, window) {
-                                DecodeClaim::Block(bi) => break bi,
-                                DecodeClaim::Done => return,
-                                DecodeClaim::Wait => {
-                                    scheduler = wake.wait(scheduler).unwrap();
-                                }
-                            }
-                        }
-                    };
-                    let decoded = decode_block_owned(tile, &mut scratch, bi);
-                    let failed = decoded.is_err();
-                    if tx.send((bi, decoded)).is_err() {
-                        return;
-                    }
-                    if failed {
-                        let mut scheduler = state.lock().unwrap();
-                        scheduler.cancelled = true;
-                        wake.notify_all();
-                        return;
-                    }
-                }
-            });
+    let tile = std::sync::Arc::new(tile.clone());
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<BlockPayload>(window);
+    let mut scheduled = 0usize;
+    let mut next_expected = 0usize;
+    let mut in_flight = 0usize;
+    let mut pending = std::collections::BTreeMap::new();
+    let mut first_error: Option<String> = None;
+
+    while next_expected < tile.blocks || in_flight > 0 {
+        // Once a decode or insertion error occurs, stop scheduling but drain
+        // already-submitted jobs so their shared tile data is released safely.
+        while first_error.is_none()
+            && scheduled < tile.blocks
+            && scheduled < next_expected.saturating_add(window)
+        {
+            let block = scheduled;
+            pool.submit(DecodeTask {
+                tile: std::sync::Arc::clone(&tile),
+                block,
+                results: result_tx.clone(),
+            })?;
+            scheduled += 1;
+            in_flight += 1;
         }
-        drop(tx);
-        let result = (|| -> Result<(), String> {
-            let mut next_expected = 0usize;
-            let mut pending = std::collections::BTreeMap::new();
-            while next_expected < tile.blocks {
-                let Ok((bi, decoded)) = rx.recv() else {
+
+        if in_flight == 0 {
+            break;
+        }
+        let (block, decoded) = result_rx
+            .recv()
+            .map_err(|_| format!("{}: terrain decoder stopped early", tile.name))?;
+        in_flight = in_flight.saturating_sub(1);
+
+        match decoded {
+            Ok(payload) if first_error.is_none() => {
+                pending.insert(block, payload);
+            }
+            Ok(_) => {}
+            Err(error) if first_error.is_none() => first_error = Some(error),
+            Err(_) => {}
+        }
+
+        if first_error.is_none() {
+            while let Some((heights, normals)) = pending.remove(&next_expected) {
+                if let Err(error) = insert(next_expected, &heights, &normals) {
+                    first_error = Some(format!(
+                        "{} block {}: {error}",
+                        tile.name, next_expected
+                    ));
                     break;
-                };
-                match decoded {
-                    Ok(pair) => {
-                        pending.insert(bi, pair);
-                    }
-                    Err(e) => return Err(e),
                 }
-                while let Some((heights, normals)) = pending.remove(&next_expected) {
-                    insert(next_expected, &heights, &normals)?;
-                    next_expected += 1;
-                    let mut scheduler = state.lock().unwrap();
-                    scheduler.next_expected = next_expected;
-                    wake.notify_one();
-                    if next_expected >= tile.blocks {
-                        break;
-                    }
-                }
+                next_expected += 1;
             }
-            if next_expected < tile.blocks {
-                return Err(format!("{}: terrain decode stopped early", tile.name));
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let mut scheduler = state.lock().unwrap();
-            scheduler.cancelled = true;
-            wake.notify_all();
         }
-        result
-    })
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if next_expected < tile.blocks {
+        return Err(format!("{}: terrain decode stopped early", tile.name));
+    }
+    Ok(())
 }
 
 /// Decode one T2BK block into `scratch.heights` / `scratch.normals` (both
@@ -451,17 +563,14 @@ where
 /// blocks of one tile at the same time. The returned arrays are exactly what
 /// the sequential loop used to hand to `Builder::block`.
 fn decode_block(tile: &TileDecode, scratch: &mut BlockScratch, bi: usize) -> Result<(), String> {
-    let TileDecode {
-        data,
-        name,
-        version,
-        flags,
-        layout,
-        grid,
-        sin_table,
-        cos_table,
-        ..
-    } = *tile;
+    let data = tile.data.as_ref();
+    let name = tile.name.as_ref();
+    let version = tile.version;
+    let flags = tile.flags;
+    let layout = tile.layout.as_ref();
+    let grid = tile.grid;
+    let sin_table = tile.sin_table.as_ref();
+    let cos_table = tile.cos_table.as_ref();
     let BlockScratch {
         decoded,
         values,
@@ -870,6 +979,8 @@ fn terrain(
     let cos_table: Vec<f32> = (0..256)
         .map(|i| (i as f32 * std::f32::consts::TAU / 256.).cos())
         .collect();
+    let sin_table: std::sync::Arc<[f32]> = sin_table.into();
+    let cos_table: std::sync::Arc<[f32]> = cos_table.into();
     let subs_x = cols / per;
     // Decoding threads for the block loop below: one per core unless pinned.
     // Each block is independent, so this is pure throughput; the builder still
@@ -931,14 +1042,14 @@ fn terrain(
             let block_layout =
                 terrain_block::layout(&data, grid).map_err(|e| format!("{name}: {e}"))?;
             let tile = TileDecode {
-                data: &data,
-                name,
+                data: std::sync::Arc::from(data),
+                name: std::sync::Arc::from(name.as_str()),
                 version: v,
                 flags,
-                layout: &block_layout,
+                layout: std::sync::Arc::new(block_layout),
                 grid,
-                sin_table: &sin_table,
-                cos_table: &cos_table,
+                sin_table: std::sync::Arc::clone(&sin_table),
+                cos_table: std::sync::Arc::clone(&cos_table),
                 blocks: per * per,
             };
             decode_blocks(&tile, threads, |bi, heights, normals| {
