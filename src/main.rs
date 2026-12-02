@@ -868,10 +868,29 @@ fn terrain(
     preferred: Option<&str>,
     startup_notice: Option<String>,
 ) -> Result<Terrain, String> {
+    // Measure cold/warm startup phases on the user's actual client. These
+    // measurements intentionally do not alter scheduling or cache decisions.
+    let load_started = std::time::Instant::now();
+    let mut last_load_mark = load_started;
+    let timing_map = preferred.unwrap_or("auto").to_string();
+    macro_rules! load_mark {
+        ($phase:literal) => {{
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[LoadTiming][{}] {}: +{:.3}s (total {:.3}s)",
+                timing_map,
+                $phase,
+                now.duration_since(last_load_mark).as_secs_f64(),
+                now.duration_since(load_started).as_secs_f64()
+            );
+            last_load_mark = now;
+        }};
+    }
     if let Some(id) = preferred {
         world_catalog::validate_selection(id)?;
     }
     let map = world_catalog::resolve(root, preferred)?;
+    load_mark!("map resolution");
     let dir = map.dir.clone();
     let element = map.element.as_path();
     let client_root = world_catalog::client_root(root);
@@ -931,6 +950,7 @@ fn terrain(
     for _ in 0..count {
         names.push(read_string(&t, &mut pos)?)
     }
+    load_mark!("terrain header and subterrain names");
     let cache_root = crate::app_paths::cache_root().join("terrain-v1");
     // Residency choice, made before a single block is read:
     //
@@ -942,11 +962,13 @@ fn terrain(
     } else {
         terrain_store::source_identity(&t, &dir, &names)?
     };
+    load_mark!("terrain source identity");
     let cached = if all_to_vram {
         None
     } else {
         terrain_store::restore(&cache_root, &identity, w, h, grid, terrain_store::budget())?
     };
+    load_mark!("terrain cache restore");
     let mut terrain_pages = if cached.is_some() {
         None
     } else if all_to_vram {
@@ -1048,6 +1070,7 @@ fn terrain(
             windows_setup::loading_progress(format!("Loading terrain tiles {}/{}", si + 1, count));
         }
     }
+    load_mark!("terrain block decode");
     #[cfg(windows)]
     windows_setup::loading_progress("Loading world scenery and water...".into());
     let (heights, normals) = match (cached, terrain_pages) {
@@ -1055,6 +1078,7 @@ fn terrain(
         (None, Some(pages)) => pages.finish(terrain_store::budget())?,
         (None, None) => return Err("terrain cache was not built".into()),
     };
+    load_mark!("terrain grid finalize");
     let scene_path = world_catalog::data_file(&dir, "ecwld");
     let world_scene = scene::Scene::load(&scene_path)?;
     let cloud_path = world_catalog::data_file(&dir, "cld");
@@ -1092,6 +1116,7 @@ fn terrain(
         return Err("ECWLD and TRN2 world dimensions differ".into());
     }
     let ornaments = world_scene.load_ornaments(&world_catalog::ecbsd_path(&dir))?;
+    load_mark!("ECWLD, cloud, and EC-BSD placements");
     eprintln!(
         "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
         ornaments.len()
@@ -1129,6 +1154,7 @@ fn terrain(
             PathBuf::from("tree-cache")
         }
     };
+    load_mark!("tree cache preparation");
     let (water, materials, (water_normals, water_simple_frames), objects, models, grass, trees) =
         if all_to_vram {
             std::thread::scope(|s| {
@@ -1234,6 +1260,7 @@ fn terrain(
                 trees,
             )
         };
+    load_mark!("parallel water, materials, objects, models, grass, and trees");
     eprintln!(
         "Loaded {} water areas from client BSData grids",
         water.len()
@@ -1272,6 +1299,12 @@ fn terrain(
             scene_lights::SceneLights::default()
         }
     };
+    load_mark!("environment and scene lights");
+    eprintln!(
+        "[LoadTiming][{}] terrain() total: {:.3}s",
+        timing_map,
+        load_started.elapsed().as_secs_f64()
+    );
     Ok(Terrain {
         models,
         environments,
