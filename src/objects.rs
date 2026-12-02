@@ -284,7 +284,7 @@ fn model_cache_namespace(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
     let mut paths = vec![canonical.clone()];
     // Include every split continuation; changes to a .pkx part invalidate keys.
-    if canonical.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pck")) {
+    if canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pck")) {
         let stem = canonical.file_stem()?.to_os_string();
         let parent = canonical.parent()?;
         for index in 0.. {
@@ -567,6 +567,31 @@ enum PendingTexture {
     },
 }
 
+/// Keep scenery workers below the machine-wide CPU count by default. Terrain
+/// decoding and stitching have their own persistent pools; letting each asset
+/// batch spawn one thread per logical CPU at the same time caused avoidable
+/// oversubscription during world startup. Advanced users can tune this per host.
+fn asset_worker_count(tasks: usize) -> usize {
+    if tasks == 0 {
+        return 0;
+    }
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let configured = std::env::var("PW_ASSET_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|value| value.clamp(1, 16))
+        .unwrap_or(available.min(8).max(1));
+    #[cfg(windows)]
+    let configured = if pck::direct_storage::compiled_in() {
+        configured.min(4)
+    } else {
+        configured
+    };
+    configured.min(tasks).max(1)
+}
+
 fn decode_texture_bytes(key: &str, data: &[u8]) -> Result<Texture, String> {
     let decoded = if key.ends_with(".tga") {
         image::load_from_memory_with_format(data, image::ImageFormat::Tga)
@@ -602,13 +627,10 @@ impl Objects {
         }
         let lit_path = element.join("litmodels.pck");
         let model_cache_namespace = model_cache_namespace(&lit_path);
-        let texture_cache_namespace = match (
-            model_cache_namespace(&lit_path),
-            model_cache_namespace(&element.join("building.pck")),
-        ) {
-            (Some(lit), Some(building)) => Some(format!("{lit}|{building}")),
-            _ => None,
-        };
+        let lit_stamp = model_cache_namespace(&lit_path);
+        let building_stamp = model_cache_namespace(&element.join("building.pck"));
+        let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
+            .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));
         let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
         let (texfile, texentries, tex_archive_error) =
             open_optional_archive(&element.join("building.pck"));
@@ -755,16 +777,7 @@ impl Objects {
             // submit a real batch instead of paying one queue submit/wait
             // per model. Four workers still parse independent BMDs
             // concurrently.
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            #[cfg(windows)]
-            let workers = if pck::direct_storage::compiled_in() {
-                workers.min(4)
-            } else {
-                workers
-            };
-            let workers = workers.min(missing_models.len());
+            let workers = asset_worker_count(missing_models.len());
             let chunk_size = (missing_models.len() + workers - 1) / workers;
             let parsed: Vec<Vec<(usize, String, Result<bmd::Model, String>)>> = {
                 let litfile = self
@@ -917,16 +930,7 @@ impl Objects {
                 }
             }
 
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            #[cfg(windows)]
-            let workers = if pck::direct_storage::compiled_in() {
-                workers.min(4)
-            } else {
-                workers
-            };
-            let workers = workers.min(jobs.len());
+            let workers = asset_worker_count(jobs.len());
             let chunk_size = (jobs.len() + workers - 1) / workers;
             let decoded: Vec<Vec<(String, Result<Texture, String>)>> = {
                 let litfile = self.litfile.as_ref();
