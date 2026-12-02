@@ -23,6 +23,8 @@ mod mem_stats;
 mod pck;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
+#[path = "../sky_celestial.rs"]
+mod sky_celestial;
 #[path = "../sky_config.rs"]
 mod sky_config;
 #[path = "../sky_gpu.rs"]

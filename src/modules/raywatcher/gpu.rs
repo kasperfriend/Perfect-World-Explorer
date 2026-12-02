@@ -4057,6 +4057,8 @@ pub struct RaywatcherGpu {
     pub traced_last_frame: bool,
     /// Actual backend used for the previous traced frame; switching backends invalidates GI history.
     last_traced_hardware: Option<bool>,
+    /// Optional canopy fog resources are compiled only after the module setting is enabled.
+    canopy: Option<super::canopy::CanopyFogGpu>,
 }
 
 // SAFETY: the initialized value is sent once from its construction worker to
@@ -4556,6 +4558,7 @@ impl RaywatcherGpu {
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
+            canopy: None,
         }
     }
 
@@ -5270,6 +5273,15 @@ impl RaywatcherGpu {
     /// The host calls this while the module is disabled. Keep the GPU state
     /// alive until its detached DXR worker has finished, so re-enabling the
     /// module cannot start a second full initialization in parallel.
+    /// Clear cached canopy shafts and temporal fog when Raywatcher is disabled
+    /// or its harvested scene is replaced. The GPU object can be retained while
+    /// a detached DXR worker finishes, so this must not depend on dropping self.
+    pub fn invalidate_canopy(&mut self) {
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
+    }
+
     pub fn discard_completed_background_work(&mut self) -> bool {
         let Some(rx) = self.dxr_init.as_ref() else {
             return true;
@@ -5321,6 +5333,7 @@ impl RaywatcherGpu {
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
         // notice that its scene snapshot is stale, then rebuild the newest one.
+        self.invalidate_canopy();
         self.scene_geom = scene.clone();
         self.scene = SceneBuffers::upload(device, scene.clone());
         // Keep the temporal reprojection state across scene swaps. The depth
@@ -5358,6 +5371,8 @@ impl RaywatcherGpu {
         encoder: &mut wgpu::CommandEncoder,
         params: &FrameParams,
         plan: &super::plan::Plan,
+        settings: &super::plan::Settings,
+        timestamp_queries: Option<&wgpu::QuerySet>,
         hardware_mode: bool,
         transport: &super::shade::TransportConfig,
         config: &DenoiseConfig,
@@ -5689,7 +5704,78 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
+        } else if settings.canopy_fog_enabled && has_object_mv {
+            // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
+            // Canopy fog still needs the same current-frame object vectors.
+            let (rw, rh) = self.render_extent;
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion.width()),
+                    height: rh.min(motion.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: motion_coverage,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self._motion_coverage_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw.min(motion_coverage.width()),
+                    height: rh.min(motion_coverage.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
         }
+
+        // Canopy fog runs after the core trace/denoiser and only on this
+        // Raywatcher main-view record path. Reflection/refraction views never
+        // call this method. The setting is opt-in, so pipelines remain lazy.
+        if settings.canopy_fog_enabled {
+            let render_extent = self.render_extent;
+            let resolution_scale = settings.canopy_resolution_scale;
+            let canopy = self.canopy.get_or_insert_with(|| {
+                super::canopy::CanopyFogGpu::new(device, render_extent, resolution_scale)
+            });
+            canopy.record(
+                device,
+                queue,
+                encoder,
+                &self.scene,
+                params,
+                settings,
+                has_object_mv,
+                walker_rt_verts,
+                &self.depth,
+                &self.motion,
+                &self.motion_coverage,
+                unjittered_vp,
+                timestamp_queries,
+            );
+        } else if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
+
         self.frames = self.frames.saturating_add(1);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
@@ -6466,6 +6552,9 @@ impl RaywatcherGpu {
     ) {
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.composite(device, encoder, destination, &self.depth);
+            }
             return;
         }
         // For DLSS RR and replace-raster mode, the RT output is already a full
@@ -6545,6 +6634,10 @@ impl RaywatcherGpu {
         rp.set_pipeline(pipe);
         rp.set_bind_group(0, bg, &[]);
         rp.draw(0..3, 0..1);
+        drop(rp);
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.composite(device, encoder, destination, &self.depth);
+        }
     }
 
     /// Copy or blit `self.output` (`Rgba16Float`) into `destination`, converting
@@ -6672,6 +6765,23 @@ impl RaywatcherGpu {
     /// The ray grid the trace pass runs at.
     pub fn grid_extent(&self) -> (u32, u32) {
         self.grid_extent
+    }
+}
+
+#[cfg(test)]
+mod canopy_lifecycle_tests {
+    #[test]
+    fn replacing_the_scene_invalidates_canopy_map_and_history_cache() {
+        let source = include_str!("gpu.rs");
+        let set_scene = source
+            .split("pub fn set_scene(")
+            .nth(1)
+            .expect("Raywatcher scene replacement")
+            .split("pub fn record(")
+            .next()
+            .expect("set_scene body");
+        assert!(set_scene.contains("self.invalidate_canopy();"));
+        assert!(source.contains("pub fn invalidate_canopy(&mut self)"));
     }
 }
 
@@ -6859,6 +6969,8 @@ mod phase_r1_tests {
             frame: 0,
             history_valid: 0,
             sun: super::super::frame::Sun::from_lighting(&lighting),
+            celestial_shafts: super::super::frame::CelestialShafts::default(),
+            fog_ambient: lighting.environment(),
             lighting,
             bounces: 2,
             samples: 1,
@@ -7082,6 +7194,8 @@ mod phase_r1_tests {
             frame: 0,
             history_valid: 0,
             sun: super::super::frame::Sun::from_lighting(&lighting),
+            celestial_shafts: super::super::frame::CelestialShafts::default(),
+            fog_ambient: lighting.environment(),
             lighting,
             bounces: 1,
             samples: 1,

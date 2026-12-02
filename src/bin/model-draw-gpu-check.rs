@@ -80,6 +80,8 @@ mod skeleton_pose;
 mod skin;
 #[path = "../skin_pose.rs"]
 mod skin_pose;
+#[path = "../sky_celestial.rs"]
+mod sky_celestial;
 #[path = "../sky_config.rs"]
 mod sky_config;
 #[path = "../sky_gpu.rs"]

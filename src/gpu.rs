@@ -883,7 +883,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 11;
+const GPU_FRAME_QUERY_COUNT: u32 = 15;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -896,6 +896,10 @@ const GPU_QUERY_FG_PREPARE_START: u32 = 7;
 const GPU_QUERY_FG_PREPARE_END: u32 = 8;
 const GPU_QUERY_UI_END: u32 = 9;
 const GPU_QUERY_FRAME_END: u32 = 10;
+pub(crate) const GPU_QUERY_CANOPY_SHAFT_START: u32 = 11;
+pub(crate) const GPU_QUERY_CANOPY_SHAFT_END: u32 = 12;
+pub(crate) const GPU_QUERY_CANOPY_FOG_START: u32 = 13;
+pub(crate) const GPU_QUERY_CANOPY_FOG_END: u32 = 14;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -906,6 +910,8 @@ struct GpuFrameDurations {
     fg_prepare_ms: f64,
     ui_minimap_ms: f64,
     fg_finish_ms: f64,
+    canopy_shaft_ms: Option<f64>,
+    canopy_fog_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -920,6 +926,16 @@ fn gpu_frame_durations(
         fg_prepare_ms: gpu_timestamp_delta_ms(timestamps[7], timestamps[8], period_ns)?,
         ui_minimap_ms: gpu_timestamp_delta_ms(timestamps[8], timestamps[9], period_ns)?,
         fg_finish_ms: gpu_timestamp_delta_ms(timestamps[9], timestamps[10], period_ns)?,
+        canopy_shaft_ms: if timestamps[11] > timestamps[0] && timestamps[12] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[11], timestamps[12], period_ns)
+        } else {
+            None
+        },
+        canopy_fog_ms: if timestamps[13] > timestamps[0] && timestamps[14] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[13], timestamps[14], period_ns)
+        } else {
+            None
+        },
     })
 }
 
@@ -944,6 +960,8 @@ struct GpuFrameProfiler {
     fg_prepare_samples_ms: Vec<f64>,
     ui_minimap_samples_ms: Vec<f64>,
     fg_finish_samples_ms: Vec<f64>,
+    canopy_shaft_samples_ms: Vec<f64>,
+    canopy_fog_samples_ms: Vec<f64>,
     skipped_samples: u32,
     failed_samples: u32,
     since: Instant,
@@ -1003,6 +1021,8 @@ impl GpuFrameProfiler {
             fg_prepare_samples_ms: Vec::with_capacity(64),
             ui_minimap_samples_ms: Vec::with_capacity(64),
             fg_finish_samples_ms: Vec::with_capacity(64),
+            canopy_shaft_samples_ms: Vec::with_capacity(64),
+            canopy_fog_samples_ms: Vec::with_capacity(64),
             skipped_samples: 0,
             failed_samples: 0,
             since: Instant::now(),
@@ -1032,6 +1052,12 @@ impl GpuFrameProfiler {
                     self.fg_prepare_samples_ms.push(sample.fg_prepare_ms);
                     self.ui_minimap_samples_ms.push(sample.ui_minimap_ms);
                     self.fg_finish_samples_ms.push(sample.fg_finish_ms);
+                    if let Some(ms) = sample.canopy_shaft_ms {
+                        self.canopy_shaft_samples_ms.push(ms);
+                    }
+                    if let Some(ms) = sample.canopy_fog_ms {
+                        self.canopy_fog_samples_ms.push(ms);
+                    }
                 } else {
                     self.failed_samples = self.failed_samples.saturating_add(1);
                 }
@@ -1162,11 +1188,40 @@ impl GpuFrameProfiler {
             self.fg_prepare_samples_ms.sort_by(f64::total_cmp);
             self.ui_minimap_samples_ms.sort_by(f64::total_cmp);
             self.fg_finish_samples_ms.sort_by(f64::total_cmp);
+            self.canopy_shaft_samples_ms.sort_by(f64::total_cmp);
+            self.canopy_fog_samples_ms.sort_by(f64::total_cmp);
             let average =
                 |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
+            let mut canopy_timing = String::new();
+            if !self.canopy_shaft_samples_ms.is_empty() {
+                use std::fmt::Write;
+                write!(
+                    canopy_timing,
+                    "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
+                    average(&self.canopy_shaft_samples_ms),
+                    frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
+                    self.canopy_shaft_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
+            }
+            if !self.canopy_fog_samples_ms.is_empty() {
+                use std::fmt::Write;
+                write!(
+                    canopy_timing,
+                    "; canopy fog {:.2} avg / {:.2} p95 / {:.2} max",
+                    average(&self.canopy_fog_samples_ms),
+                    frame_percentile(&self.canopy_fog_samples_ms, 0.95),
+                    self.canopy_fog_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
+            }
             crate::diag!(
                 TimingFrame,
-                "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max; skipped {}, failed {}",
+                "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max{canopy_timing}; skipped {}, failed {}",
                 self.queue_span_samples_ms.len(),
                 average(&self.queue_span_samples_ms),
                 frame_percentile(&self.queue_span_samples_ms, 0.95),
@@ -1208,6 +1263,8 @@ impl GpuFrameProfiler {
         self.fg_prepare_samples_ms.clear();
         self.ui_minimap_samples_ms.clear();
         self.fg_finish_samples_ms.clear();
+        self.canopy_shaft_samples_ms.clear();
+        self.canopy_fog_samples_ms.clear();
         self.skipped_samples = 0;
         self.failed_samples = 0;
         self.since = Instant::now();
@@ -4949,6 +5006,12 @@ impl Renderer {
         // flag to avoid creating/submitting an empty Raywatcher command encoder.
         self.raywatcher_frame_plan = plan;
         if !plan.trace {
+            // The GPU object may have to stay alive while a detached DXR worker
+            // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
+            // cannot composite stale fog or reuse light maps from the old session.
+            if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                gpu.invalidate_canopy();
+            }
             // Holding the GPU state would keep a BVH and a dozen targets alive
             // for a module the user turned off. The harvester also signals any
             // detached CPU worker to cancel before dropping its receiver.
@@ -5008,10 +5071,11 @@ impl Renderer {
     /// Trace and filter this frame's rays, then write the result into the world
     /// target the upscaler reads.
     ///
-    /// Runs after the world pass and before the upscaler. Raywatcher never
-    /// changes the render extent, never disables upscaling and never touches
-    /// frame generation: the filtered ray image simply *is* the image the
-    /// upscaler reconstructs.
+    /// Runs once after the main world render and before the upscaler. The
+    /// world's reflection/refraction views have already completed inside
+    /// Renderer::render; this hook is not called from those per-view passes, so
+    /// Raywatcher's optional canopy dispatch is main-view only. Raywatcher never
+    /// changes the render extent, disables upscaling or touches frame generation.
     #[allow(clippy::too_many_arguments)]
     fn raywatcher_record(
         &mut self,
@@ -5024,8 +5088,11 @@ impl Renderer {
         reset_history: bool,
         map_space: Option<&crate::navigation::MapSpace>,
         destination: &wgpu::Texture,
+        timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
-        use crate::modules::raywatcher::frame::{FrameParams, LightingRecord, Sun};
+        use crate::modules::raywatcher::frame::{
+            CelestialShafts, FrameParams, LightingRecord, Sun,
+        };
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
             return;
@@ -5063,7 +5130,9 @@ impl Renderer {
             .raywatcher_gpu
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
-        let skip_cpu_bvh = hardware_mode && !hardware_failed;
+        // Canopy shafts still need the compute BVH for their fixed light-space
+        // transmittance maps when the main transport uses DXR.
+        let skip_cpu_bvh = hardware_mode && !hardware_failed && !settings.canopy_fog_enabled;
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
@@ -5651,6 +5720,33 @@ impl Renderer {
                 authored_rw,
                 region_light_rw.as_ref(),
             );
+        let celestial_shafts = crate::sky_time::evaluate(camera.time_of_day, authored_rw)
+            .map(|state| {
+                let (sun_visible, moon_visible) =
+                    crate::modules::raywatcher::frame::celestial_shaft_visibility(
+                        state.sun_elevation,
+                        state.moon_elevation,
+                    );
+                crate::modules::raywatcher::frame::CelestialShafts {
+                    sun_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.sun_elevation,
+                        state.azimuth,
+                    ))
+                    .normalize_or_zero(),
+                    moon_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.moon_elevation,
+                        state.azimuth,
+                    ))
+                    .normalize_or_zero(),
+                    sun_visible,
+                    moon_visible,
+                }
+            })
+            .unwrap_or_else(CelestialShafts::default);
+        // Preserve the environment before surface-lighting darkening. Night GI
+        // intentionally approaches black, but ambient fog must remain isotropic
+        // instead of disappearing whenever the active source is Sun/Moon-gated.
+        let fog_ambient = lighting.environment();
         let mut lighting = lighting;
         lighting.direction = cel_dir;
         lighting.diffuse = cel_col;
@@ -5687,6 +5783,8 @@ impl Renderer {
             frame: self.modules.raywatcher().frame_index(),
             history_valid: u32::from(!reset_history),
             sun,
+            celestial_shafts,
+            fog_ambient,
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,
@@ -6177,6 +6275,8 @@ impl Renderer {
             encoder,
             &params,
             &plan,
+            &settings,
+            timestamp_queries,
             hardware_mode,
             &transport,
             &denoise,
@@ -10190,6 +10290,7 @@ pub fn run(
                                     camera_jumped,
                                     Some(&map_space),
                                     render_scale.texture(),
+                                    gpu_timestamp_queries,
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
@@ -12945,7 +13046,9 @@ mod gpu_timestamp_tests {
 
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
-        let timestamps = [10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250];
+        let timestamps = [
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330,
+        ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
         assert_eq!(sample.scene_ms, 0.00002);
@@ -12954,6 +13057,8 @@ mod gpu_timestamp_tests {
         assert_eq!(sample.fg_prepare_ms, 0.00004);
         assert_eq!(sample.ui_minimap_ms, 0.00003);
         assert_eq!(sample.fg_finish_ms, 0.00004);
+        assert_eq!(sample.canopy_shaft_ms, Some(0.00002));
+        assert_eq!(sample.canopy_fog_ms, Some(0.00003));
     }
 
     #[test]
@@ -12994,5 +13099,30 @@ mod vendor_frame_time_delta_tests {
         assert_eq!(vendor_frame_time_delta_ms(-1.0), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::NAN), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::INFINITY), 0.1);
+    }
+}
+
+#[cfg(test)]
+mod raywatcher_canopy_lifecycle_tests {
+    #[test]
+    fn turning_the_whole_module_off_invalidates_retained_canopy_before_gpu_retention() {
+        let source = include_str!("gpu.rs");
+        let disabled = source
+            .split("if !plan.trace {")
+            .nth(1)
+            .expect("Raywatcher disabled branch")
+            .split("return RasterOverrides::NONE;")
+            .next()
+            .expect("disabled branch body");
+        let invalidation = disabled
+            .find("gpu.invalidate_canopy();")
+            .expect("retained GPU Canopy state must be invalidated while Raywatcher is off");
+        let retention_check = disabled
+            .find("discard_completed_background_work()")
+            .expect("the GPU may be retained while its worker completes");
+        assert!(
+            invalidation < retention_check,
+            "Canopy must be invalidated before deciding whether GPU state can be dropped"
+        );
     }
 }
