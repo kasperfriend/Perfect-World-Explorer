@@ -226,7 +226,7 @@ impl Reader {
             .take((cells * 7 + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("terrain cache block {id}: {e}; restart to rebuild cache"))?;
-        if bytes.len() != cells * 7 || crc32fast::hash(&bytes) != record.crc32 {
+        if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
             ));
@@ -320,6 +320,19 @@ fn encode(heights: &[f32], normals: &[[i8; 3]], side: usize) -> Vec<u8> {
     }
     out
 }
+/// IEEE CRC-32 used for per-page corruption detection. SHA-256 remains the
+/// durable source/cache identity; CRC keeps the hot page-read path inexpensive.
+fn page_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
 fn decode(mut raw: Vec<u8>, side: usize) -> Page {
     let cells = side * side;
     for plane in 0..7 {
@@ -367,7 +380,7 @@ pub fn encode_block(
         return Err("invalid terrain cache block".into());
     }
     let raw = encode(heights, normals, side);
-    let crc32 = crc32fast::hash(&raw);
+    let crc32 = page_crc32(&raw);
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
     encoder.write_all(&raw).map_err(|e| e.to_string())?;
     let packed = encoder.finish().map_err(|e| e.to_string())?;
