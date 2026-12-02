@@ -562,7 +562,7 @@ impl Raywatcher {
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_strength, 0.0..=8.0)
-                .text("Ray strength / occlusion contrast"),
+                .text("Shaft occlusion contrast"),
         )
         .on_hover_text(
             "Controls only how strongly foliage, terrain, buildings and moving actors occlude the independent light shafts. It does not change shaft brightness or fog density.",
@@ -1385,6 +1385,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_combined_canopy_toggle_migrates_to_both_independent_layers() {
+        let mut m = module();
+        m.decode(|key| match key {
+            "canopy_fog_enabled" => Some("1".into()),
+            _ => None,
+        });
+        assert!(m.settings().canopy_fog_enabled);
+        assert!(m.settings().canopy_shafts_enabled);
+    }
+
+    #[test]
     fn changing_canopy_fog_distance_invalidates_temporal_history() {
         let mut m = module();
         assert!(m.take_history_reset());
@@ -1459,6 +1470,8 @@ mod tests {
         assert_eq!(s.canopy_fog_distance, plan::DEFAULT_CANOPY_FOG_DISTANCE);
         assert_eq!(s.canopy_fog_start_distance, 0.0);
         assert_eq!(s.canopy_shaft_strength, 0.0);
+        assert_eq!(s.canopy_shaft_density, 1.0);
+        assert_eq!(s.canopy_shaft_brightness, 6.0);
         assert_eq!(s.canopy_resolution_scale, 4);
         assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
     }
