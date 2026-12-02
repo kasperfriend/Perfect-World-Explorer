@@ -1362,7 +1362,7 @@ mod gpu {
                 shaft: [
                     fog_extinction_coefficient(settings.canopy_shaft_density),
                     settings.canopy_shaft_brightness,
-                    f32::from(dynamic_occluders_present),
+                    if dynamic_occluders_present { 1.0 } else { 0.0 },
                     0.0,
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
