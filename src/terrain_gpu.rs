@@ -1,6 +1,7 @@
 //! GPU terrain: original material layers and masks, plus a persistent world LOD mesh.
 use crate::{gpu::Vertex, Terrain};
 use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 const MASK_PAGE: usize = 4096;
 const TEX: usize = 512;
@@ -590,7 +591,13 @@ impl TerrainGpu {
             // carries (`0x7f7ef1`) and only generates a chain when the source has a
             // single level, which is the `generates_mips` case below.
             let decoded = img.decode()?;
-            let mut level = fit_level(&decoded[0], base_side);
+            let mut level: Cow<'_, [u8]> = if decoded[0].width as usize == base_side
+                && decoded[0].height as usize == base_side
+            {
+                Cow::Borrowed(&decoded[0].rgba)
+            } else {
+                Cow::Owned(fit_level(&decoded[0], base_side))
+            };
             let mut side = base_side;
             for mip in 0..=base_side.ilog2() {
                 queue.write_texture(
@@ -625,15 +632,15 @@ impl TerrainGpu {
                     Some(authored)
                         if authored.width as usize == next && authored.height as usize == next =>
                     {
-                        authored.rgba.clone()
+                        Cow::Borrowed(&authored.rgba)
                     }
                     Some(authored) => {
                         // Authored but non-square or smaller than the slot requests:
                         // fit it rather than silently box-filter it, and keep the
                         // authored reduction where the size already matches.
-                        fit_level(authored, next)
+                        Cow::Owned(fit_level(authored, next))
                     }
-                    None => box_half(&level, next),
+                    None => Cow::Owned(box_half(&level, next)),
                 };
                 side = next;
             }
