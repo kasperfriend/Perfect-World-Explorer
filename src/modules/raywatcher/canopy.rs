@@ -75,9 +75,7 @@ pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     if !strength.is_finite() || strength <= 0.0 {
         return 0.0;
     }
-    visibility
-        .clamp(0.0, 1.0)
-        .powf(strength.clamp(0.0, 8.0))
+    visibility.clamp(0.0, 1.0).powf(strength.clamp(0.0, 8.0))
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const FOG_DENSITY_UNIT: f32 = 0.001;
@@ -285,10 +283,10 @@ mod gpu {
         moon_right: [f32; 4],
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
-        map_data: [f32; 4],  // coverage, max shaft distance, minimum camera fog distance, unused
-        fog: [f32; 4],       // density, top height, visibility contrast, max view distance
-        extents: [u32; 4],   // render width/height, fog width/height
-        quality: [u32; 4],   // frame, steps, moon enabled, scale
+        map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
+        fog: [f32; 4],      // density, top height, visibility contrast, max view distance
+        extents: [u32; 4],  // render width/height, fog width/height
+        quality: [u32; 4],  // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
     }
 
@@ -389,7 +387,8 @@ mod gpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }),
             crate::mem_stats::Category::RenderTarget,
@@ -756,35 +755,34 @@ mod gpu {
                     bind_group_layouts: &[&dynamic_layout],
                     push_constant_ranges: &[],
                 });
-            let dynamic_pipeline =
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("raywatcher canopy dynamic occluder depth pass"),
-                    layout: Some(&dynamic_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "dynamic_occluder_vs",
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                        }],
-                    },
-                    fragment: None,
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: None,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: true,
-                        depth_compare: wgpu::CompareFunction::LessEqual,
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                });
+            let dynamic_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("raywatcher canopy dynamic occluder depth pass"),
+                layout: Some(&dynamic_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "dynamic_occluder_vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                    }],
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+            });
             let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
             let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher canopy dynamic occluder vertices"),
@@ -1164,7 +1162,8 @@ mod gpu {
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
-            ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            ) && moon_dir.y
+                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -2439,7 +2438,9 @@ mod tests {
         assert!(loop_body[moon_branch..]
             .find("let moon_uv = map_uv(")
             .is_some());
-        assert!(before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)"));
+        assert!(
+            before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
+        );
         assert!(before_loop.contains("if max_distance <= start_distance"));
         assert!(loop_body.contains("let t = start_distance"));
         assert!(loop_body.contains("pow("));
@@ -2448,7 +2449,9 @@ mod tests {
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shaft_enabled;"));
-        assert!(shader.contains("let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"));
+        assert!(shader.contains(
+            "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
+        ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
