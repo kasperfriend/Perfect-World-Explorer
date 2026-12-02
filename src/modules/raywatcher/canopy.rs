@@ -277,6 +277,7 @@ mod gpu {
         sun_dir: [f32; 4],
         moon_dir: [f32; 4],
         sun_colour: [f32; 4],
+        ambient_colour: [f32; 4],
         right: [f32; 4],
         up: [f32; 4],
         sun_map_center: [f32; 4],
@@ -1158,12 +1159,11 @@ mod gpu {
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
             let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
-                && sun_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+                && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
-            ) && moon_dir.y
-                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1237,6 +1237,10 @@ mod gpu {
                 })
                 .extend(0.0)
                 .to_array(),
+                // A non-directional environment term keeps ordinary volumetric
+                // fog visible across the full camera view. Sun/Moon sources below
+                // add directional shafts on top; they do not create the base fog.
+                ambient_colour: frame.lighting.environment().extend(0.0).to_array(),
                 right: sun_map.right.extend(0.0).to_array(),
                 up: sun_map.up.extend(0.0).to_array(),
                 sun_map_center: sun_map.center.extend(1.0).to_array(),
@@ -1569,6 +1573,7 @@ struct FogParams {
     sun_dir: vec4<f32>,
     moon_dir: vec4<f32>,
     sun_colour: vec4<f32>,
+    ambient_colour: vec4<f32>,
     right: vec4<f32>,
     up: vec4<f32>,
     sun_map_center: vec4<f32>,
@@ -1939,7 +1944,9 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
         if density <= 1e-6 { continue; }
-        var source = vec3<f32>(0.0);
+        // Ambient/environment in-scattering is isotropic and always present.
+        // Directional Sun/Moon terms add shafts but never gate the base fog.
+        var source = fog.ambient_colour.rgb;
         if sun_on {
             let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
             let sun_origin = fog.sun_map_center.xyz
@@ -2448,6 +2455,8 @@ mod tests {
         assert!(shader.contains("pow(\n                map_visibility(moon_map"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
+        assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
+        assert!(shader.contains("ambient_colour: frame.lighting.environment()"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shaft_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
