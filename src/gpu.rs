@@ -9468,6 +9468,7 @@ pub fn run(
                             }
                         }
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "latency-owner transition completed");
                     // Camera movement and simulation intentionally cap large
                     // deltas so window drags/debugger pauses cannot teleport the
                     // viewer. Keep the raw interval separately for vendor temporal
@@ -9491,8 +9492,11 @@ pub fn run(
                     let empty_keys: HashSet<KeyCode> = HashSet::new();
                     let active_keys: &HashSet<KeyCode> =
                         if input_allowed { &keys } else { &empty_keys };
+                    fsr_framegen_stage_diag(framegen.as_ref(), "before add-on update");
                     let addon_camera = renderer.modules.update(dt, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "add-on update completed");
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "walker audio update completed");
                     if input_allowed && addon_camera.is_some() {
                         camera.pos = addon_camera.unwrap();
                     } else if input_allowed {
@@ -9539,6 +9543,7 @@ pub fn run(
                     // a cut across failed surface acquisitions until a rendered
                     // frame consumes the history reset.
                     camera_cut_tracker.observe(camera.pos, camera.direction(), dt, movement_speed);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "camera input and cut tracking completed");
                     if streaming {
                         match result_rx.try_recv() {
                             Ok(Ok(mesh)) => {
@@ -9567,6 +9572,7 @@ pub fn run(
                             }
                         }
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "terrain streaming result processing completed");
                     // `0x77e360` runs for every resident block on every frame and
                     // the window origin follows the camera's block, so re-select
                     // both per frame and rebuild only when the drawn mesh would
@@ -9625,9 +9631,13 @@ pub fn run(
                         }
                         streaming = true;
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "LOD request scheduling completed");
                     music.update(settings.music_enabled,settings.music_volume,camera.pos.x,camera.pos.z);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "music update completed");
                     ambience.update(settings.ambience_enabled,settings.sound_volume,camera.pos.x,camera.pos.z,crate::environment::daylight(settings.time_of_day)<0.5);
+                    fsr_framegen_stage_diag(framegen.as_ref(), "ambience update completed");
                     world_audio.update(settings.effects_enabled,settings.effects_volume,camera.pos.to_array(),camera.yaw,crate::environment::night_factor(settings.time_of_day));
+                    fsr_framegen_stage_diag(framegen.as_ref(), "world audio update completed");
                     if zone_check.elapsed()>=std::time::Duration::from_millis(350){
                         zone_check=Instant::now();let zone=ui_zones.as_ref().and_then(|z|z.find(camera.pos.x,camera.pos.z));
                         if (!zone_initialized || zone!=last_zone) && settings.show_zone_entry {if let Some(i)=zone {if let Some(db)=&ui_zones {let name=crate::world_place_names::english(db.zones[i].name.trim());if !name.is_empty(){zone_banner=Some((name.to_string(),Instant::now()));}}}}
@@ -9635,6 +9645,7 @@ pub fn run(
                     }
                     if !settings.show_zone_entry {zone_banner=None;}
                     if settings.fullscreen!=fullscreen_applied {window.set_fullscreen(if settings.fullscreen{Some(Fullscreen::Borderless(window.current_monitor()))}else{None});fullscreen_applied=settings.fullscreen;}
+                    fsr_framegen_stage_diag(framegen.as_ref(), "zone and fullscreen updates completed");
 
                     let want_world=settings.whole_world && !settings.detail.terrain_cutoff && !renderer.detail.terrain_cutoff;
                     if want_world != world_enabled {
@@ -9654,6 +9665,7 @@ pub fn run(
                             world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
                         } else {world_started_at=None;world_status=String::from("Off");}
                     }
+                fsr_framegen_stage_diag(framegen.as_ref(), "whole-world load state transition completed");
                 let world_upload_started = timing_enabled.then(Instant::now);
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
@@ -9839,6 +9851,7 @@ pub fn run(
                         }
                     }
                 }
+                fsr_framegen_stage_diag(framegen.as_ref(), "whole-world upload queue processing completed");
                 let world_upload_cpu_ms = elapsed_ms(world_upload_started);
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
                     // Time pass: the client's own clock, replayed on wall-clock
@@ -9902,6 +9915,7 @@ pub fn run(
                     let region_delta = crate::environment::frame_ms(region_tick.saturating_sub(region_tick_ms));
                     region_tick_ms = region_tick;
                     camera.logic_delta_ms = region_delta;
+                    fsr_framegen_stage_diag(framegen.as_ref(), "camera and regional clock state prepared");
                     let legacy_fog=fog_transition.update_ms(&environments,camera.pos.to_array(),camera.time_of_day,region_delta);
                     let streamed_fog=match (streamed_transition.as_mut(),regional_streaming.as_mut()) {
                         (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.pos.to_array(),camera.time_of_day,region_delta)),
@@ -9914,6 +9928,7 @@ pub fn run(
                         (camera.air_fog,camera.underwater_fog)=legacy_fog;
                         camera.regional_light=fog_transition.lighting(camera.time_of_day);
                     }
+                    fsr_framegen_stage_diag(framegen.as_ref(), "regional fog and lighting transitions completed");
                     if menu_page==MenuPage::WorldMap && settings.world_map_style==MapStyle::Original && !original_map_requested {
                         original_map_requested=true;
                         let root=whole_element.clone();let zone=map_zone.clone();let (tx,rx)=std::sync::mpsc::channel();
@@ -9934,6 +9949,7 @@ pub fn run(
                         match result { Ok(img)=>{let size=[img.width() as usize,img.height() as usize];let pixels=img.into_raw();let color=egui::ColorImage::from_rgba_unmultiplied(size,&pixels);original_minimap_id=Some(egui_ctx.load_texture("original minimap",color,egui::TextureOptions::LINEAR));},Err(e)=>{eprintln!("Original minimap: {e}");original_minimap_error=Some(e);}}
                         original_minimap_rx=None;
                     }}
+                    fsr_framegen_stage_diag(framegen.as_ref(), "asynchronous map texture updates completed");
                     // Acquire the frame. Frame generation owns presentation:
                     // no wgpu swapchain exists in that mode, so there is
                     // nothing to acquire — the pipeline presents instead.
