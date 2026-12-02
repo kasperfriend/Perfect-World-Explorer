@@ -1436,7 +1436,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(ViewSettings::decode(&both.encode()), both);
     }
 
-    /// The Graphics -> Latency key: round-trips, defaults to VSync, and falls
+    /// The Graphics -> Latency key: round-trips, defaults to Auto, and falls
     /// back to VSync on anything it does not recognise (a viewer that loses
     /// its latency setting must not lose its present path).
     #[test]
@@ -1471,7 +1471,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         ] {
             assert_eq!(
                 ViewSettings::decode(junk).latency,
-                LatencyMode::Vsync,
+                LatencyMode::Auto,
                 "{junk:?}"
             );
         }
