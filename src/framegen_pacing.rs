@@ -7,6 +7,165 @@ use std::time::{Duration, Instant};
 /// and deliberately clears the waitable-object flag.
 pub(crate) const DXGI_MAX_FRAME_LATENCY: u32 = 2;
 
+/// Optional NVIDIA NVAPI probe for the currently active display's VRR state.
+/// DXGI only reports system-wide tearing capability; this adds a positive
+/// per-display signal on NVIDIA systems. If the driver/API/display name is not
+/// available, callers must keep the fixed-refresh FIFO path.
+#[cfg(windows)]
+mod nvidia_vrr {
+    use std::ffi::{c_void, CString};
+    use std::mem::{size_of, transmute};
+    use std::time::{Duration, Instant};
+
+    use winapi::shared::minwindef::HMODULE;
+    use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA};
+
+    const NVAPI_OK: i32 = 0;
+    const NVAPI_INITIALIZE_ID: u32 = 0x0150_e828;
+    const NVAPI_UNLOAD_ID: u32 = 0xd22b_dd7e;
+    const NVAPI_GET_DISPLAY_ID_BY_NAME_ID: u32 = 0xae45_7190;
+    const NVAPI_GET_VRR_INFO_ID: u32 = 0xdf8f_da57;
+
+    type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
+    type NvApiInitialize = unsafe extern "C" fn() -> i32;
+    type NvApiUnload = unsafe extern "C" fn() -> i32;
+    type GetDisplayIdByName = unsafe extern "C" fn(*const i8, *mut u32) -> i32;
+    type GetVrrInfo = unsafe extern "C" fn(u32, *mut NvGetVrrInfoV1) -> i32;
+
+    // NV_GET_VRR_INFO_V1 from NVIDIA's public nvapi.h. bIsVRREnabled is
+    // the low bit of the second 32-bit word.
+    #[repr(C)]
+    struct NvGetVrrInfoV1 {
+        version: u32,
+        vrr_flags: u32,
+        reserved_ex: [u32; 4],
+    }
+
+    impl NvGetVrrInfoV1 {
+        fn new() -> Self {
+            let size = size_of::<Self>() as u32;
+            Self {
+                version: (1 << 16) | size,
+                vrr_flags: 0,
+                reserved_ex: [0; 4],
+            }
+        }
+
+        fn enabled(&self) -> bool {
+            self.vrr_flags & 1 != 0
+        }
+    }
+
+    pub(crate) struct NvidiaVrrDetector {
+        module: HMODULE,
+        unload: NvApiUnload,
+        get_display_id: GetDisplayIdByName,
+        get_vrr_info: GetVrrInfo,
+        cached_display: Option<String>,
+        cached_status: Option<bool>,
+        last_query: Option<Instant>,
+    }
+
+    impl NvidiaVrrDetector {
+        pub(crate) fn new() -> Option<Self> {
+            let module_name = if cfg!(target_pointer_width = "64") {
+                b"nvapi64.dll\0".as_ptr()
+            } else {
+                b"nvapi.dll\0".as_ptr()
+            };
+            let module = unsafe { LoadLibraryA(module_name as *const i8) };
+            if module.is_null() {
+                return None;
+            }
+
+            let query_symbol =
+                unsafe { GetProcAddress(module, b"nvapi_QueryInterface\0".as_ptr() as *const i8) };
+            let Some(query_symbol) = query_symbol else {
+                unsafe { FreeLibrary(module) };
+                return None;
+            };
+            let query: QueryInterface = unsafe { transmute(query_symbol) };
+
+            let initialize_ptr = unsafe { query(NVAPI_INITIALIZE_ID) };
+            if initialize_ptr.is_null() {
+                unsafe { FreeLibrary(module) };
+                return None;
+            }
+            let initialize: NvApiInitialize = unsafe { transmute(initialize_ptr) };
+            if unsafe { initialize() } != NVAPI_OK {
+                unsafe { FreeLibrary(module) };
+                return None;
+            }
+
+            let unload_ptr = unsafe { query(NVAPI_UNLOAD_ID) };
+            let display_id_ptr = unsafe { query(NVAPI_GET_DISPLAY_ID_BY_NAME_ID) };
+            let vrr_info_ptr = unsafe { query(NVAPI_GET_VRR_INFO_ID) };
+            if unload_ptr.is_null() || display_id_ptr.is_null() || vrr_info_ptr.is_null() {
+                if !unload_ptr.is_null() {
+                    let unload: NvApiUnload = unsafe { transmute(unload_ptr) };
+                    unsafe { unload() };
+                }
+                unsafe { FreeLibrary(module) };
+                return None;
+            }
+
+            Some(Self {
+                module,
+                unload: unsafe { transmute(unload_ptr) },
+                get_display_id: unsafe { transmute(display_id_ptr) },
+                get_vrr_info: unsafe { transmute(vrr_info_ptr) },
+                cached_display: None,
+                cached_status: None,
+                last_query: None,
+            })
+        }
+
+        /// Returns Some(true) only when NVAPI positively reports VRR enabled
+        /// for the current Windows display. Unknown/unsupported cases return
+        /// None, so callers do not guess.
+        pub(crate) fn is_vrr_enabled(&mut self, display_name: Option<&str>) -> Option<bool> {
+            let display_name = display_name?;
+            if self.cached_display.as_deref() == Some(display_name)
+                && self
+                    .last_query
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+            {
+                return self.cached_status;
+            }
+
+            let status = CString::new(display_name).ok().and_then(|name| {
+                let mut display_id = 0u32;
+                let id_result = unsafe { (self.get_display_id)(name.as_ptr(), &mut display_id) };
+                if id_result != NVAPI_OK {
+                    return None;
+                }
+
+                let mut info = NvGetVrrInfoV1::new();
+                let vrr_result =
+                    unsafe { (self.get_vrr_info)(display_id, &mut info as *mut NvGetVrrInfoV1) };
+                (vrr_result == NVAPI_OK).then(|| info.enabled())
+            });
+
+            self.cached_display = Some(display_name.to_string());
+            self.cached_status = status;
+            self.last_query = Some(Instant::now());
+            status
+        }
+    }
+
+    impl Drop for NvidiaVrrDetector {
+        fn drop(&mut self) {
+            unsafe {
+                (self.unload)();
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use nvidia_vrr::NvidiaVrrDetector;
+
 /// Monotonic base-frame limiter for fixed-refresh frame generation.
 ///
 /// The SDK swapchains remain the presentation owners. This limiter only keeps
