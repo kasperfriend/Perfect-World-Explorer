@@ -8822,7 +8822,6 @@ pub fn run(
                     let timing_enabled =
                         crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
                     let frame_started = timing_enabled.then(Instant::now);
-                    let pacing_wait_started = timing_enabled.then(Instant::now);
                     // Refresh is supplied by winit for the monitor containing
                     // this window. The selected/effective multiplier is the
                     // same one passed to the vendor FG context below.
@@ -8910,6 +8909,7 @@ pub fn run(
                     // explicitly selects VRR, FSR/XeSS use their documented
                     // proxy-swapchain tearing path only if DXGI accepted a
                     // tearing-enabled descriptor. DLSS remains FIFO.
+                    let pacing_wait_started = timing_enabled.then(Instant::now);
                     let frame_cap_wait_ms = frame_pacer.wait();
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
