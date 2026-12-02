@@ -715,7 +715,8 @@ impl Builder {
                 records,
                 hot: Hot {
                     pages: HashMap::new(),
-                    clock: 0,
+                    oldest: None,
+                    newest: None,
                     stats: Stats {
                         budget_bytes: budget,
                         ..Stats::default()
