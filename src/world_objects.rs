@@ -2310,7 +2310,7 @@ impl GpuPage {
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
-        Self {
+        Ok(Self {
             vertex,
             index,
             index_format,
