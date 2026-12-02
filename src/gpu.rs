@@ -690,6 +690,18 @@ fn fsr_framegen_stage_diag(framegen: Option<&crate::fsr::FrameGeneration>, stage
     }
 }
 
+/// Emit detailed diagnostics only for the first three generated-frame intervals.
+fn fsr_framegen_detail_diag(framegen: Option<&crate::fsr::FrameGeneration>, detail: &str) {
+    if let Some(fg) = framegen {
+        let frame_id = fg.frames_presented();
+        if frame_id < 3 {
+            crate::fsr::diag(&format!(
+                "[FSR FG] frame {frame_id} whole-world upload: {detail}"
+            ));
+        }
+    }
+}
+
 /// Preserve the actual elapsed time for temporal vendor inputs. Camera
 /// motion intentionally uses a shorter capped delta after a hitch so a window
 /// drag or debugger pause cannot teleport the viewer, but temporal upscalers
@@ -9768,6 +9780,15 @@ pub fn run(
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world load state transition completed");
                 let world_upload_started = timing_enabled.then(Instant::now);
                 if let Some(rx) = &world_rx {
+                    let world_upload_diag_frame = framegen
+                        .as_ref()
+                        .map(|fg| fg.frames_presented())
+                        .filter(|&frame_id| frame_id < 3);
+                    let mut world_upload_queue_polls = 0usize;
+                    fsr_framegen_detail_diag(
+                        framegen.as_ref(),
+                        "queue processing entered",
+                    );
                     // Favor completing the explicitly requested whole-world
                     // preload, but keep the default upload slice to 4 ms so
                     // streaming cannot consume multiple display intervals.
@@ -9779,10 +9800,37 @@ pub fn run(
                     while uploaded_this_frame < 64
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
+                        fsr_framegen_detail_diag(
+                            framegen.as_ref(),
+                            &format!(
+                                "queue poll {} begin (uploaded this frame {}, existing pages {})",
+                                world_upload_queue_polls,
+                                uploaded_this_frame,
+                                renderer.world_pages.len()
+                            ),
+                        );
+                        world_upload_queue_polls += 1;
                         match rx.try_recv() {
                             Ok(crate::world_objects::Message::Page(page)) => {
                                 let processed = page.processed;
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    &format!(
+                                        "Page received: processed={processed}, vertices={}, indices={}, atlas_bytes={}, compressed_bytes={}, shared_atlas={:?}, used_height={}, existing_pages={}",
+                                        page.vertices.len(),
+                                        page.indices.len(),
+                                        page.atlas.len(),
+                                        page.compressed_atlas.as_ref().map_or(0, |atlas| atlas.total_bytes),
+                                        page.shared_atlas,
+                                        page.used_height,
+                                        renderer.world_pages.len()
+                                    ),
+                                );
                                 let upload_started = std::time::Instant::now();
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "GpuPage::upload_world call entered",
+                                );
                                 let uploaded = crate::world_objects::GpuPage::upload_world(
                                     &renderer.device,
                                     &renderer.queue,
@@ -9792,6 +9840,11 @@ pub fn run(
                                     &renderer.reflected_uniform,
                                     &renderer.world_pages,
                                     page,
+                                    world_upload_diag_frame,
+                                );
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "GpuPage::upload_world call returned",
                                 );
                                 let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
                                 if upload_ms >= 5.0 {
@@ -9803,6 +9856,14 @@ pub fn run(
                                     );
                                 }
                                 renderer.world_pages.push(uploaded);
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    &format!(
+                                        "GPU page appended (page count {}, uploaded this frame {})",
+                                        renderer.world_pages.len(),
+                                        uploaded_this_frame + 1
+                                    ),
+                                );
                                 uploaded_this_frame += 1;
                                 world_status = format!(
                                     "Loading: {processed}/{} objects, {} GPU chunks (latest upload {:.1} ms)",
@@ -9819,9 +9880,17 @@ pub fn run(
                                 }
                             }
                             Ok(crate::world_objects::Message::CacheInvalid) => {
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "CacheInvalid message received; clearing uploaded page cache",
+                                );
                                 renderer.world_pages.clear();
                                 renderer.world_draw_cmds = Default::default();
                                 world_status = String::from("World cache invalid; rebuilding pages...");
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "CacheInvalid handling completed",
+                                );
                             }
                             Ok(crate::world_objects::Message::Done {
                                 processed,
@@ -9829,6 +9898,15 @@ pub fn run(
                                 stats,
                                 world_draw_cmds,
                             }) => {
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    &format!(
+                                        "Done message received: processed={processed}, skipped={skipped}, pages={}, uploaded_pages={}, cache_hit={}",
+                                        stats.pages,
+                                        renderer.world_pages.len(),
+                                        stats.cache_hit
+                                    ),
+                                );
                                 // A preload that finished with nothing to draw
                                 // has not taken the scenery over. Leaving
                                 // `world_done` set made the renderer skip every
@@ -9862,20 +9940,44 @@ pub fn run(
                                     break;
                                 }
                                 renderer.world_draw_cmds = world_draw_cmds;
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: draw commands installed",
+                                );
                                 let index_bytes_saved = renderer.world_pages.iter()
                                     .map(crate::world_objects::GpuPage::index_bytes_saved)
                                     .sum::<u64>();
                                 eprintln!("[MEM] world_index_bytes_saved={:.1} MiB",
                                     index_bytes_saved as f64 / (1024.0 * 1024.0));
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: CPU range/source release begin",
+                                );
                                 for page in &mut renderer.world_pages {
                                     page.release_cpu_ranges();
                                     page.release_cpu_sources();
                                 }
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: CPU range/source release completed",
+                                );
                                 renderer.local_pages.clear();
                                 renderer.local_pages.shrink_to_fit();
                                 renderer.local_page_keys.clear();
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: local page state cleared",
+                                );
                                 renderer.world_done = true;
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: world_done set; memory sample begin",
+                                );
                                 memory_monitor.sample();
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: memory sample completed",
+                                );
                                 crate::mem_stats::report("world-load-end");
                                 memory_monitor.log("world-load-end");
                                 let elapsed = world_started_at
@@ -9939,17 +10041,39 @@ pub fn run(
                                     stats.pages,
                                 );
                                 eprintln!("{world_status}");
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    "Done handling: status emitted",
+                                );
                                 break;
                             }
                             Ok(crate::world_objects::Message::Error(e)) => {
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    &format!("Error message received: {e}"),
+                                );
                                 world_started_at = None;
                                 world_status = format!("World load failed: {e}");
                                 eprintln!("{world_status}");
                                 break;
                             }
-                            Err(_) => break,
+                            Err(error) => {
+                                fsr_framegen_detail_diag(
+                                    framegen.as_ref(),
+                                    &format!("queue poll ended: {error:?}"),
+                                );
+                                break;
+                            }
                         }
                     }
+                    fsr_framegen_detail_diag(
+                        framegen.as_ref(),
+                        &format!(
+                            "queue processing loop exited (uploaded {}, existing pages {})",
+                            uploaded_this_frame,
+                            renderer.world_pages.len()
+                        ),
+                    );
                 }
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world upload queue processing completed");
                 let world_upload_cpu_ms = elapsed_ms(world_upload_started);
@@ -11608,6 +11732,7 @@ pub fn preview(
                         &renderer.reflected_uniform,
                         &renderer.world_pages,
                         page,
+                        None,
                     );
                     renderer.world_pages.push(uploaded);
                 }
