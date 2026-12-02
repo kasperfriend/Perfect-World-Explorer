@@ -2247,6 +2247,8 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
             let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
             if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
+                let fog_history_enabled = temporal.flags.x != 0u;
+                let shaft_history_enabled = temporal.shaft_flags.x != 0u;
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 var shaft_lo = vec4<f32>(1e20);
@@ -2254,20 +2256,27 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
                     for (var dx = -1; dx <= 1; dx = dx + 1) {
                         let tap = clamp(fog_pixel + vec2<i32>(dx, dy), vec2<i32>(0), vec2<i32>(i32(fw) - 1, i32(fh) - 1));
-                        let sample_value = textureLoad(raw_fog, tap, 0);
-                        let sample_shafts = textureLoad(raw_shafts, tap, 0);
-                        lo = min(lo, sample_value);
-                        hi = max(hi, sample_value);
-                        shaft_lo = min(shaft_lo, sample_shafts);
-                        shaft_hi = max(shaft_hi, sample_shafts);
+                        // Only fetch and clamp the history neighbourhoods that
+                        // are active. Fog-only and shafts-only modes avoid the
+                        // other layer's nine texture reads per output pixel.
+                        if fog_history_enabled {
+                            let sample_value = textureLoad(raw_fog, tap, 0);
+                            lo = min(lo, sample_value);
+                            hi = max(hi, sample_value);
+                        }
+                        if shaft_history_enabled {
+                            let sample_shafts = textureLoad(raw_shafts, tap, 0);
+                            shaft_lo = min(shaft_lo, sample_shafts);
+                            shaft_hi = max(shaft_hi, sample_shafts);
+                        }
                     }
                 }
-                if temporal.flags.x != 0u {
+                if fog_history_enabled {
                     let old_value = textureLoad(history_fog, old_pixel, 0);
                     let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
                     result = mix(current, clamped_old, 0.80);
                 }
-                if temporal.shaft_flags.x != 0u {
+                if shaft_history_enabled {
                     let old_shafts = textureLoad(history_shafts, old_pixel, 0);
                     let clamped_old_shafts = clamp(old_shafts, shaft_lo - vec4<f32>(0.025), shaft_hi + vec4<f32>(0.025));
                     shaft_result = mix(current_shafts, clamped_old_shafts, 0.80);
@@ -2807,6 +2816,14 @@ mod tests {
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
         assert!(shader.contains("Leave off-map coordinates intact"));
         assert!(shader.contains("let c00 = clamp(base, vec2<i32>(0), last)"));
+        let temporal = shader
+            .split("fn temporal_fog(")
+            .nth(1)
+            .expect("temporal accumulation shader");
+        assert!(temporal.contains("if fog_history_enabled {"));
+        assert!(temporal.contains("if shaft_history_enabled {"));
+        assert!(temporal.contains("textureLoad(raw_fog, tap, 0)"));
+        assert!(temporal.contains("textureLoad(raw_shafts, tap, 0)"));
     }
 
     #[test]
