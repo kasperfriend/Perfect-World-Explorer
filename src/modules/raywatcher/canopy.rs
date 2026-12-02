@@ -947,7 +947,6 @@ mod gpu {
                 active: false,
             }
         }
-
         fn resize(&mut self, device: &wgpu::Device, render_extent: (u32, u32), scale: u32) {
             let scale = match scale {
                 1 | 2 | 4 | 8 => scale,
@@ -1897,8 +1896,7 @@ fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) 
             }
         }
     }
-    return result;
-}
+    return result;}
 
 fn alpha_mask_filled(index: u32, bary: vec2<f32>) -> bool {
     let low = bitcast<u32>(tris[index].c.w);
@@ -2359,7 +2357,33 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             weight_sum += weight;
         }
     }
-    if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
+    if weight_sum <= 1e-5 {
+        // At quarter/eighth resolution a thin leaf can occupy the full-res
+        // pixel while the representative coarse ray lands in the background
+        // (or vice versa). A strict depth rejection then leaves a zero/black
+        // hole in the volumetric layer. Fall back to the closest valid depth
+        // sample rather than dropping the layer entirely at foliage edges.
+        if center_depth > 0.0 {
+            var best_error = 1e20;
+            var best_value = vec4<f32>(0.0);
+            for (var dy = -1; dy <= 1; dy = dy + 1) {
+                for (var dx = -1; dx <= 1; dx = dx + 1) {
+                    let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
+                    let tap_depth = textureLoad(fog_depth, tap, 0).x;
+                    if tap_depth <= 0.0 { continue; }
+                    let error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                    if error < best_error {
+                        best_error = error;
+                        best_value = textureLoad(fog_layer, tap, 0);
+                    }
+                }
+            }
+            if best_error < 1e19 {
+                return vec4<f32>(best_value.rgb, clamp(1.0 - best_value.a, 0.0, 1.0));
+            }
+        }
+        return vec4<f32>(0.0);
+    }
     scatter /= weight_sum;
     transmittance /= weight_sum;
     let opacity = clamp(1.0 - transmittance, 0.0, 1.0);
@@ -2401,7 +2425,28 @@ fn fs_shafts(input: VOut) -> @location(0) vec4<f32> {
             weight_sum += weight;
         }
     }
-    if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
+    if weight_sum <= 1e-5 {
+        // Match the fog composite's edge fallback so thin foliage cannot
+        // create a black gap in the separately composited shaft layer.
+        if center_depth > 0.0 {
+            var best_error = 1e20;
+            var best_value = vec3<f32>(0.0);
+            for (var dy = -1; dy <= 1; dy = dy + 1) {
+                for (var dx = -1; dx <= 1; dx = dx + 1) {
+                    let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), shaft_dim - vec2<i32>(1));
+                    let tap_depth = textureLoad(fog_depth, tap, 0).x;
+                    if tap_depth <= 0.0 { continue; }
+                    let error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                    if error < best_error {
+                        best_error = error;
+                        best_value = textureLoad(shaft_layer, tap, 0).rgb;
+                    }
+                }
+            }
+            if best_error < 1e19 { return vec4<f32>(best_value, 0.0); }
+        }
+        return vec4<f32>(0.0);
+    }
     return vec4<f32>(scatter / weight_sum, 0.0);
 }
 "#;
@@ -2596,6 +2641,16 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn low_resolution_composite_falls_back_to_nearest_depth_at_thin_geometry_edges() {
+        let shader = gpu::CANOPY_COMPOSITE_SHADER;
+        assert!(shader.contains("best_error = 1e20"));
+        assert!(shader.contains("best_value = textureLoad(fog_layer, tap, 0)"));
+        assert!(shader.contains("best_value = textureLoad(shaft_layer, tap, 0).rgb"));
+        assert!(shader.contains("Fall back to the closest valid depth"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
