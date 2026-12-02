@@ -1864,7 +1864,7 @@ fn build(
             }
             Ok((
                 block_vertices,
-                surface.indices,
+                std::sync::Arc::clone(&surface.indices),
                 [low[0], low[1], low[2], high[0], high[1], high[2]],
             ))
         },
