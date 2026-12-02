@@ -380,12 +380,12 @@ pub struct Settings {
     pub canopy_moon_shafts: bool,
     /// Fog density slider in thousandths: 1.0 means an extinction coefficient of 0.001.
     pub canopy_fog_density: f32,
-    /// World-space ceiling at which the fog density fades out.
+    /// Shared world-space ceiling at which both volumetric media fade out.
     pub canopy_fog_top_height: f32,
-    /// Maximum camera-to-sample fog integration distance in world units.
+    /// Maximum camera-to-sample integration distance for both volumetric layers in world units.
     /// 4096 preserves the previous automatic camera-far-plane limit.
     pub canopy_fog_distance: f32,
-    /// Minimum camera-to-sample distance before volumetric fog begins.
+    /// Minimum camera-to-sample distance before either volumetric layer begins.
     pub canopy_fog_start_distance: f32,
     /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
     pub canopy_shaft_strength: f32,
@@ -393,7 +393,7 @@ pub struct Settings {
     pub canopy_shaft_density: f32,
     /// Radiance multiplier for directional volumetric shafts.
     pub canopy_shaft_brightness: f32,
-    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
+    /// Full-resolution pixels per volumetric texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
     pub canopy_resolution_scale: u32,
 }
 
