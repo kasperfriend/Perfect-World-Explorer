@@ -300,6 +300,7 @@ impl Residency {
                         cases,
                         vertices: vertices.into(),
                         indices: indices.into(),
+                        fingerprint: 0,
                         bounds,
                     },
                 );
@@ -436,6 +437,7 @@ impl Residency {
                         cases,
                         vertices: vertices.into(),
                         indices: indices.into(),
+                        fingerprint: 0,
                         bounds,
                     },
                 );
@@ -456,6 +458,7 @@ impl Residency {
                         cases,
                         vertices: vertices.into(),
                         indices: indices.into(),
+                        fingerprint: 0,
                         bounds,
                     },
                 );

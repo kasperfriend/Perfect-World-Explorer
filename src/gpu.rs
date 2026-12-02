@@ -4370,13 +4370,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Upload the rebuilt near-world geometry, growing the two buffers only when
-    /// the new mesh is larger than what they hold.
-    ///
-    /// Every block-window update rewrites these buffers in full: the vertices and
-    /// indices are the same size to within a block, so recreating them meant a
-    /// fresh allocation plus a full upload of the world's near geometry for a
-    /// change of one block.
     /// Upload the non-terrain geometry, growing its buffers only when needed.
     /// Terrain lives in its separate persistent per-block GPU arena.
     fn write_world_buffers(&mut self, vertices: &[Vertex], indices: &[u32]) {
