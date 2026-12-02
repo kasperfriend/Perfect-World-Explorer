@@ -232,12 +232,118 @@ pub struct UnresolvedTexture {
     pub kind: String,
     pub detail: String,
 }
+
+/// Process-wide bounded cache of immutable parsed scenery BMDs. A map change
+/// can reuse the same client-wide models without rereading or reparsing them.
+const PARSED_MODEL_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+struct ParsedModelEntry {
+    model: Arc<bmd::Model>,
+    bytes: usize,
+    last_used: u64,
+}
+struct ParsedModelCache {
+    entries: HashMap<String, ParsedModelEntry>,
+    bytes: usize,
+    clock: u64,
+}
+static PARSED_MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<ParsedModelCache>> =
+    std::sync::OnceLock::new();
+
+fn model_cache_namespace(path: &Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let mut paths = vec![canonical.clone()];
+    // Include every split continuation; changes to a .pkx part invalidate keys.
+    if canonical.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pck")) {
+        let stem = canonical.file_stem()?.to_os_string();
+        let parent = canonical.parent()?;
+        for index in 0.. {
+            let mut name = stem.clone();
+            name.push(if index == 0 { ".pkx".to_string() } else { format!(".pkx{index}") });
+            let part = parent.join(name);
+            if !part.exists() { break; }
+            paths.push(part);
+        }
+    }
+    let mut stamp = String::new();
+    for part in paths {
+        let metadata = std::fs::metadata(&part).ok()?;
+        let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        use std::fmt::Write as _;
+        write!(
+            &mut stamp,
+            "{}:{}:{}:{}:{};",
+            part.to_string_lossy(),
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            metadata.is_file() as u8
+        ).ok()?;
+    }
+    Some(stamp)
+}
+
+fn parsed_model_size(model: &bmd::Model) -> usize {
+    let mut bytes = std::mem::size_of::<bmd::Model>();
+    bytes = bytes.saturating_add(model.lossy_gbk_diagnostics.iter().map(String::capacity).sum::<usize>());
+    for mesh in &model.meshes {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<bmd::Mesh>())
+            .saturating_add(mesh.name.capacity())
+            .saturating_add(mesh.texture.capacity())
+            .saturating_add(mesh.vertices.capacity().saturating_mul(std::mem::size_of::<bmd::Vertex>()))
+            .saturating_add(mesh.indices.capacity().saturating_mul(std::mem::size_of::<u32>()));
+    }
+    for brush in &model.collision {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<bmd::CollisionBrush>())
+            .saturating_add(brush.sides.capacity().saturating_mul(std::mem::size_of::<bmd::BrushSide>()));
+    }
+    bytes
+}
+
+fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
+    let cache = PARSED_MODEL_CACHE.get()?;
+    let mut cache = cache.lock().ok()?;
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    let entry = cache.entries.get_mut(key)?;
+    entry.last_used = clock;
+    Some(Arc::clone(&entry.model))
+}
+
+fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
+    let bytes = parsed_model_size(&model);
+    if bytes == 0 || bytes > PARSED_MODEL_CACHE_BUDGET {
+        return;
+    }
+    let cache = PARSED_MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(ParsedModelCache {
+        entries: HashMap::new(),
+        bytes: 0,
+        clock: 0,
+    }));
+    let Ok(mut cache) = cache.lock() else { return; };
+    if cache.entries.contains_key(&key) { return; }
+    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
+        let Some(oldest) = cache.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) else { break; };
+        if let Some(entry) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+        }
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let last_used = cache.clock;
+    cache.bytes = cache.bytes.saturating_add(bytes);
+    cache.entries.insert(key, ParsedModelEntry { model, bytes, last_used });
+}
+
 pub struct Objects {
     pub ornaments: Arc<[Ornament]>,
+    /// Source stamp shared by all map loads using the same scenery archive.
+    /// It prevents stale parsed models from surviving a client patch.
+    model_cache_namespace: Option<String>,
     /// Canonical in-memory keys built once instead of formatting and lowercasing
     /// the same placement path on every streamed batch.
     model_names: Vec<String>,
-    models: HashMap<String, bmd::Model>,
+    models: HashMap<String, Arc<bmd::Model>>,
     cache: TextureCache,
     resolver: TextureResolver,
     /// Scenery archives are optional: an instance map can still show terrain,
@@ -462,8 +568,9 @@ impl Objects {
         {
             return Err("scenery placements from multiple map namespaces were mixed".into());
         }
-        let (litfile, litentries, lit_archive_error) =
-            open_optional_archive(&element.join("litmodels.pck"));
+        let lit_path = element.join("litmodels.pck");
+        let model_cache_namespace = model_cache_namespace(&lit_path);
+        let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
         let (texfile, texentries, tex_archive_error) =
             open_optional_archive(&element.join("building.pck"));
         let lit_archive_entries = litentries.len();
@@ -493,6 +600,7 @@ impl Objects {
         );
         Ok(Self {
             ornaments,
+            model_cache_namespace,
             model_names,
             models: HashMap::new(),
             cache: TextureCache::new(tex_budget_bytes()),
@@ -587,6 +695,21 @@ impl Objects {
             }
             missing_models.clear();
         }
+        // A map transition often revisits the same client-wide BMD assets.
+        // Reuse parsed, immutable models across Objects instances before issuing
+        // any archive reads. The cache key includes all split-package part stamps
+        // and the exact entry extent, so patched clients cannot receive stale data.
+        if let Some(namespace) = self.model_cache_namespace.as_deref() {
+            missing_models.retain(|(_, name, entry)| {
+                let key = format!("{namespace}|{}|{}|{}", entry.offset, entry.size, entry.compressed);
+                if let Some(model) = parsed_model_cache_get(&key) {
+                    self.models.insert(name.clone(), model);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if !missing_models.is_empty() {
             // Keep several archive ranges per worker so DirectStorage can
             // submit a real batch instead of paying one queue submit/wait
@@ -658,6 +781,11 @@ impl Objects {
                 for (_, name, result) in batch {
                     match result {
                         Ok(model) => {
+                            let model = Arc::new(model);
+                            if let Some(namespace) = self.model_cache_namespace.as_deref() {
+                                let key = format!("{namespace}|{}|{}|{}", missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.offset).unwrap_or(0), missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.size).unwrap_or(0), missing_models.iter().find(|(_, candidate, _)| candidate == &name).map(|(_, _, entry)| entry.compressed).unwrap_or(0));
+                                parsed_model_cache_insert(key, Arc::clone(&model));
+                            }
                             self.models.insert(name, model);
                         }
                         Err(error) => self.skip_model(&name, &error),
