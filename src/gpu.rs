@@ -8848,7 +8848,24 @@ pub fn run(
                     } else {
                         None
                     };
-                    frame_pacer.set_target_fps(target_base_fps);
+                    let pacing_target_changed = frame_pacer.set_target_fps(target_base_fps);
+                    if pacing_target_changed && timing_enabled && frame_generation_running {
+                        if let Some(target_fps) = target_base_fps {
+                            crate::diag!(
+                                TimingFrame,
+                                "Frame-generation automatic fixed-refresh cap: {:.2} base FPS x{} = {:.2} nominal output FPS at {} Hz",
+                                target_fps,
+                                effective_multiplier.multiplier(),
+                                target_fps * f64::from(effective_multiplier.multiplier()),
+                                monitor_refresh_millihertz.unwrap_or(0) as f64 / 1000.0,
+                            );
+                        } else {
+                            crate::diag!(
+                                TimingFrame,
+                                "Frame-generation automatic base cap unavailable: monitor refresh rate was not reported"
+                            );
+                        }
+                    }
                     // This is an automatic fixed-refresh cap. We deliberately
                     // do not request tearing: FSR/XeSS own their proxy swapchains
                     // and their present flags, and DLSS present order is vendor-
