@@ -82,6 +82,11 @@ pub(crate) const FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONT
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12: u64 =
     0x0003000b;
 pub(crate) const FFX_API_RESOURCE_STATE_PRESENT: u32 = 1 << 7;
+/// Allows the FFX provider to create the asynchronous compute backend used
+/// when configure_desc enables allow_async_workloads. The creation flag and
+/// the per-frame configuration must agree; enabling only the latter can leave
+/// the provider without its async frame-interpolation context.
+const FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING: u32 = 1 << 1;
@@ -602,7 +607,8 @@ impl FrameGeneration {
             });
             let mut fg_desc = FfxCreateContextDescFrameGeneration {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION),
-                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED,
+                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
+                    | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT,
                 display_size: FfxApiDimensions2D { width, height },
                 max_render_size: FfxApiDimensions2D { width, height },
                 back_buffer_format: ffx_backbuffer_format,
@@ -620,7 +626,7 @@ impl FrameGeneration {
             };
             if rc == super::imp::FFX_API_RETURN_OK && !fg_context.is_null() {
                 super::diag(&format!(
-                    "[FSR FG] frame generation context created{}",
+                    "[FSR FG] frame generation context created{} (async workload support enabled)",
                     candidate.map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
                 ));
                 fg_created = true;
