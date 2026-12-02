@@ -9833,21 +9833,21 @@ pub fn run(
                                     ),
                                 );
                                 let upload_started = std::time::Instant::now();
-                                // FSR's disable configuration waits for prior
-                                // proxy presents to finish using its async resources.
-                                // Drain those workloads before wgpu allocates the new page.
-                                let suspend_result = framegen
+                                // Configure the normal enabled frame before its PrepareV2 call.
+                                // Do not toggle FG off as a per-upload fence: AMD documents
+                                // disable-and-drain for shutdown, not streamed upload synchronization.
+                                let configure_result = framegen
                                     .as_mut()
-                                    .map(|fg| fg.configure_for_frame(false));
-                                if let Some(Err(error)) = suspend_result {
+                                    .map(|fg| fg.configure_for_frame(true));
+                                if let Some(Err(error)) = configure_result {
                                     fsr_framegen_detail_diag(
                                         framegen.as_ref(),
                                         &format!(
-                                            "could not drain FSR proxy work before world upload: {error}"
+                                            "could not configure FSR before world upload: {error}"
                                         ),
                                     );
                                     let reason = format!(
-                                        "FSR could not quiesce before world-page GPU upload: {error}"
+                                        "FSR could not configure before world-page GPU upload: {error}"
                                     );
                                     fg_fail_reason = Some(reason.clone());
                                     framegen = None;
@@ -9871,7 +9871,7 @@ pub fn run(
                                 }
                                 fsr_framegen_detail_diag(
                                     framegen.as_ref(),
-                                    "FSR configured disabled for this frame; proxy presents drained before world GPU upload",
+                                    "FSR configured enabled for this frame; continuing world GPU upload",
                                 );
                                 fsr_framegen_detail_diag(
                                     framegen.as_ref(),
