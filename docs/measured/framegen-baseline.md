@@ -96,10 +96,12 @@ FSR's asynchronous path is enabled automatically while FSR Frame Generation is a
 
 ## Current verification status
 
-- Latest fully completed GitHub Actions run passed both **Rust checks and tests (Linux)** and **Windows executable (x64)**. The newer wait/cap telemetry, XeSS status logging and shared queue-depth constant are awaiting their own CI run.
+- The last completed full GitHub Actions run passed **Rust checks and tests (Linux)** and **Windows executable (x64)** on the earlier head `2f43b61a8a9b7c94683fd9156ff4fe60a0f5e592`. It predates the FSR callback and HUD-less double-buffer correction.
+- A new full CI run for corrected head `03f7adad2c10de6fd02fc3928f66278d0396b7bc` is in progress: https://github.com/kasperfriend/Perfect-World-Explorer/actions/runs/46862335947
 - The automatic refresh-aware cap, explicit FSR/XeSS VRR path, FIFO fallback, and Timing diagnostics are integrated in source.
 - Hardware behavior is still **unverified**: no 165 Hz G-Sync/FreeSync display capture, GPU/driver session log, PresentMon trace, or input-latency measurement has been collected.
 - The application does not currently measure every generated frame's actual display timestamp. XeSS exposes a queue-status counter (reported as queued frames); FSR 4.0.0+ can expose real/generated frame types to PresentMon when its documented driver/platform requirements are met. Use an external PresentMon/ETW capture for displayed-frame cadence rather than treating app FPS or SDK queue depth as displayed FPS.
+- The user's supplied log shows native-resolution world rendering with upscaling off. The fixed-refresh 82.5 base-FPS target at 165 Hz / x2 is an application pacing ceiling, not an achieved base or displayed frame rate and not evidence of a performance boost.
 
 ## 165 Hz validation procedure
 
