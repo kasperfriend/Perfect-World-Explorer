@@ -46,6 +46,7 @@ use glam::Mat4;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use winapi::shared::dxgi::{
     IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
 };
@@ -64,6 +65,19 @@ use winapi::um::synchapi::WaitForSingleObject;
 use winapi::um::winbase::WAIT_OBJECT_0;
 use winapi::um::winnt::HANDLE;
 use winapi::Interface;
+
+// AMD's Frame Generation and Frame Generation Swapchain contexts are not
+// thread-safe. In callback mode Present accesses both contexts while the
+// application may be preparing the next frame. AMD requires the application
+// to serialize PrepareV2, callback-driven Present, context creation/destruction
+// and swapchain teardown with one shared mutex.
+static FFX_FRAME_GENERATION_CONTEXT_MUTEX: Mutex<()> = Mutex::new(());
+
+fn ffx_frame_generation_context_lock() -> MutexGuard<'static, ()> {
+    FFX_FRAME_GENERATION_CONTEXT_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub(crate) const FFX_FRAMEGENERATION_VERSION: u32 = (4 << 22) | (0 << 12) | 2;
 pub(crate) const FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION: u32 = (4 << 22) | (0 << 12) | 0;
@@ -342,6 +356,9 @@ pub struct FrameGeneration {
 
 impl Drop for FrameGeneration {
     fn drop(&mut self) {
+        // Wait for any in-flight PrepareV2/Present callback pair before
+        // flushing and destroying either FFX context or releasing the proxy.
+        let _ffx_guard = ffx_frame_generation_context_lock();
         self.ring.wait_idle();
         if !self.fg_context.is_null() {
             // Disabling via configuration first flushes the swapchain's
@@ -584,12 +601,15 @@ impl FrameGeneration {
         ));
         swapchain_desc.header.p_next = &mut version.header as *mut FfxApiHeader;
         let mut swapchain_context: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            (loader.create_context)(
-                &mut swapchain_context,
-                &mut swapchain_desc.header as *mut FfxApiHeader,
-                std::ptr::null(),
-            )
+        let rc = {
+            let _ffx_guard = ffx_frame_generation_context_lock();
+            unsafe {
+                (loader.create_context)(
+                    &mut swapchain_context,
+                    &mut swapchain_desc.header as *mut FfxApiHeader,
+                    std::ptr::null(),
+                )
+            }
         };
         unsafe {
             (*factory).Release();
@@ -659,12 +679,15 @@ impl FrameGeneration {
                 Some(ov) => &mut ov.header as *mut FfxApiHeader,
                 None => &mut fg_version.header as *mut FfxApiHeader,
             };
-            let rc = unsafe {
-                (loader.create_context)(
-                    &mut fg_context,
-                    &mut fg_desc.header as *mut FfxApiHeader,
-                    std::ptr::null(),
-                )
+            let rc = {
+                let _ffx_guard = ffx_frame_generation_context_lock();
+                unsafe {
+                    (loader.create_context)(
+                        &mut fg_context,
+                        &mut fg_desc.header as *mut FfxApiHeader,
+                        std::ptr::null(),
+                    )
+                }
             };
             if rc == super::imp::FFX_API_RETURN_OK && !fg_context.is_null() {
                 super::diag(&format!(
@@ -686,12 +709,15 @@ impl FrameGeneration {
         if !fg_created {
             // Unwind the swapchain context we created before returning.
             let mut sc_ctx = swapchain_context;
-            unsafe {
-                let destroy_rc = (loader.destroy_context)(&mut sc_ctx, std::ptr::null());
-                if destroy_rc != super::imp::FFX_API_RETURN_OK {
-                    super::diag(&format!("[FSR FG] destroying swapchain context after failed creation failed (0x{destroy_rc:x})"));
+            {
+                let _ffx_guard = ffx_frame_generation_context_lock();
+                unsafe {
+                    let destroy_rc = (loader.destroy_context)(&mut sc_ctx, std::ptr::null());
+                    if destroy_rc != super::imp::FFX_API_RETURN_OK {
+                        super::diag(&format!("[FSR FG] destroying swapchain context after failed creation failed (0x{destroy_rc:x})"));
+                    }
+                    (*(proxy as *mut IDXGISwapChain4)).Release();
                 }
-                (*(proxy as *mut IDXGISwapChain4)).Release();
             }
             return Err(format!(
                 "creating the frame generation context failed (0x{last_rc:x})"
@@ -716,7 +742,9 @@ impl FrameGeneration {
             Err(error) => {
                 let mut fg = fg_context;
                 let mut sc = swapchain_context;
-                unsafe {
+                {
+                    let _ffx_guard = ffx_frame_generation_context_lock();
+                    unsafe {
                     let mut disable = FfxConfigureDescFrameGeneration {
                         header: FfxApiHeader::new(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION),
                         swap_chain: proxy,
@@ -750,6 +778,7 @@ impl FrameGeneration {
                         super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
                     }
                     (*(proxy as *mut IDXGISwapChain4)).Release();
+                    }
                 }
                 return Err(error);
             }
@@ -871,7 +900,20 @@ impl FrameGeneration {
             return;
         }
         const WAIT_TIMEOUT_MS: u32 = 250;
+        let frame_id = self.frame_index;
+        let wait_started = std::time::Instant::now();
+        if frame_id < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {frame_id} frame-latency wait begin (timeout {WAIT_TIMEOUT_MS} ms)"
+            ));
+        }
         let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
+        let wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+        if frame_id < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {frame_id} frame-latency wait returned 0x{result:08x} in {wait_ms:.2} ms"
+            ));
+        }
         if result != WAIT_OBJECT_0 && !self.frame_latency_wait_disabled.replace(true) {
             super::diag(&format!(
                 "[FSR FG] frame-latency wait did not signal within {WAIT_TIMEOUT_MS} ms (result 0x{result:08x}); disabling the app-side wait for this session (DXGI queue cap retained)"
@@ -1279,7 +1321,13 @@ impl FrameGeneration {
             camera_right,
             camera_forward,
         };
-        let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut prepare.header) };
+        let rc = {
+            // The callback-driven proxy Present path accesses the same FFX
+            // context. AMD requires PrepareV2 and Present to be externally
+            // serialized; the callback itself deliberately does not relock.
+            let _ffx_guard = ffx_frame_generation_context_lock();
+            unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut prepare.header) }
+        };
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} prepare dispatch returned 0x{rc:x}",
@@ -1398,6 +1446,13 @@ impl FrameGeneration {
         ];
         list.resource_barrier(&restore);
         self.ring.retire(slot_index, &self.queue, "FSR FG")?;
+
+        // AMD's FFX contexts are not thread-safe. In callback mode the proxy
+        // Present path accesses both contexts and may overlap the next frame's
+        // PrepareV2 dispatch, so keep one process-wide lock from FFX configure
+        // through Present. The SDK invokes our dispatch callback inside this
+        // Present path; that callback must not attempt to acquire this lock.
+        let _ffx_guard = ffx_frame_generation_context_lock();
 
         // --- Legacy path only: register the UI so the swapchain blends it.
         let ui_resource = if ui_visible {
