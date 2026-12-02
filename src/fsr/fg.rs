@@ -335,6 +335,11 @@ pub struct FrameGeneration {
     mv_pass: FsrMotionVectorPass,
     prev_view_proj: Option<Mat4>,
     frame_index: u64,
+    /// FFX is configured once per frame before PrepareV2. Streamed page uploads
+    /// can configure the current frame disabled, which drains previous proxy
+    /// presents before allocating new D3D12-backed resources.
+    frame_configured: bool,
+    frame_generation_enabled_for_frame: bool,
     /// One-second CPU time summary for the proxy Present that queues the
     /// real/generated frame group. This is not a displayed-frame timestamp.
     last_present_timing_report: std::time::Instant,
@@ -873,6 +878,8 @@ impl FrameGeneration {
             mv_pass,
             prev_view_proj: None,
             frame_index: 0,
+            frame_configured: false,
+            frame_generation_enabled_for_frame: false,
             last_present_timing_report: std::time::Instant::now(),
             present_cpu_ms: 0.0,
             present_calls: 0,
@@ -882,6 +889,41 @@ impl FrameGeneration {
                 .unwrap_or(false),
             selected_version: created_override,
         })
+    }
+
+    /// Configure this frame once, before PrepareV2. AMD documents that
+    /// disabling frame generation also waits for proxy presents to finish, so
+    /// the world uploader uses this as a synchronization point before creating
+    /// streamed GPU resources. A repeated call in the same frame is a no-op:
+    /// the first enabled/disabled choice owns the whole frame.
+    pub fn configure_for_frame(&mut self, enabled: bool) -> Result<(), String> {
+        if self.frame_configured {
+            return Ok(());
+        }
+
+        let mut config = self.configure_desc(enabled);
+        let frame_id = self.frame_index;
+        if frame_id < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {frame_id} configure begin (frame_generation_enabled={}, allow_async_workloads={})",
+                config.frame_generation_enabled,
+                config.allow_async_workloads
+            ));
+        }
+        let rc = {
+            let _ffx_guard = ffx_frame_generation_context_lock();
+            unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) }
+        };
+        if frame_id < 3 {
+            super::diag(&format!("[FSR FG] frame {frame_id} configure returned 0x{rc:x}"));
+        }
+        if rc != super::imp::FFX_API_RETURN_OK {
+            return Err(format!("ffxConfigure frame generation failed (0x{rc:x})"));
+        }
+
+        self.frame_configured = true;
+        self.frame_generation_enabled_for_frame = enabled;
+        Ok(())
     }
 
     /// Wait until DXGI reports capacity for another frame in the proxy
@@ -1154,6 +1196,9 @@ impl FrameGeneration {
         camera_right: [f32; 3],
         camera_forward: [f32; 3],
     ) -> Result<(), String> {
+        if !self.frame_configured {
+            return Err("FSR frame generation was not configured before PrepareV2".into());
+        }
         let (rw, rh) = self.render_extent;
         if self.frame_index < 3 {
             super::diag(&format!(
@@ -1259,6 +1304,21 @@ impl FrameGeneration {
                 "[FSR FG] frame {} prepare WGPU submission completed",
                 self.frame_index
             ));
+        }
+
+        // If a streamed page was uploaded this frame, the caller configured
+        // frame generation off and waited for earlier proxy presents. Keep the
+        // WGPU-side motion-vector/UI copy above, but skip native PrepareV2 for
+        // this real-frame-only interval.
+        if !self.frame_generation_enabled_for_frame {
+            self.prev_view_proj = Some(*unjittered_vp);
+            if self.frame_index < 3 {
+                super::diag(&format!(
+                    "[FSR FG] frame {} PrepareV2 skipped because world GPU uploads disabled frame generation",
+                    self.frame_index
+                ));
+            }
+            return Ok(());
         }
 
         // --- Native FFX prepare on the same queue, right after wgpu's submit.
@@ -1377,10 +1437,17 @@ impl FrameGeneration {
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
+        if !self.frame_configured {
+            return Err("FSR frame generation was not configured before Present".into());
+        }
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} finish begin (VRR active={}, async workloads enabled; HUD-less buffer {})",
-                self.frame_index, self.allow_tearing, self.compose_slot()
+                "[FSR FG] frame {} finish begin (VRR active={}, frame generation enabled={}, async workloads enabled={}, HUD-less buffer {})",
+                self.frame_index,
+                self.allow_tearing,
+                self.frame_generation_enabled_for_frame,
+                self.frame_generation_enabled_for_frame,
+                self.compose_slot()
             ));
         }
         // Only the legacy in-composition path registers a UI resource for the
@@ -1505,23 +1572,14 @@ impl FrameGeneration {
             }
         }
 
-        // --- Configure frame generation for this frame.
-        let mut config = self.configure_desc(true);
+        // FFX was configured before PrepareV2. A world-upload frame has
+        // frame generation disabled and therefore presents only the real frame;
+        // normal frames already have the callback enabled for interpolation.
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} configure begin (allow_async_workloads={})",
-                self.frame_index, config.allow_async_workloads
+                "[FSR FG] frame {} presenting with frame_generation_enabled={}",
+                self.frame_index, self.frame_generation_enabled_for_frame
             ));
-        }
-        let rc = unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) };
-        if self.frame_index < 3 {
-            super::diag(&format!(
-                "[FSR FG] frame {} configure returned 0x{rc:x}",
-                self.frame_index
-            ));
-        }
-        if rc != super::imp::FFX_API_RETURN_OK {
-            return Err(format!("ffxConfigure frame generation failed (0x{rc:x})"));
         }
 
         // FFX invokes frame_generation_dispatch_callback as part of this proxy
@@ -1584,6 +1642,8 @@ impl FrameGeneration {
             ));
         }
         self.frame_index += 1;
+        self.frame_configured = false;
+        self.frame_generation_enabled_for_frame = false;
         Ok(())
     }
 }
