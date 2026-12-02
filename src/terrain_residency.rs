@@ -125,6 +125,8 @@ pub struct Block {
     indices: std::sync::Arc<[u32]>,
     /// Computed once when geometry enters residency; reused for GPU slot updates.
     fingerprint: u64,
+    /// Largest local index, validated once when the block is inserted.
+    max_index: u32,
     /// World-space `[x0, y0, z0, x1, y1, z1]` of the block surface.
     bounds: [f32; 6],
 }
@@ -168,6 +170,7 @@ pub struct Span {
 pub struct BlockSnapshot {
     pub block: (usize, usize),
     pub fingerprint: u64,
+    pub max_index: u32,
     pub vertices: std::sync::Arc<[Vertex]>,
     pub indices: std::sync::Arc<[u32]>,
     pub bounds: [f32; 6],
@@ -218,6 +221,7 @@ impl Residency {
         // Hash geometry once at insertion/remesh, not again for every resident
         // block on every camera-window update.
         block.fingerprint = geometry_fingerprint(&block.vertices, &block.indices);
+        block.max_index = block.indices.iter().copied().max().unwrap_or(0);
         let new_triangles = (block.indices.len() / 3) as u32;
         if let Some(previous) = self.blocks.insert(key, block) {
             self.triangles = self
@@ -301,6 +305,7 @@ impl Residency {
                         vertices: vertices.into(),
                         indices: indices.into(),
                         fingerprint: 0,
+                        max_index: 0,
                         bounds,
                     },
                 );
@@ -438,6 +443,7 @@ impl Residency {
                         vertices: vertices.into(),
                         indices: indices.into(),
                         fingerprint: 0,
+                        max_index: 0,
                         bounds,
                     },
                 );
@@ -459,6 +465,7 @@ impl Residency {
                         vertices: vertices.into(),
                         indices: indices.into(),
                         fingerprint: 0,
+                        max_index: 0,
                         bounds,
                     },
                 );
@@ -484,6 +491,7 @@ impl Residency {
                 blocks.push(BlockSnapshot {
                     block: (x, y),
                     fingerprint: block.fingerprint,
+                    max_index: block.max_index,
                     vertices: std::sync::Arc::clone(&block.vertices),
                     indices: std::sync::Arc::clone(&block.indices),
                     bounds: block.bounds,
@@ -726,6 +734,10 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&snapshot.vertices, &resident.vertices));
             assert!(std::sync::Arc::ptr_eq(&snapshot.indices, &resident.indices));
             assert_eq!(snapshot.fingerprint, resident.fingerprint);
+            assert_eq!(
+                snapshot.max_index as usize,
+                resident.indices.iter().copied().max().unwrap_or(0) as usize
+            );
         }
 
         let unchanged = residency

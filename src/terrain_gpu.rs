@@ -219,7 +219,9 @@ impl TerrainBlockArena {
                     block.block, vertex_count, index_count
                 ));
             }
-            if block.indices.iter().any(|&index| index as usize >= vertex_count) {
+            // The maximum local index was validated from this immutable block
+            // once at insertion; do not walk every index on unchanged updates.
+            if block.max_index as usize >= vertex_count {
                 return Err(format!(
                     "terrain block {:?} contains an out-of-range local index",
                     block.block
