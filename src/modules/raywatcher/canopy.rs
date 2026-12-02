@@ -1,9 +1,10 @@
-//! Optional canopy-transmittance volumetric shafts for Raywatcher.
+//! Independent ambient volumetric fog and directional Sun/Moon shafts for Raywatcher.
 //!
-//! The only scene rays in this effect are the two 512x512 light-space maps.
-//! The quarter-resolution fog march samples those maps; it never traces a
-//! shadow ray. The CPU helpers below are the reference for the shader's
-//! transmittance, phase, step-distribution and temporal-rejection rules.
+//! The two 512x512 light-space maps shape only the separate additive shaft layer;
+//! the fog layer is isotropic and does not sample those maps. Both layers share
+//! one bounded view-ray march and have separate radiance/transmittance histories.
+//! The CPU helpers below are references for map visibility, phase, step
+//! distribution and temporal-rejection rules.
 
 #[cfg(not(target_arch = "wasm32"))]
 use glam::{Mat4, Vec3};
@@ -268,7 +269,7 @@ mod gpu {
         map: [f32; 4], // coverage, max distance, material count, BVH node count
     }
 
-    /// Params for the quarter-resolution fog integration.
+    /// Params for the shared low-resolution fog and directional-shaft integration.
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct FogParams {
@@ -624,8 +625,8 @@ mod gpu {
     }
 
     impl CanopyFogGpu {
-        /// Pipelines are created only when the user enables canopy fog for the
-        /// first time. This is intentionally not part of Raywatcher's boot bundle.
+        /// Pipelines are created only when either volumetric layer is first enabled.
+        /// This is intentionally not part of Raywatcher's boot bundle.
         pub(crate) fn new(device: &wgpu::Device, render_extent: (u32, u32), scale: u32) -> Self {
             let compile_started = Instant::now();
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -661,7 +662,7 @@ mod gpu {
                     ],
                 });
             let fog_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher canopy fog-march bindings"),
+                label: Some("raywatcher canopy volumetric-media bindings"),
                 entries: &[
                     uniform_entry(1),
                     texture_entry(
@@ -831,7 +832,7 @@ mod gpu {
                 mapped_at_creation: false,
             });
             let fog_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher canopy quarter-resolution fog march"),
+                label: Some("raywatcher canopy independent volumetric media march"),
                 layout: Some(&fog_pipeline_layout),
                 module: &shader,
                 entry_point: "fog_march",
@@ -1120,7 +1121,7 @@ mod gpu {
             history_write: usize,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher canopy temporal accumulation bindings"),
+                label: Some("raywatcher canopy fog-and-shaft temporal bindings"),
                 layout: &self.temporal_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -2417,6 +2418,8 @@ mod tests {
         assert!((isotropic - 1.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-6);
         assert!(phase_hg(1.0, 0.6) > phase_hg(-1.0, 0.6));
         assert!(phase_hg(1.0, 0.3) > phase_hg(-1.0, 0.3));
+        assert!(phase_hg(0.0, 0.25) > phase_hg(0.0, 0.6), "the wider Sun phase keeps side-view shafts visible");
+        assert!(phase_hg(0.0, 0.15) > phase_hg(0.0, 0.3), "the wider Moon phase keeps side-view shafts visible");
     }
 
     #[test]
