@@ -1194,7 +1194,7 @@ impl GpuFrameProfiler {
                 use std::fmt::Write;
                 write!(
                     canopy_timing,
-                    "; canopy fog {:.2} avg / {:.2} p95 / {:.2} max",
+                    "; canopy volume march {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_fog_samples_ms),
                     frame_percentile(&self.canopy_fog_samples_ms, 0.95),
                     self.canopy_fog_samples_ms
