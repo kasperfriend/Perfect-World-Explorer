@@ -2759,6 +2759,18 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
 @fragment fn fs(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 @fragment fn fs_sdr(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if !sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 "#;
+/// Device-lifetime resources shared by map-specific renderer instances. Keeping
+/// these behind an Arc lets an in-process world replacement rebuild its
+/// scene buffers and targets without recompiling the core world pipelines.
+struct RendererShared {
+    format: wgpu::TextureFormat,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    scenery_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    sdr_blend_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+}
+
 struct Renderer {
     /// Optional add-ons; default-disabled and absent from headless previews.
     modules: crate::modules::Modules,
@@ -2819,10 +2831,8 @@ struct Renderer {
     model_lights: std::sync::Arc<crate::scene_lights::SceneLights>,
     model_scene: std::sync::Arc<crate::scene::Scene>,
     device: std::sync::Arc<wgpu::Device>,
-    queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    scenery_pipeline: wgpu::RenderPipeline,
-    sdr_blend_pipeline: wgpu::RenderPipeline,
+    queue: std::sync::Arc<wgpu::Queue>,
+    shared: std::sync::Arc<RendererShared>,
     terrain_gpu: crate::terrain_gpu::TerrainGpu,
     sky: crate::sky_gpu::SkyGpu,
     weather: crate::weather_gpu::WeatherGpu,
@@ -2880,8 +2890,6 @@ struct Renderer {
     /// preload owns it. Unlike `world_done` this describes the *mesh*, so the
     /// streamer and the renderer can agree on what a rebuild should contain.
     local_scenery_skipped: bool,
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     water_start: u32,
     water_batches: Vec<WaterBatch>,
     visible_water_batches: Vec<WaterBatch>,
@@ -3115,6 +3123,34 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.post.resize(&renderer.device, w, h);
 }
 impl Renderer {
+    /// Rebuild map-specific GPU state while retaining the device, queue,
+    /// core pipelines, bind-group layout and sampler. The caller supplies a
+    /// fully prepared replacement terrain/mesh after its background load ends.
+    #[allow(dead_code)]
+    fn rebuild_for_world(
+        &mut self,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mesh: MeshData,
+        terrain: &mut Terrain,
+        vegetation_authored_mips: bool,
+    ) -> Result<(), String> {
+        let replacement = Self::new(
+            std::sync::Arc::clone(&self.device),
+            std::sync::Arc::clone(&self.queue),
+            format,
+            width,
+            height,
+            mesh,
+            terrain,
+            vegetation_authored_mips,
+            Some(std::sync::Arc::clone(&self.shared)),
+        )?;
+        *self = replacement;
+        Ok(())
+    }
+
     fn resident_bounds(&self) -> Option<[f32; 4]> {
         let win = self.lod.window;
         self.detail.terrain_cutoff.then(|| {
@@ -3128,15 +3164,22 @@ impl Renderer {
         })
     }
     fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
         mut m: MeshData,
         t: &mut Terrain,
         vegetation_authored_mips: bool,
+        shared: Option<std::sync::Arc<RendererShared>>,
     ) -> Result<Self, String> {
+        if shared
+            .as_ref()
+            .is_some_and(|resources| resources.format != format)
+        {
+            return Err("cannot reuse renderer resources with a different surface format".into());
+        }
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("camera"),
@@ -3206,44 +3249,52 @@ impl Renderer {
             crate::mem_stats::Category::Other,
         );
         let view = atlas.create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 16,
-            ..Default::default()
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let (sampler, layout) = if let Some(resources) = shared.as_ref() {
+            (
+                std::sync::Arc::clone(&resources.sampler),
+                std::sync::Arc::clone(&resources.layout),
+            )
+        } else {
+            let sampler = std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                anisotropy_clamp: 16,
+                ..Default::default()
+            }));
+            let layout = std::sync::Arc::new(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("world bindings"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            }));
+            (sampler, layout)
+        };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout,
@@ -3373,171 +3424,195 @@ impl Renderer {
         t.heights.trim();
         queue.submit(std::iter::empty());
         device.poll(wgpu::Maintain::Wait);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        // Static scenery shares the client's single depth buffer with the
-        // terrain, which is submitted first (`terrain_end..local_end`). Under
-        // the reversed projection the client's fixed-point `LESSEQUAL` test
-        // becomes `Greater`/`GreaterEqual`, and the tie rule matters: a
-        // duplicate baked triangle submitted after an identical one must win,
-        // exactly as a second draw at equal depth passes `LESSEQUAL`. Nothing
-        // in the baked path changes `ZFUNC` or `ZBIAS` (the only `ZBIAS` writes
-        // are the effect path's 2/0 pair at 0x417453 and 0x417471). Only the
-        // comparand differs from `pipeline`; the shader and layout are the same.
-        let scenery_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scenery GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // Baked scenery is an alpha-test cutout, not a blend. The
-                    // 1.4.2 client enables `ALPHABLENDENABLE(1)` in all four
-                    // scenery passes (`0x42b5a5`, `0x42bc17`, `0x42c32e`,
-                    // `0x42c650`) and leaves `ZWRITEENABLE` on, so in the
-                    // client an alpha-0 texel still occupies the depth buffer.
-                    // Reproducing that here broke the viewer: the water pass is
-                    // depth-tested against this buffer, so a transparent lily
-                    // pad card occluded water as a solid square, and a canopy
-                    // card hid the canopy behind it through its transparent
-                    // gaps. The shared shader discards texels below the cutout
-                    // threshold (`tex.a < …`) so they write neither colour nor
-                    // depth; survivors are opaque and write depth as before.
-                    // Keeping a blend here would write depth for the surviving
-                    // partial-alpha texels against the pre-water colour, so the
-                    // pass stays unblended (as it was before the blend change).
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        // The client's baked-water law, for the one band the cutout above
-        // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
-        // scripts `瀑布`, `瀑布细长`, `青云山小瀑布`, `岩浆`, kind 2.02/2.12)
-        // are `ALPHABLENDENABLE(1)` with `SRCALPHA`/`INVSRCALPHA` and surface
-        // alpha `texture.a * diffuse.a` in the client (bmd_baked.rs header,
-        // `0x7a9785` `ALPHAOP(4)` = `MODULATE`), so their translucent texels
-        // show the scene through the sheet. The shared cutout draws them
-        // opaque instead — the reported "waterfalls are a white plain texture
-        // with no transparency". This pipeline draws JUST that band (the
-        // `fs_sdr` entry discards every other kind) with the client's blend,
-        // after the whole scenery range has finished. Depth write is off
-        // here: the client leaves `ZWRITEENABLE` on and gets away with it by
-        // mesh order, but this pass runs last, and a depth-writing translucent
-        // card is exactly the lily-pad/canopy failure the cutout exists to
-        // avoid (see the `scenery_pipeline` note). Depth *test* is unchanged,
-        // so nearer geometry still occludes the sheet.
-        let sdr_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sdr blend GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_sdr",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
+        let (pipeline, scenery_pipeline, sdr_blend_pipeline) =
+            if let Some(resources) = shared.as_ref() {
+                (
+                    std::sync::Arc::clone(&resources.pipeline),
+                    std::sync::Arc::clone(&resources.scenery_pipeline),
+                    std::sync::Arc::clone(&resources.sdr_blend_pipeline),
+                )
+            } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("world WGSL"),
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world GPU pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Greater,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            // Static scenery shares the client's single depth buffer with the
+            // terrain, which is submitted first (`terrain_end..local_end`). Under
+            // the reversed projection the client's fixed-point `LESSEQUAL` test
+            // becomes `Greater`/`GreaterEqual`, and the tie rule matters: a
+            // duplicate baked triangle submitted after an identical one must win,
+            // exactly as a second draw at equal depth passes `LESSEQUAL`. Nothing
+            // in the baked path changes `ZFUNC` or `ZBIAS` (the only `ZBIAS` writes
+            // are the effect path's 2/0 pair at 0x417453 and 0x417471). Only the
+            // comparand differs from `pipeline`; the shader and layout are the same.
+            let scenery_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scenery GPU pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        // Baked scenery is an alpha-test cutout, not a blend. The
+                        // 1.4.2 client enables `ALPHABLENDENABLE(1)` in all four
+                        // scenery passes (`0x42b5a5`, `0x42bc17`, `0x42c32e`,
+                        // `0x42c650`) and leaves `ZWRITEENABLE` on, so in the
+                        // client an alpha-0 texel still occupies the depth buffer.
+                        // Reproducing that here broke the viewer: the water pass is
+                        // depth-tested against this buffer, so a transparent lily
+                        // pad card occluded water as a solid square, and a canopy
+                        // card hid the canopy behind it through its transparent
+                        // gaps. The shared shader discards texels below the cutout
+                        // threshold (`tex.a < …`) so they write neither colour nor
+                        // depth; survivors are opaque and write depth as before.
+                        // Keeping a blend here would write depth for the surviving
+                        // partial-alpha texels against the pre-water colour, so the
+                        // pass stays unblended (as it was before the blend change).
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            // The client's baked-water law, for the one band the cutout above
+            // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
+            // scripts `瀑布`, `瀑布细长`, `青云山小瀑布`, `岩浆`, kind 2.02/2.12)
+            // are `ALPHABLENDENABLE(1)` with `SRCALPHA`/`INVSRCALPHA` and surface
+            // alpha `texture.a * diffuse.a` in the client (bmd_baked.rs header,
+            // `0x7a9785` `ALPHAOP(4)` = `MODULATE`), so their translucent texels
+            // show the scene through the sheet. The shared cutout draws them
+            // opaque instead — the reported "waterfalls are a white plain texture
+            // with no transparency". This pipeline draws JUST that band (the
+            // `fs_sdr` entry discards every other kind) with the client's blend,
+            // after the whole scenery range has finished. Depth write is off
+            // here: the client leaves `ZWRITEENABLE` on and gets away with it by
+            // mesh order, but this pass runs last, and a depth-writing translucent
+            // card is exactly the lily-pad/canopy failure the cutout exists to
+            // avoid (see the `scenery_pipeline` note). Depth *test* is unchanged,
+            // so nearer geometry still occludes the sheet.
+            let sdr_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sdr blend GPU pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs_sdr",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+                (
+                    std::sync::Arc::new(pipeline),
+                    std::sync::Arc::new(scenery_pipeline),
+                    std::sync::Arc::new(sdr_blend_pipeline),
+                )
+            };
+        let shared = shared.unwrap_or_else(|| {
+            std::sync::Arc::new(RendererShared {
+                format,
+                sampler: std::sync::Arc::clone(&sampler),
+                layout: std::sync::Arc::clone(&layout),
+                pipeline: std::sync::Arc::clone(&pipeline),
+                scenery_pipeline: std::sync::Arc::clone(&scenery_pipeline),
+                sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
+            })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
         // buffers. Terrain blocks upload directly from snapshots into the arena.
@@ -3705,11 +3780,9 @@ impl Renderer {
             world_width: t.width,
             world_height: t.height,
             world_spacing: t.grid_spacing,
-            device: std::sync::Arc::new(device),
+            device,
             queue,
-            pipeline,
-            scenery_pipeline,
-            sdr_blend_pipeline,
+            shared,
             uniform,
             reflected_uniform,
             bind,
@@ -3729,8 +3802,6 @@ impl Renderer {
             }),
             world_done: false,
             local_scenery_skipped: m.local_scenery_skipped,
-            layout,
-            sampler,
             water_start: m.water_start,
             water_batches: m.water_batches,
             visible_water_batches: Vec::new(),
@@ -4319,8 +4390,8 @@ impl Renderer {
                 local_pages[index] = Some(crate::world_objects::GpuPage::upload_reusing(
                     &self.device,
                     &self.queue,
-                    &self.layout,
-                    &self.sampler,
+                    &self.shared.layout,
+                    &self.shared.sampler,
                     &self.uniform,
                     &self.reflected_uniform,
                     page,
@@ -4514,7 +4585,7 @@ impl Renderer {
         }
         self.grass
             .draw(&mut p, bind, Some(&self.terrain_gpu.grass_light_bind));
-        p.set_pipeline(&self.scenery_pipeline);
+        p.set_pipeline(&self.shared.scenery_pipeline);
         p.set_bind_group(0, bind, &[]);
         p.set_vertex_buffer(0, self.vertex.slice(..));
         p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -4553,7 +4624,7 @@ impl Renderer {
         // never drawn twice. Order is terrain/streamed, then pages, exactly as
         // the unblended pass above — the sheet blends over the whole world
         // once, the client's visible result for a curtain.
-        p.set_pipeline(&self.sdr_blend_pipeline);
+        p.set_pipeline(&self.shared.sdr_blend_pipeline);
         p.set_bind_group(0, bind, &[]);
         p.set_vertex_buffer(0, self.vertex.slice(..));
         p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -4868,7 +4939,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.shared.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.vertex.slice(..));
             pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -8523,15 +8594,18 @@ pub fn run(
         0,
     )?;
     gpu_load_mark!("initial terrain mesh build");
+    let device = std::sync::Arc::new(device);
+    let queue = std::sync::Arc::new(queue);
     let mut renderer = Renderer::new(
-        device,
-        queue,
+        std::sync::Arc::clone(&device),
+        std::sync::Arc::clone(&queue),
         format,
         config.width,
         config.height,
         m,
         &mut t,
         vegetation_authored_mips,
+        None,
     )?;
     gpu_load_mark!("renderer and GPU resource initialization");
     let mut gpu_frame_profiler = GpuFrameProfiler::new(&renderer.device, &renderer.queue);
@@ -11639,7 +11713,17 @@ pub fn preview(
     )?;
     let (width, height) = (960u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = Renderer::new(device, queue, fmt, width, height, mesh, &mut t, false)?;
+    let mut renderer = Renderer::new(
+        std::sync::Arc::new(device),
+        std::sync::Arc::new(queue),
+        fmt,
+        width,
+        height,
+        mesh,
+        &mut t,
+        false,
+        None,
+    )?;
     if std::env::var_os("PW_PREVIEW_WORLD_TEST").is_some() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let root = t.element.clone();
@@ -12218,7 +12302,7 @@ mod frame_snapshot_tests {
         assert!(SHADER.contains("!sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5)"));
         let src = source();
         assert!(src.contains("entry_point: \"fs_sdr\""));
-        assert!(src.contains("p.set_pipeline(&self.sdr_blend_pipeline);"));
+        assert!(src.contains("p.set_pipeline(&self.shared.sdr_blend_pipeline);"));
     }
 }
 
