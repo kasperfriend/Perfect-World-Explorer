@@ -116,7 +116,7 @@ impl ShaftQuality {
         }
     }
 
-    /// Fog integration steps. High is the requested 16-step reference path.
+    /// Shared volumetric integration steps. High is the 16-step reference path.
     pub const fn fog_steps(self) -> u32 {
         match self {
             Self::Low => 8,
@@ -284,8 +284,8 @@ mod gpu {
         moon_right: [f32; 4],
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
-        map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
-        fog: [f32; 4],      // density, top height, shaft occlusion contrast, fog max view distance
+        map_data: [f32; 4], // coverage, max shaft distance, shared volume start distance, unused
+        fog: [f32; 4],      // fog density, shared volume top, shaft occlusion contrast, max view distance
         shaft: [f32; 4],    // independent density, brightness, reserved, reserved
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
@@ -1334,7 +1334,7 @@ mod gpu {
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
                     frame.frame,
-                    quality.fog_steps(),
+                    quality.volume_steps(),
                     u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
@@ -2390,9 +2390,9 @@ mod tests {
 
     #[test]
     fn quality_selects_a_small_bounded_step_and_refresh_budget() {
-        assert_eq!(ShaftQuality::Low.fog_steps(), 8);
-        assert_eq!(ShaftQuality::Medium.fog_steps(), 12);
-        assert_eq!(ShaftQuality::High.fog_steps(), 16);
+        assert_eq!(ShaftQuality::Low.volume_steps(), 8);
+        assert_eq!(ShaftQuality::Medium.volume_steps(), 12);
+        assert_eq!(ShaftQuality::High.volume_steps(), 16);
         assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 2);
         assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 1);
         assert_eq!(ShaftQuality::High.sun_refresh_frames(), 1);
