@@ -45,7 +45,9 @@ use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
 use std::cell::Cell;
 use std::ffi::c_void;
-use winapi::shared::dxgi::IDXGISwapChain;
+use winapi::shared::dxgi::{
+    IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+};
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
 use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
@@ -259,6 +261,8 @@ pub struct FrameGeneration {
     frame_latency_wait_disabled: Cell<bool>,
     /// `true` while the proxy is valid.
     proxy_alive: bool,
+    /// The accepted proxy description includes DXGI's VRR/tearing flag.
+    allow_tearing: bool,
     size: (u32, u32),
     render_extent: (u32, u32),
     backbuffer_ffx_format: u32,
@@ -341,6 +345,10 @@ impl Drop for FrameGeneration {
 }
 
 impl FrameGeneration {
+    pub(crate) fn uses_vrr(&self) -> bool {
+        self.allow_tearing
+    }
+
     /// Create the frame generation pipeline for `hwnd` at `display_extent`.
     ///
     /// The caller must have destroyed the wgpu surface already: DX12 allows
@@ -359,6 +367,7 @@ impl FrameGeneration {
         display_extent: (u32, u32),
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
+        prefer_tearing: bool,
     ) -> Result<FrameGeneration, String> {
         let loader = FfxLoader::load(sdk_dir)?;
         let (raw_device, raw_queue) = raw_dx12(device)?;
@@ -443,9 +452,10 @@ impl FrameGeneration {
         // that description plus a factory parented to our device's adapter.
         let (width, height) = display_extent;
         let prepared =
-            super::swapchain::prepare(device, hwnd, width, height, backbuffer_format, 2)?;
+            super::swapchain::prepare(device, hwnd, width, height, backbuffer_format, 2, prefer_tearing)?;
         let factory = prepared.factory;
         let mut desc1 = prepared.desc;
+        let allow_tearing = desc1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
         let mut fullscreen = prepared.fullscreen;
         let handover = prepared.report;
         let mut proxy: *mut c_void = std::ptr::null_mut();
@@ -741,6 +751,7 @@ impl FrameGeneration {
             frame_latency_waitable,
             frame_latency_wait_disabled: Cell::new(false),
             proxy_alive: true,
+            allow_tearing,
             size: display_extent,
             render_extent,
             backbuffer_ffx_format: ffx_backbuffer_format,
@@ -1389,7 +1400,12 @@ impl FrameGeneration {
         }
 
         // --- Present through the proxy (frame pacing + interpolation).
-        let hr = unsafe { (*sc).Present(1, 0) };
+        let (sync_interval, present_flags) = if self.allow_tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1, 0)
+        };
+        let hr = unsafe { (*sc).Present(sync_interval, present_flags) };
         if hr < 0 {
             super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
         }
