@@ -1016,6 +1016,7 @@ impl Raywatcher {
             || s.canopy_fog_density != self.settings.canopy_fog_density
             || s.canopy_fog_top_height != self.settings.canopy_fog_top_height
             || s.canopy_fog_distance != self.settings.canopy_fog_distance
+            || s.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
             || s.canopy_shaft_strength != self.settings.canopy_shaft_strength;
         self.settings = s;
         if reset {
