@@ -1238,7 +1238,7 @@ mod gpu {
             let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             let dynamic_occluders_present = dynamic_vertex_count > 0;
             let fog_contributes_cpu = settings.canopy_fog_enabled
-                && settings.canopy_fog_density > 0.0;
+                && fog_extinction_coefficient(settings.canopy_fog_density) > 1e-6;
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
             let moved_far = self
@@ -1246,7 +1246,7 @@ mod gpu {
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
             let shafts_contribute = settings.canopy_shafts_enabled
-                && settings.canopy_shaft_density > 0.0
+                && fog_extinction_coefficient(settings.canopy_shaft_density) > 1e-6
                 && settings.canopy_shaft_brightness > 0.0;
             let sun_active = shafts_contribute
                 && sun_term_enabled(frame.celestial_shafts.sun_visible)
@@ -2793,6 +2793,10 @@ mod tests {
         assert!(temporal_start.contains("if shaft_current_enabled {"));
         assert!(temporal_start.contains("temporal.shaft_flags.y"));
         assert!(temporal_start.contains("temporal.shaft_flags.z"));
+        assert!(rust_source.contains("&& self.previous_fog_contributing"));
+        assert!(rust_source.contains("&& self.previous_shafts_contributing"));
+        assert!(rust_source.contains("self.previous_fog_contributing = false;"));
+        assert!(rust_source.contains("self.previous_shafts_contributing = false;"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
         assert!(shader.contains("Leave off-map coordinates intact"));
