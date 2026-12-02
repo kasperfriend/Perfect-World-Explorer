@@ -12403,6 +12403,16 @@ mod handoff_exit_tests {
             windows_code.contains("[\"PerfectWorldExplorerLoading\", \"Window Class\"]"),
             "host resizes must target render surfaces without stretching launcher controls"
         );
+        let loading_raise = windows_code
+            .find("SetWindowPos(\n                hwnd,\n                std::ptr::null_mut(), // HWND_TOP")
+            .expect("the loading child is raised above launcher controls");
+        let loading_show = windows_code
+            .find("ShowWindow(hwnd, 5); // SW_SHOW")
+            .expect("the loading child is shown");
+        assert!(
+            loading_raise < loading_show,
+            "the loading image must cover the retained launcher UI before display"
+        );
 
         let gpu = include_str!("gpu.rs");
         assert!(
