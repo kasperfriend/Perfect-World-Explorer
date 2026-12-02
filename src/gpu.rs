@@ -2846,6 +2846,8 @@ struct Renderer {
     /// Resident terrain blocks (`0x77e250`) and the runs submitted last frame.
     spans: Vec<crate::terrain_residency::Span>,
     terrain_runs: Vec<(u32, u32)>,
+    /// Every resident near block, used by the full-world minimap view.
+    full_terrain_runs: Vec<(u32, u32)>,
     far_terrain_runs: Vec<(u32, u32)>,
     /// Visible runs for the water reflection's mirrored view. The mirror plane
     /// changes per water height, so this is rebuilt for each reflected submit.
@@ -3357,7 +3359,7 @@ impl Renderer {
             .terrain_upload
             .take()
             .ok_or("initial terrain upload missing")?;
-        let terrain_gpu = crate::terrain_gpu::TerrainGpu::new(
+        let mut terrain_gpu = crate::terrain_gpu::TerrainGpu::new(
             &device,
             &queue,
             format,
@@ -3366,6 +3368,23 @@ impl Renderer {
             &uniform,
             &reflected_uniform,
         )?;
+        let (terrain_blocks_kept, terrain_blocks_uploaded) = terrain_gpu.update_block_arena(
+            &device,
+            &queue,
+            &m.vertices,
+            &m.indices,
+            &mut m.spans,
+        )?;
+        let terrain_vertex_end = m.spans.iter()
+            .map(|span| span.vertex_start as usize + span.vertex_count as usize)
+            .max()
+            .unwrap_or(0);
+        crate::diag!(
+            TimingLoad,
+            "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
+            terrain_blocks_kept,
+            terrain_blocks_uploaded
+        );
         // Material masks and DDS buffers are no longer needed once uploaded.
         // Flush staging before adding native-size scenery pages to cap peak memory.
         drop(terrain_upload);
@@ -3552,8 +3571,15 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
-        if !m.vertices.is_empty() {
-            queue.write_buffer(&vertex, 0, bytemuck::cast_slice(&m.vertices));
+        // Terrain vertices live in the persistent per-block arena. The shared
+        // world buffer starts at the first non-terrain vertex and is only written
+        // for scenery/water, leaving its unused terrain prefix untouched.
+        if terrain_vertex_end < m.vertices.len() {
+            queue.write_buffer(
+                &vertex,
+                (terrain_vertex_end * std::mem::size_of::<Vertex>()) as u64,
+                bytemuck::cast_slice(&m.vertices[terrain_vertex_end..]),
+            );
         }
         let index_capacity = world_buffer_capacity(m.indices.len(), std::mem::size_of::<u32>());
         let index = crate::mem_stats::TrackedGpuBuffer::new(
@@ -3565,8 +3591,12 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
-        if !m.indices.is_empty() {
-            queue.write_buffer(&index, 0, bytemuck::cast_slice(&m.indices));
+        if (m.terrain_end as usize) < m.indices.len() {
+            queue.write_buffer(
+                &index,
+                m.terrain_end as u64 * std::mem::size_of::<u32>() as u64,
+                bytemuck::cast_slice(&m.indices[m.terrain_end as usize..]),
+            );
         }
         let count = m.indices.len() as u32;
         if m.grass_atlas_changed {
@@ -3761,6 +3791,7 @@ impl Renderer {
             lod: m.lod,
             spans: m.spans,
             terrain_runs: Vec::new(),
+            full_terrain_runs: Vec::new(),
             far_terrain_runs: Vec::new(),
             reflected_terrain_runs: Vec::new(),
             reflected_far_runs: Vec::new(),
@@ -4263,6 +4294,23 @@ impl Renderer {
             )?;
             upload.materials.release_gpu_source();
         }
+        let terrain_vertex_end = m.spans.iter()
+            .map(|span| span.vertex_start as usize + span.vertex_count as usize)
+            .max()
+            .unwrap_or(0);
+        let (terrain_blocks_kept, terrain_blocks_uploaded) = self.terrain_gpu.update_block_arena(
+            &self.device,
+            &self.queue,
+            &m.vertices,
+            &m.indices,
+            &mut m.spans,
+        )?;
+        crate::diag!(
+            TimingLoad,
+            "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
+            terrain_blocks_kept,
+            terrain_blocks_uploaded
+        );
         self.grass.update(&self.device, &self.queue, m.grass);
         // A pre-pack source key lets unchanged local scenery bypass atlas
         // allocation, pixel copies and world-space mesh expansion entirely.
@@ -4334,7 +4382,12 @@ impl Renderer {
             m.local_scenery_unchanged,
             grass_atlas_state
         );
-        self.write_world_buffers(&m.vertices, &m.indices);
+        self.write_world_buffers(
+            &m.vertices,
+            &m.indices,
+            terrain_vertex_end,
+            m.terrain_end as usize,
+        );
         self.count = m.indices.len() as u32;
         self.center = m.center;
         self.tree_center = m.tree_center;
@@ -4360,7 +4413,13 @@ impl Renderer {
     /// indices are the same size to within a block, so recreating them meant a
     /// fresh allocation plus a full upload of the world's near geometry for a
     /// change of one block.
-    fn write_world_buffers(&mut self, vertices: &[Vertex], indices: &[u32]) {
+    fn write_world_buffers(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        terrain_vertex_end: usize,
+        terrain_index_end: usize,
+    ) {
         let vertex_bytes = std::mem::size_of_val(vertices) as u64;
         let index_bytes = std::mem::size_of_val(indices) as u64;
         if self.vertex_capacity < vertex_bytes {
@@ -4388,13 +4447,19 @@ impl Renderer {
                 crate::mem_stats::Category::Other,
             );
         }
-        if !vertices.is_empty() {
-            self.queue
-                .write_buffer(&self.vertex, 0, bytemuck::cast_slice(vertices));
+        if terrain_vertex_end < vertices.len() {
+            self.queue.write_buffer(
+                &self.vertex,
+                (terrain_vertex_end * std::mem::size_of::<Vertex>()) as u64,
+                bytemuck::cast_slice(&vertices[terrain_vertex_end..]),
+            );
         }
-        if !indices.is_empty() {
-            self.queue
-                .write_buffer(&self.index, 0, bytemuck::cast_slice(indices));
+        if terrain_index_end < indices.len() {
+            self.queue.write_buffer(
+                &self.index,
+                (terrain_index_end * std::mem::size_of::<u32>()) as u64,
+                bytemuck::cast_slice(&indices[terrain_index_end..]),
+            );
         }
     }
     fn draw_opaque(
@@ -4450,7 +4515,7 @@ impl Renderer {
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
         let (runs, far_runs) = match view_runs {
-            ViewRuns::Full => (None, None),
+            ViewRuns::Full => (Some(self.full_terrain_runs.as_slice()), None),
             ViewRuns::Main => (
                 Some(self.terrain_runs.as_slice()),
                 Some(self.far_terrain_runs.as_slice()),
@@ -4468,15 +4533,7 @@ impl Renderer {
                 Some(self.map_far_runs.as_slice()),
             ),
         };
-        self.terrain_gpu.draw(
-            &mut p,
-            reflected,
-            &self.vertex,
-            &self.index,
-            self.terrain_end,
-            runs,
-            far_runs,
-        );
+        self.terrain_gpu.draw(&mut p, reflected, runs, far_runs);
         drop(p);
         if let Some(source) = terrain_depth_source {
             self.water.copy_terrain_depth(e, source);
@@ -4795,6 +4852,7 @@ impl Renderer {
         // part of the world that can reach a map pixel. The full map shows the
         // whole range by definition and keeps the full index list.
         let view_runs = if full_world || range <= 0. {
+            self.queue_full_runs();
             ViewRuns::Full
         } else {
             self.queue_map_runs(matrix);
@@ -4893,6 +4951,22 @@ impl Renderer {
             &self.queue,
             Some(&self.terrain_runs),
             Some(&self.far_terrain_runs),
+        );
+    }
+    /// Queue every resident near block for the full-world minimap. Arena slots
+    /// are sparse by design, so a full draw must still use explicit block ranges.
+    fn queue_full_runs(&mut self) {
+        self.full_terrain_runs.clear();
+        self.full_terrain_runs.extend(
+            self.spans.iter()
+                .filter(|span| span.count > 0)
+                .map(|span| (span.start, span.count)),
+        );
+        self.terrain_gpu.prepare_runs(
+            &self.device,
+            &self.queue,
+            Some(&self.full_terrain_runs),
+            None,
         );
     }
     /// Culls both terrain meshes to the top-down map's window and queues those
@@ -5824,9 +5898,6 @@ impl Renderer {
                 self.terrain_gpu.draw(
                     &mut rp,
                     false,
-                    &self.vertex,
-                    &self.index,
-                    self.terrain_end,
                     Some(self.map_terrain_runs.as_slice()),
                     Some(self.map_far_runs.as_slice()),
                 );
@@ -7147,7 +7218,7 @@ impl Renderer {
                     bounds,
                     &reflect_depth,
                     self.terrain_gpu.edge_mesh(),
-                    (&self.vertex, &self.index, self.terrain_end),
+                    self.terrain_gpu.near_mesh(),
                     refraction_scissor,
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
