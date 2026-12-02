@@ -36,12 +36,14 @@ Supporting paths checked for ownership and telemetry:
 
 - `src/gpu.rs:8819-8825`: the redraw handler calls `FrameGeneration::wait_for_frame_latency()` before CPU/GPU work.
 - `src/gpu.rs:10928-10948`: the FSR path calls `fg.finish(ui_visible, camera_jumped)`; on error it restores the ordinary surface path.
-- `src/fsr/fg.rs`: FSR's create-context descriptor now sets both `FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED` and `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`; the per-frame configure descriptor enables `allow_async_workloads` with FSR FG. The creation flag is required for the provider to build its async frame-interpolation backend, so the creation and configure flags now agree.
-- `src/fsr/fg.rs:1193 onward`: `finish` copies/configures/dispatches the interpolation workload and then presents once through the FFX proxy.
-- `src/fsr/fg.rs:1389-1395`: the proxy receives one `Present(1, 0)` call per rendered frame; FFX's proxy/swapchain owns the generated-frame presentation cadence.
-- `src/fsr/fg.rs:255-258, 681-700, 762-783`: the FSR path obtains a frame-latency waitable handle and retains its bounded wait with disable-after-timeout behaviour.
+- `src/fsr/fg.rs`: the create-context descriptor enables both inverted depth and `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`; per-frame configuration enables `allow_async_workloads`.
+- `src/fsr/fg.rs`: asynchronous `HUDLessColor` input is double-buffered. The composition target alternates by frame ID so the async interpolation queue does not read from a texture while the next rendered frame overwrites it.
+- `src/fsr/fg.rs`: frame interpolation is dispatched through `frame_generation_dispatch_callback`, invoked by the FFX proxy-swapchain Present path. The SDK supplies the per-frame command list, input and output resources. This replaces manual querying and dispatch against swapchain-owned resources.
+- `src/fsr/fg.rs`: `max_render_size` matches the actual world render extent; `display_size` remains the output extent.
+- The proxy receives one Present call per rendered frame; FFX's swapchain owns the real/generated presentation cadence. The accepted proxy descriptor determines FIFO versus tearing presentation.
+- `src/fsr/fg.rs`: the FSR path obtains a frame-latency waitable handle and retains its bounded wait with disable-after-timeout behaviour.
 
-**Per rendered frame:** render → configure FFX → dispatch frame generation → one proxy `Present(1, 0)`; generated presentation is internal to the FFX swapchain path.
+**Per rendered frame:** render into the current HUD-less buffer → copy it to the UI/present surface → configure FFX with that buffer and the dispatch callback → proxy Present invokes the callback and lets FFX schedule interpolation → the FFX swapchain paces real/generated output.
 
 ### Shared swapchain and redraw loop
 
@@ -105,15 +107,12 @@ FSR's asynchronous path is enabled automatically while FSR Frame Generation is a
 2. Enable the viewer's **Settings → Logging → Timing** channel. Start with FG off to capture a baseline.
 3. Test each supported FG provider/multiplier. For FSR/XeSS, compare **VSync** against **VRR (G-Sync / FreeSync)**; DLSS is the FIFO comparison path.
 4. Capture at least 30 seconds per case after warm-up with PresentMon (or another ETW-based displayed-frame capture). Save the viewer's `pwe-logs/TimingFrame.log` and `session.log`, the PresentMon trace, and the GPU/driver/window-mode/multiplier settings.
-5. Repeat with VRR disabled in the driver, and with borderless/windowed mode as applicable. Confirm that unsupported VRR falls back to FIFO and that the app's Timing report distinguishes the base-cap wait from vendor waits.
+5. Repeat with VRR disabled in ## FSR asynchronous resource-lifetime crash investigation (user capture, 2026-12-02)
 
-Report base FPS, displayed FPS, generated vs application-rendered frame intervals (average/p95/p99), dropped/repeated frames, and input-latency methodology. Do not compare app FPS alone as a proxy for monitor presentation cadence.
+The supplied capture reports successful FSR context initialization, successful frame-0 prepare/configure/dispatch calls, and a successful proxy Present. It does not contain an exception code or prove that the asynchronous GPU work completed safely after Present.
 
+A deeper contract check found a concrete resource-lifetime hazard in the previous implementation: it enabled `allow_async_workloads` while reusing one `HUDLessColor` composition texture every frame. AMD's API documentation says this texture must be double-buffered when async workloads are enabled, because frame interpolation can still be reading it while the next frame is rendered. The previous code also manually queried the swapchain interpolation command list/output and dispatched itself; AMD recommends the frame-generation callback and describes manual dispatch as highly discouraged, with synchronization responsibility left to the application.
 
-## FSR initialization crash investigation (user capture, 2026-12-02)
+The implementation now alternates between two HUD-less composition textures and registers a stable FFX frame-generation dispatch callback. The SDK supplies the per-frame dispatch descriptor and schedules the callback from its proxy-swapchain Present path. The callback invokes the loaded `ffxDispatch` entry point and logs its first three invocations and any errors. This removes the explicit manual query/dispatch path and addresses the identified single-buffer async read/write hazard. It is a source-level correction; a Windows hardware run is still required to confirm whether it resolves the user's crash and whether async overlap improves performance on the target GPU.
 
-The supplied FSR session log reaches the successful DXGI frame-latency-waitable-object acquisition at approximately 179.429 seconds, after the FFX swapchain and frame-generation contexts have been created. No completed FSR present is shown after that point. Source inspection found that the per-frame FFX configure descriptor enabled `allow_async_workloads`, while the frame-generation create-context flags only requested inverted depth. The FFX SDK contract has a separate `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT` creation flag (bit 0); its provider records that flag as its async-capability state and configures the frame-interpolation backend accordingly. The context now sets that flag too. This is a concrete initialization/configuration mismatch matching the first FSR frame path; it still requires the user's next Windows run to confirm that it was the crash trigger.
-
-The FSR log's former `queue GetDevice hr 0x80004002` diagnostic was also inaccurate: the code had queried `ID3D12Device` directly from an `ID3D12CommandQueue` using QueryInterface, rather than calling the command queue's `GetDevice` method. It now queries the command queue and calls its real `GetDevice` method, so the result is meaningful.
-
-For the next FSR retest, the first three frames emit stage markers for FFX prepare, configure, interpolation dispatch and proxy Present. If a native crash persists, the final emitted stage will narrow down the failing SDK call. These one-time startup markers are not a displayed-frame measurement.
+The incorrect queue-device diagnostic has also been corrected: the proxy pre-flight calls `ID3D12CommandQueue::GetDevice`, separately from querying `ID3D12CommandQueue` support. The first three FSR frames emit stage markers around prepare, configure, callback dispatch and proxy Present so a remaining native failure can be localized.
