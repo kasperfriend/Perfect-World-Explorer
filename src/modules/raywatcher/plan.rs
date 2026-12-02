@@ -504,7 +504,8 @@ impl Settings {
         );
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         self.canopy_shaft_density = finite_or(self.canopy_shaft_density, 1.0).clamp(0.0, 3.0);
-        self.canopy_shaft_brightness = finite_or(self.canopy_shaft_brightness, 6.0).clamp(0.0, 32.0);
+        self.canopy_shaft_brightness =
+            finite_or(self.canopy_shaft_brightness, 6.0).clamp(0.0, 32.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
         }
