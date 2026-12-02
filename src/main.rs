@@ -369,7 +369,7 @@ where
         cancelled: false,
     });
     let wake = std::sync::Condvar::new();
-    let (tx, rx) = std::sync::mpsc::channel::<BlockPayload>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BlockPayload>(window);
     std::thread::scope(|scope| -> Result<(), String> {
         for _ in 0..worker_count {
             let tx = tx.clone();
