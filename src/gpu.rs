@@ -8832,6 +8832,24 @@ pub fn run(
                         &sdk_report,
                         monitor_refresh_millihertz,
                     );
+                    // VRR is an explicit user choice in Graphics -> Latency.
+                    // Only FSR/XeSS expose a documented proxy-swapchain
+                    // tearing path; exclusive fullscreen is excluded.
+                    let prefer_vrr = settings.latency == crate::LatencyMode::Vrr
+                        && matches!(
+                            settings.frame_generation,
+                            crate::FrameGenMethod::Fsr | crate::FrameGenMethod::Xess
+                        )
+                        && matches!(
+                            window.fullscreen(),
+                            None | Some(Fullscreen::Borderless(_))
+                        );
+                    let frame_generation_uses_vrr = framegen
+                        .as_ref()
+                        .is_some_and(|fg| fg.uses_vrr())
+                        || xess_framegen
+                            .as_ref()
+                            .is_some_and(|fg| fg.uses_vrr());
                     let frame_generation_running = settings.frame_generation
                         != crate::FrameGenMethod::Off
                         && (framegen.is_some()
@@ -8842,7 +8860,7 @@ pub fn run(
                             crate::framegen_pacing::max_base_fps(
                                 f64::from(refresh_millihz) / 1000.0,
                                 effective_multiplier.multiplier(),
-                                0.0,
+                                if frame_generation_uses_vrr { 3.0 } else { 0.0 },
                             )
                         })
                     } else {
@@ -8853,7 +8871,8 @@ pub fn run(
                         if let Some(target_fps) = target_base_fps {
                             crate::diag!(
                                 TimingFrame,
-                                "Frame-generation automatic fixed-refresh cap: {:.2} base FPS x{} = {:.2} nominal output FPS at {} Hz",
+                                "Frame-generation automatic {} cap: {:.2} base FPS x{} = {:.2} nominal output FPS at {} Hz",
+                                if frame_generation_uses_vrr { "VRR" } else { "fixed-refresh" },
                                 target_fps,
                                 effective_multiplier.multiplier(),
                                 target_fps * f64::from(effective_multiplier.multiplier()),
@@ -9185,6 +9204,7 @@ pub fn run(
                                 surface_format,
                                 format,
                                 effective_multiplier.generated(),
+                                prefer_vrr,
                             ) {
                                 Ok(fg) => {
                                     crate::xess::diag("XeSS frame generation active (proxy swapchain on the HWND)");
@@ -9301,6 +9321,7 @@ pub fn run(
                                 (config.width, config.height),
                                 surface_format,
                                 format,
+                                prefer_vrr,
                             ) {
                                 Ok(fg) => {
                                     // Do not consume the initially-signalled
