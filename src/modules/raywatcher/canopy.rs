@@ -748,8 +748,16 @@ mod gpu {
                         ),
                         storage_entry(18, wgpu::TextureFormat::Rgba16Float),
                         storage_entry(19, wgpu::TextureFormat::R32Float),
-                        texture_entry(25, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                        texture_entry(26, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                        texture_entry(
+                            25,
+                            wgpu::ShaderStages::COMPUTE,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                        ),
+                        texture_entry(
+                            26,
+                            wgpu::ShaderStages::COMPUTE,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                        ),
                         storage_entry(27, wgpu::TextureFormat::Rgba16Float),
                     ],
                 });
@@ -1177,11 +1185,15 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 26,
-                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_read]),
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_shafts_views[history_read],
+                        ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 27,
-                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_write]),
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_shafts_views[history_write],
+                        ),
                     },
                 ],
             })
@@ -1664,7 +1676,9 @@ mod gpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[self.history_index]),
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_shafts_views[self.history_index],
+                        ),
                     },
                 ],
             });
@@ -2438,8 +2452,14 @@ mod tests {
         assert!((isotropic - 1.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-6);
         assert!(phase_hg(1.0, 0.6) > phase_hg(-1.0, 0.6));
         assert!(phase_hg(1.0, 0.3) > phase_hg(-1.0, 0.3));
-        assert!(phase_hg(0.0, 0.25) > phase_hg(0.0, 0.6), "the wider Sun phase keeps side-view shafts visible");
-        assert!(phase_hg(0.0, 0.15) > phase_hg(0.0, 0.3), "the wider Moon phase keeps side-view shafts visible");
+        assert!(
+            phase_hg(0.0, 0.25) > phase_hg(0.0, 0.6),
+            "the wider Sun phase keeps side-view shafts visible"
+        );
+        assert!(
+            phase_hg(0.0, 0.15) > phase_hg(0.0, 0.3),
+            "the wider Moon phase keeps side-view shafts visible"
+        );
     }
 
     #[test]
@@ -2599,7 +2619,9 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("temporal.shaft_flags.x"));
         assert!(gpu::CANOPY_SHADER.contains("if temporal.flags.x != 0u {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fn fs_shafts("));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(scatter / weight_sum, 0.0)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
+            "return vec4<f32>(scatter / weight_sum, 0.0)"
+        ));
         assert!(source.contains("dst_factor: wgpu::BlendFactor::One,"));
         assert!(source.contains("entry_point: \"fs_shafts\""));
         assert!(source.contains("shaft_pass.set_pipeline(shaft_pipeline)"));
@@ -2694,7 +2716,9 @@ mod tests {
         assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15)"));
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
         assert!(before_loop.contains("let shafts_enabled = fog.celestial.w != 0u;"));
-        assert!(loop_body.contains("let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);"));
+        assert!(loop_body.contains(
+            "let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);"
+        ));
         assert!(loop_body.contains("fog.shaft.x * height * medium_noise"));
         assert!(loop_body.contains("directional_source * fog.shaft.y"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
