@@ -370,8 +370,10 @@ pub struct Settings {
     /// Folder the reconstruction SDKs are loaded from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, then `<exe>/sdk`, the same rule the upscalers use.
     pub sdk_dir: String,
-    /// Optional canopy-transmittance volumetric shafts. This is module-local and defaults off.
+    /// Enable the independent ambient volumetric fog layer.
     pub canopy_fog_enabled: bool,
+    /// Enable the independent directional Sun/Moon volumetric shaft layer.
+    pub canopy_shafts_enabled: bool,
     /// Sun shaft quality controls march samples and map refresh cadence.
     pub canopy_sun_quality: super::canopy::ShaftQuality,
     /// Trace the bluish moon shaft map at night (every second frame).
@@ -387,6 +389,10 @@ pub struct Settings {
     pub canopy_fog_start_distance: f32,
     /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
     pub canopy_shaft_strength: f32,
+    /// Independent shaft-medium extinction slider in thousandths (1.0 = 0.001).
+    pub canopy_shaft_density: f32,
+    /// Radiance multiplier for directional volumetric shafts.
+    pub canopy_shaft_brightness: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
     pub canopy_resolution_scale: u32,
 }
@@ -435,6 +441,7 @@ impl Default for Settings {
             diagnostics_log: false,
             sdk_dir: String::new(),
             canopy_fog_enabled: false,
+            canopy_shafts_enabled: false,
             canopy_sun_quality: super::canopy::ShaftQuality::Medium,
             canopy_moon_shafts: true,
             canopy_fog_density: 1.0,
@@ -442,6 +449,8 @@ impl Default for Settings {
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_fog_start_distance: 0.0,
             canopy_shaft_strength: 1.0,
+            canopy_shaft_density: 1.0,
+            canopy_shaft_brightness: 6.0,
             canopy_resolution_scale: 4,
         }
     }
@@ -494,6 +503,8 @@ impl Settings {
             CANOPY_FOG_START_DISTANCE_RANGE.1,
         );
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
+        self.canopy_shaft_density = finite_or(self.canopy_shaft_density, 1.0).clamp(0.0, 3.0);
+        self.canopy_shaft_brightness = finite_or(self.canopy_shaft_brightness, 6.0).clamp(0.0, 32.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
         }
