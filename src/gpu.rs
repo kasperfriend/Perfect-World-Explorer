@@ -5727,6 +5727,10 @@ impl Renderer {
                 }
             })
             .unwrap_or_else(CelestialShafts::default);
+        // Preserve the environment before surface-lighting darkening. Night GI
+        // intentionally approaches black, but ambient fog must remain isotropic
+        // instead of disappearing whenever the active source is Sun/Moon-gated.
+        let fog_ambient = lighting.environment();
         let mut lighting = lighting;
         lighting.direction = cel_dir;
         lighting.diffuse = cel_col;
@@ -5764,6 +5768,7 @@ impl Renderer {
             history_valid: u32::from(!reset_history),
             sun,
             celestial_shafts,
+            fog_ambient,
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,
