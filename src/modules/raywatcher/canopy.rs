@@ -2730,7 +2730,7 @@ mod tests {
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
         assert!(before_loop.contains("let shafts_enabled = fog.celestial.w != 0u;"));
         assert!(loop_body.contains(
-            "let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);"
+            "let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);"
         ));
         assert!(loop_body.contains("fog.shaft.x * height * medium_noise"));
         assert!(loop_body.contains("directional_source * fog.shaft.y"));
