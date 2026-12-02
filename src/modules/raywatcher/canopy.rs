@@ -301,7 +301,8 @@ mod gpu {
     struct TemporalParams {
         previous_vp_times_current_inverse: [[f32; 4]; 4],
         extents: [u32; 4], // render width/height, fog width/height
-        flags: [u32; 4],   // valid, scale, frame, has_object_motion
+        flags: [u32; 4],       // fog history valid, scale, frame, has_object_motion
+        shaft_flags: [u32; 4], // shaft history valid, reserved, reserved, reserved
     }
 
     #[derive(Clone, Copy)]
@@ -1362,8 +1363,10 @@ mod gpu {
             let history_read = self.history_index;
             let history_write = 1 - history_read;
             let camera_reset = frame.history_valid == 0 || moved_far;
-            let history_valid =
-                self.previous_view_projection.is_some() && !camera_reset && !celestial_changed;
+            // Ambient fog is independent of celestial source changes. Only the
+            // directional shaft history is rejected when the Sun/Moon source switches.
+            let fog_history_valid = self.previous_view_projection.is_some() && !camera_reset;
+            let shaft_history_valid = fog_history_valid && !celestial_changed;
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
@@ -1373,11 +1376,12 @@ mod gpu {
                     .to_cols_array_2d(),
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 flags: [
-                    u32::from(history_valid),
+                    u32::from(fog_history_valid),
                     scale,
                     frame.frame,
                     u32::from(has_object_motion),
                 ],
+                shaft_flags: [u32::from(shaft_history_valid), 0, 0, 0],
             };
             queue.write_buffer(
                 &self.temporal_params,
@@ -1735,7 +1739,8 @@ struct FogParams {
 struct TemporalParams {
     previous_vp_times_current_inverse: mat4x4<f32>,
     extents: vec4<u32>,
-    flags: vec4<u32>, // valid, scale, frame, has_object_motion
+    flags: vec4<u32>, // fog history valid, scale, frame, has_object_motion
+    shaft_flags: vec4<u32>, // shaft history valid, reserved
 };
 struct Tri { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, n: vec4<f32>, };
 struct Node { bounds_min: vec4<f32>, bounds_max: vec4<f32>, };
@@ -2173,7 +2178,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
     var result = current;
     var shaft_result = current_shafts;
 
-    if temporal.flags.x != 0u && current_depth > 0.0 {
+    if (temporal.flags.x != 0u || temporal.shaft_flags.x != 0u) && current_depth > 0.0 {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
         var source_pixel = center;
         var expected_depth = current_depth;
@@ -2230,12 +2235,16 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                         shaft_hi = max(shaft_hi, sample_shafts);
                     }
                 }
-                let old_value = textureLoad(history_fog, old_pixel, 0);
-                let old_shafts = textureLoad(history_shafts, old_pixel, 0);
-                let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
-                let clamped_old_shafts = clamp(old_shafts, shaft_lo - vec4<f32>(0.025), shaft_hi + vec4<f32>(0.025));
-                result = mix(current, clamped_old, 0.80);
-                shaft_result = mix(current_shafts, clamped_old_shafts, 0.80);
+                if temporal.flags.x != 0u {
+                    let old_value = textureLoad(history_fog, old_pixel, 0);
+                    let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
+                    result = mix(current, clamped_old, 0.80);
+                }
+                if temporal.shaft_flags.x != 0u {
+                    let old_shafts = textureLoad(history_shafts, old_pixel, 0);
+                    let clamped_old_shafts = clamp(old_shafts, shaft_lo - vec4<f32>(0.025), shaft_hi + vec4<f32>(0.025));
+                    shaft_result = mix(current_shafts, clamped_old_shafts, 0.80);
+                }
             }
         }
     }
@@ -2434,7 +2443,7 @@ mod tests {
     }
 
     #[test]
-    fn celestial_source_switches_invalidate_fog_history() {
+    fn celestial_source_switches_invalidate_shaft_history() {
         assert!(!celestial_sources_changed(None, (true, false)));
         assert!(!celestial_sources_changed(
             Some((true, false)),
