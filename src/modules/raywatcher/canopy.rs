@@ -1688,8 +1688,9 @@ mod gpu {
                 ],
             });
             let view = destination.create_view(&Default::default());
+            // One pass, two pipelines: each layer keeps its own blend state.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("raywatcher canopy depth-aware fog composite"),
+                label: Some("raywatcher independent fog and shafts composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -1702,28 +1703,11 @@ mod gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(fog_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_pipeline(fog_pipeline);
             pass.draw(0..3, 0..1);
-            drop(pass);
-
-            let mut shaft_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("raywatcher independent additive Sun/Moon shafts composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            shaft_pass.set_pipeline(shaft_pipeline);
-            shaft_pass.set_bind_group(0, &bind_group, &[]);
-            shaft_pass.draw(0..3, 0..1);
+            pass.set_pipeline(shaft_pipeline);
+            pass.draw(0..3, 0..1);
         }
     }
 
@@ -2335,13 +2319,19 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     var scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
+    var best_error = 1e20;
+    var best_value = vec4<f32>(0.0);
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if (center_depth > 0.0 && tap_depth > 0.0) {
-                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                if dz > 0.02 { continue; }
+                let depth_error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                if depth_error < best_error {
+                    best_error = depth_error;
+                    best_value = textureLoad(fog_layer, tap, 0);
+                }
+                if depth_error > 0.02 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
@@ -2349,8 +2339,9 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             }
             let delta = vec2<f32>(tap) - fog_pos;
             let spatial = exp(-0.5 * dot(delta, delta));
-            let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
-            let weight = spatial * depth_weight;
+            // Combine spatial and depth terms into one exponential.
+            let depth_penalty = select(0.0, abs(center_depth - tap_depth) * 80.0, center_depth > 0.0);
+            let weight = exp(-0.5 * dot(delta, delta) - depth_penalty);
             let value = textureLoad(fog_layer, tap, 0);
             scatter += value.rgb * weight;
             transmittance += value.a * weight;
@@ -2358,29 +2349,10 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         }
     }
     if weight_sum <= 1e-5 {
-        // At quarter/eighth resolution a thin leaf can occupy the full-res
-        // pixel while the representative coarse ray lands in the background
-        // (or vice versa). A strict depth rejection then leaves a zero/black
-        // hole in the volumetric layer. Fall back to the closest valid depth
-        // sample rather than dropping the layer entirely at foliage edges.
-        if center_depth > 0.0 {
-            var best_error = 1e20;
-            var best_value = vec4<f32>(0.0);
-            for (var dy = -1; dy <= 1; dy = dy + 1) {
-                for (var dx = -1; dx <= 1; dx = dx + 1) {
-                    let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
-                    let tap_depth = textureLoad(fog_depth, tap, 0).x;
-                    if tap_depth <= 0.0 { continue; }
-                    let error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                    if error < best_error {
-                        best_error = error;
-                        best_value = textureLoad(fog_layer, tap, 0);
-                    }
-                }
-            }
-            if best_error < 1e19 {
-                return vec4<f32>(best_value.rgb, clamp(1.0 - best_value.a, 0.0, 1.0));
-            }
+        // Reuse the nearest valid-depth candidate from the primary 3x3 scan,
+        // avoiding a second scan when a foliage edge rejects all filter taps.
+        if center_depth > 0.0 && best_error < 1e19 {
+            return vec4<f32>(best_value.rgb, clamp(1.0 - best_value.a, 0.0, 1.0));
         }
         return vec4<f32>(0.0);
     }
@@ -2405,13 +2377,19 @@ fn fs_shafts(input: VOut) -> @location(0) vec4<f32> {
     let base = vec2<i32>(round(shaft_pos));
     var scatter = vec3<f32>(0.0);
     var weight_sum = 0.0;
+    var best_error = 1e20;
+    var best_value = vec3<f32>(0.0);
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), shaft_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if center_depth > 0.0 && tap_depth > 0.0 {
-                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                if dz > 0.02 { continue; }
+                let depth_error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                if depth_error < best_error {
+                    best_error = depth_error;
+                    best_value = textureLoad(shaft_layer, tap, 0).rgb;
+                }
+                if depth_error > 0.02 { continue; }
             } else if center_depth <= 0.0 && tap_depth > 0.0 {
                 continue;
             } else if center_depth > 0.0 && tap_depth <= 0.0 {
@@ -2419,31 +2397,17 @@ fn fs_shafts(input: VOut) -> @location(0) vec4<f32> {
             }
             let delta = vec2<f32>(tap) - shaft_pos;
             let spatial = exp(-0.5 * dot(delta, delta));
-            let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
-            let weight = spatial * depth_weight;
+            // Same bilateral weighting as fog, with a single exponential.
+            let depth_penalty = select(0.0, abs(center_depth - tap_depth) * 80.0, center_depth > 0.0);
+            let weight = exp(-0.5 * dot(delta, delta) - depth_penalty);
             scatter += textureLoad(shaft_layer, tap, 0).rgb * weight;
             weight_sum += weight;
         }
     }
     if weight_sum <= 1e-5 {
-        // Match the fog composite's edge fallback so thin foliage cannot
-        // create a black gap in the separately composited shaft layer.
-        if center_depth > 0.0 {
-            var best_error = 1e20;
-            var best_value = vec3<f32>(0.0);
-            for (var dy = -1; dy <= 1; dy = dy + 1) {
-                for (var dx = -1; dx <= 1; dx = dx + 1) {
-                    let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), shaft_dim - vec2<i32>(1));
-                    let tap_depth = textureLoad(fog_depth, tap, 0).x;
-                    if tap_depth <= 0.0 { continue; }
-                    let error = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                    if error < best_error {
-                        best_error = error;
-                        best_value = textureLoad(shaft_layer, tap, 0).rgb;
-                    }
-                }
-            }
-            if best_error < 1e19 { return vec4<f32>(best_value, 0.0); }
+        // Reuse the nearest valid-depth candidate from the primary 3x3 scan.
+        if center_depth > 0.0 && best_error < 1e19 {
+            return vec4<f32>(best_value, 0.0);
         }
         return vec4<f32>(0.0);
     }
@@ -2650,7 +2614,12 @@ mod tests {
         assert!(shader.contains("best_error = 1e20"));
         assert!(shader.contains("best_value = textureLoad(fog_layer, tap, 0)"));
         assert!(shader.contains("best_value = textureLoad(shaft_layer, tap, 0).rgb"));
-        assert!(shader.contains("Fall back to the closest valid depth"));
+        assert!(shader.contains("Reuse the nearest valid-depth candidate"));
+        let source = include_str!("canopy.rs");
+        assert!(source.contains("raywatcher independent fog and shafts composite"));
+        assert!(source.contains("pass.set_pipeline(fog_pipeline);"));
+        assert!(source.contains("pass.set_pipeline(shaft_pipeline);"));
+        assert!(!source.contains("let mut shaft_pass = encoder.begin_render_pass"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
