@@ -288,11 +288,11 @@ mod gpu {
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, shared volume start distance, unused
-        fog: [f32; 4],      // fog density, shared volume top, shaft occlusion contrast, max view distance
-        shaft: [f32; 4],    // independent density, brightness, reserved, reserved
-        extents: [u32; 4],  // render width/height, fog width/height
-        quality: [u32; 4],  // frame, steps, moon enabled, scale
-        celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
+        fog: [f32; 4], // fog density, shared volume top, shaft occlusion contrast, max view distance
+        shaft: [f32; 4], // independent density, brightness, reserved, reserved
+        extents: [u32; 4], // render width/height, fog width/height
+        quality: [u32; 4], // frame, steps, moon enabled, scale
+        celestial: [u32; 4], // sun visible, moon visible, fog enabled, shafts enabled
     }
 
     /// Params for motion-vector reprojection, depth rejection and colour clamping.
@@ -300,7 +300,7 @@ mod gpu {
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct TemporalParams {
         previous_vp_times_current_inverse: [[f32; 4]; 4],
-        extents: [u32; 4], // render width/height, fog width/height
+        extents: [u32; 4],     // render width/height, fog width/height
         flags: [u32; 4],       // fog history valid, scale, frame, has_object_motion
         shaft_flags: [u32; 4], // shaft history valid, reserved, reserved, reserved
     }
@@ -606,7 +606,11 @@ mod gpu {
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
         composite_module: wgpu::ShaderModule,
-        composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+        composite_pipelines: Vec<(
+            wgpu::TextureFormat,
+            wgpu::RenderPipeline,
+            wgpu::RenderPipeline,
+        )>,
         shaft_sun_params: wgpu::Buffer,
         shaft_moon_params: wgpu::Buffer,
         fog_params: wgpu::Buffer,
@@ -1244,8 +1248,8 @@ mod gpu {
                 && moon_term_enabled(
                     frame.celestial_shafts.moon_visible,
                     settings.canopy_moon_shafts,
-                ) && moon_dir.y
-                    > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+                )
+                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             if !settings.canopy_fog_enabled && !sun_active && !moon_active {
                 // Nothing contributes this frame (for example, shafts enabled
@@ -1618,29 +1622,31 @@ mod gpu {
                         operation: wgpu::BlendOperation::Add,
                     },
                 };
-                let shaft_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("raywatcher independent additive Sun/Moon shafts composite"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &self.composite_module,
-                        entry_point: "vs",
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &self.composite_module,
-                        entry_point: "fs_shafts",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(shaft_blend),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                });
-                self.composite_pipelines.push((format, fog_pipeline, shaft_pipeline));
+                let shaft_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("raywatcher independent additive Sun/Moon shafts composite"),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &self.composite_module,
+                            entry_point: "vs",
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &self.composite_module,
+                            entry_point: "fs_shafts",
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: Some(shaft_blend),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview: None,
+                    });
+                self.composite_pipelines
+                    .push((format, fog_pipeline, shaft_pipeline));
                 self.pipeline_compile_ms += pipeline_started.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
                     "[Raywatcher][Canopy] output_pipeline_created total_pipeline_compile_ms={:.3}",
@@ -2632,9 +2638,9 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("temporal.shaft_flags.x"));
         assert!(gpu::CANOPY_SHADER.contains("if temporal.flags.x != 0u {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fn fs_shafts("));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
-            "return vec4<f32>(scatter / weight_sum, 0.0)"
-        ));
+        assert!(
+            gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(scatter / weight_sum, 0.0)")
+        );
         assert!(source.contains("dst_factor: wgpu::BlendFactor::One,"));
         assert!(source.contains("entry_point: \"fs_shafts\""));
         assert!(source.contains("shaft_pass.set_pipeline(shaft_pipeline)"));
@@ -2724,7 +2730,10 @@ mod tests {
         let loop_body = &shader[loop_start..];
         assert!(before_loop.contains("sun_phase = phase_hg("));
         assert!(before_loop.contains("moon_phase = phase_hg("));
-        assert!(!loop_body.contains("phase_hg("), "phase is constant per view ray");
+        assert!(
+            !loop_body.contains("phase_hg("),
+            "phase is constant per view ray"
+        );
         assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.25)"));
         assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15)"));
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
