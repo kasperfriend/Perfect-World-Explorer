@@ -26,8 +26,8 @@ type VerifiedPagesStamp = (u64, u64, u32, [u8; 32]);
 static VERIFIED_PAGES: OnceLock<Mutex<HashMap<PathBuf, VerifiedPagesStamp>>> = OnceLock::new();
 
 fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<VerifiedPagesStamp> {
-    let metadata = file.metadata().ok()?;
-    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let metadata = match file.metadata() { Ok(metadata) => metadata, Err(error) => { eprintln!("[TerrainCache] cannot read {} metadata; disabling page-stamp shortcut: {error}", path.display()); return None; } };
+    let modified = match metadata.modified().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) { Ok(modified) => modified, Err(error) => { eprintln!("[TerrainCache] cannot read {} modification time; disabling page-stamp shortcut: {error}", path.display()); return None; } };
     Some((metadata.len(), modified.as_secs(), modified.subsec_nanos(), *digest))
 }
 fn pages_verified_this_session(path: &Path, file: &File, digest: &[u8; 32]) -> bool {
@@ -836,12 +836,15 @@ pub fn source_identity_with_cancel(
         stamp_hash.update((name.len() as u64).to_le_bytes());
         stamp_hash.update(name.as_bytes());
         stamp_hash.update(metadata.len().to_le_bytes());
-        match metadata.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()) {
-            Some(modified) => {
+        match metadata.modified().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {
+            Ok(modified) => {
                 stamp_hash.update(modified.as_secs().to_le_bytes());
                 stamp_hash.update(modified.subsec_nanos().to_le_bytes());
             }
-            None => metadata_ok = false,
+            Err(error) => {
+                eprintln!("[TerrainCache] {name} modification time unavailable; skipping source-stamp reuse: {error}");
+                metadata_ok = false;
+            }
         }
     }
     let stamp_signature = stamp_hash.finalize();
