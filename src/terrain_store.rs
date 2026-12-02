@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 /// Decoded hot-set budget in bytes when `PW_TERRAIN_RAM_MIB` is unset.
@@ -22,6 +22,27 @@ use std::{
 /// environment override still accepts 1..256 MiB.
 const DEFAULT_BUDGET: usize = 16 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+type VerifiedPagesStamp = (u64, u64, u32, [u8; 32]);
+static VERIFIED_PAGES: OnceLock<Mutex<HashMap<PathBuf, VerifiedPagesStamp>>> = OnceLock::new();
+
+fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<VerifiedPagesStamp> {
+    let metadata = file.metadata().ok()?;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_secs(), modified.subsec_nanos(), *digest))
+}
+fn pages_verified_this_session(path: &Path, file: &File, digest: &[u8; 32]) -> bool {
+    let Some(stamp) = verified_pages_stamp(path, file, digest) else { return false; };
+    VERIFIED_PAGES.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().map(|verified| verified.get(path) == Some(&stamp)).unwrap_or(false)
+}
+fn remember_verified_pages(path: &Path, file: &File, digest: &[u8; 32]) {
+    if let Some(stamp) = verified_pages_stamp(path, file, digest) {
+        if let Ok(mut verified) = VERIFIED_PAGES.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            verified.insert(path.to_path_buf(), stamp);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Record {
     offset: u64,
@@ -1070,26 +1091,30 @@ pub fn restore(
             ));
         }
     };
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 65536];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(error) => {
-                return Err(format!(
-                    "reading terrain cache page data {}: {error}",
-                    pages_path.display()
-                ));
+    let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
+    if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(error) => {
+                    return Err(format!(
+                        "reading terrain cache page data {}: {error}",
+                        pages_path.display()
+                    ));
+                }
             }
         }
-    }
-    if hasher.finalize().as_slice() != pages_digest.as_slice() {
-        eprintln!(
-            "Terrain cache {} failed its content check; rebuilding from the client",
-            pages_path.display()
-        );
-        return Ok(None);
+        if hasher.finalize().as_slice() != pages_digest.as_slice() {
+            eprintln!(
+                "Terrain cache {} failed its content check; rebuilding from the client",
+                pages_path.display()
+            );
+            return Ok(None);
+        }
+        remember_verified_pages(&pages_path, &file, &pages_digest);
     }
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if records.iter().any(|record| {
