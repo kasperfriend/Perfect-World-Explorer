@@ -22,7 +22,7 @@ Current-frame posed character/Populator geometry is projected into a separate de
 - **Shaft medium density** — independent shaft extinction slider in thousandths; 1.0 maps to 0.001.
 - **Shaft brightness** — multiplier for directional Sun/Moon in-scattering only.
 - **Shaft occlusion contrast** — exponent applied to static and dynamic visibility.
-- **Fog top height**, **Fog max distance**, and **Fog start distance** — shared volume bounds. Rays stop at the nearer visible surface or camera far plane; start distance skips the near-camera segment.
+- **Volume top height**, **Volume max distance**, and **Volume start distance** — shared volume bounds. Rays stop at the nearer visible surface or camera far plane; start distance skips the near-camera segment.
 - **Sun shaft quality** — Low / Medium / High uses 8 / 12 / 16 march steps. Sun map refresh is every 2 / 1 / 1 frames; the Moon map refreshes every 2 frames.
 - **Volumetric resolution** — Full, half, quarter, or eighth resolution.
 
