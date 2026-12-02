@@ -4217,7 +4217,8 @@ fn main() {
     let mut host_child_arg = false;
     let mut index = 1usize;
     while index < args.len() {
-        match args[index].to_string_lossy().as_ref() {
+        let argument = args[index].to_string_lossy().into_owned();
+        match argument.as_str() {
             "--world" => {
                 if index + 1 >= args.len() {
                     eprintln!("Error: --world requires a map ID");
