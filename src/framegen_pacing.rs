@@ -2,6 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+/// Shallow DXGI proxy queue used by the waitable FSR and DLSS presenters.
+/// FSR requires room for its real/generated pair; XeSS manages its own queue
+/// and deliberately clears the waitable-object flag.
+pub(crate) const DXGI_MAX_FRAME_LATENCY: u32 = 2;
+
 /// Monotonic base-frame limiter for fixed-refresh frame generation.
 ///
 /// The SDK swapchains remain the presentation owners. This limiter only keeps
@@ -152,12 +157,6 @@ pub(crate) fn percentile(values: &[f64], percentile: f64) -> f64 {
     sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
 }
 
-/// DXGI queue depth, bounded to a conservative supported range.
-#[cfg(test)]
-pub(crate) fn latency_depth(multiplier: u32) -> u32 {
-    multiplier.saturating_add(1).clamp(2, 16)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,16 +207,6 @@ mod tests {
             20.0 - schedule[2],
         ];
         assert!(judder_stddev(&intervals) < 1e-9);
-    }
-
-    #[test]
-    fn latency_depth_is_bounded() {
-        assert_eq!(latency_depth(0), 2);
-        assert_eq!(latency_depth(1), 2);
-        assert_eq!(latency_depth(2), 3);
-        assert_eq!(latency_depth(15), 16);
-        assert_eq!(latency_depth(100), 16);
-        assert_eq!(latency_depth(u32::MAX), 16);
     }
 
     #[test]
