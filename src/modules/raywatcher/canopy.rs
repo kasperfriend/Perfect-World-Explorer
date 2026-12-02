@@ -73,10 +73,12 @@ pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
 /// A zero strength removes occlusion contrast (visibility approaches 1); values
 /// above one darken partially attenuated map samples while preserving hard blockers.
 pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
-    if !strength.is_finite() || strength <= 0.0 {
-        return 1.0;
-    }
-    visibility.clamp(0.0, 1.0).powf(strength.clamp(0.001, 8.0))
+    let exponent = if strength.is_finite() {
+        strength.clamp(0.001, 8.0)
+    } else {
+        1.0
+    };
+    visibility.clamp(0.0, 1.0).powf(exponent)
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const FOG_DENSITY_UNIT: f32 = 0.001;
@@ -2651,6 +2653,7 @@ mod tests {
         assert!((shaft_visibility_with_strength(0.5, 2.0) - 0.25).abs() < 1e-6);
         assert!((shaft_visibility_with_strength(0.5, 4.0) - 0.0625).abs() < 1e-6);
         assert!(shaft_visibility_with_strength(0.5, 0.0) > 0.999);
+        assert_eq!(shaft_visibility_with_strength(0.0, 0.0), 0.0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
