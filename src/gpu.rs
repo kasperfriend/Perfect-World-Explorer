@@ -5706,8 +5706,11 @@ impl Renderer {
             );
         let celestial_shafts = crate::sky_time::evaluate(camera.time_of_day, authored_rw)
             .map(|state| {
-                let sun_visible = state.sun_elevation > 0.03;
-                let moon_visible = !sun_visible && state.moon_elevation > 0.03;
+                let (sun_visible, moon_visible) =
+                    crate::modules::raywatcher::frame::celestial_shaft_visibility(
+                        state.sun_elevation,
+                        state.moon_elevation,
+                    );
                 crate::modules::raywatcher::frame::CelestialShafts {
                     sun_direction: Vec3::from_array(crate::sky_celestial::direction(
                         state.sun_elevation,
