@@ -2285,8 +2285,8 @@ mod tests {
             .next()
             .expect("fog layout body");
         assert!(fog_layout.contains("texture_entry("));
-        assert!(fog_layout.contains("texture_entry(20"));
-        assert!(fog_layout.contains("texture_entry(21"));
+        assert!(fog_layout.contains("\n                        20,"));
+        assert!(fog_layout.contains("\n                        21,"));
         assert!(fog_layout.contains("storage_entry(17"));
         assert!(!fog_layout.contains("storage_entry(15"));
         assert!(!fog_layout.contains("storage_entry(16"));
@@ -2335,11 +2335,14 @@ mod tests {
     #[test]
     fn dynamic_occlusion_uses_current_posed_character_and_populator_triangles() {
         let integration = include_str!("gpu.rs");
-        assert!(integration.contains("dynamic_vertices: &[[f32; 3]]"));
+        let host = include_str!("../../gpu.rs");
         assert!(integration.contains("walker_rt_verts,"));
         assert!(integration.contains("draw_dynamic_occluder_map("));
         assert!(integration.contains("dynamic_sun_depth_view"));
         assert!(integration.contains("dynamic_moon_depth_view"));
+        assert!(host.contains("walker_rt_triangles"));
+        assert!(host.contains("populator_rt_triangles"));
+        assert!(host.contains("raywatcher_dyn_rt_verts"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
