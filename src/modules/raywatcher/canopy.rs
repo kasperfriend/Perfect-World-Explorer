@@ -744,9 +744,9 @@ mod gpu {
                         ),
                         storage_entry(18, wgpu::TextureFormat::Rgba16Float),
                         storage_entry(19, wgpu::TextureFormat::R32Float),
-                        texture_entry(22, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                        texture_entry(23, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
-                        storage_entry(24, wgpu::TextureFormat::Rgba16Float),
+                        texture_entry(25, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                        texture_entry(26, wgpu::ShaderStages::COMPUTE, wgpu::TextureSampleType::Float { filterable: false }),
+                        storage_entry(27, wgpu::TextureFormat::Rgba16Float),
                     ],
                 });
 
@@ -1168,15 +1168,15 @@ mod gpu {
                         ),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 22,
+                        binding: 25,
                         resource: wgpu::BindingResource::TextureView(&self.targets.raw_shafts_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 23,
+                        binding: 26,
                         resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_read]),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 24,
+                        binding: 27,
                         resource: wgpu::BindingResource::TextureView(&self.targets.history_shafts_views[history_write]),
                     },
                 ],
@@ -1701,9 +1701,9 @@ fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 @group(0) @binding(19) var out_history_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(20) var dynamic_sun_map: texture_depth_2d;
 @group(0) @binding(21) var dynamic_moon_map: texture_depth_2d;
-@group(0) @binding(22) var raw_shafts: texture_2d<f32>;
-@group(0) @binding(23) var history_shafts: texture_2d<f32>;
-@group(0) @binding(24) var out_history_shafts: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(25) var raw_shafts: texture_2d<f32>;
+@group(0) @binding(26) var history_shafts: texture_2d<f32>;
+@group(0) @binding(27) var out_history_shafts: texture_storage_2d<rgba16float, write>;
 
 @vertex
 fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(position) vec4<f32> {
