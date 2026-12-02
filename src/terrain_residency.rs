@@ -354,7 +354,14 @@ impl Residency {
                     .map_err(|error| {
                         format!("terrain block ({x},{y}) level {level}: {error}")
                     });
-                    let _ = tx.send((order, x, y, level, cases, was_present, result));
+                    if tx
+                        .send((order, x, y, level, cases, was_present, result))
+                        .is_err()
+                    {
+                        eprintln!(
+                            "[TerrainStitch] result receiver closed while delivering block ({x},{y})"
+                        );
+                    }
                 }));
             }
             drop(tx);
