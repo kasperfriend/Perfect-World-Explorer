@@ -12397,6 +12397,10 @@ mod handoff_exit_tests {
             !windows_code.contains("publish_window_handle("),
             "the loading child must not publish a second top-level window"
         );
+        assert!(
+            windows_code.contains("[\"PerfectWorldExplorerLoading\", \"Window Class\"]"),
+            "host resizes must target render surfaces without stretching launcher controls"
+        );
 
         let gpu = include_str!("gpu.rs");
         assert!(
