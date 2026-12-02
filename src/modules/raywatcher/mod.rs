@@ -504,9 +504,16 @@ impl Raywatcher {
         ui.separator();
         ui.heading("Volumetric lighting (Raywatcher only)");
         ui.checkbox(&mut settings.canopy_fog_enabled, "Enable volumetric fog")
-            .on_hover_text("Ambient/environment fog only. This can be enabled or disabled independently of celestial light shafts.");
-        ui.checkbox(&mut settings.canopy_shafts_enabled, "Enable volumetric Sun/Moon light shafts")
-            .on_hover_text("Adds visible warm sunlight or cool moonlight beams through the participating medium. Works with fog or on its own; blockers shape the beams but do not provide their brightness.");
+            .on_hover_text(
+                "Ambient/environment fog only. This can be enabled or disabled independently of celestial light shafts.",
+            );
+        ui.checkbox(
+            &mut settings.canopy_shafts_enabled,
+            "Enable volumetric Sun/Moon light shafts",
+        )
+        .on_hover_text(
+            "Adds visible warm sunlight or cool moonlight beams through the participating medium. Works with fog or on its own; blockers shape the beams but do not provide their brightness.",
+        );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
             egui::ComboBox::from_id_source("raywatcher_canopy_quality")
@@ -529,11 +536,17 @@ impl Raywatcher {
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_density, 0.0..=3.0)
                 .text("Shaft medium density (×0.001)"),
-        ).on_hover_text("Independent scattering-medium density for the Sun/Moon beams; it does not change the ambient fog density.");
+        )
+        .on_hover_text(
+            "Independent scattering-medium density for the Sun/Moon beams; it does not change the ambient fog density.",
+        );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_brightness, 0.0..=32.0)
                 .text("Shaft brightness"),
-        ).on_hover_text("Scales directional in-scattered sunlight/moonlight only. Increase this to make warm/cold beams clearly visible without thickening the fog.");
+        )
+        .on_hover_text(
+            "Scales directional in-scattered sunlight/moonlight only. Increase this to make warm/cold beams clearly visible without thickening the fog.",
+        );
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
                 .text("Volume top height"),
