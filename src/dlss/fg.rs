@@ -140,7 +140,7 @@ struct FrameLatencyWaitable {
 }
 
 impl FrameLatencyWaitable {
-    fn new(swapchain: *mut IDXGISwapChain1) -> Self {
+    fn new(swapchain: *mut IDXGISwapChain1, queue_depth: u32) -> Self {
         unsafe {
             let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
             let query_hr = (*swapchain).QueryInterface(
@@ -157,14 +157,15 @@ impl FrameLatencyWaitable {
                 };
             }
 
-            // Two presents can be queued at once: enough for a real/generated
-            // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
-            // are paced by Present back-pressure as the queue drains.
-            let latency_hr = (*swapchain2)
-                .SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
+            // Queue one complete real/generated output group plus one spare
+            // backbuffer. The constructor has already probed BufferCount to
+            // generated_frames + 2, so this multiplier-aware depth never
+            // exceeds the accepted proxy's buffer count or DXGI's limit.
+            let queue_depth = queue_depth.clamp(2, 16);
+            let latency_hr = (*swapchain2).SetMaximumFrameLatency(queue_depth);
             if latency_hr < 0 {
                 crate::dlss::diag(&format!(
-                    "[DLSS FG] SetMaximumFrameLatency({}) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY
+                    "[DLSS FG] SetMaximumFrameLatency({queue_depth}) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
                 ));
                 (*swapchain2).Release();
                 return Self {
@@ -185,7 +186,7 @@ impl FrameLatencyWaitable {
             } else {
                 crate::dlss::diag(&format!(
                     "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: {})",
-                    crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
+                    queue_depth,
                 ));
                 Self {
                     handle: Some(handle),
@@ -354,7 +355,7 @@ impl DlssFrameGeneration {
         let desc = prepared.desc;
         let handover = prepared.report;
         // The shared descriptor includes DXGI's waitable-object flag. This
-        // direct NGX integration owns the handle and caps the queue at two.
+        // direct NGX integration owns the handle and caps the queue to one complete output group plus a spare.
         // `prepare` already probed this exact buffer count. Do not silently
         // increase it after the probe: the SDK must receive a description that
         // DXGI actually accepted.
@@ -382,7 +383,10 @@ impl DlssFrameGeneration {
             ));
         }
         let buffer_count = desc.BufferCount.max(2);
-        let frame_latency_waitable = FrameLatencyWaitable::new(swapchain);
+        let frame_latency_waitable = FrameLatencyWaitable::new(
+            swapchain,
+            crate::framegen_pacing::latency_depth(generated_frames + 1),
+        );
 
         // NGX Core (`nvngx.dll`, from the driver) initialises once for the
         // device and loads the vendored `nvngx_dlssg.dll` itself; the snippet is
