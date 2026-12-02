@@ -26,6 +26,10 @@
 //! sequencing rule the viewer must keep — one snapshot, five submissions, no
 //! per-view rebuild — by re-reading the storage after every pass.
 use wgpu::util::DeviceExt;
+// The production staging helper tracks GPU textures and buffers.
+#[path = "../mem_stats.rs"]
+#[allow(dead_code)]
+mod mem_stats;
 #[path = "../terrain_sampling.rs"]
 #[allow(dead_code)]
 mod terrain_sampling;
