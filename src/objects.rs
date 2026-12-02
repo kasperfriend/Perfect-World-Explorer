@@ -89,7 +89,7 @@ pub struct ResidencyStats {
     pub budget_bytes: u64,
 }
 struct CacheEntry {
-    tex: Texture,
+    tex: Arc<Texture>,
     last_used: u64,
     bytes: usize,
 }
@@ -142,7 +142,7 @@ impl TextureCache {
     }
     pub fn get(&self, name: &str) -> Option<&Texture> {
         let hash = self.by_name.get(name)?;
-        Some(&self.by_hash.get(hash)?.tex)
+        Some(self.by_hash.get(hash)?.tex.as_ref())
     }
     /// Marks a reference as used by the current batch (pins its content).
     pub fn touch(&mut self, name: &str) {
@@ -157,6 +157,13 @@ impl TextureCache {
     /// recorded (deduplication). Evicts unpinned LRU entries afterwards
     /// until the byte budget holds again.
     pub fn store(&mut self, name: String, tex: Texture) {
+        self.store_shared(name, Arc::new(tex));
+    }
+    pub fn get_shared(&self, name: &str) -> Option<Arc<Texture>> {
+        let hash = self.by_name.get(name)?;
+        Some(Arc::clone(&self.by_hash.get(hash)?.tex))
+    }
+    pub fn store_shared(&mut self, name: String, tex: Arc<Texture>) {
         let bytes = tex.rgba.len() + tex.width * tex.height / 1024;
         let hash = content_hash(&tex);
         if self.by_hash.contains_key(&hash) {
@@ -224,6 +231,30 @@ impl TextureCache {
         }
     }
 }
+
+/// Decoded scenery textures shared between map-specific Objects instances.
+const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 192 * 1024 * 1024;
+static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>> =
+    std::sync::OnceLock::new();
+
+fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
+    let cache = GLOBAL_TEXTURE_CACHE.get()?;
+    let mut cache = cache.lock().ok()?;
+    cache.begin_batch();
+    cache.touch(key);
+    cache.get_shared(key)
+}
+
+fn global_texture_insert(key: String, texture: Arc<Texture>) {
+    let cache = GLOBAL_TEXTURE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET))
+    });
+    if let Ok(mut cache) = cache.lock() {
+        cache.begin_batch();
+        cache.store_shared(key, texture);
+    }
+}
+
 /// One register row for a texture reference the client could not have
 /// loaded either, or that this renderer refuses by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,6 +371,7 @@ pub struct Objects {
     /// Source stamp shared by all map loads using the same scenery archive.
     /// It prevents stale parsed models from surviving a client patch.
     model_cache_namespace: Option<String>,
+    texture_cache_namespace: Option<String>,
     /// Canonical in-memory keys built once instead of formatting and lowercasing
     /// the same placement path on every streamed batch.
     model_names: Vec<String>,
@@ -570,6 +602,13 @@ impl Objects {
         }
         let lit_path = element.join("litmodels.pck");
         let model_cache_namespace = model_cache_namespace(&lit_path);
+        let texture_cache_namespace = match (
+            model_cache_namespace(&lit_path),
+            model_cache_namespace(&element.join("building.pck")),
+        ) {
+            (Some(lit), Some(building)) => Some(format!("{lit}|{building}")),
+            _ => None,
+        };
         let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
         let (texfile, texentries, tex_archive_error) =
             open_optional_archive(&element.join("building.pck"));
@@ -601,6 +640,7 @@ impl Objects {
         Ok(Self {
             ornaments,
             model_cache_namespace,
+            texture_cache_namespace,
             model_names,
             models: HashMap::new(),
             cache: TextureCache::new(tex_budget_bytes()),
@@ -990,7 +1030,11 @@ impl Objects {
                 for (key, res) in batch {
                     match res {
                         Ok(texture) => {
-                            self.cache.store(key, texture);
+                            let texture = Arc::new(texture);
+                            if let Some(global_key) = self.global_texture_key(&key) {
+                                global_texture_insert(global_key, Arc::clone(&texture));
+                            }
+                            self.cache.store_shared(key, texture);
                         }
                         Err(err) => {
                             self.register(
@@ -1033,6 +1077,13 @@ impl Objects {
     fn resolve_texture_job(&mut self, raw: &str) -> Option<PendingTexture> {
         let resolution = self.resolver.resolve(raw);
         let key = normalize(raw);
+        if !self.cache.contains(&key) {
+            if let Some(global_key) = self.global_texture_key(&key) {
+                if let Some(texture) = global_texture_get(&global_key) {
+                    self.cache.store_shared(key.clone(), texture);
+                }
+            }
+        }
         match resolution {
             Resolution::Trivial => None,
             Resolution::ShaderRegistry { key: registry_key } => {
@@ -1135,6 +1186,17 @@ impl Objects {
                 }
                 Some(PendingTexture::Disk { key, path })
             }
+        }
+    }
+    fn global_texture_key(&self, key: &str) -> Option<String> {
+        let namespace = self.texture_cache_namespace.as_deref()?;
+        match self.resolver.resolve(key) {
+            Resolution::Archive { mount, key } => Some(format!("{namespace}|archive:{mount}|{key}")),
+            Resolution::Disk { path } => {
+                let stamp = model_cache_namespace(&path)?;
+                Some(format!("{namespace}|disk:{stamp}"))
+            }
+            _ => None,
         }
     }
     fn load_from_archive(&mut self, mount: usize, key: &str) -> Result<(), String> {
