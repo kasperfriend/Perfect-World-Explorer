@@ -2924,7 +2924,12 @@ mod tests {
         );
         assert_eq!(
             LatencyMode::ALL,
-            [LatencyMode::Auto, LatencyMode::Vsync, LatencyMode::Xell, LatencyMode::Vrr]
+            [
+                LatencyMode::Auto,
+                LatencyMode::Vsync,
+                LatencyMode::Xell,
+                LatencyMode::Vrr
+            ]
         );
         // VSync and explicit VRR presentation never create a separate XeLL
         // context, whatever frame generation is selected.
