@@ -700,6 +700,9 @@ pub struct FrameParams {
     pub sun: Sun,
     /// Actual ephemeris directions, not an inferred opposite-sun direction.
     pub celestial_shafts: CelestialShafts,
+    /// Un-dimmed environment radiance for isotropic volumetric fog scattering.
+    /// Surface ambient may be darkened independently for night-time GI/shading.
+    pub fog_ambient: Vec3,
     pub lighting: LightingRecord,
     /// Reflection ray budget per pixel.
     pub bounces: u32,
@@ -1026,6 +1029,7 @@ mod tests {
             history_valid: 1,
             sun: Sun::from_lighting(&lighting()),
             celestial_shafts: CelestialShafts::default(),
+            fog_ambient: lighting().environment(),
             lighting: lighting(),
             bounces: 1,
             samples: 1,
@@ -1077,6 +1081,7 @@ mod tests {
             history_valid: 1,
             sun: Sun::from_lighting(&lighting()),
             celestial_shafts: CelestialShafts::default(),
+            fog_ambient: lighting().environment(),
             lighting: lighting(),
             bounces: 0,
             samples: 1,
@@ -1423,11 +1428,8 @@ mod tests {
         let authored = [0.6, -0.4, 0.8];
         let twilight = crate::sky_time::evaluate(20.5, authored).unwrap();
         assert!(twilight.sun_elevation > 0.0);
-        assert!(
-            twilight.sun_elevation < crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS
-        );
-        let (_, colour, intensity, is_moon) =
-            tracked_celestial_light(20.5, authored, None);
+        assert!(twilight.sun_elevation < crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS);
+        let (_, colour, intensity, is_moon) = tracked_celestial_light(20.5, authored, None);
         assert!(is_moon, "the solar source must already be off");
         assert_eq!(intensity, 0.02);
         assert_eq!(colour, Vec3::new(0.01, 0.015, 0.025));
