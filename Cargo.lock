@@ -1778,7 +1778,6 @@ name = "perfect-world-explorer"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "crc32fast",
  "d3d12",
  "egui",
  "egui-wgpu",
