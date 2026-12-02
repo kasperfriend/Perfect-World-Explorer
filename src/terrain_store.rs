@@ -1492,6 +1492,11 @@ mod tests {
         let one = source_identity(header, &sub, &names).unwrap();
         assert_eq!(one.len(), 64, "sha-256 as hex");
         assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(source_identity(header, &sub, &names).unwrap(), one,
+            "an unchanged metadata stamp must reuse the full source identity");
+        assert!(fs::read_dir(&sub).unwrap().any(|entry| {
+            entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
+        }), "the fast identity stamp must be persisted beside the source");
         write(b"second payload");
         let two = source_identity(header, &sub, &names).unwrap();
         assert_ne!(one, two, "the subterrain bytes must change the identity");
