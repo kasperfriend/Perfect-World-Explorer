@@ -647,7 +647,7 @@ impl Objects {
             return Err("scenery placements from multiple map namespaces were mixed".into());
         }
         let lit_path = element.join("litmodels.pck");
-        let model_cache_namespace = model_cache_namespace(&lit_path);
+        let lit_model_cache_namespace = model_cache_namespace(&lit_path);
         let lit_stamp = model_cache_namespace(&lit_path);
         let building_stamp = model_cache_namespace(&element.join("building.pck"));
         let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
@@ -682,7 +682,7 @@ impl Objects {
         );
         Ok(Self {
             ornaments,
-            model_cache_namespace,
+            model_cache_namespace: lit_model_cache_namespace,
             texture_cache_namespace,
             model_names,
             models: HashMap::new(),
@@ -784,7 +784,7 @@ impl Objects {
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
             missing_models.retain(|(_, name, _entry)| {
-                let key = format!("{namespace}|{name}");
+                let key = format!("{namespace}|{}|{name}", self.litmodel_map_id.to_ascii_lowercase());
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
                     false
@@ -857,7 +857,7 @@ impl Objects {
                         Ok(model) => {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
-                                let key = format!("{namespace}|{name}");
+                                let key = format!("{namespace}|{}|{name}", self.litmodel_map_id.to_ascii_lowercase());
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
@@ -1221,7 +1221,7 @@ impl Objects {
             }
         }
     }
-    fn global_texture_key(&self, key: &str) -> Option<String> {
+    fn global_texture_key(&mut self, key: &str) -> Option<String> {
         let namespace = self.texture_cache_namespace.as_deref()?;
         match self.resolver.resolve(key) {
             Resolution::Archive { mount, key } => Some(format!("{namespace}|archive:{mount}|{key}")),
@@ -1289,6 +1289,7 @@ impl Objects {
     pub fn get(&self, idx: usize) -> Option<&bmd::Model> {
         self.models
             .get(&litmodel_key(&self.ornaments.get(idx)?.path))
+            .map(Arc::as_ref)
     }
     /// How the ornament set resolved: models that can draw, names this client
     /// cannot resolve, and the first few reasons.
