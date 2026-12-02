@@ -6,6 +6,7 @@ license = "GPL-2.0-or-later"
 
 [dependencies]
 flate2 = "1"
+crc32fast = "=1.5.3"
 png = "0.17"
 minifb = { version = "0.27", default-features = false, features = ["x11"] }
 naga = { version = "0.19.2", features = ["wgsl-in", "spv-out"] }

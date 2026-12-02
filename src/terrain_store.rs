@@ -26,7 +26,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Record {
     offset: u64,
     size: usize,
-    hash: [u8; 32],
+    crc32: u32,
 }
 struct Page {
     heights: Vec<f32>,
@@ -209,12 +209,12 @@ impl Reader {
             .take((cells * 7 + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("terrain cache block {id}: {e}; restart to rebuild cache"))?;
-        if bytes.len() != cells * 7 || <[u8; 32]>::from(Sha256::digest(&bytes)) != record.hash {
+        if bytes.len() != cells * 7 || crc32fast::hash(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
             ));
         }
-        let page = Arc::new(decode(&bytes, d.side));
+        let page = Arc::new(decode(bytes, d.side));
         let size = page.bytes();
         while d.hot.stats.resident_bytes + size > d.hot.stats.budget_bytes
             && !d.hot.pages.is_empty()
@@ -310,9 +310,8 @@ fn encode(heights: &[f32], normals: &[[i8; 3]], side: usize) -> Vec<u8> {
     }
     out
 }
-fn decode(bytes: &[u8], side: usize) -> Page {
+fn decode(mut raw: Vec<u8>, side: usize) -> Page {
     let cells = side * side;
-    let mut raw = bytes.to_vec();
     for plane in 0..7 {
         for y in 0..side {
             let mut previous = 0;
@@ -344,7 +343,7 @@ fn decode(bytes: &[u8], side: usize) -> Page {
 /// so the sequential writer never blocks on single-threaded zlib/SHA-256.
 pub struct EncodedBlock {
     packed: Vec<u8>,
-    hash: [u8; 32],
+    crc32: u32,
 }
 
 /// Pure per-block XOR plane encoding + SHA-256 + fast zlib compression.
@@ -358,11 +357,11 @@ pub fn encode_block(
         return Err("invalid terrain cache block".into());
     }
     let raw = encode(heights, normals, side);
-    let hash = Sha256::digest(&raw).into();
+    let crc32 = crc32fast::hash(&raw);
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
     encoder.write_all(&raw).map_err(|e| e.to_string())?;
     let packed = encoder.finish().map_err(|e| e.to_string())?;
-    Ok(EncodedBlock { packed, hash })
+    Ok(EncodedBlock { packed, crc32 })
 }
 
 pub struct Builder {
@@ -562,7 +561,7 @@ impl Builder {
         self.records[id] = Some(Record {
             offset,
             size: encoded.packed.len(),
-            hash: encoded.hash,
+            crc32: encoded.crc32,
         });
         Ok(())
     }
@@ -734,7 +733,7 @@ impl Drop for Builder {
 /// Magic of the warm-start index that sits beside a pages object.
 const MANIFEST_MAGIC: &[u8; 8] = b"PWTIDX01";
 /// Index layout version. A bump invalidates old indexes (pages are rebuilt).
-const MANIFEST_VERSION: u64 = 1;
+const MANIFEST_VERSION: u64 = 2;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -847,17 +846,16 @@ fn parse_manifest(bytes: &[u8], width: usize, height: usize, side: usize) -> Opt
     for _ in 0..expected {
         let offset = take_u64(body, &mut pos)?;
         let size = take_u64(body, &mut pos)?;
-        let hash_end = pos.checked_add(32)?;
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(body.get(pos..hash_end)?);
-        pos = hash_end;
+        let crc_end = pos.checked_add(4)?;
+        let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);
+        pos = crc_end;
         if size == 0 || size > usize::MAX as u64 {
             return None;
         }
         records.push(Record {
             offset,
             size: size as usize,
-            hash,
+            crc32,
         });
     }
     if pos != body.len() {
@@ -880,7 +878,7 @@ fn write_manifest(
         return Err("invalid terrain cache names".into());
     }
     let mut out = Vec::with_capacity(
-        MANIFEST_MAGIC.len() + 44 + pages_name.len() + pages_digest.len() + records.len() * 48,
+        MANIFEST_MAGIC.len() + 44 + pages_name.len() + pages_digest.len() + records.len() * 20,
     );
     out.extend_from_slice(MANIFEST_MAGIC);
     out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
@@ -899,7 +897,7 @@ fn write_manifest(
     for record in records {
         out.extend_from_slice(&record.offset.to_le_bytes());
         out.extend_from_slice(&(record.size as u64).to_le_bytes());
-        out.extend_from_slice(&record.hash);
+        out.extend_from_slice(&record.crc32.to_le_bytes());
     }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(digest.as_slice());
@@ -1130,7 +1128,7 @@ mod tests {
             .map(|i| f32::from_bits(bits[i % bits.len()]))
             .collect();
         let n: Vec<_> = (0..16).map(|i| [i as i8 - 8, -128, 127]).collect();
-        let p = decode(&encode(&h, &n, 4), 4);
+        let p = decode(encode(&h, &n, 4), 4);
         assert_eq!(
             p.heights.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
             h.iter().map(|f| f.to_bits()).collect::<Vec<_>>()
