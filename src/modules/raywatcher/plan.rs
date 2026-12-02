@@ -944,6 +944,8 @@ mod tests {
         s.ambient_strength = -4.;
         s.bounce_strength = 9.;
         s.reflection_roughness_cutoff = 7.;
+        s.canopy_shaft_density = 99.0;
+        s.canopy_shaft_brightness = f32::NAN;
         s.sanitise();
         assert_eq!(s.bounces, BOUNCES_RANGE.1);
         assert_eq!(s.samples, SAMPLES_RANGE.0);
@@ -953,6 +955,9 @@ mod tests {
         assert_eq!(s.ambient_strength, 0.);
         assert_eq!(s.bounce_strength, 2.);
         assert_eq!(s.reflection_roughness_cutoff, 1.);
+        assert_eq!(s.canopy_shaft_density, 3.0);
+        assert_eq!(s.canopy_shaft_brightness, 6.0);
+        assert!(!s.canopy_fog_enabled && !s.canopy_shafts_enabled);
     }
 
     #[test]
