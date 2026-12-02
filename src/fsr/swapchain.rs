@@ -309,6 +309,7 @@ pub(crate) fn prepare(
     height: u32,
     backbuffer_format: DXGI_FORMAT,
     preferred_buffer_count: u32,
+    prefer_tearing: bool,
 ) -> Result<Prepared, String> {
     let (raw_device, raw_queue) = super::raw_dx12(device)?;
     let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -333,7 +334,19 @@ pub(crate) fn prepare(
     }
 
     let fullscreen = windowed_fullscreen();
-    let list = candidates(width, height, backbuffer_format, preferred_buffer_count);
+    let mut list = candidates(width, height, backbuffer_format, preferred_buffer_count);
+    if prefer_tearing {
+        // Probe the VRR-capable descriptors first. DXGI rejects them on
+        // systems that do not support tearing, after which the ordinary FIFO
+        // descriptors remain available as a safe fallback.
+        list.sort_by_key(|candidate| {
+            if candidate.desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0 {
+                0
+            } else {
+                1
+            }
+        });
+    }
     let mut report = String::new();
     let mut attempts = 0u32;
     let mut last_hr: Option<i32> = None;
