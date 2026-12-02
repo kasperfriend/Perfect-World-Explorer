@@ -37,7 +37,8 @@
 //! One app frame becomes a group of presents: the real frame followed by
 //! each generated frame, all using `Present(1, 0)` (sync interval 1). Every
 //! generated frame therefore consumes its own VSync interval. The swapchain
-//! keeps DXGI's frame-latency waitable object and caps queued presents at two;
+//! keeps DXGI's frame-latency waitable object and caps queued presents to one
+//! multiplier-sized output group plus a spare backbuffer;
 //! the app waits before starting each rendered frame. This allows a real/frame
 //! pair while keeping CPU run-ahead shallow; larger generated groups are paced
 //! by DXGI back-pressure as queue slots become available. NVIDIA's published
@@ -355,8 +356,9 @@ impl DlssFrameGeneration {
         let desc = prepared.desc;
         let handover = prepared.report;
         // The shared descriptor includes DXGI's waitable-object flag. This
-        // direct NGX integration owns the handle and caps the queue to one complete output group plus a spare.
-        // `prepare` already probed this exact buffer count. Do not silently
+        // direct NGX integration owns the handle and caps the queue to one
+        // complete output group plus a spare backbuffer. `prepare` already
+        // probed this exact buffer count. Do not silently
         // increase it after the probe: the SDK must receive a description that
         // DXGI actually accepted.
         let mut fullscreen = prepared.fullscreen;
