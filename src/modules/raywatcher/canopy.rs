@@ -2603,7 +2603,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn fog_and_directional_shafts_use_separate_temporal_and_composite_layers() {
+    fn fog_and_directional_shafts_keep_separate_histories_with_fused_composite() {
         let source = include_str!("canopy.rs");
         assert!(source.contains("raw_shafts: crate::mem_stats::TrackedGpuTexture"));
         assert!(source.contains("history_shafts: [crate::mem_stats::TrackedGpuTexture; 2]"));
@@ -2616,6 +2616,13 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("if temporal.flags.x != 0u {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("shaft_scatter += shaft_value.rgb * weight"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fog_value.rgb + shaft_value.rgb"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
+            "let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);"
+        ));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
+            "let radiance = (fog_scatter + shaft_scatter) / weight_sum;"
+        ));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(radiance, fog_opacity)"));
         assert!(source.contains("entry_point: \"fs\""));
         assert!(source.contains("composite_pipeline"));
         assert!(source.contains("pass.set_pipeline(composite_pipeline);"));
