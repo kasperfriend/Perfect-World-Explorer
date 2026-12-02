@@ -281,6 +281,18 @@ pub(crate) fn max_base_fps(refresh_hz: f64, multiplier: u32, vrr_margin_hz: f64)
     ((refresh_hz - margin).max(0.0)) / f64::from(multiplier)
 }
 
+/// Maximum number of presents DXGI may queue for a DLSS output group.
+///
+/// The direct NGX swapchain has `generated_frames + 2` backbuffers: room for
+/// the complete real/generated group and one spare render target. Set the
+/// waitable queue to the same depth, bounded by DXGI's 16-frame limit, so
+/// higher multipliers do not serialize every generated Present behind a
+/// two-frame queue. FSR keeps its documented two-buffer proxy limit, and XeSS
+/// clears this waitable flag because its SDK owns the queue.
+pub(crate) fn latency_depth(multiplier: u32) -> u32 {
+    multiplier.saturating_add(1).clamp(2, 16)
+}
+
 /// Even target offsets, in milliseconds, for the generated frames in one
 /// group. `multiplier` is the total displayed/base ratio: x2 has one generated
 /// frame, x3 has two, and so on. The real frame is at t=0; the next real frame
@@ -349,6 +361,21 @@ mod tests {
     #[test]
     fn fixed_60_hz_x2_cap() {
         assert!((max_base_fps(60.0, 2, 0.0) - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dlss_queue_depth_tracks_the_complete_output_group() {
+        // x2/x3/x4/x6 output groups need 3/4/5/7 swapchain presents queued.
+        for (multiplier, expected) in [(2, 3), (3, 4), (4, 5), (6, 7)] {
+            assert_eq!(latency_depth(multiplier), expected);
+            assert_eq!(
+                latency_depth(multiplier),
+                multiplier + 1,
+                "the direct NGX proxy has generated_frames + 2 buffers"
+            );
+        }
+        assert_eq!(latency_depth(0), 2);
+        assert_eq!(latency_depth(u32::MAX), 16);
     }
 
     #[test]
