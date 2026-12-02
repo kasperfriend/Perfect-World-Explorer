@@ -1929,9 +1929,20 @@ pub fn support_latency(
             } else if gpu.cpu_fallback || !gpu.backend.eq_ignore_ascii_case("dx12") {
                 Support::Disabled("VRR proxy presentation requires a real DX12 GPU".to_string())
             } else {
-                Support::Available(
-                    "Uses DXGI tearing presentation on the FSR/XeSS proxy swapchain; select only on a VRR-capable display",
-                )
+                let framegen_support =
+                    support_framegen(frame_generation, UpscaleMethod::Off, gpu, sdk);
+                if !framegen_support.is_available() {
+                    Support::Disabled(
+                        framegen_support
+                            .reason()
+                            .unwrap_or("The selected frame-generation SDK is unavailable")
+                            .to_string(),
+                    )
+                } else {
+                    Support::Available(
+                        "Uses DXGI tearing presentation on the FSR/XeSS proxy swapchain; select only on a VRR-capable display",
+                    )
+                }
             }
         }
         LatencyMode::Xell => {
