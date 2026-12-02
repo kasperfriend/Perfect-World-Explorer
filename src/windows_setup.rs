@@ -1671,8 +1671,11 @@ impl LoadingWindow {
             }
         }
         let host = host_window;
-        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        // Raw Win32 handles are not Send. Transfer the opaque handle value
+        // across the thread boundary, then reconstruct the pointer on its owner.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
         let thread = std::thread::spawn(move || unsafe {
+            let instance = instance as Hwnd;
             let class = wide("PerfectWorldExplorerLoading");
             let text = wide("Perfect World Explorer — Loading");
             let wc = WindowClass {
