@@ -1515,7 +1515,7 @@ mod gpu {
             self.active = true;
             if frame.frame % 60 == 0 {
                 eprintln!(
-                    "[Raywatcher][Canopy] frame={} fog_encode_cpu_ms={:.3} shaft_map_encode_cpu_ms={:.3} pipeline_compile_ms={:.3} (GPU pass durations are in TimingFrame telemetry when timestamp queries are available)",
+                    "[Raywatcher][Canopy] frame={} volume_encode_cpu_ms={:.3} shaft_map_encode_cpu_ms={:.3} pipeline_compile_ms={:.3} (GPU pass durations are in TimingFrame telemetry when timestamp queries are available)",
                     frame.frame, fog_cpu_ms, shaft_cpu_ms, self.pipeline_compile_ms
                 );
             }
