@@ -8946,10 +8946,10 @@ pub fn run(
                             );
                         }
                     }
-                    // The cap is automatic for fixed refresh. When the user
-                    // explicitly selects VRR, FSR/XeSS use their documented
-                    // proxy-swapchain tearing path only if DXGI accepted a
-                    // tearing-enabled descriptor. DLSS remains FIFO.
+                    // Auto uses NVIDIA's positive per-display VRR signal;
+                    // explicit VRR is the cross-vendor override. FSR/XeSS use
+                    // tearing only when DXGI accepted a flagged proxy descriptor.
+                    // DLSS remains FIFO under its direct NGX present contract.
                     let pacing_wait_started = timing_enabled.then(Instant::now);
                     let frame_cap_wait_ms = frame_pacer.wait();
                     // FSR Frame Generation exposes DXGI's frame-latency
