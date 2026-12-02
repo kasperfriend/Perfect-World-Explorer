@@ -9820,7 +9820,9 @@ pub fn run(
                                         page.vertices.len(),
                                         page.indices.len(),
                                         page.atlas.len(),
-                                        page.compressed_atlas.as_ref().map_or(0, |atlas| atlas.total_bytes),
+                                        page.compressed_atlas
+                                            .as_ref()
+                                            .map_or(0, |atlas| atlas.total_bytes),
                                         page.shared_atlas,
                                         page.used_height,
                                         renderer.world_pages.len()
