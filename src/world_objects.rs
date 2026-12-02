@@ -1773,7 +1773,7 @@ impl WorldPageMeta {
             page_min: page.page_min,
             page_max: page.page_max,
             page_has_sdr: page.page_has_sdr,
-        }
+        })
     }
 }
 fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
@@ -1782,6 +1782,81 @@ fn framegen_world_upload_diag(frame_id: Option<u64>, stage: &str) {
             "[FSR FG] frame {frame_id} world GPU page upload: {stage}"
         ));
     }
+}
+
+/// Allocate an unmapped GPU-local buffer and schedule its initial data on the
+/// normal graphics queue. Unlike DeviceExt::create_buffer_init, this avoids
+/// mapping the destination immediately after allocation, where failed backend
+/// allocations can surface as a mapped-range panic.
+fn create_world_geometry_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+    diagnostic_frame: Option<u64>,
+) -> Result<wgpu::Buffer, String> {
+    let alignment = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    let padded_len = contents
+        .len()
+        .checked_add(alignment - 1)
+        .ok_or_else(|| format!("{label}: buffer byte length overflow"))?
+        & !(alignment - 1);
+    let padded_len = padded_len.max(alignment);
+    let size = padded_len as u64;
+    let max_size = device.limits().max_buffer_size;
+    if size > max_size {
+        return Err(format!(
+            "{label}: {size} bytes exceed device max_buffer_size {max_size}"
+        ));
+    }
+
+    let mut padded_contents = Vec::new();
+    let upload_contents = if contents.len() == padded_len {
+        contents
+    } else {
+        padded_contents.reserve(padded_len);
+        padded_contents.extend_from_slice(contents);
+        padded_contents.resize(padded_len, 0);
+        padded_contents.as_slice()
+    };
+
+    framegen_world_upload_diag(
+        diagnostic_frame,
+        &format!(
+            "{label}: unmapped allocation begin (data={} bytes, allocation={} bytes, max={max_size})",
+            contents.len(),
+            size
+        ),
+    );
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    framegen_world_upload_diag(
+        diagnostic_frame,
+        &format!("{label}: unmapped allocation returned; queue write begin"),
+    );
+    queue.write_buffer(&buffer, 0, upload_contents);
+    device.poll(wgpu::Maintain::Poll);
+    let allocation_error = pollster::block_on(device.pop_error_scope());
+    let validation_error = pollster::block_on(device.pop_error_scope());
+    if let Some(error) = allocation_error.or(validation_error) {
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            &format!("{label}: wgpu allocation/write error: {error}"),
+        );
+        return Err(format!("{label}: {error}"));
+    }
+    framegen_world_upload_diag(
+        diagnostic_frame,
+        &format!("{label}: unmapped allocation and queue write accepted ({size} bytes)"),
+    );
+    Ok(buffer)
 }
 
 impl GpuPage {
@@ -1819,6 +1894,7 @@ impl GpuPage {
         page: Page,
     ) -> Self {
         Self::upload_traced(device, queue, layout, sampler, normal, reflected, page, None)
+            .expect("local world GPU page upload failed")
     }
 
     fn upload_traced(
@@ -1830,7 +1906,7 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         page: Page,
         diagnostic_frame: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         framegen_world_upload_diag(
             diagnostic_frame,
             &format!(
@@ -2002,6 +2078,7 @@ impl GpuPage {
         );
         Self::geometry(
             device,
+            queue,
             page,
             normal,
             reflected,
@@ -2023,7 +2100,7 @@ impl GpuPage {
         existing: &[Self],
         page: Page,
         diagnostic_frame: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         framegen_world_upload_diag(
             diagnostic_frame,
             &format!(
@@ -2048,6 +2125,7 @@ impl GpuPage {
             );
             Self::geometry(
                 device,
+                queue,
                 page,
                 Arc::clone(&source.normal),
                 Arc::clone(&source.reflected),
@@ -2092,6 +2170,7 @@ impl GpuPage {
 
     fn geometry(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         mut page: Page,
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
@@ -2099,8 +2178,7 @@ impl GpuPage {
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
         diagnostic_frame: Option<u64>,
-    ) -> Self {
-        use wgpu::util::DeviceExt;
+    ) -> Result<Self, String> {
         framegen_world_upload_diag(
             diagnostic_frame,
             "geometry: ray-tracing triangle extraction begin",
@@ -2139,11 +2217,24 @@ impl GpuPage {
             );
         }
         framegen_world_upload_diag(diagnostic_frame, "geometry: vertex-buffer creation begin");
-        let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("whole-world object vertices"),
-            contents: bytemuck::cast_slice(&page.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let vertex_contents = bytemuck::cast_slice(&page.vertices);
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            &format!(
+                "geometry: vertex payload prepared ({} vertices, {} bytes, stride {} bytes)",
+                page.vertices.len(),
+                vertex_contents.len(),
+                std::mem::size_of::<Vertex>()
+            ),
+        );
+        let vertex = create_world_geometry_buffer(
+            device,
+            queue,
+            "whole-world object vertices",
+            vertex_contents,
+            wgpu::BufferUsages::VERTEX,
+            diagnostic_frame,
+        )?;
         framegen_world_upload_diag(diagnostic_frame, "geometry: vertex-buffer creation completed; index-buffer creation begin");
         let index_format = page_index_format(page.vertices.len());
         let (index, index_bytes_saved) = match index_format {
@@ -2151,21 +2242,28 @@ impl GpuPage {
                 // The page vertex count proves every source index fits u16.
                 // Keep CPU indices u32 for RT extraction and world metadata.
                 let narrow: Vec<u16> = page.indices.iter().map(|&index| index as u16).collect();
+                let index = create_world_geometry_buffer(
+                    device,
+                    queue,
+                    "whole-world object indices (u16)",
+                    bytemuck::cast_slice(&narrow),
+                    wgpu::BufferUsages::INDEX,
+                    diagnostic_frame,
+                )?;
                 (
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("whole-world object indices (u16)"),
-                        contents: bytemuck::cast_slice(&narrow),
-                        usage: wgpu::BufferUsages::INDEX,
-                    }),
+                    index,
                     (narrow.len() * std::mem::size_of::<u16>()) as u64,
                 )
             }
             wgpu::IndexFormat::Uint32 => (
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("whole-world object indices (u32)"),
-                    contents: bytemuck::cast_slice(&page.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
+                create_world_geometry_buffer(
+                    device,
+                    queue,
+                    "whole-world object indices (u32)",
+                    bytemuck::cast_slice(&page.indices),
+                    wgpu::BufferUsages::INDEX,
+                    diagnostic_frame,
+                )?,
                 0,
             ),
         };
