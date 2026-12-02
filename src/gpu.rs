@@ -8850,6 +8850,16 @@ pub fn run(
                         || xess_framegen
                             .as_ref()
                             .is_some_and(|fg| fg.uses_vrr());
+                    // Recreate proxy contexts when the user changes the VRR
+                    // choice or the window moves into/out of exclusive mode.
+                    // Compare the requested policy, not the accepted flag, so
+                    // an unsupported system does not trigger a rebuild loop.
+                    let frame_generation_vrr_policy_changed = framegen
+                        .as_ref()
+                        .is_some_and(|fg| fg.requested_vrr() != prefer_vrr)
+                        || xess_framegen
+                            .as_ref()
+                            .is_some_and(|fg| fg.requested_vrr() != prefer_vrr);
                     let frame_generation_running = settings.frame_generation
                         != crate::FrameGenMethod::Off
                         && (framegen.is_some()
@@ -9148,6 +9158,7 @@ pub fn run(
                         .is_available();
                     let fg_extent_changed = multiplier_changed
                         || effective_multiplier_changed
+                        || frame_generation_vrr_policy_changed
                         || framegen.as_ref().is_some_and(|fg| {
                             fg.size() != (config.width, config.height)
                                 || fg.render_extent() != world_extent
@@ -9176,6 +9187,7 @@ pub fn run(
                         .is_available();
                     let xess_fg_extent_changed = multiplier_changed
                         || effective_multiplier_changed
+                        || frame_generation_vrr_policy_changed
                         || xess_framegen.as_ref().is_some_and(|fg| {
                             fg.size() != (config.width, config.height)
                                 || fg.render_extent() != world_extent
