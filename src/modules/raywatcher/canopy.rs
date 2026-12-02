@@ -2350,7 +2350,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 continue;
             }
             let delta = vec2<f32>(tap) - fog_pos;
-            let spatial = exp(-0.5 * dot(delta, delta));
+
             // Combine spatial and depth terms into one exponential.
             let depth_penalty = select(0.0, abs(center_depth - tap_depth) * 80.0, center_depth > 0.0);
             let weight = exp(-0.5 * dot(delta, delta) - depth_penalty);
@@ -2408,7 +2408,7 @@ fn fs_shafts(input: VOut) -> @location(0) vec4<f32> {
                 continue;
             }
             let delta = vec2<f32>(tap) - shaft_pos;
-            let spatial = exp(-0.5 * dot(delta, delta));
+
             // Same bilateral weighting as fog, with a single exponential.
             let depth_penalty = select(0.0, abs(center_depth - tap_depth) * 80.0, center_depth > 0.0);
             let weight = exp(-0.5 * dot(delta, delta) - depth_penalty);
