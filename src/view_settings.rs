@@ -1478,7 +1478,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         // Case and surrounding whitespace are tolerated like every other key.
         assert_eq!(
             ViewSettings::decode("latency=XE LL\n").latency,
-            LatencyMode::Vsync
+            LatencyMode::Auto
         );
         assert_eq!(
             ViewSettings::decode("latency= XeLL \n").latency,
