@@ -1,4 +1,69 @@
+use std::time::{Duration, Instant};
+
 //! Pure frame-generation pacing math. No platform or GPU dependencies.
+
+
+/// Monotonic base-frame limiter for fixed-refresh frame generation.
+///
+/// The SDK swapchains remain the presentation owners. This limiter only keeps
+/// the application from submitting real frames faster than the display can
+/// consume the real + generated group. On Windows, `Instant` is backed by
+/// QueryPerformanceCounter; the final sub-millisecond wait is a short spin to
+/// avoid coarse scheduler wakeups. It is disabled whenever frame generation
+/// is not actually running.
+#[derive(Debug, Default)]
+pub(crate) struct FramePacer {
+    period: Option<Duration>,
+    next_deadline: Option<Instant>,
+}
+
+impl FramePacer {
+    /// Set the target real-frame rate. Invalid or non-positive values disable
+    /// the limiter. A changed target starts a fresh interval, avoiding a burst
+    /// or a long wait after a refresh-rate / multiplier change.
+    pub(crate) fn set_target_fps(&mut self, fps: Option<f64>) {
+        let period = match fps {
+            Some(value) if value.is_finite() && value > 0.0 => {
+                Some(Duration::from_secs_f64(1.0 / value))
+            }
+            _ => None,
+        };
+        if self.period != period {
+            self.period = period;
+            self.next_deadline = None;
+        }
+    }
+
+    /// Wait until the next base-frame slot and return the actual wait in ms.
+    /// Missed slots are discarded rather than replayed as a catch-up burst.
+    pub(crate) fn wait(&mut self) -> f64 {
+        let Some(period) = self.period else {
+            self.next_deadline = None;
+            return 0.0;
+        };
+        let now = Instant::now();
+        let deadline = self.next_deadline.unwrap_or(now);
+        if deadline > now {
+            let coarse_deadline = deadline
+                .checked_sub(Duration::from_micros(750))
+                .unwrap_or(deadline);
+            if coarse_deadline > now {
+                std::thread::sleep(coarse_deadline - now);
+            }
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        }
+        let finished = Instant::now();
+        let candidate = deadline + period;
+        self.next_deadline = Some(if candidate > finished {
+            candidate
+        } else {
+            finished + period
+        });
+        finished.duration_since(now).as_secs_f64() * 1000.0
+    }
+}
 
 /// Requested pacing policy. `Auto` is resolved once the best-effort VRR
 /// detection result is known.
