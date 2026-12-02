@@ -1418,9 +1418,19 @@ impl FrameGeneration {
         } else {
             (1, 0)
         };
-        let hr = unsafe { (*sc).Present(sync_interval, present_flags) };
+        let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
+        if hr < 0 && self.allow_tearing {
+            super::diag(&format!(
+                "[FSR FG] VRR Present failed (HRESULT 0x{hr:08x}); retrying this proxy in FIFO mode"
+            ));
+            self.allow_tearing = false;
+            hr = unsafe { (*sc).Present(1, 0) };
+        }
         if hr < 0 {
-            super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
+            drop(backbuffer);
+            return Err(format!(
+                "FSR FG Present failed after FIFO fallback (HRESULT 0x{hr:08x})"
+            ));
         }
         drop(backbuffer);
         self.frame_index += 1;
