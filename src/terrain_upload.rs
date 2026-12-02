@@ -92,14 +92,19 @@ impl TextureStager {
             self.flush(device, queue);
         }
 
+        // Reuse the staging allocation without clearing bytes that the
+        // payload immediately overwrites. Only row padding must be initialized
+        // because wgpu copies the full 256-byte-aligned row pitch.
         self.scratch.resize(padded_size, 0);
-        self.scratch.fill(0);
         for layer in 0..depth {
             for row in 0..rows_per_image {
                 let source = layer * source_layer + row * bytes_per_row;
                 let destination = layer * padded_layer + row * padded_row;
-                self.scratch[destination..destination + bytes_per_row]
+                let row_end = destination + bytes_per_row;
+                let padded_end = destination + padded_row;
+                self.scratch[destination..row_end]
                     .copy_from_slice(&data[source..source + bytes_per_row]);
+                self.scratch[row_end..padded_end].fill(0);
             }
         }
         let offset = self.offset;
