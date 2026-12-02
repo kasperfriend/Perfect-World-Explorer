@@ -52,10 +52,7 @@ impl Resident {
         self.heights.capacity() * 4 + self.normals.capacity() * 3 + std::mem::size_of::<Resident>()
     }
 }
-struct Entry {
-    page: Arc<Page>,
-    used: u64,
-}
+struct Entry { page: Arc<Page>, previous: Option<usize>, next: Option<usize> }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub resident_bytes: usize,
@@ -65,10 +62,30 @@ pub struct Stats {
     pub evictions: usize,
     pub metadata_bytes: usize,
 }
-struct Hot {
-    pages: HashMap<usize, Entry>,
-    clock: u64,
-    stats: Stats,
+struct Hot { pages: HashMap<usize, Entry>, oldest: Option<usize>, newest: Option<usize>, stats: Stats }
+impl Hot {
+    fn touch(&mut self, id: usize) {
+        if self.newest == Some(id) { return; }
+        let Some((previous, next)) = self.pages.get(&id).map(|e| (e.previous, e.next)) else { return; };
+        if let Some(p) = previous { self.pages.get_mut(&p).unwrap().next = next; } else { self.oldest = next; }
+        if let Some(n) = next { self.pages.get_mut(&n).unwrap().previous = previous; }
+        let tail = self.newest;
+        let e = self.pages.get_mut(&id).unwrap(); e.previous = tail; e.next = None;
+        if let Some(tail) = tail { self.pages.get_mut(&tail).unwrap().next = Some(id); } else { self.oldest = Some(id); }
+        self.newest = Some(id);
+    }
+    fn insert_mru(&mut self, id: usize, page: Arc<Page>) {
+        let previous = self.newest;
+        self.pages.insert(id, Entry { page, previous, next: None });
+        if let Some(p) = previous { self.pages.get_mut(&p).unwrap().next = Some(id); } else { self.oldest = Some(id); }
+        self.newest = Some(id);
+    }
+    fn pop_lru(&mut self) -> Option<Entry> {
+        let id = self.oldest?; let entry = self.pages.remove(&id)?;
+        self.oldest = entry.next;
+        if let Some(n) = self.oldest { self.pages.get_mut(&n).unwrap().previous = None; } else { self.newest = None; }
+        Some(entry)
+    }
 }
 struct Disk {
     file: File,
@@ -147,6 +164,8 @@ impl Heights {
         if let Data::Disk(d) = &self.0.data {
             let mut d = d.lock().unwrap();
             d.hot.pages.clear();
+            d.hot.oldest = None;
+            d.hot.newest = None;
             d.hot.stats.resident_bytes = 0;
         }
     }
@@ -189,11 +208,9 @@ impl Reader {
         let mut d = disk
             .lock()
             .map_err(|_| "terrain page cache lock poisoned")?;
-        d.hot.clock += 1;
-        let clock = d.hot.clock;
-        if let Some(entry) = d.hot.pages.get_mut(&id) {
-            entry.used = clock;
+        if let Some(entry) = d.hot.pages.get(&id) {
             let page = Arc::clone(&entry.page);
+            d.hot.touch(id);
             self.current = Some((id, page));
             return Ok(local);
         }
@@ -219,19 +236,12 @@ impl Reader {
         while d.hot.stats.resident_bytes + size > d.hot.stats.budget_bytes
             && !d.hot.pages.is_empty()
         {
-            let victim = *d.hot.pages.iter().min_by_key(|(_, e)| e.used).unwrap().0;
-            let removed = d.hot.pages.remove(&victim).unwrap();
+            let removed = d.hot.pop_lru().unwrap();
             d.hot.stats.resident_bytes -= removed.page.bytes();
             d.hot.stats.evictions += 1;
         }
         if size <= d.hot.stats.budget_bytes {
-            d.hot.pages.insert(
-                id,
-                Entry {
-                    page: Arc::clone(&page),
-                    used: clock,
-                },
-            );
+            d.hot.insert_mru(id, Arc::clone(&page));
             d.hot.stats.resident_bytes += size;
             d.hot.stats.peak_bytes = d.hot.stats.peak_bytes.max(d.hot.stats.resident_bytes);
         }
@@ -1051,7 +1061,8 @@ pub fn restore(
             records,
             hot: Hot {
                 pages: HashMap::new(),
-                clock: 0,
+                oldest: None,
+                newest: None,
                 stats: Stats {
                     budget_bytes: budget,
                     ..Stats::default()
