@@ -1429,14 +1429,14 @@ impl FrameGeneration {
         Ok(())
     }
 
-    /// Copy the presented frame into the proxy backbuffer, hand the UI and
-    /// HUD-less inputs to FFX, configure frame generation, dispatch the
-    /// interpolation workload, and present through the proxy swapchain.
+    /// Copy the presented frame into the proxy backbuffer and present through
+    /// the configured proxy swapchain. Frame configuration and PrepareV2 have
+    /// already run earlier in this frame.
     ///
     /// `ui_visible` must reflect whether the UI was drawn into [`Self::ui_view`]
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
-    pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
+    pub fn finish(&mut self, ui_visible: bool, _reset: bool) -> Result<(), String> {
         if !self.frame_configured {
             return Err("FSR frame generation was not configured before Present".into());
         }
