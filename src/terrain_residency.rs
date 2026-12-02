@@ -157,8 +157,6 @@ pub struct Span {
     /// populating or refreshing its persistent GPU arena slot.
     pub vertex_start: u32,
     pub vertex_count: u32,
-                vertex_start: 0,
-                vertex_count: 0,
     pub bounds: [f32; 6],
 }
 
