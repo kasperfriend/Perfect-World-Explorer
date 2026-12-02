@@ -71,26 +71,6 @@ impl FramePacer {
     }
 }
 
-/// Requested pacing policy. `Auto` is resolved once the best-effort VRR
-/// detection result is known.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PacingMode {
-    Fixed,
-    Vrr,
-    Auto,
-}
-
-/// Resolve Auto conservatively: VRR is selected only on a positive detection.
-#[cfg(test)]
-pub(crate) fn choose_mode(setting: PacingMode, vrr_detected: Option<bool>) -> PacingMode {
-    match setting {
-        PacingMode::Auto if vrr_detected == Some(true) => PacingMode::Vrr,
-        PacingMode::Auto => PacingMode::Fixed,
-        explicit => explicit,
-    }
-}
-
 /// Maximum rendered-frame rate for a total output multiplier.
 ///
 /// Pass a zero margin for fixed-refresh pacing and the configured VRR margin
@@ -176,21 +156,6 @@ mod tests {
     #[test]
     fn fixed_60_hz_x2_cap() {
         assert!((max_base_fps(60.0, 2, 0.0) - 30.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn auto_requires_positive_vrr_detection() {
-        assert_eq!(choose_mode(PacingMode::Auto, Some(true)), PacingMode::Vrr);
-        assert_eq!(
-            choose_mode(PacingMode::Auto, Some(false)),
-            PacingMode::Fixed
-        );
-        assert_eq!(choose_mode(PacingMode::Auto, None), PacingMode::Fixed);
-        assert_eq!(choose_mode(PacingMode::Vrr, None), PacingMode::Vrr);
-        assert_eq!(
-            choose_mode(PacingMode::Fixed, Some(true)),
-            PacingMode::Fixed
-        );
     }
 
     #[test]
