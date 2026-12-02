@@ -728,7 +728,8 @@ impl FrameGeneration {
                 // real swapchain and only add latency). Waitable swapchains default
                 // to a one-frame cap, so raise it to two to keep one real/generated
                 // pair in flight without allowing a deeper CPU run-ahead queue.
-                let latency_hr = (*swapchain2).SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
+                let latency_hr = (*swapchain2)
+                    .SetMaximumFrameLatency(crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY);
                 if latency_hr < 0 {
                     // A waitable swapchain defaults to a one-frame latency.
                     // FSR needs room for its real/generated pair, so never wait
@@ -1429,8 +1430,7 @@ impl FrameGeneration {
         } else {
             (1, 0)
         };
-        let timing_enabled =
-            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         let present_started = timing_enabled.then(std::time::Instant::now);
         let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
         if hr < 0 && self.allow_tearing {
