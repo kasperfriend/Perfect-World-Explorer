@@ -2105,7 +2105,7 @@ pub fn create_shell_window() -> Result<usize, String> {
             0,
             class.as_ptr(),
             title.as_ptr(),
-            0x00ca0000 | 0x10000000,
+            HOST_WINDOWED_STYLE | 0x10000000,
             0x80000000u32 as i32,
             0x80000000u32 as i32,
             966,
@@ -2286,6 +2286,7 @@ pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
                         if crate::launcher_ui::low_memory() {
                             std::env::set_var("PW_SMALL_MASK_ATLAS", "1");
                         }
+                        prepare_host_windowed_style(hwnd);
                         SetWindowTextW(hwnd, wide("Perfect World Explorer").as_ptr());
                         return Ok(Some((client.element, hwnd as usize)));
                     }
@@ -2408,5 +2409,31 @@ mod tests {
             (Err(_), Err(_)) => { /* no staged client; nothing to key on */ }
             other => panic!("one map keyed and the other did not: {other:?}"),
         }
+    }
+}
+
+/// The launcher starts with a compact fixed layout. Once the client is selected,
+/// promote the same HWND to the normal resizable app frame used by the viewer.
+const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000; // WS_OVERLAPPEDWINDOW
+
+fn prepare_host_windowed_style(hwnd: Hwnd) {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return;
+    }
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            -16, // GWL_STYLE
+            (HOST_WINDOWED_STYLE | 0x1000_0000) as i32, // WS_VISIBLE
+        );
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0004 | 0x0020, // NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
+        );
     }
 }
