@@ -8885,11 +8885,10 @@ pub fn run(
                             );
                         }
                     }
-                    // This is an automatic fixed-refresh cap. We deliberately
-                    // do not request tearing: FSR/XeSS own their proxy swapchains
-                    // and their present flags, and DLSS present order is vendor-
-                    // sensitive. Without positive VRR-path support from every
-                    // active SDK, FIFO remains the safe universal fallback.
+                    // The cap is automatic for fixed refresh. When the user
+                    // explicitly selects VRR, FSR/XeSS use their documented
+                    // proxy-swapchain tearing path only if DXGI accepted a
+                    // tearing-enabled descriptor. DLSS remains FIFO.
                     let _frame_pacer_wait_ms = frame_pacer.wait();
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
