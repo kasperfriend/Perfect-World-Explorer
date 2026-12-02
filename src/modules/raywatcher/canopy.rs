@@ -602,7 +602,7 @@ mod gpu {
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
         composite_module: wgpu::ShaderModule,
-        composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline, wgpu::RenderPipeline)>,
         shaft_sun_params: wgpu::Buffer,
         shaft_moon_params: wgpu::Buffer,
         fog_params: wgpu::Buffer,
@@ -1534,7 +1534,7 @@ mod gpu {
             if !self
                 .composite_pipelines
                 .iter()
-                .any(|(known, _)| *known == format)
+                .any(|(known, _, _)| *known == format)
             {
                 let pipeline_started = Instant::now();
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1554,8 +1554,8 @@ mod gpu {
                         operation: wgpu::BlendOperation::Add,
                     },
                 };
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("raywatcher canopy depth-aware fog composite"),
+                let fog_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raywatcher independent volumetric fog composite"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &self.composite_module,
@@ -1576,17 +1576,53 @@ mod gpu {
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
                 });
-                self.composite_pipelines.push((format, pipeline));
+                // Directional shafts are a separate additive pass. They must
+                // not inherit the fog layer's opacity/transmittance blend.
+                let shaft_blend = wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                };
+                let shaft_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raywatcher independent additive Sun/Moon shafts composite"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.composite_module,
+                        entry_point: "vs",
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.composite_module,
+                        entry_point: "fs_shafts",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(shaft_blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                });
+                self.composite_pipelines.push((format, fog_pipeline, shaft_pipeline));
                 self.pipeline_compile_ms += pipeline_started.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
                     "[Raywatcher][Canopy] output_pipeline_created total_pipeline_compile_ms={:.3}",
                     self.pipeline_compile_ms
                 );
             }
-            let Some((_, pipeline)) = self
+            let Some((_, fog_pipeline, shaft_pipeline)) = self
                 .composite_pipelines
                 .iter()
-                .find(|(known, _)| *known == format)
+                .find(|(known, _, _)| *known == format)
             else {
                 return;
             };
@@ -1631,9 +1667,28 @@ mod gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(fog_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
+            drop(pass);
+
+            let mut shaft_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher independent additive Sun/Moon shafts composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            shaft_pass.set_pipeline(shaft_pipeline);
+            shaft_pass.set_bind_group(0, &bind_group, &[]);
+            shaft_pass.draw(0..3, 0..1);
         }
     }
 
@@ -2221,13 +2276,11 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     // pixel instead of filtering across neighboring foliage silhouettes.
     if all(full_dim == fog_dim) {
         let value = textureLoad(fog_layer, pixel, 0);
-        let shafts = textureLoad(shaft_layer, pixel, 0);
-        return vec4<f32>(value.rgb + shafts.rgb, clamp(1.0 - value.a, 0.0, 1.0));
+        return vec4<f32>(value.rgb, clamp(1.0 - value.a, 0.0, 1.0));
     }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
     var scatter = vec3<f32>(0.0);
-    var shaft_scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -2247,21 +2300,55 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
-            let shafts = textureLoad(shaft_layer, tap, 0);
             scatter += value.rgb * weight;
-            shaft_scatter += shafts.rgb * weight;
             transmittance += value.a * weight;
             weight_sum += weight;
         }
     }
     if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
     scatter /= weight_sum;
-    shaft_scatter /= weight_sum;
     transmittance /= weight_sum;
     let opacity = clamp(1.0 - transmittance, 0.0, 1.0);
     // Premultiplied output: ONE / ONE_MINUS_SRC_ALPHA blending composes
     // scene*T + in-scatter without converting the accumulated radiance.
-    return vec4<f32>(scatter + shaft_scatter, opacity);
+    return vec4<f32>(scatter, opacity);
+}
+
+@fragment
+fn fs_shafts(input: VOut) -> @location(0) vec4<f32> {
+    let full_dim = vec2<i32>(textureDimensions(src_depth));
+    let shaft_dim = vec2<i32>(textureDimensions(shaft_layer));
+    let pixel = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let center_depth = textureLoad(src_depth, pixel, 0);
+    if all(full_dim == shaft_dim) {
+        return vec4<f32>(textureLoad(shaft_layer, pixel, 0).rgb, 0.0);
+    }
+    let shaft_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(shaft_dim) - vec2<f32>(0.5);
+    let base = vec2<i32>(round(shaft_pos));
+    var scatter = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), shaft_dim - vec2<i32>(1));
+            let tap_depth = textureLoad(fog_depth, tap, 0).x;
+            if center_depth > 0.0 && tap_depth > 0.0 {
+                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                if dz > 0.02 { continue; }
+            } else if center_depth <= 0.0 && tap_depth > 0.0 {
+                continue;
+            } else if center_depth > 0.0 && tap_depth <= 0.0 {
+                continue;
+            }
+            let delta = vec2<f32>(tap) - shaft_pos;
+            let spatial = exp(-0.5 * dot(delta, delta));
+            let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
+            let weight = spatial * depth_weight;
+            scatter += textureLoad(shaft_layer, tap, 0).rgb * weight;
+            weight_sum += weight;
+        }
+    }
+    if weight_sum <= 1e-5 { return vec4<f32>(0.0); }
+    return vec4<f32>(scatter / weight_sum, 0.0);
 }
 "#;
 }
