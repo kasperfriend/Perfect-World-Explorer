@@ -54,7 +54,8 @@ use winapi::shared::dxgi1_2::{
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
 };
 use winapi::shared::dxgi1_3;
-use winapi::shared::dxgi1_5::{IDXGIFactory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING, IDXGISwapChain4};
+use winapi::shared::dxgi1_5::IDXGISwapChain4;
+use winapi::shared::dxgi1_5::{IDXGIFactory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING};
 use winapi::shared::dxgiformat::DXGI_FORMAT;
 use winapi::shared::dxgitype::{
     DXGI_MODE_SCALING_UNSPECIFIED, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL,
