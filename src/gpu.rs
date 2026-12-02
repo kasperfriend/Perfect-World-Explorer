@@ -1344,6 +1344,10 @@ struct MeshData {
     /// Layout signature of each streamed scenery page, in page order. An
     /// unchanged page is a page whose atlas and geometry the renderer can keep.
     local_page_keys: Vec<u64>,
+    /// Stable pre-pack key for the current visible local scenery content.
+    local_scenery_key: u64,
+    /// True when the key matches the resident GPU pages and packing was skipped.
+    local_scenery_unchanged: bool,
     grass: crate::grass_instances::Data,
     center: (isize, isize),
     tree_center: (f32, f32),
@@ -1620,6 +1624,99 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
     key.value()
 }
 
+
+/// Content signature for the locally streamed scenery before any atlas rectangle
+/// allocation or world-space vertex expansion. It covers visible instances,
+/// model transforms and mesh payloads, plus the decoded content identity of each
+/// referenced texture. The key is process-local: only compare it with the
+/// renderer's resident local-scene key for this same loaded map.
+fn local_scenery_source_key(
+    t: &Terrain,
+    ornament_ids: &[usize],
+) -> u64 {
+    let mut key = crate::texture_atlas::LayoutKey::new();
+    key.usize(ornament_ids.len());
+    let mut hashed_models = HashSet::new();
+
+    for &id in ornament_ids {
+        key.usize(id);
+        let Some(ornament) = t.objects.ornaments.get(id) else {
+            key.byte(0);
+            continue;
+        };
+        key.byte(1);
+        key.usize(ornament.export_id as usize);
+        key.usize(ornament.offset as usize);
+        key.usize(ornament.extra as usize);
+        key.bytes(ornament.path.as_bytes());
+        key.byte(0xfe);
+        key.bytes(ornament.map_id.as_bytes());
+        for value in ornament.position.into_iter()
+            .chain(ornament.direction)
+            .chain(ornament.up)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+
+        let model_path = ornament.path.to_ascii_lowercase();
+        if !hashed_models.insert(model_path) {
+            key.byte(2);
+            continue;
+        }
+        let Some(model) = t.objects.get(id) else {
+            key.byte(0);
+            continue;
+        };
+        key.byte(3);
+        for value in model.position.into_iter()
+            .chain(model.direction)
+            .chain(model.up)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+        key.usize(model.meshes.len());
+        for mesh in &model.meshes {
+            key.bytes(mesh.name.as_bytes());
+            key.byte(0xfd);
+            key.usize(mesh.version as usize);
+            let texture = mesh.texture.to_lowercase();
+            key.bytes(texture.as_bytes());
+            key.byte(0xfc);
+            let two_sided = mesh.material.as_ref().is_some_and(|material| material.two_sided);
+            key.byte(u8::from(two_sided));
+            match t.objects.texture_key(&texture) {
+                Some(content) => {
+                    key.byte(1);
+                    key.bytes(&content.to_le_bytes());
+                    if let Some(image) = t.objects.texture(&texture) {
+                        key.usize(image.width);
+                        key.usize(image.height);
+                    }
+                }
+                None => key.byte(0),
+            }
+            key.usize(mesh.vertices.len());
+            key.usize(mesh.indices.len());
+            for vertex in &mesh.vertices {
+                for value in vertex.position.into_iter()
+                    .chain(vertex.normal)
+                    .chain(vertex.uv)
+                {
+                    key.bytes(&value.to_bits().to_le_bytes());
+                }
+                key.bytes(&vertex.diffuse.to_le_bytes());
+                key.bytes(&vertex.day_diffuse.to_le_bytes());
+                key.bytes(&vertex.night_diffuse.to_le_bytes());
+            }
+            for &index in &mesh.indices {
+                key.bytes(&index.to_le_bytes());
+            }
+        }
+    }
+    // Zero is reserved for "no valid local-scene cache".
+    key.value().max(1)
+}
+
 /// Rebuild the drawn world around `(cx, cz)`.
 ///
 /// `grass_atlas_hint` is the layout signature the renderer currently holds for
@@ -1643,6 +1740,7 @@ fn build(
     // between a crossing that rebuilds a terrain mesh and one that also uploads
     // tens of megabytes of unused atlas.
     skip_local_scenery: bool,
+    local_scenery_hint: u64,
 ) -> Result<MeshData, String> {
     if vegetation_authored_mips {
         static WARN: std::sync::Once = std::sync::Once::new();
@@ -2167,212 +2265,230 @@ fn build(
             t.scenery_residency.distance_culls
         );
     }
-    // Sort largest rectangles first, then use as many atlas pages as needed.
-    // Unlike the legacy 128px atlas, local BMDs keep their source dimensions.
-    let mut requested: HashMap<String, (usize, usize)> = HashMap::new();
-    for &id in &ornament_ids {
-        if let Some(model) = t.objects.get(id) {
-            for mesh in &model.meshes {
-                let key = mesh.texture.to_lowercase();
-                // A reference the client resolves nowhere is an explicit
-                // registered row (texture_resolution), not a skipped mesh: give
-                // it a 1x1 white atlas slot and draw the actual geometry.
-                let dims = t
-                    .objects
-                    .texture(&key)
-                    .map(|tex| (tex.width, tex.height))
-                    .unwrap_or((1, 1));
-                requested.insert(key, dims);
+    let local_scenery_key = if skip_local_scenery {
+        0
+    } else {
+        local_scenery_source_key(t, &ornament_ids)
+    };
+    let local_scenery_unchanged = !skip_local_scenery
+        && local_scenery_hint != 0
+        && local_scenery_hint == local_scenery_key;
+    let mut local_pages = Vec::new();
+    let mut local_page_keys = Vec::new();
+    if !skip_local_scenery && !local_scenery_unchanged {
+        // Sort largest rectangles first, then use as many atlas pages as needed.
+        // Unlike the legacy 128px atlas, local BMDs keep their source dimensions.
+        let mut requested: HashMap<String, (usize, usize)> = HashMap::new();
+        for &id in &ornament_ids {
+            if let Some(model) = t.objects.get(id) {
+                for mesh in &model.meshes {
+                    let key = mesh.texture.to_lowercase();
+                    // A reference the client resolves nowhere is an explicit
+                    // registered row (texture_resolution), not a skipped mesh: give
+                    // it a 1x1 white atlas slot and draw the actual geometry.
+                    let dims = t
+                        .objects
+                        .texture(&key)
+                        .map(|tex| (tex.width, tex.height))
+                        .unwrap_or((1, 1));
+                    requested.insert(key, dims);
+                }
             }
         }
-    }
-    let mut requested: Vec<_> = requested.into_iter().collect();
-    requested.sort_by_key(|(_, (w, h))| {
-        std::cmp::Reverse(w.next_power_of_two().max(TEX) * h.next_power_of_two().max(TEX))
-    });
-    let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> = HashMap::new();
-    let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
-    for (key, (w, h)) in &requested {
-        let mut chosen = None;
-        for (i, (packing, _)) in pages.iter_mut().enumerate() {
-            if let Some(slot) = packing.allocate(*w, *h, 0, false) {
-                chosen = Some((i, slot));
-                break;
+        let mut requested: Vec<_> = requested.into_iter().collect();
+        requested.sort_by_key(|(_, (w, h))| {
+            std::cmp::Reverse(w.next_power_of_two().max(TEX) * h.next_power_of_two().max(TEX))
+        });
+        let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> = HashMap::new();
+        let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
+        for (key, (w, h)) in &requested {
+            let mut chosen = None;
+            for (i, (packing, _)) in pages.iter_mut().enumerate() {
+                if let Some(slot) = packing.allocate(*w, *h, 0, false) {
+                    chosen = Some((i, slot));
+                    break;
+                }
             }
-        }
-        let (i, slot) = if let Some(s) = chosen {
-            s
-        } else {
-            let mut packing = crate::texture_atlas::Atlas::new();
-            let slot = packing
-                .allocate(*w, *h, 0, false)
-                .ok_or("local scenery texture exceeds maximum atlas size")?;
-            let i = pages.len();
-            pages.push((
-                packing,
-                crate::world_objects::Page {
-                    shared_atlas: None,
-                    vertices: Vec::new(),
-                    indices: Vec::new(),
-                    // Grown as rectangles are packed: a page usually uses a
-                    // fraction of the 4096 rows, and every block-window update
-                    // rebuilt these from scratch, so zero-filling all 64 MiB
-                    // per page per rebuild was pure memory traffic.
-                    atlas: Vec::new(),
-                    compressed_atlas: None,
-                    processed: 0,
-                    used_height: 0,
-                    mips: Vec::new(),
-                    placements: Vec::new(),
-                    bounds: Vec::new(),
-                    page_min: [f32::INFINITY; 3],
-                    page_max: [f32::NEG_INFINITY; 3],
-                    page_has_sdr: false,
-                },
-            ));
-            (i, slot)
-        };
-        pages[i].1.used_height = pages[i].1.used_height.max(slot.y + slot.h);
-        reserve_page_atlas_rows(&mut pages[i].1, slot.y + slot.h);
-        let tex = t.objects.texture(key);
-        for py in 0..slot.h {
-            for px in 0..slot.w {
-                let sample = if let Some(tex) = tex {
-                    tex.sample_rgba(
-                        (px as f32 + 0.5) / slot.w as f32,
-                        (py as f32 + 0.5) / slot.h as f32,
-                    )
-                } else {
-                    [255, 255, 255, 255]
-                };
-                let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
-                pages[i].1.atlas[o..o + 4].copy_from_slice(&sample);
+            let (i, slot) = if let Some(s) = chosen {
+                s
+            } else {
+                let mut packing = crate::texture_atlas::Atlas::new();
+                let slot = packing
+                    .allocate(*w, *h, 0, false)
+                    .ok_or("local scenery texture exceeds maximum atlas size")?;
+                let i = pages.len();
+                pages.push((
+                    packing,
+                    crate::world_objects::Page {
+                        shared_atlas: None,
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        // Grown as rectangles are packed: a page usually uses a
+                        // fraction of the 4096 rows, and every block-window update
+                        // rebuilt these from scratch, so zero-filling all 64 MiB
+                        // per page per rebuild was pure memory traffic.
+                        atlas: Vec::new(),
+                        compressed_atlas: None,
+                        processed: 0,
+                        used_height: 0,
+                        mips: Vec::new(),
+                        placements: Vec::new(),
+                        bounds: Vec::new(),
+                        page_min: [f32::INFINITY; 3],
+                        page_max: [f32::NEG_INFINITY; 3],
+                        page_has_sdr: false,
+                    },
+                ));
+                (i, slot)
+            };
+            pages[i].1.used_height = pages[i].1.used_height.max(slot.y + slot.h);
+            reserve_page_atlas_rows(&mut pages[i].1, slot.y + slot.h);
+            let tex = t.objects.texture(key);
+            for py in 0..slot.h {
+                for px in 0..slot.w {
+                    let sample = if let Some(tex) = tex {
+                        tex.sample_rgba(
+                            (px as f32 + 0.5) / slot.w as f32,
+                            (py as f32 + 0.5) / slot.h as f32,
+                        )
+                    } else {
+                        [255, 255, 255, 255]
+                    };
+                    let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
+                    pages[i].1.atlas[o..o + 4].copy_from_slice(&sample);
+                }
             }
+            texture_slots.insert(key.clone(), (i, slot));
         }
-        texture_slots.insert(key.clone(), (i, slot));
-    }
-    let (available, unavailable, first_problems) = t.objects.model_census();
-    crate::diag!(
-        TimingLoad,
-        "Local scenery: {} source-resolution textures in {} GPU pages; {} ornament placement(s) in the map, {} selected here, {} drawable, {} names this client cannot resolve",
-        requested.len(),
-        pages.len(),
-        t.objects.ornaments.len(),
-        ornament_ids.len(),
-        available,
-        unavailable
-    );
-    // Name what is missing. A map whose buildings are absent because its archive
-    // is not indexed, or because every name resolves nowhere, reads exactly like
-    // a map that authors no buildings -- and this line is the difference.
-    for example in first_problems {
-        crate::diag!(TimingLoad, "Local scenery unresolved: {example}");
-    }
-    if !ornament_ids.is_empty() && available == 0 {
-        let line = format!(
-            "{} ornament placements are in view but none of their models resolved: {} distinct names unavailable",
+        let (available, unavailable, first_problems) = t.objects.model_census();
+        crate::diag!(
+            TimingLoad,
+            "Local scenery: {} source-resolution textures in {} GPU pages; {} ornament placement(s) in the map, {} selected here, {} drawable, {} names this client cannot resolve",
+            requested.len(),
+            pages.len(),
+            t.objects.ornaments.len(),
             ornament_ids.len(),
+            available,
             unavailable
         );
-        crate::diag!(TimingLoad, "Local scenery: {line}");
-        eprintln!("{line}");
-    }
-    for id in ornament_ids {
-        let Some(model) = t.objects.get(id) else {
-            continue;
-        };
-        // EC-BSD +36 flags, recovered at 0x489f0b/0x489f12. Keep them on the
-        // page's index ranges; a hidden placement must not be submitted in a
-        // secondary view just because the page itself is resident.
-        let visibility = Visibility::from_extra(t.objects.ornaments[id].extra);
-        let z = basis(model.direction);
-        let y = basis(model.up);
-        let x = y.cross(z).normalize_or_zero();
-        for mesh in &model.meshes {
-            let key = mesh.texture.to_lowercase();
-            let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
+        // Name what is missing. A map whose buildings are absent because its archive
+        // is not indexed, or because every name resolves nowhere, reads exactly like
+        // a map that authors no buildings -- and this line is the difference.
+        for example in first_problems {
+            crate::diag!(TimingLoad, "Local scenery unresolved: {example}");
+        }
+        if !ornament_ids.is_empty() && available == 0 {
+            let line = format!(
+                "{} ornament placements are in view but none of their models resolved: {} distinct names unavailable",
+                ornament_ids.len(),
+                unavailable
+            );
+            crate::diag!(TimingLoad, "Local scenery: {line}");
+            eprintln!("{line}");
+        }
+        for id in ornament_ids {
+            let Some(model) = t.objects.get(id) else {
                 continue;
             };
-            // v5 stores the client's no-cull flag in the material; the draw
-            // state (stage, alpha test, culling, kind) comes from one place.
-            let mut kind = match crate::bmd_baked::classify(
-                mesh.version,
-                !mesh.texture.trim().is_empty(),
-                mesh.material.as_ref().is_some_and(|m| m.two_sided),
-            ) {
-                Ok(state) => state.kind,
-                Err(e) => {
-                    eprintln!("Skipping unsupported baked mesh {}: {e}", mesh.name);
+            // EC-BSD +36 flags, recovered at 0x489f0b/0x489f12. Keep them on the
+            // page's index ranges; a hidden placement must not be submitted in a
+            // secondary view just because the page itself is resident.
+            let visibility = Visibility::from_extra(t.objects.ornaments[id].extra);
+            let z = basis(model.direction);
+            let y = basis(model.up);
+            let x = y.cross(z).normalize_or_zero();
+            for mesh in &model.meshes {
+                let key = mesh.texture.to_lowercase();
+                let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
                     continue;
+                };
+                // v5 stores the client's no-cull flag in the material; the draw
+                // state (stage, alpha test, culling, kind) comes from one place.
+                let mut kind = match crate::bmd_baked::classify(
+                    mesh.version,
+                    !mesh.texture.trim().is_empty(),
+                    mesh.material.as_ref().is_some_and(|m| m.two_sided),
+                ) {
+                    Ok(state) => state.kind,
+                    Err(e) => {
+                        eprintln!("Skipping unsupported baked mesh {}: {e}", mesh.name);
+                        continue;
+                    }
+                };
+                if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
+                    .is_some_and(|a| a.tc_scroll[1] < 0.0)
+                {
+                    kind += 0.02;
                 }
-            };
-            if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
-                .is_some_and(|a| a.tc_scroll[1] < 0.0)
-            {
-                kind += 0.02;
-            }
-            let page = &mut pages[page_id].1;
-            let base = page.vertices.len() as u32;
-            let range_start = page.indices.len() as u32;
-            let ox = slot.x as f32 / ATLAS as f32;
-            let oy = slot.y as f32 / ATLAS as f32;
-            let sx = slot.w as f32 / ATLAS as f32;
-            let sy = slot.h as f32 / ATLAS as f32;
-            for vert in &mesh.vertices {
-                let p = Vec3::from_array(model.position)
-                    + x * (vert.position[0] * model.scale[0])
-                    + y * (vert.position[1] * model.scale[1])
-                    + z * (vert.position[2] * model.scale[2]);
-                let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
-                    .normalize_or_zero();
-                page.vertices.push(Vertex {
-                    pos: p.to_array(),
-                    normal: n.to_array(),
-                    uv: [ox + vert.uv[0] * sx, oy + vert.uv[1] * sy],
-                    color: [ox, oy, sx, sy],
-                    kind,
-                    diffuse: vert.day_diffuse,
-                    night_diffuse: vert.night_diffuse,
-                });
-            }
-            page.indices
-                .extend(mesh.indices.iter().map(|n| base + *n as u32));
-            let range_end = page.indices.len() as u32;
-            if range_end > range_start {
-                page.placements.push(crate::world_objects::PlacementRange {
-                    start: range_start,
-                    end: range_end,
-                    export_id: t.objects.ornaments[id].export_id,
-                    order: 0,
-                    visibility,
-                });
+                let page = &mut pages[page_id].1;
+                let base = page.vertices.len() as u32;
+                let range_start = page.indices.len() as u32;
+                let ox = slot.x as f32 / ATLAS as f32;
+                let oy = slot.y as f32 / ATLAS as f32;
+                let sx = slot.w as f32 / ATLAS as f32;
+                let sy = slot.h as f32 / ATLAS as f32;
+                for vert in &mesh.vertices {
+                    let p = Vec3::from_array(model.position)
+                        + x * (vert.position[0] * model.scale[0])
+                        + y * (vert.position[1] * model.scale[1])
+                        + z * (vert.position[2] * model.scale[2]);
+                    let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
+                        .normalize_or_zero();
+                    page.vertices.push(Vertex {
+                        pos: p.to_array(),
+                        normal: n.to_array(),
+                        uv: [ox + vert.uv[0] * sx, oy + vert.uv[1] * sy],
+                        color: [ox, oy, sx, sy],
+                        kind,
+                        diffuse: vert.day_diffuse,
+                        night_diffuse: vert.night_diffuse,
+                    });
+                }
+                page.indices
+                    .extend(mesh.indices.iter().map(|n| base + *n as u32));
+                let range_end = page.indices.len() as u32;
+                if range_end > range_start {
+                    page.placements.push(crate::world_objects::PlacementRange {
+                        start: range_start,
+                        end: range_end,
+                        export_id: t.objects.ornaments[id].export_id,
+                        order: 0,
+                        visibility,
+                    });
+                }
             }
         }
-    }
-    // One signature per page, in page order: the textures that feed its atlas
-    // rectangles (sorted, because the slot map is unordered) plus the geometry
-    // and submission metadata `Page::finish` froze. The renderer keeps a page
-    // whose signature it already uploaded and re-uploads only the rest, so a
-    // block-window update no longer re-sends every scenery atlas and buffer.
-    let mut page_textures: Vec<Vec<(String, u64)>> = Vec::new();
-    page_textures.resize_with(pages.len(), Vec::new);
-    for (key, (page_index, slot)) in &texture_slots {
-        let mut key_layout = crate::texture_atlas::LayoutKey::new();
-        key_layout.slot(key, *slot);
-        page_textures[*page_index].push((key.clone(), key_layout.value()));
-    }
-    for list in &mut page_textures {
-        list.sort();
-    }
-    let mut local_pages = Vec::with_capacity(pages.len());
-    let mut local_page_keys = Vec::with_capacity(pages.len());
-    for (index, (_, page)) in pages.into_iter().enumerate() {
-        let page = page.finish();
-        if page.indices.is_empty() {
-            continue;
+        // One signature per page, in page order: the textures that feed its atlas
+        // rectangles (sorted, because the slot map is unordered) plus the geometry
+        // and submission metadata `Page::finish` froze. The renderer keeps a page
+        // whose signature it already uploaded and re-uploads only the rest, so a
+        // block-window update no longer re-sends every scenery atlas and buffer.
+        let mut page_textures: Vec<Vec<(String, u64)>> = Vec::new();
+        page_textures.resize_with(pages.len(), Vec::new);
+        for (key, (page_index, slot)) in &texture_slots {
+            let mut key_layout = crate::texture_atlas::LayoutKey::new();
+            key_layout.slot(key, *slot);
+            page_textures[*page_index].push((key.clone(), key_layout.value()));
         }
-        local_page_keys.push(local_page_key(&page, &page_textures[index]));
-        local_pages.push(page);
+        for list in &mut page_textures {
+            list.sort();
+        }
+        let mut local_pages = Vec::with_capacity(pages.len());
+        let mut local_page_keys = Vec::with_capacity(pages.len());
+        for (index, (_, page)) in pages.into_iter().enumerate() {
+            let page = page.finish();
+            if page.indices.is_empty() {
+                continue;
+            }
+            local_page_keys.push(local_page_key(&page, &page_textures[index]));
+            local_pages.push(page);
+        }
+    
+    } else if local_scenery_unchanged {
+        crate::diag!(
+            TimingLoad,
+            "Local scenery: source key unchanged; skipped texture packing and mesh expansion"
+        );
     }
     // Keep opaque indices separate so water can sample reflected/refracted scene passes.
     let water_start = indices.len() as u32;
@@ -2747,6 +2863,9 @@ struct Renderer {
     /// Layout signature of each element of `local_pages`, so an update can keep
     /// the pages whose content did not change instead of re-uploading them.
     local_page_keys: Vec<u64>,
+    /// Pre-pack key for the current local scenery GPU pages (zero when whole-world
+    /// pages own the scenery or no local pages are resident).
+    local_scenery_key: u64,
     world_pages: Vec<crate::world_objects::GpuPage>,
     /// Whole-world page commands, one list per view slot (`GpuPage::world_view_slot`).
     world_draw_cmds: [crate::world_objects::WorldDrawList; crate::world_objects::WORLD_VIEWS],
@@ -3581,6 +3700,7 @@ impl Renderer {
             object_start: m.object_start,
             local_pages,
             local_page_keys,
+            local_scenery_key: m.local_scenery_key,
             world_pages: Vec::new(),
             world_draw_cmds: std::array::from_fn(|_| {
                 crate::world_objects::WorldDrawList::default()
@@ -4129,41 +4249,53 @@ impl Renderer {
             upload.materials.release_gpu_source();
         }
         self.grass.update(&self.device, &self.queue, m.grass);
-        // A streamed scenery page is a deterministic function of the textures it
-        // packs and the ornaments it places, so most pages of a crossing are the
-        // pages the renderer already holds. Reusing them saves a 4096² atlas
-        // upload, eight mip uploads and the page's vertex and index buffers —
-        // the world-object half of the hitch at every block boundary.
-        let keys = std::mem::take(&mut m.local_page_keys);
-        let previous: Vec<crate::world_objects::GpuPage> = std::mem::take(&mut self.local_pages);
-        let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> = HashMap::new();
-        for (key, page) in self.local_page_keys.drain(..).zip(previous) {
-            reused.entry(key).or_default().push(page);
-        }
-        let mut local_pages = Vec::with_capacity(m.local_pages.len());
+        // A pre-pack source key lets unchanged local scenery bypass atlas
+        // allocation, pixel copies and world-space mesh expansion entirely.
+        // When it changes, retain the per-page key fallback so partial page
+        // overlap still reuses the GPU resources it can.
         let mut kept_pages = 0usize;
-        for (page, &key) in m.local_pages.into_iter().zip(keys.iter()) {
-            let kept = reused.get_mut(&key).and_then(|pages| pages.pop());
-            local_pages.push(match kept {
-                Some(page) => {
-                    kept_pages += 1;
-                    page
-                }
-                None => crate::world_objects::GpuPage::upload(
-                    &self.device,
-                    &self.queue,
-                    &self.layout,
-                    &self.sampler,
-                    &self.uniform,
-                    &self.reflected_uniform,
-                    page,
-                ),
-            });
+        let mut uploaded_pages = 0usize;
+        if m.local_scenery_unchanged {
+            kept_pages = self.local_pages.len();
+        } else {
+            let keys = std::mem::take(&mut m.local_page_keys);
+            let previous: Vec<crate::world_objects::GpuPage> =
+                std::mem::take(&mut self.local_pages);
+            let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> =
+                HashMap::new();
+            for (key, page) in self.local_page_keys.drain(..).zip(previous) {
+                reused.entry(key).or_default().push(page);
+            }
+            let mut local_pages = Vec::with_capacity(m.local_pages.len());
+            for (page, &key) in m.local_pages.into_iter().zip(keys.iter()) {
+                let kept = reused.get_mut(&key).and_then(|pages| pages.pop());
+                local_pages.push(match kept {
+                    Some(page) => {
+                        kept_pages += 1;
+                        page
+                    }
+                    None => {
+                        uploaded_pages += 1;
+                        crate::world_objects::GpuPage::upload(
+                            &self.device,
+                            &self.queue,
+                            &self.layout,
+                            &self.sampler,
+                            &self.uniform,
+                            &self.reflected_uniform,
+                            page,
+                        )
+                    }
+                });
+            }
+            self.local_pages = local_pages;
+            self.local_page_keys = keys;
         }
-        self.local_pages = local_pages;
-        // What a rebuild actually asked the GPU to do. With the layout keys in
-        // place a crossing normally uploads nothing here; a line that keeps
-        // reporting uploads is the one to look at.
+        self.local_scenery_key = if m.local_scenery_skipped {
+            0
+        } else {
+            m.local_scenery_key
+        };
         let grass_atlas_state = if m.grass_atlas_changed {
             "re-uploaded"
         } else {
@@ -4171,12 +4303,12 @@ impl Renderer {
         };
         crate::diag!(
             TimingLoad,
-            "world update: {} scenery pages kept, {} uploaded, grass atlas {}",
+            "world update: {} scenery pages kept, {} uploaded, pre-pack reuse={}, grass atlas {}",
             kept_pages,
-            keys.len() - kept_pages,
+            uploaded_pages,
+            m.local_scenery_unchanged,
             grass_atlas_state
         );
-        self.local_page_keys = keys;
         self.write_world_buffers(&m.vertices, &m.indices);
         self.count = m.indices.len() as u32;
         self.center = m.center;
@@ -8330,6 +8462,7 @@ pub fn run(
         vegetation_authored_mips,
         0,
         false,
+        0,
     )?;
     let mut renderer = Renderer::new(
         device,
@@ -8604,13 +8737,13 @@ pub fn run(
     // still find the client's fonts.
     let element_dir = t.element.clone();
     let (request_tx, request_rx) =
-        std::sync::mpsc::channel::<(f32, f32, DetailSettings, u64, bool)>();
+        std::sync::mpsc::channel::<(f32, f32, DetailSettings, u64, bool, u64)>();
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
     std::thread::Builder::new()
         .name("world-streaming".into())
         .spawn(move || {
             let mut residency = crate::terrain_residency::Residency::default();
-            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery)) = request_rx.recv() {
+            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery, local_scenery_hint)) = request_rx.recv() {
                 let started = Instant::now();
                 let result = build(
                     &mut t,
@@ -8621,6 +8754,7 @@ pub fn run(
                     vegetation_authored_mips,
                     grass_atlas_key,
                     skip_local_scenery,
+                    local_scenery_hint,
                 );
                 crate::diag!(
                     TimingLoad,
@@ -9582,6 +9716,7 @@ pub fn run(
                             settings.detail,
                             renderer.grass_atlas_key,
                             skip_local_scenery,
+                            renderer.local_scenery_key,
                         );
                         if request_tx.send(request).is_err() {
                             eprintln!("World streaming worker exited");
