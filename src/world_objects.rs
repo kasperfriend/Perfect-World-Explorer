@@ -1874,7 +1874,10 @@ impl GpuPage {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        framegen_world_upload_diag(diagnostic_frame, "atlas texture creation completed; texture writes begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "atlas texture creation completed; texture writes begin",
+        );
         if let Some(compressed) = compressed {
             let block_bytes = compressed.format.bytes_per_block() as u32;
             for (mip_level, level) in compressed.levels.iter().enumerate() {
@@ -1942,7 +1945,10 @@ impl GpuPage {
             crate::mem_stats::Category::ScenerAtlas,
             atlas_bytes as u64,
         ));
-        framegen_world_upload_diag(diagnostic_frame, "atlas allocation accounted; bind-group creation begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "atlas allocation accounted; bind-group creation begin",
+        );
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1966,7 +1972,10 @@ impl GpuPage {
         };
         let normal = Arc::new(make(normal));
         let reflected = Arc::new(make(reflected));
-        framegen_world_upload_diag(diagnostic_frame, "bind groups created; RT thumbnail preparation begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "bind groups created; RT thumbnail preparation begin",
+        );
         // Retain mip 2 (1024 x used_height/4, 32x32 px per 128px leaf tile) for
         // shared-atlas RT texture & 7x7 alpha cutout extraction. Only ~22 base atlases
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
@@ -1987,7 +1996,10 @@ impl GpuPage {
             // after extraction instead of duplicating the full RGBA allocation.
             Arc::new((SIDE, page.used_height, Vec::new()))
         };
-        framegen_world_upload_diag(diagnostic_frame, "RT thumbnail prepared; geometry upload begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "RT thumbnail prepared; geometry upload begin",
+        );
         Self::geometry(
             device,
             page,
@@ -2089,7 +2101,10 @@ impl GpuPage {
         diagnostic_frame: Option<usize>,
     ) -> Self {
         use wgpu::util::DeviceExt;
-        framegen_world_upload_diag(diagnostic_frame, "geometry: ray-tracing triangle extraction begin");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "geometry: ray-tracing triangle extraction begin",
+        );
         let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
             let atlas_h = page.atlas.len() / (SIDE * 4);
             extract_rt_triangles(
@@ -2154,7 +2169,10 @@ impl GpuPage {
                 0,
             ),
         };
-        framegen_world_upload_diag(diagnostic_frame, "geometry: index-buffer creation completed");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "geometry: index-buffer creation completed",
+        );
         if index_bytes_saved > 0 {
             eprintln!(
                 "[MEM] scenery page indices u16 saved={:.2} MiB vertices={} indices={}",
@@ -2179,7 +2197,10 @@ impl GpuPage {
         drop(page.atlas);
         drop(page.mips);
         drop(page.compressed_atlas);
-        framegen_world_upload_diag(diagnostic_frame, "geometry: CPU upload-source buffers released");
+        framegen_world_upload_diag(
+            diagnostic_frame,
+            "geometry: CPU upload-source buffers released",
+        );
         let released = vertex_bytes + index_bytes + atlas_bytes;
         if released >= 1024 * 1024 {
             eprintln!(
