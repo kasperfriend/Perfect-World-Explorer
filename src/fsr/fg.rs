@@ -736,9 +736,10 @@ impl FrameGeneration {
                     (*swapchain2).Release();
                     None
                 } else {
-                    super::diag(
-                        "[FSR FG] maximum proxy frame latency set to {} (one generated-frame pair)", crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
-                    );
+                    super::diag(&format!(
+                        "[FSR FG] maximum proxy frame latency set to {} (one generated-frame pair)",
+                        crate::framegen_pacing::DXGI_MAX_FRAME_LATENCY,
+                    ));
                     let handle = (*swapchain2).GetFrameLatencyWaitableObject();
                     (*swapchain2).Release();
                     if handle.is_null() {
