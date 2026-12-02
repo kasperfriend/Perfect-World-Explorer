@@ -2098,6 +2098,15 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let shafts_enabled = fog.celestial.w != 0u;
     let sun_on = fog.celestial.x != 0u && shafts_enabled;
     let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;
+    let fog_contributes = fog_enabled && fog.fog.x > 1e-6;
+    let shafts_contribute = (sun_on || moon_on)
+        && fog.shaft.x > 1e-6
+        && fog.shaft.y > 0.0;
+    if !fog_contributes && !shafts_contribute {
+        textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
+        return;
+    }
     // A broad phase lobe keeps beams visible from side views, not only when
     // looking almost directly toward the light source.
     var sun_phase = 0.0;
@@ -2117,11 +2126,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let world = fog.eye.xyz + ray_dir * t;
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let medium_noise = hash_noise(world, fog.quality.x);
-        let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_enabled);
+        let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);
         let shaft_density = select(
             0.0,
             fog.shaft.x * height * medium_noise,
-            shafts_enabled && (sun_on || moon_on),
+            shafts_contribute,
         );
         if fog_density <= 1e-6 && shaft_density <= 1e-6 { continue; }
 
@@ -2167,7 +2176,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 * directional_source * fog.shaft.y;
             shaft_transmittance *= shaft_attenuation;
         }
-        if fog_transmittance < 0.01 && shaft_transmittance < 0.01 { break; }
+        if (!fog_contributes || fog_transmittance < 0.01)
+            && (!shafts_contribute || shaft_transmittance < 0.01)
+        {
+            break;
+        }
     }
     textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(fog_scatter, fog_transmittance));
     textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(shaft_scatter, 0.0));
