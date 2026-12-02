@@ -10876,6 +10876,8 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                     ) {
                                                         eprintln!("[TerrainPrefetch] {error}");
                                                     }
+                                                } else {
+                                                    crate::cancel_terrain_prefetch();
                                                 }
                                             }
                                             let change_requested = ui.button("Change world").clicked();

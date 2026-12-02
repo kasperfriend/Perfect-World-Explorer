@@ -812,6 +812,12 @@ struct TerrainPrefetchRequest {
 static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Invalidate queued or currently-running map prefetch work without starting
+/// another request (for example, when the picker moves back to the active map).
+fn cancel_terrain_prefetch() {
+    TERRAIN_PREFETCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Queue only the latest highlighted map. The single long-lived worker drains
 /// superseded selections and the identity hashing loop checks the generation
 /// between source files.
