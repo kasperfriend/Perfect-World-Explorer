@@ -12131,6 +12131,35 @@ mod frame_budget_tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn frame_cap_wait_is_separate_from_vendor_queue_wait() {
+        let mut budget = FramePacingBudget::default();
+        budget.add(
+            16.6,  // rendered-frame interval
+            4.5,   // total pacing waits (cap + DXGI/XeLL)
+            2.5,   // automatic base-FPS cap only
+            1.0,   // world upload
+            3.0,   // scene
+            0.5,   // Raywatcher
+            0.6,   // upscaler
+            0.7,   // frame-generation prepare
+            0.8,   // surface acquire
+            1.2,   // present / finish
+            15.0,  // total redraw
+            true,
+        );
+        assert_eq!(
+            budget.totals_ms,
+            [16.6, 4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2, 15.0]
+        );
+        assert_eq!(
+            budget.phase_max_ms,
+            [4.5, 2.5, 1.0, 3.0, 0.5, 0.6, 0.7, 0.8, 1.2]
+        );
+        assert_eq!(budget.frames, 1);
+        assert_eq!(budget.valid_intervals, 1);
+    }
+
     fn sample(visibility: f64, main: f64) -> [f64; STAGE_COUNT] {
         let mut sample = [0.; STAGE_COUNT];
         sample[STAGE_VISIBILITY] = visibility;
