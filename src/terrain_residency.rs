@@ -631,6 +631,30 @@ mod tests {
     }
 
     #[test]
+    fn append_exposes_each_blocks_source_vertex_range() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 2, 1);
+        residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |x, _, _| Ok(block(x as f32)),
+            )
+            .unwrap();
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let spans = residency.append(&win, &mut vertices, &mut indices);
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].vertex_start, spans[0].vertex_count), (0, 2));
+        assert_eq!((spans[1].vertex_start, spans[1].vertex_count), (2, 2));
+        assert_eq!((spans[0].start, spans[0].count), (0, 3));
+        assert_eq!((spans[1].start, spans[1].count), (3, 3));
+        assert_eq!(indices, vec![0, 1, 0, 2, 3, 2]);
+    }
+
+    #[test]
     fn parallel_residency_shares_immutable_index_topology() {
         let topology: std::sync::Arc<[u32]> = vec![0, 1, 0].into();
         let shared = std::sync::Arc::clone(&topology);
