@@ -16,6 +16,8 @@ const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
 const MAX_FOG_START_DISTANCE: f32 = 1024.0;
 const MAX_HISTORY_MOTION_PIXELS: f32 = 64.0;
+const SHAFT_MAP_CENTER_REFRESH_DISTANCE: f32 = 16.0;
+const SHAFT_MAP_DIRECTION_REFRESH_DOT: f32 = 0.99999;
 
 /// The shader rejects reprojects longer than this render-pixel displacement.
 pub fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
@@ -231,6 +233,31 @@ pub fn should_refresh_map(
         }
 }
 
+/// Refresh a cached light-space map only after its camera anchor or light
+/// direction has moved enough to change the represented static visibility.
+pub fn shaft_map_transform_changed(
+    previous_center: [f32; 3],
+    previous_direction: [f32; 3],
+    current_center: [f32; 3],
+    current_direction: [f32; 3],
+) -> bool {
+    let center_delta = [
+        current_center[0] - previous_center[0],
+        current_center[1] - previous_center[1],
+        current_center[2] - previous_center[2],
+    ];
+    let center_distance_squared = center_delta[0] * center_delta[0]
+        + center_delta[1] * center_delta[1]
+        + center_delta[2] * center_delta[2];
+    let direction_dot = previous_direction[0] * current_direction[0]
+        + previous_direction[1] * current_direction[1]
+        + previous_direction[2] * current_direction[2];
+    !center_distance_squared.is_finite()
+        || !direction_dot.is_finite()
+        || center_distance_squared > SHAFT_MAP_CENTER_REFRESH_DISTANCE.powi(2)
+        || direction_dot < SHAFT_MAP_DIRECTION_REFRESH_DOT
+}
+
 /// Reject stale fog history at cuts, invalid history, sky/depth discontinuities,
 /// or a relative depth mismatch above the renderer's two-percent threshold.
 pub fn history_rejected(
@@ -332,6 +359,15 @@ mod gpu {
             right,
             up,
         }
+    }
+
+    fn cached_map_transform_changed(previous: Option<LightMapTransform>, current: LightMapTransform) -> bool {
+        previous.is_none_or(|old| shaft_map_transform_changed(
+            old.center.to_array(),
+            old.direction.to_array(),
+            current.center.to_array(),
+            current.direction.to_array(),
+        ))
     }
 
     struct Targets {
@@ -1268,15 +1304,19 @@ mod gpu {
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            let sun_refresh = self.sun_map_transform.is_none()
-                || should_refresh_map(
+            // Static BVH maps are scene-stable (scene replacement invalidates
+            // this cache). Keep the previous map/transform until either the
+            // camera anchor or celestial direction has materially changed,
+            // while retaining each quality tier's maximum refresh cadence.
+            let sun_refresh = cached_map_transform_changed(self.sun_map_transform, sun_candidate)
+                && should_refresh_map(
                     frame.frame,
                     self.last_sun_refresh,
                     force_map_refresh,
                     quality.sun_refresh_frames(),
                 );
-            let moon_refresh = self.moon_map_transform.is_none()
-                || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
+            let moon_refresh = cached_map_transform_changed(self.moon_map_transform, moon_candidate)
+                && should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -1820,6 +1860,7 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
 }
 
 struct Hit { t: f32, index: u32, bary: vec2<f32>, };
+struct BvhStackEntry { node_index: u32, near_t: f32, };
 
 fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) -> Hit {
     var result: Hit;
@@ -1828,16 +1869,20 @@ fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) 
     result.bary = vec2<f32>(0.0);
     if shaft.map.w < 1.0 { return result; }
     let inv_dir = safe_inv_dir(direction);
-    if box_hit(nodes[0].bounds_min.xyz, nodes[0].bounds_max.xyz, origin, inv_dir, t_min, t_max) < 0.0 {
-        return result;
-    }
-    var stack: array<u32, 42>;
+    let root_near = box_hit(nodes[0].bounds_min.xyz, nodes[0].bounds_max.xyz, origin, inv_dir, t_min, t_max);
+    if root_near < 0.0 { return result; }
+    var stack: array<BvhStackEntry, 42>;
     var sp = 1u;
-    stack[0] = 0u;
+    stack[0] = BvhStackEntry(0u, root_near);
     loop {
         if sp == 0u { break; }
         sp = sp - 1u;
-        let node_index = stack[sp];
+        let entry = stack[sp];
+        // A nearer hit may have shortened result.t since this node was queued.
+        // Its cached entry distance lets us discard the now-hidden subtree
+        // without repeating the node's AABB intersection test.
+        if entry.near_t > result.t { continue; }
+        let node_index = entry.node_index;
         let node = nodes[node_index];
         if node.bounds_min.w >= 0.0 {
             let count = u32(node.bounds_min.w);
@@ -1857,14 +1902,17 @@ fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) 
             let lh = box_hit(nodes[left].bounds_min.xyz, nodes[left].bounds_max.xyz, origin, inv_dir, t_min, result.t);
             let rh = box_hit(nodes[right].bounds_min.xyz, nodes[right].bounds_max.xyz, origin, inv_dir, t_min, result.t);
             if lh >= 0.0 && rh >= 0.0 {
-                let near_node = select(right, left, lh <= rh);
-                let far_node = select(left, right, lh <= rh);
-                stack[sp] = far_node; sp = sp + 1u;
-                stack[sp] = near_node; sp = sp + 1u;
+                if lh <= rh {
+                    stack[sp] = BvhStackEntry(right, rh); sp = sp + 1u;
+                    stack[sp] = BvhStackEntry(left, lh); sp = sp + 1u;
+                } else {
+                    stack[sp] = BvhStackEntry(left, lh); sp = sp + 1u;
+                    stack[sp] = BvhStackEntry(right, rh); sp = sp + 1u;
+                }
             } else if lh >= 0.0 {
-                stack[sp] = left; sp = sp + 1u;
+                stack[sp] = BvhStackEntry(left, lh); sp = sp + 1u;
             } else if rh >= 0.0 {
-                stack[sp] = right; sp = sp + 1u;
+                stack[sp] = BvhStackEntry(right, rh); sp = sp + 1u;
             }
         }
     }
@@ -2054,7 +2102,23 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     max_distance = max(max_distance, 0.0);
     // Fog starts at a user-controlled distance from the camera, not at the
     // camera plane. This keeps nearby/foreground objects crisp and unobscured.
-    let start_distance = clamp(fog.map_data.z, 0.0, max_distance);
+    var start_distance = clamp(fog.map_data.z, 0.0, max_distance);
+    // The medium is exactly zero above its configured top plane. Clip the
+    // ray to that half-space before distributing samples, rather than spending
+    // fixed quality steps in empty sky. This changes neither density nor the
+    // quality-tier step ceiling; existing transmittance termination still
+    // shortens dense rays further.
+    if abs(ray_dir.y) > 1e-5 {
+        let top_crossing = (fog.fog.y - fog.eye.y) / ray_dir.y;
+        if ray_dir.y > 0.0 {
+            max_distance = min(max_distance, max(top_crossing, 0.0));
+        } else {
+            start_distance = max(start_distance, max(top_crossing, 0.0));
+        }
+    } else if fog.eye.y >= fog.fog.y {
+        max_distance = start_distance;
+    }
+    max_distance = max(max_distance, start_distance);
     if max_distance <= start_distance {
         textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
@@ -2458,6 +2522,16 @@ mod tests {
         assert!(should_refresh_map(12, Some(10), false, 2));
         assert!(should_refresh_map(11, Some(10), true, 4));
         assert!(should_refresh_map(1, Some(u32::MAX), false, 2));
+    }
+
+    #[test]
+    fn shaft_map_refresh_waits_for_meaningful_transform_changes() {
+        let center = [0.0, 10.0, 0.0];
+        let direction = [0.0, 1.0, 0.0];
+        assert!(!shaft_map_transform_changed(center, direction, [8.0, 10.0, 0.0], direction));
+        assert!(shaft_map_transform_changed(center, direction, [17.0, 10.0, 0.0], direction));
+        assert!(shaft_map_transform_changed(center, direction, center, [0.01, 0.99995, 0.0]));
+        assert!(shaft_map_transform_changed(center, direction, [f32::NAN, 0.0, 0.0], direction));
     }
 
     #[test]
