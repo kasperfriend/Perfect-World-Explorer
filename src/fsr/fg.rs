@@ -915,7 +915,9 @@ impl FrameGeneration {
             unsafe { (self.loader.configure)(&mut self.fg_context, &mut config.header) }
         };
         if frame_id < 3 {
-            super::diag(&format!("[FSR FG] frame {frame_id} configure returned 0x{rc:x}"));
+            super::diag(&format!(
+                "[FSR FG] frame {frame_id} configure returned 0x{rc:x}"
+            ));
         }
         if rc != super::imp::FFX_API_RETURN_OK {
             return Err(format!("ffxConfigure frame generation failed (0x{rc:x})"));
