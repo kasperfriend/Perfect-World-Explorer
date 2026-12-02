@@ -1238,6 +1238,23 @@ mod tests {
     }
 
     #[test]
+    fn verified_page_stamp_is_reused_only_while_file_metadata_and_digest_match() {
+        let dir = Temp::new();
+        let path = dir.0.join("terrain.pages");
+        fs::write(&path, b"first page payload").unwrap();
+        let digest = [7u8; 32];
+        let file = File::open(&path).unwrap();
+        assert!(!pages_verified_this_session(&path, &file, &digest));
+        remember_verified_pages(&path, &file, &digest);
+        assert!(pages_verified_this_session(&path, &file, &digest));
+        assert!(!pages_verified_this_session(&path, &file, &[8u8; 32]));
+        drop(file);
+        fs::write(&path, b"a different and longer page payload").unwrap();
+        let changed = File::open(&path).unwrap();
+        assert!(!pages_verified_this_session(&path, &changed, &digest));
+    }
+
+    #[test]
     fn page_crc32_matches_ieee_vector_and_detects_corruption() {
         assert_eq!(page_crc32(b"123456789"), 0xcbf4_3926);
         let original = b"terrain page bytes";
