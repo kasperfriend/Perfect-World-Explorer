@@ -700,7 +700,7 @@ impl Objects {
         // any archive reads. The cache key includes all split-package part stamps
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
-            missing_models.retain(|(_, name, entry)| {
+            missing_models.retain(|(_, name, _entry)| {
                 let key = format!("{namespace}|{name}");
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
