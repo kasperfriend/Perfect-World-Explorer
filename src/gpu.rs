@@ -8145,6 +8145,8 @@ pub fn run(
         .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
         .with_visible(false);
     #[cfg(windows)]
+    let builder = builder.with_decorations(false).with_resizable(false);
+    #[cfg(windows)]
     let builder = {
         let (width, height) = crate::windows_setup::host_client_size(host_window);
         let hwnd = std::num::NonZeroIsize::new(host_window as isize)
@@ -12406,6 +12408,10 @@ mod handoff_exit_tests {
         assert!(
             gpu.contains("with_parent_window(Some(parent))"),
             "the wgpu renderer must be a child of the persistent host"
+        );
+        assert!(
+            gpu.contains("with_decorations(false).with_resizable(false)"),
+            "the renderer child must not create a second title bar or frame"
         );
         let present = gpu
             .find("frame.present();\n                                // The window now has a presentation history")
