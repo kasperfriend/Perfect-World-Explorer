@@ -1617,23 +1617,25 @@ impl FrameGenMethod {
 /// to VSync rather than silently retaining that extra wait.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LatencyMode {
-    /// Vsync'd present, no latency library (the previous behaviour).
+    /// Probe NVIDIA's active-display VRR state; fall back conservatively.
     #[default]
+    Auto,
+    /// Vsync'd present, no latency library (the previous behaviour).
     Vsync,
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
     Xell,
     /// Explicit VRR presentation for the FSR/XeSS frame-generation proxy
-    /// swapchains. Requires a VRR-capable display and a windowed/borderless
-    /// window; unsupported providers retain their safe FIFO path.
+    /// swapchains, where the user has enabled VRR for the active display.
     Vrr,
 }
 
 impl LatencyMode {
-    pub const ALL: [Self; 3] = [Self::Vsync, Self::Xell, Self::Vrr];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Vsync, Self::Xell, Self::Vrr];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto (driver-detected VRR)",
             Self::Vsync => "VSync",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
             Self::Vrr => "VRR (G-Sync / FreeSync)",
@@ -1642,6 +1644,7 @@ impl LatencyMode {
 
     pub fn token(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Vsync => "vsync",
             Self::Xell => "xell",
             Self::Vrr => "vrr",
@@ -1651,6 +1654,7 @@ impl LatencyMode {
     /// Persisted spelling; anything else keeps the default instead of guessing.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto (driver-detected vrr)" => Some(Self::Auto),
             "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
             "vrr" | "vrr (g-sync / freesync)" => Some(Self::Vrr),
@@ -1683,7 +1687,7 @@ pub enum LatencyOwner {
 /// Decide who runs XeLL for this settings pair. Pure; unit-tested.
 pub fn latency_owner(mode: LatencyMode, frame_generation: FrameGenMethod) -> LatencyOwner {
     match mode {
-        LatencyMode::Vsync | LatencyMode::Vrr => LatencyOwner::Vsync,
+        LatencyMode::Auto | LatencyMode::Vsync | LatencyMode::Vrr => LatencyOwner::Vsync,
         LatencyMode::Xell => match frame_generation {
             FrameGenMethod::Xess => LatencyOwner::FrameGeneration,
             _ => LatencyOwner::Independent,
@@ -1918,6 +1922,9 @@ pub fn support_latency(
     sdk: &SdkReport,
 ) -> Support {
     match mode {
+        LatencyMode::Auto => Support::Available(
+            "Uses active-display NVIDIA NVAPI VRR detection when available; otherwise keeps fixed-refresh FIFO pacing. Use the explicit VRR override for supported AMD/Intel setups.",
+        ),
         LatencyMode::Vsync => Support::Available("vsync'd present, no latency library"),
         LatencyMode::Vrr => {
             if !cfg!(windows) {
