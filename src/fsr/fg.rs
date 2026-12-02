@@ -263,6 +263,7 @@ pub struct FrameGeneration {
     proxy_alive: bool,
     /// The accepted proxy description includes DXGI's VRR/tearing flag.
     allow_tearing: bool,
+    requested_tearing: bool,
     size: (u32, u32),
     render_extent: (u32, u32),
     backbuffer_ffx_format: u32,
@@ -345,6 +346,10 @@ impl Drop for FrameGeneration {
 }
 
 impl FrameGeneration {
+    pub(crate) fn requested_vrr(&self) -> bool {
+        self.requested_tearing
+    }
+
     pub(crate) fn uses_vrr(&self) -> bool {
         self.allow_tearing
     }
@@ -759,6 +764,7 @@ impl FrameGeneration {
             frame_latency_wait_disabled: Cell::new(false),
             proxy_alive: true,
             allow_tearing,
+            requested_tearing: prefer_tearing,
             size: display_extent,
             render_extent,
             backbuffer_ffx_format: ffx_backbuffer_format,
