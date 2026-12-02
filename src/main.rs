@@ -2933,9 +2933,11 @@ mod tests {
             LatencyMode::ALL,
             [LatencyMode::Vsync, LatencyMode::Xell, LatencyMode::Vrr]
         );
-        // VSync never involves XeLL, whatever frame generation is selected.
+        // VSync and explicit VRR presentation never create a separate XeLL
+        // context, whatever frame generation is selected.
         for fg in FrameGenMethod::ALL {
             assert_eq!(latency_owner(LatencyMode::Vsync, fg), LatencyOwner::Vsync);
+            assert_eq!(latency_owner(LatencyMode::Vrr, fg), LatencyOwner::Vsync);
         }
         // XeLL is independent of the upscaler and of every frame generator
         // except the one that must own a context itself.
