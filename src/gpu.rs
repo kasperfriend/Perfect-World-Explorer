@@ -9843,9 +9843,27 @@ pub fn run(
                                             "could not drain FSR proxy work before world upload: {error}"
                                         ),
                                     );
-                                    world_upload_failure = Some(format!(
+                                    let reason = format!(
                                         "FSR could not quiesce before world-page GPU upload: {error}"
-                                    ));
+                                    );
+                                    fg_fail_reason = Some(reason.clone());
+                                    framegen = None;
+                                    fg_failed = true;
+                                    match recreate_surface(
+                                        &instance,
+                                        &window,
+                                        &adapter,
+                                        &renderer.device,
+                                        &config,
+                                    ) {
+                                        Ok(s) => surface = Some(s),
+                                        Err(surface_error) => {
+                                            crate::fsr::diag(&format!(
+                                                "Recreating the swapchain after FSR configure failure failed: {surface_error}"
+                                            ));
+                                        }
+                                    }
+                                    world_upload_failure = Some(reason);
                                     break;
                                 }
                                 fsr_framegen_detail_diag(
