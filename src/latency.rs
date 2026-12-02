@@ -1,4 +1,4 @@
-//! Settings → Graphics → **Latency**: `VSync`, `XeLL`, and proxy-swapchain `VRR`.
+//! Settings → Graphics → **Latency**: `Auto`, `VSync`, `XeLL`, and proxy-swapchain `VRR`.
 //!
 //! This module owns the *standalone* XeLL session — the one the viewer creates
 //! when the user picks `Latency = XeLL` and XeSS Frame Generation is not
