@@ -1437,8 +1437,8 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
     }
 
     /// The Graphics -> Latency key: round-trips, defaults to Auto, and falls
-    /// back to VSync on anything it does not recognise (a viewer that loses
-    /// its latency setting must not lose its present path).
+    /// back to Auto on anything it does not recognise (a viewer that loses
+    /// its latency setting must not lose its safe present path).
     #[test]
     fn latency_settings_round_trip() {
         assert_eq!(ViewSettings::default().latency, LatencyMode::Auto);
@@ -1454,7 +1454,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             assert_eq!(ViewSettings::decode(&encoded).latency, mode);
         }
         // The retired experimental `reflex` token migrates to VSync. Near-miss
-        // values remain invalid and also fall back safely to VSync.
+        // values remain invalid and also fall back safely to Auto.
         assert_eq!(
             ViewSettings::decode("latency=reflex\n").latency,
             LatencyMode::Vsync
