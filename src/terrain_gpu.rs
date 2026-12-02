@@ -1415,7 +1415,8 @@ impl TerrainGpu {
                         }
                     }
                 }
-                None => p.draw_indexed(0..near_end, 0, 0..1),
+                // Arena-backed draws always provide explicit per-block runs.
+                None => {},
             }
         }
     }
