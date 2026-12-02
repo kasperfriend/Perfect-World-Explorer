@@ -9779,6 +9779,7 @@ pub fn run(
                     }
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world load state transition completed");
                 let world_upload_started = timing_enabled.then(Instant::now);
+                let mut world_upload_failure = None;
                 if let Some(rx) = &world_rx {
                     let world_upload_diag_frame = framegen
                         .as_ref()
@@ -9833,7 +9834,7 @@ pub fn run(
                                     framegen.as_ref(),
                                     "GpuPage::upload_world call entered",
                                 );
-                                let uploaded = crate::world_objects::GpuPage::upload_world(
+                                let uploaded = match crate::world_objects::GpuPage::upload_world(
                                     &renderer.device,
                                     &renderer.queue,
                                     &renderer.layout,
@@ -9843,7 +9844,17 @@ pub fn run(
                                     &renderer.world_pages,
                                     page,
                                     world_upload_diag_frame,
-                                );
+                                ) {
+                                    Ok(uploaded) => uploaded,
+                                    Err(error) => {
+                                        fsr_framegen_detail_diag(
+                                            framegen.as_ref(),
+                                            &format!("GpuPage::upload_world failed: {error}"),
+                                        );
+                                        world_upload_failure = Some(error);
+                                        break;
+                                    }
+                                };
                                 fsr_framegen_detail_diag(
                                     framegen.as_ref(),
                                     "GpuPage::upload_world call returned",
@@ -10076,6 +10087,24 @@ pub fn run(
                             renderer.world_pages.len()
                         ),
                     );
+                }
+                if let Some(error) = world_upload_failure {
+                    if let Some(cancel) = world_cancel.as_ref() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    world_rx = None;
+                    world_cancel = None;
+                    world_started_at = None;
+                    // Do not leave a partially uploaded whole-world set active.
+                    // Local pages remain intact until a complete preload succeeds.
+                    renderer.world_pages.clear();
+                    renderer.world_draw_cmds = Default::default();
+                    renderer.world_done = false;
+                    world_status = format!(
+                        "Whole-world GPU upload failed; local scenery retained: {error}"
+                    );
+                    crate::diag!(TimingLoad, "{world_status}");
+                    eprintln!("{world_status}");
                 }
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world upload queue processing completed");
                 let world_upload_cpu_ms = elapsed_ms(world_upload_started);
@@ -11735,7 +11764,8 @@ pub fn preview(
                         &renderer.world_pages,
                         page,
                         None,
-                    );
+                    )
+                    .map_err(|error| format!("preview world GPU page upload failed: {error}"))?;
                     renderer.world_pages.push(uploaded);
                 }
                 crate::world_objects::Message::CacheInvalid => {
