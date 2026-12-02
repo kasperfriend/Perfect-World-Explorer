@@ -557,7 +557,7 @@ impl Raywatcher {
                 .text("Ray strength / occlusion contrast"),
         )
         .on_hover_text(
-            "0 disables shafts; 1 preserves the neutral visibility response. Higher values increase contrast between open light paths and partially occluded paths by sharpening shaft-map visibility, not by simply multiplying brightness.",
+            "0 disables shafts; 1 preserves the neutral visibility response. Higher values increase contrast between open light paths and partially occluded paths instead of multiplying brightness. Static scene maps are combined with current-frame Walker and nearby NPC depth silhouettes, so moving actors can visibly block the shafts.",
         );
         ui.horizontal(|ui| {
             ui.label("Fog resolution");
