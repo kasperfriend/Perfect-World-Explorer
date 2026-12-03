@@ -379,8 +379,9 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 /// distant block before touching its individual placements.
 #[derive(Clone, Debug)]
 struct PlacementBlock {
-    center: [f32; 2],
-    entries: Vec<(usize, Class)>,
+    min: [f32; 2],
+    max: [f32; 2],
+    entries: Vec<(usize, Class, [f32; 2])>,
     max_radius: [f32; 6],
     resident_count: usize,
 }
@@ -394,20 +395,29 @@ pub struct RegionResidency {
     resident: HashSet<usize>,
     blocks: Vec<PlacementBlock>,
     placement_count: usize,
+    grid_size_bits: u32,
     pub loads: usize,
     pub evictions: usize,
     pub distance_culls: usize,
 }
 
 impl RegionResidency {
-    fn rebuild_blocks(&mut self, placements: &[Placement]) {
-        let mut by_center: HashMap<(u32, u32), usize> = HashMap::new();
+    fn rebuild_blocks(&mut self, placements: &[Placement], block_size: f32) {
+        let mut by_cell: HashMap<(i32, i32), usize> = HashMap::new();
         let mut blocks: Vec<PlacementBlock> = Vec::new();
         for p in placements {
-            let key = (p.center[0].to_bits(), p.center[1].to_bits());
-            let block_index = *by_center.entry(key).or_insert_with(|| {
+            // Scene origins are aligned to the authored block grid (world width
+            // and length are integer multiples of block_size). Position-based
+            // placements therefore map to the same spatial cell as their owner.
+            let key = (
+                (p.center[0] / block_size).floor() as i32,
+                (p.center[1] / block_size).floor() as i32,
+            );
+            let block_index = *by_cell.entry(key).or_insert_with(|| {
+                let min = [key.0 as f32 * block_size, key.1 as f32 * block_size];
                 blocks.push(PlacementBlock {
-                    center: p.center,
+                    min,
+                    max: [min[0] + block_size, min[1] + block_size],
                     entries: Vec::new(),
                     max_radius: [0.0; 6],
                     resident_count: 0,
@@ -415,7 +425,7 @@ impl RegionResidency {
                 blocks.len() - 1
             });
             let block = &mut blocks[block_index];
-            block.entries.push((p.index, p.class));
+            block.entries.push((p.index, p.class, p.center));
             for (quality, radii) in PRESETS.iter().enumerate() {
                 block.max_radius[quality] =
                     block.max_radius[quality].max(radii[p.class.index()]);
@@ -423,6 +433,7 @@ impl RegionResidency {
         }
         self.blocks = blocks;
         self.placement_count = placements.len();
+        self.grid_size_bits = block_size.to_bits();
         self.resident.clear();
     }
 
@@ -437,28 +448,48 @@ impl RegionResidency {
         quality: u8,
         margin: f32,
     ) -> Vec<usize> {
-        if self.placement_count != placements.len() || self.blocks.is_empty() {
-            self.rebuild_blocks(placements);
+        let block_size = (margin * 2.0).max(f32::EPSILON);
+        if self.placement_count != placements.len()
+            || self.grid_size_bits != block_size.to_bits()
+            || self.blocks.is_empty()
+        {
+            self.rebuild_blocks(placements, block_size);
         }
         let q = (quality as usize).min(5);
         let mut selected = Vec::with_capacity(self.resident.len());
         for block in &mut self.blocks {
-            let dx = eye[0] - block.center[0];
-            let dz = eye[1] - block.center[1];
-            let d_sq = dx * dx + dz * dz;
+            // Lower-bound distance from the eye to the block's XZ rectangle.
+            // If it exceeds the widest class radius, every placement in this
+            // cell is necessarily outside its load radius.
+            let dx = if eye[0] < block.min[0] {
+                block.min[0] - eye[0]
+            } else if eye[0] > block.max[0] {
+                eye[0] - block.max[0]
+            } else {
+                0.0
+            };
+            let dz = if eye[1] < block.min[1] {
+                block.min[1] - eye[1]
+            } else if eye[1] > block.max[1] {
+                eye[1] - block.max[1]
+            } else {
+                0.0
+            };
+            let min_distance_sq = dx * dx + dz * dz;
             let max_radius = block.max_radius[q];
-            // If no entry in this block is resident and the whole block is
-            // beyond every class's load radius, count the culls and skip all
-            // per-placement hash lookups. Resident blocks still take the
-            // exact per-class hysteresis path below.
+            // If no entry in this cell is resident and even its closest point
+            // is beyond every class's load radius, skip all per-entry work.
             if block.resident_count == 0
-                && d_sq > (max_radius + margin) * (max_radius + margin)
+                && min_distance_sq > (max_radius + margin) * (max_radius + margin)
             {
                 self.distance_culls += block.entries.len();
                 continue;
             }
-            for &(index, class) in &block.entries {
+            for &(index, class, center) in &block.entries {
                 let threshold = PRESETS[q][class.index()];
+                let dx = eye[0] - center[0];
+                let dz = eye[1] - center[1];
+                let d_sq = dx * dx + dz * dz;
                 let was = self.resident.contains(&index);
                 let mut is_resident = was;
                 if !was && d_sq <= threshold * threshold {
@@ -492,6 +523,7 @@ impl RegionResidency {
         self.resident.clear();
         self.blocks.clear();
         self.placement_count = 0;
+        self.grid_size_bits = 0;
         self.loads = 0;
         self.evictions = 0;
         self.distance_culls = 0;
