@@ -17,7 +17,12 @@ use std::{
     },
 };
 pub(crate) const SIDE: usize = 4096;
-const DEFAULT_MAX_VERTICES: usize = 2_000_000;
+// Bound the indivisible GPU page upload. The former two-million-vertex
+// default could create 49-131 ms render-thread uploads on large pages; smaller
+// worker-built pages keep the same geometry/order while making each upload a
+// much shorter unit for the frame-budgeted queue.
+const DEFAULT_MAX_VERTICES: usize = 262_144;
+const MIN_PAGE_VERTICES: usize = 65_536;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
 
 fn log_page_bc_summary(bc1_pages: usize, bc3_pages: usize) {
@@ -33,7 +38,7 @@ fn page_vertex_limit() -> usize {
     std::env::var("PW_WORLD_PAGE_VERTICES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(1_000_000, MAX_PAGE_VERTICES))
+        .map(|value| value.clamp(MIN_PAGE_VERTICES, MAX_PAGE_VERTICES))
         .unwrap_or(DEFAULT_MAX_VERTICES)
 }
 
