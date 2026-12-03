@@ -339,26 +339,40 @@ fn ornament_cache_key(
     modified: Option<SystemTime>,
     scene: &Scene,
 ) -> [u8; 32] {
-    use sha2::Digest;
-    let mut digest = sha2::Sha256::new();
-    digest.update(b"PWE-ecbsd-ornaments-v1");
-    digest.update(path.to_string_lossy().as_bytes());
-    digest.update(len.to_le_bytes());
-    if let Some(modified) = modified {
-        if let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH) {
-            digest.update(duration.as_secs().to_le_bytes());
-            digest.update(duration.subsec_nanos().to_le_bytes());
+    use std::hash::{Hash, Hasher};
+    let canonical = path.to_string_lossy();
+    let map_id = map_id_from_ecbsd_path(path);
+    let mut key = [0u8; 32];
+    // This is an in-process lookup key, not a durable integrity checksum.
+    // Four independently domain-separated DefaultHasher lanes give a wide
+    // collision-resistant-enough key without adding an external dependency to
+    // scene.rs, which is also compiled directly by the standalone rustc audits.
+    for lane in 0..4u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        lane.hash(&mut hasher);
+        canonical.hash(&mut hasher);
+        len.hash(&mut hasher);
+        if let Some(modified) = modified {
+            if let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH) {
+                duration.as_secs().hash(&mut hasher);
+                duration.subsec_nanos().hash(&mut hasher);
+            }
         }
-    }
-    digest.update(map_id_from_ecbsd_path(path).as_bytes());
-    for block in &scene.blocks {
-        digest.update((block.ornaments.len() as u64).to_le_bytes());
-        for reference in &block.ornaments {
-            digest.update(reference.export_id.to_le_bytes());
-            digest.update(reference.offset.to_le_bytes());
+        map_id.hash(&mut hasher);
+        scene.blocks.len().hash(&mut hasher);
+        for block in &scene.blocks {
+            block.row.hash(&mut hasher);
+            block.col.hash(&mut hasher);
+            block.ornaments.len().hash(&mut hasher);
+            for reference in &block.ornaments {
+                reference.export_id.hash(&mut hasher);
+                reference.offset.hash(&mut hasher);
+            }
         }
+        let offset = lane as usize * 8;
+        key[offset..offset + 8].copy_from_slice(&hasher.finish().to_le_bytes());
     }
-    digest.finalize().into()
+    key
 }
 
 impl Scene {
