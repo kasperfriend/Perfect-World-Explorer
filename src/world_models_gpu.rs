@@ -1417,7 +1417,11 @@ impl World {
                             if defer_offscreen_poses
                                 && matches!(&slot.posed, Some(Ok(_)))
                                 && !slot.pose_stale
-                                && pose_update_deferred(instance.placement.position, eye, frame_index)
+                                && pose_update_deferred(
+                                    instance.placement.position,
+                                    eye,
+                                    frame_index,
+                                )
                             {
                                 continue;
                             }
