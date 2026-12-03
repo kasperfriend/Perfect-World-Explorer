@@ -2744,13 +2744,24 @@ fn gpu_pose_bounds(
     let mut found = false;
 
     for skin in &asset.skins {
-        let palette = crate::skeleton_pose::palette(&skin.data, &asset.skeleton, pose).ok()?;
+        let palette = match crate::skeleton_pose::palette(&skin.data, &asset.skeleton, pose) {
+            Ok(palette) => palette,
+            Err(error) => {
+                eprintln!("GPU pose bounds unavailable for {}: {error}", skin.path);
+                return None;
+            }
+        };
         for mesh in &skin.data.meshes {
-            let rigid = mesh
-                .rigid_bone
-                .map(|bone| crate::skeleton_pose::rigid_matrix(pose, bone))
-                .transpose()
-                .ok()?;
+            let rigid = match mesh.rigid_bone {
+                Some(bone) => match crate::skeleton_pose::rigid_matrix(pose, bone) {
+                    Ok(matrix) => Some(matrix),
+                    Err(error) => {
+                        eprintln!("GPU rigid pose bounds unavailable for {} mesh {}: {error}", skin.path, mesh.name);
+                        return None;
+                    }
+                },
+                None => None,
+            };
             let mut min = glam::Vec3::splat(f32::INFINITY);
             let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
 
