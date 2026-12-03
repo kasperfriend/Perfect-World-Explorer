@@ -919,6 +919,7 @@ fn load_map_trees(
     windows_setup::loading_progress(
         "Preparing trees (first run may take several minutes)...".into(),
     );
+    #[cfg(windows)]
     let automatic_cache = override_dir.is_none();
     let tree_cache = if let Some(dir) = override_dir {
         dir
