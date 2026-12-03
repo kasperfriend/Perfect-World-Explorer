@@ -14,7 +14,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::Path,
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Barrier, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Barrier, Mutex,
+    },
     thread::JoinHandle,
 };
 #[path = "terrain_cutoff.rs"]
@@ -332,7 +335,12 @@ impl TextureReaders {
 
 struct AsyncTextureReader {
     requests: Option<mpsc::SyncSender<String>>,
-    results: Option<mpsc::Receiver<(String, Result<crate::model_texture_gpu::DecodedTexture, String>)>>,
+    results: Option<
+        mpsc::Receiver<(
+            String,
+            Result<crate::model_texture_gpu::DecodedTexture, String>,
+        )>,
+    >,
     pending: HashSet<String>,
     ready: HashMap<String, Result<crate::model_texture_gpu::DecodedTexture, String>>,
     handle: Option<JoinHandle<()>>,
@@ -353,8 +361,12 @@ impl TextureLoader {
         read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
         asynchronous: bool,
     ) -> Self {
-        let readers = Arc::new(Mutex::new(TextureReaders { readers: vec![Box::new(read)] }));
-        let supports_bc = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let readers = Arc::new(Mutex::new(TextureReaders {
+            readers: vec![Box::new(read)],
+        }));
+        let supports_bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let max_texture_dimension = device.limits().max_texture_dimension_2d;
         let async_reader = if asynchronous {
             let (request_tx, request_rx) = mpsc::sync_channel::<String>(4);
@@ -377,11 +389,14 @@ impl TextureLoader {
                                 crate::model_texture_gpu::UploadMode::Auto,
                                 supports_bc,
                                 max_texture_dimension,
-                            ).map_err(|error| format!("model texture decode: {error}")),
+                            )
+                            .map_err(|error| format!("model texture decode: {error}")),
                             Err(error) if error.starts_with("missing model texture:") => Err(error),
                             Err(error) => Err(format!("retryable texture read: {error}")),
                         };
-                        if result_tx.send((path, decoded)).is_err() { break; }
+                        if result_tx.send((path, decoded)).is_err() {
+                            break;
+                        }
                     }
                 });
             match handle {
@@ -399,26 +414,40 @@ impl TextureLoader {
                     None
                 }
             }
-        } else { None };
-        Self { readers, async_reader, supports_bc, max_texture_dimension }
+        } else {
+            None
+        };
+        Self {
+            readers,
+            async_reader,
+            supports_bc,
+            max_texture_dimension,
+        }
     }
 
     fn prepend_reader(&mut self, reader: TextureReadFn) -> Result<(), String> {
-        self.readers.lock()
+        self.readers
+            .lock()
             .map_err(|_| "model texture reader lock was poisoned".to_string())?
-            .readers.insert(0, reader);
+            .readers
+            .insert(0, reader);
         Ok(())
     }
 
     fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        self.readers.lock()
+        self.readers
+            .lock()
             .map_err(|_| "model texture reader lock was poisoned".to_string())?
             .read(path)
     }
 
     fn poll(&mut self) {
-        let Some(async_reader) = self.async_reader.as_mut() else { return; };
-        let Some(results) = async_reader.results.as_ref() else { return; };
+        let Some(async_reader) = self.async_reader.as_mut() else {
+            return;
+        };
+        let Some(results) = async_reader.results.as_ref() else {
+            return;
+        };
         while async_reader.ready.len() < MAX_READY_MODEL_TEXTURES {
             match results.try_recv() {
                 Ok((path, result)) => {
@@ -430,16 +459,23 @@ impl TextureLoader {
         }
     }
 
-    fn read_decoded(&mut self, path: &str) -> Result<crate::model_texture_gpu::DecodedTexture, String> {
+    fn read_decoded(
+        &mut self,
+        path: &str,
+    ) -> Result<crate::model_texture_gpu::DecodedTexture, String> {
         self.poll();
         if let Some(async_reader) = self.async_reader.as_mut() {
-            if let Some(result) = async_reader.ready.remove(path) { return result; }
+            if let Some(result) = async_reader.ready.remove(path) {
+                return result;
+            }
             if !async_reader.pending.contains(path) {
                 let Some(requests) = async_reader.requests.as_ref() else {
                     return Err("model texture worker is unavailable".into());
                 };
                 match requests.try_send(path.to_owned()) {
-                    Ok(()) => { async_reader.pending.insert(path.to_owned()); }
+                    Ok(()) => {
+                        async_reader.pending.insert(path.to_owned());
+                    }
                     Err(mpsc::TrySendError::Full(_)) => {
                         return Err("retryable texture read: decoder queue is full".into());
                     }
@@ -451,15 +487,19 @@ impl TextureLoader {
             return Err("retryable texture read: decode pending".into());
         }
         let bytes = self.read_bytes(path).map_err(|error| {
-            if error.starts_with("missing model texture:") { error }
-            else { format!("retryable texture read: {error}") }
+            if error.starts_with("missing model texture:") {
+                error
+            } else {
+                format!("retryable texture read: {error}")
+            }
         })?;
         crate::model_texture_gpu::decode_for_gpu(
             &bytes,
             crate::model_texture_gpu::UploadMode::Auto,
             self.supports_bc,
             self.max_texture_dimension,
-        ).map_err(|error| format!("model texture decode: {error}"))
+        )
+        .map_err(|error| format!("model texture decode: {error}"))
     }
 
     fn put_back(&mut self, path: &str, decoded: crate::model_texture_gpu::DecodedTexture) {
@@ -474,7 +514,9 @@ impl Drop for TextureLoader {
         if let Some(async_reader) = self.async_reader.as_mut() {
             drop(async_reader.results.take());
             drop(async_reader.requests.take());
-            if let Some(handle) = async_reader.handle.take() { drop(handle.join()); }
+            if let Some(handle) = async_reader.handle.take() {
+                drop(handle.join());
+            }
         }
     }
 }
@@ -526,16 +568,19 @@ impl PoseWorkerPool {
                 .spawn(move || {
                     while let Ok(message) = receiver.recv() {
                         let Some(job) = message else { break };
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            loop {
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                                 let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
-                                if first >= job.len { break; }
+                                if first >= job.len {
+                                    break;
+                                }
                                 for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
                                     unsafe { (job.run)(job.context, index) };
                                 }
-                            }
-                        }));
-                        if result.is_err() { job.panicked.store(true, Ordering::Relaxed); }
+                            }));
+                        if result.is_err() {
+                            job.panicked.store(true, Ordering::Relaxed);
+                        }
                         job.done.wait();
                     }
                 });
@@ -549,16 +594,23 @@ impl PoseWorkerPool {
                     break;
                 }
             };
-            workers.push(PoseWorker { sender, handle: Some(handle) });
+            workers.push(PoseWorker {
+                sender,
+                handle: Some(handle),
+            });
         }
         Self { workers }
     }
 
-    fn worker_count(&self) -> usize { self.workers.len() }
+    fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
 
     fn run(&self, context: usize, len: usize, run: PoseTask) {
         if self.workers.is_empty() {
-            for index in 0..len { unsafe { run(context, index) }; }
+            for index in 0..len {
+                unsafe { run(context, index) };
+            }
             return;
         }
         let job = Arc::new(PosePoolJob {
@@ -570,33 +622,50 @@ impl PoseWorkerPool {
             run,
         });
         for worker in &self.workers {
-            worker.sender.send(Some(job.clone()))
+            worker
+                .sender
+                .send(Some(job.clone()))
                 .expect("persistent world-model pose worker stopped unexpectedly");
         }
         // The render thread participates in the same queue. The barrier ensures
         // all workers have stopped borrowing the stack-owned PoseWork on return.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
             let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
-            if first >= job.len { break; }
+            if first >= job.len {
+                break;
+            }
             for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
                 unsafe { (job.run)(job.context, index) };
             }
         }));
-        if result.is_err() { job.panicked.store(true, Ordering::Relaxed); }
+        if result.is_err() {
+            job.panicked.store(true, Ordering::Relaxed);
+        }
         job.done.wait();
-        assert!(!job.panicked.load(Ordering::Relaxed), "world-model pose worker panicked");
+        assert!(
+            !job.panicked.load(Ordering::Relaxed),
+            "world-model pose worker panicked"
+        );
     }
 }
 
 impl Default for PoseWorkerPool {
-    fn default() -> Self { Self { workers: Vec::new() } }
+    fn default() -> Self {
+        Self {
+            workers: Vec::new(),
+        }
+    }
 }
 
 impl Drop for PoseWorkerPool {
     fn drop(&mut self) {
-        for worker in &self.workers { drop(worker.sender.send(None)); }
+        for worker in &self.workers {
+            drop(worker.sender.send(None));
+        }
         for worker in &mut self.workers {
-            if let Some(handle) = worker.handle.take() { drop(handle.join()); }
+            if let Some(handle) = worker.handle.take() {
+                drop(handle.join());
+            }
         }
     }
 }
@@ -607,11 +676,15 @@ fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
     let instance = unsafe { &mut *work.instances.add(index) };
     let slot = unsafe { &mut *work.slots.add(index) };
     if !cutoff_residency::contains(work.bounds, instance.placement.position) {
-        work.counters.pose_outside_bounds_skips.fetch_add(1, Ordering::Relaxed);
+        work.counters
+            .pose_outside_bounds_skips
+            .fetch_add(1, Ordering::Relaxed);
         return;
     }
     if slot.failed {
-        work.counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
+        work.counters
+            .pose_failed_skips
+            .fetch_add(1, Ordering::Relaxed);
         return;
     }
     let asset = &work.assets[instance.asset];
@@ -619,7 +692,9 @@ fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
         Ok(clock) => {
             if work.delta_ms != 0 {
                 if let Err(error) = clock.tick(work.delta_ms) {
-                    work.counters.pose_playback_errors.fetch_add(1, Ordering::Relaxed);
+                    work.counters
+                        .pose_playback_errors
+                        .fetch_add(1, Ordering::Relaxed);
                     slot.posed = Some(Err(error));
                     return;
                 }
@@ -627,23 +702,32 @@ fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
             clock.sample()
         }
         Err(error) => {
-            work.counters.pose_playback_errors.fetch_add(1, Ordering::Relaxed);
+            work.counters
+                .pose_playback_errors
+                .fetch_add(1, Ordering::Relaxed);
             slot.posed = Some(Err(error.clone()));
             return;
         }
     };
-    if work.defer_offscreen_poses && work.frustum.is_some_and(|planes| {
-        !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-    }) {
+    if work.defer_offscreen_poses
+        && work
+            .frustum
+            .is_some_and(|planes| !sphere_in_frustum(&planes, instance.placement.position, 128.0))
+    {
         slot.pose_stale = true;
         return;
     }
-    if work.defer_offscreen_poses && matches!(&slot.posed, Some(Ok(_)))
+    if work.defer_offscreen_poses
+        && matches!(&slot.posed, Some(Ok(_)))
         && !slot.pose_stale
         && pose_update_deferred(instance.placement.position, work.eye, work.frame_index)
-    { return; }
+    {
+        return;
+    }
     if !slot.pose_stale && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample) {
-        work.counters.pose_unchanged_skips.fetch_add(1, Ordering::Relaxed);
+        work.counters
+            .pose_unchanged_skips
+            .fetch_add(1, Ordering::Relaxed);
         return;
     }
     let result = (|| -> Result<SlotPose, String> {
@@ -653,8 +737,17 @@ fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
             None => asset.bind_pose(transform)?,
         };
         let meshes = asset.meshes_from_pose(&pose)?;
-        let world_bounds = if sample.is_none() { posed_mesh_bounds(&meshes) } else { None };
-        Ok(SlotPose { sample, pose, meshes, world_bounds })
+        let world_bounds = if sample.is_none() {
+            posed_mesh_bounds(&meshes)
+        } else {
+            None
+        };
+        Ok(SlotPose {
+            sample,
+            pose,
+            meshes,
+            world_bounds,
+        })
     })();
     slot.geometry_dirty = true;
     slot.pose_stale = false;
@@ -1006,12 +1099,11 @@ impl World {
         // still resolves.
         let gfx_entries = entries.clone();
         let mut gfx_pack = pack;
-        self.texture_loader.prepend_reader(Box::new(move |path: &str| {
-            match gfx_entries.get(path) {
+        self.texture_loader
+            .prepend_reader(Box::new(move |path: &str| match gfx_entries.get(path) {
                 Some(entry) => crate::pck::read_entry(&mut gfx_pack, entry),
                 None => Err(format!("missing model texture: {path}")),
-            }
-        }))?;
+            }))?;
         // Root text is a separate handle so a root load and a texture load can
         // never interleave their file positions.
         let root_entries = entries.clone();
@@ -1856,7 +1948,10 @@ impl World {
     fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
         self.pose_frame_index = self.pose_frame_index.wrapping_add(1);
         let defer_offscreen_poses = self.pose_culling
-            && !self.producers.iter().any(|producer| producer.hook.is_some());
+            && !self
+                .producers
+                .iter()
+                .any(|producer| producer.hook.is_some());
         let len = self.slots.len();
         let work = PoseWork {
             assets: &self.assets.assets,
@@ -1874,7 +1969,9 @@ impl World {
             let context = &work as *const PoseWork<'_> as usize;
             self.pose_pool.run(context, len, run_pose_task);
         } else {
-            for index in 0..len { evaluate_pose_index(&work, index); }
+            for index in 0..len {
+                evaluate_pose_index(&work, index);
+            }
         }
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
@@ -2088,7 +2185,9 @@ impl World {
             if slot.draw.is_none() {
                 if slot.draw_attempt_frame == frame_index
                     || *model_creations_this_frame >= MAX_NEW_MODEL_DRAWS_PER_FRAME
-                { continue; }
+                {
+                    continue;
+                }
                 slot.draw_attempt_frame = frame_index;
                 *model_creations_this_frame += 1;
             }
@@ -2818,9 +2917,7 @@ mod tests {
     }
 
     unsafe fn count_pose_index(context: usize, index: usize) {
-        let counts = unsafe {
-            &*(context as *const Vec<std::sync::atomic::AtomicUsize>)
-        };
+        let counts = unsafe { &*(context as *const Vec<std::sync::atomic::AtomicUsize>) };
         counts[index].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -2836,7 +2933,9 @@ mod tests {
                 count.store(0, Ordering::Relaxed);
             }
             pool.run(context, counts.len(), count_pose_index);
-            assert!(counts.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+            assert!(counts
+                .iter()
+                .all(|count| count.load(Ordering::Relaxed) == 1));
         }
     }
 
