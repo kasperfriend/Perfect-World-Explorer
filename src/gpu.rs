@@ -8209,6 +8209,17 @@ async fn adapter(
         )
         .await
         .map_err(|e| e.to_string())?;
+
+    // Preserve native device-loss details in the session log. This is
+    // especially important on D3D12, where an allocation failure can
+    // otherwise surface only as a generic resource-creation error.
+    d.set_device_lost_callback(|reason, message| {
+        eprintln!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
+    });
+    d.on_uncaptured_error(Box::new(|error| {
+        eprintln!("[WGPU] UNCAPTURED ERROR {error:?}");
+    }));
+
     Ok((a, d, q))
 }
 pub fn run(
