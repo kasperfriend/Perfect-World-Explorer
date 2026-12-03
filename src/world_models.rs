@@ -237,23 +237,35 @@ impl Assets {
             return Ok(Self::load_with(placements, |_| unreachable!()));
         }
         let namespace = model_archive_namespace(element)?;
-        let mut package = crate::pck::Package::open(&element.join("models.pck"))
-            .map_err(|e| format!("models.pck: {e}"))?;
-        let dir = package.directory()?;
-        let mut entries = HashMap::with_capacity(dir.len());
-        for entry in dir {
-            let name = ecmodel::normalize(&entry.name);
-            if entries.insert(name.clone(), entry).is_some() {
-                return Err(format!("duplicate normalized models.pck entry: {name}"));
-            }
-        }
+        // Open and index the archive only on the first cache miss. Revisiting a
+        // fully cached map therefore avoids even the PCK directory scan.
+        let mut package: Option<crate::pck::Package> = None;
+        let mut entries: Option<HashMap<String, crate::pck::Entry>> = None;
         Ok(Self::load_with_namespace(
             placements,
             |path| {
+                if package.is_none() {
+                    let mut opened = crate::pck::Package::open(&element.join("models.pck"))
+                        .map_err(|error| format!("models.pck: {error}"))?;
+                    let directory = opened.directory()?;
+                    let mut indexed = HashMap::with_capacity(directory.len());
+                    for entry in directory {
+                        let name = ecmodel::normalize(&entry.name);
+                        if indexed.insert(name.clone(), entry).is_some() {
+                            return Err(format!("duplicate normalized models.pck entry: {name}"));
+                        }
+                    }
+                    package = Some(opened);
+                    entries = Some(indexed);
+                }
                 let entry = entries
-                    .get(path)
+                    .as_ref()
+                    .and_then(|entries| entries.get(path))
                     .ok_or_else(|| format!("missing models.pck entry: {path}"))?;
-                package.read(entry)
+                package
+                    .as_mut()
+                    .expect("package is initialized with its directory")
+                    .read(entry)
             },
             Some(&namespace),
         ))
