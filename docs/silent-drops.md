@@ -34,8 +34,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 1961 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 2007 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 6200 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7174 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 6283 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7257 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -49,12 +49,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
-
-| `src/objects.rs` | 293 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
-| `src/objects.rs` | 309 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
-| `src/objects.rs` | 310 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;` |
-
-
+| `src/objects.rs` | 292 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
+| `src/objects.rs` | 308 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
+| `src/objects.rs` | 309 | `ok-question` | **probe** | `let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;` |
 | `src/sky_gpu.rs` | 1550 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
