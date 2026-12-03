@@ -152,6 +152,101 @@ fn terrain_texture_array(
     ))
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainCullSpan {
+    min: [f32; 4],
+    max: [f32; 4],
+    // index_count, first_index, base_vertex bits, reserved
+    draw: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainCullUniform {
+    matrix: [[f32; 4]; 4],
+    // span count and reserved words
+    params: [u32; 4],
+}
+
+const TERRAIN_CULL_SHADER: &str = r#"
+struct Span {
+    min: vec4<f32>,
+    max: vec4<f32>,
+    draw: vec4<u32>,
+};
+struct Draw {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+struct View {
+    matrix: mat4x4<f32>,
+    params: vec4<u32>,
+};
+struct Counter { value: atomic<u32> };
+@group(0) @binding(0) var<storage, read> spans: array<Span>;
+@group(0) @binding(1) var<uniform> view: View;
+@group(0) @binding(2) var<storage, read_write> draws: array<Draw>;
+@group(0) @binding(3) var<storage, read_write> counter: Counter;
+
+fn aabb_visible(minimum: vec3<f32>, maximum: vec3<f32>) -> bool {
+    let r0 = vec4<f32>(view.matrix[0].x, view.matrix[1].x, view.matrix[2].x, view.matrix[3].x);
+    let r1 = vec4<f32>(view.matrix[0].y, view.matrix[1].y, view.matrix[2].y, view.matrix[3].y);
+    let r2 = vec4<f32>(view.matrix[0].z, view.matrix[1].z, view.matrix[2].z, view.matrix[3].z);
+    let r3 = vec4<f32>(view.matrix[0].w, view.matrix[1].w, view.matrix[2].w, view.matrix[3].w);
+    let planes = array<vec4<f32>, 6>(
+        r3 + r0,
+        r3 - r0,
+        r3 + r1,
+        r3 - r1,
+        r2,
+        r3 - r2
+    );
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        let plane = planes[i];
+        let positive = select(minimum, maximum, plane.xyz >= vec3<f32>(0.0));
+        if dot(plane.xyz, positive) + plane.w < 0.0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x == 0u {
+        atomicStore(&counter.value, 0u);
+    }
+    if id.x < view.params.x {
+        draws[id.x] = Draw(0u, 0u, 0u, 0, 0u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= view.params.x {
+        return;
+    }
+    let span = spans[id.x];
+    if span.draw.x == 0u || !aabb_visible(span.min.xyz, span.max.xyz) {
+        return;
+    }
+    let target = atomicAdd(&counter.value, 1u);
+    if target < view.params.x {
+        draws[target] = Draw(
+            span.draw.x,
+            1u,
+            span.draw.y,
+            bitcast<i32>(span.draw.z),
+            0u
+        );
+    }
+}
+"#;
+
 /// Immutable device-lifetime terrain layouts, pipelines and texture-array pool.
 pub struct TerrainGpuShared {
     layout: std::sync::Arc<wgpu::BindGroupLayout>,
@@ -161,6 +256,9 @@ pub struct TerrainGpuShared {
     sampler: std::sync::Arc<wgpu::Sampler>,
     mask_sampler: std::sync::Arc<wgpu::Sampler>,
     texture_array_pool: std::sync::Arc<TerrainTextureArrayPool>,
+    cull_layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    cull_clear_pipeline: std::sync::Arc<wgpu::ComputePipeline>,
+    cull_pipeline: std::sync::Arc<wgpu::ComputePipeline>,
 }
 
 pub struct TerrainGpu {
@@ -188,6 +286,12 @@ pub struct TerrainGpu {
     near_records: u32,
     far_records: u32,
     multi_draw: bool,
+    gpu_culled_near: bool,
+    near_cull_spans: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_counter: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_capacity: u32,
+    cull_span_scratch: Vec<TerrainCullSpan>,
     scratch_records: Vec<crate::indirect_args::DrawIndexedArgs>,
     last_near_runs: Vec<(u32, u32)>,
     last_far_runs: Vec<(u32, u32)>,
@@ -1278,6 +1382,79 @@ impl TerrainGpu {
                 multiview: None,
             });
     
+            let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("terrain block GPU culling shader"),
+                source: wgpu::ShaderSource::Wgsl(TERRAIN_CULL_SHADER.into()),
+            });
+            let cull_layout = std::sync::Arc::new(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("terrain block GPU culling bindings"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                },
+            ));
+            let cull_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("terrain block GPU culling pipeline layout"),
+                    bind_group_layouts: &[&cull_layout],
+                    push_constant_ranges: &[],
+                });
+            let cull_clear_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("clear terrain indirect command buffer"),
+                    layout: Some(&cull_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: "clear",
+                },
+            ));
+            let cull_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("compact visible terrain block commands"),
+                    layout: Some(&cull_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: "cull",
+                },
+            ));
             std::sync::Arc::new(TerrainGpuShared {
                 layout: std::sync::Arc::clone(&resources.layout),
                 grass_light_layout: std::sync::Arc::clone(&grass_light_layout),
@@ -1286,6 +1463,9 @@ impl TerrainGpu {
                 sampler: std::sync::Arc::clone(&sampler),
                 mask_sampler: std::sync::Arc::clone(&mask_sampler),
                 texture_array_pool: std::sync::Arc::clone(&texture_array_pool),
+                cull_layout,
+                cull_clear_pipeline,
+                cull_pipeline,
             })
         };
         let pipeline = std::sync::Arc::clone(&shared.pipeline);
