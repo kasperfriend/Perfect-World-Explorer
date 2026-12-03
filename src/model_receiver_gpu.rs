@@ -115,12 +115,12 @@ pub struct Binding {
 }
 impl Binding {
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
-        validate_params(params)?;
         if self.last_params.get().is_some_and(|previous| {
             bytemuck::bytes_of(&previous) == bytemuck::bytes_of(params)
         }) {
             return Ok(());
         }
+        validate_params(params)?;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
         self.last_params.set(Some(*params));
         Ok(())
