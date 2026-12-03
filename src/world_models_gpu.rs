@@ -1054,6 +1054,29 @@ impl World {
         delta_ms: u32,
         advance: bool,
     ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("world model update and upload"),
+        });
+        self.update_pass_with_encoder(
+            device, queue, &mut encoder, frame, center, lights, night, delta_ms, advance,
+        );
+        queue.submit(Some(encoder.finish()));
+        self.upload_belt.recall();
+    }
+    /// Renderer-owned variant: upload copies are appended to the view's command
+    /// encoder and therefore share its submission with the render pass.
+    pub fn update_pass_with_encoder(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Frame,
+        center: [f32; 3],
+        lights: &SceneLights,
+        night: f32,
+        delta_ms: u32,
+        advance: bool,
+    ) {
         if advance {
             // 1. Playback advances once per frame and each model is posed once.
             self.advance_poses(delta_ms, center);
@@ -1071,7 +1094,7 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, frame, night);
+        self.draw_models(device, queue, encoder, frame, night);
         if advance {
             self.rebuild_alpha_order(center);
         }
@@ -1636,13 +1659,10 @@ impl World {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         frame: Frame,
         night: f32,
     ) {
-        let mut upload_encoder =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("world model upload batch"),
-            });
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         let keep_unbounded = self.keep_unbounded;
@@ -1666,7 +1686,7 @@ impl World {
         } = self;
         let mut upload = crate::model_receiver_gpu::UploadContext::new(
             device,
-            &mut upload_encoder,
+            encoder,
             upload_belt,
         );
         visible_slots.clear();
@@ -1764,8 +1784,6 @@ impl World {
         }
         drop(upload);
         upload_belt.finish();
-        queue.submit(Some(upload_encoder.finish()));
-        upload_belt.recall();
     }
     /// Retail alpha insertion walk over this frame's alpha meshes. Ordering uses
     /// the eight transformed initial-AABB-corner distance; the per-mesh
