@@ -1076,8 +1076,8 @@ impl TerrainGpu {
             full_view,
             native_views,
             light_view,
-            sampler,
-            mask_sampler,
+            sampler: std::sync::Arc::clone(&sampler),
+            mask_sampler: std::sync::Arc::clone(&mask_sampler),
         };
         let normal_bind = resources.bind(device, normal, &masks);
         let reflect_bind = resources.bind(device, reflection, &masks);
