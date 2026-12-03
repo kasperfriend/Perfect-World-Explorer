@@ -26,9 +26,10 @@ type VerifiedPagesStamp = (u64, u64, u32, [u8; 32]);
 static VERIFIED_PAGES: OnceLock<Mutex<HashMap<PathBuf, VerifiedPagesStamp>>> = OnceLock::new();
 
 fn metadata_modified(metadata: &fs::Metadata) -> Result<std::time::Duration, std::io::Error> {
-    metadata
-        .modified()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
+    metadata.modified().and_then(|time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)
+    })
 }
 
 fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<VerifiedPagesStamp> {
@@ -52,16 +53,29 @@ fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<V
             return None;
         }
     };
-    Some((metadata.len(), modified.as_secs(), modified.subsec_nanos(), *digest))
+    Some((
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+        *digest,
+    ))
 }
 fn pages_verified_this_session(path: &Path, file: &File, digest: &[u8; 32]) -> bool {
-    let Some(stamp) = verified_pages_stamp(path, file, digest) else { return false; };
-    VERIFIED_PAGES.get_or_init(|| Mutex::new(HashMap::new()))
-        .lock().map(|verified| verified.get(path) == Some(&stamp)).unwrap_or(false)
+    let Some(stamp) = verified_pages_stamp(path, file, digest) else {
+        return false;
+    };
+    VERIFIED_PAGES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map(|verified| verified.get(path) == Some(&stamp))
+        .unwrap_or(false)
 }
 fn remember_verified_pages(path: &Path, file: &File, digest: &[u8; 32]) {
     if let Some(stamp) = verified_pages_stamp(path, file, digest) {
-        if let Ok(mut verified) = VERIFIED_PAGES.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Ok(mut verified) = VERIFIED_PAGES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
             verified.insert(path.to_path_buf(), stamp);
         }
     }
@@ -97,7 +111,11 @@ impl Resident {
         self.heights.capacity() * 4 + self.normals.capacity() * 3 + std::mem::size_of::<Resident>()
     }
 }
-struct Entry { page: Arc<Page>, previous: Option<usize>, next: Option<usize> }
+struct Entry {
+    page: Arc<Page>,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub resident_bytes: usize,
@@ -107,22 +125,54 @@ pub struct Stats {
     pub evictions: usize,
     pub metadata_bytes: usize,
 }
-struct Hot { pages: HashMap<usize, Entry>, oldest: Option<usize>, newest: Option<usize>, stats: Stats }
+struct Hot {
+    pages: HashMap<usize, Entry>,
+    oldest: Option<usize>,
+    newest: Option<usize>,
+    stats: Stats,
+}
 impl Hot {
     fn touch(&mut self, id: usize) {
-        if self.newest == Some(id) { return; }
-        let Some((previous, next)) = self.pages.get(&id).map(|e| (e.previous, e.next)) else { return; };
-        if let Some(p) = previous { self.pages.get_mut(&p).unwrap().next = next; } else { self.oldest = next; }
-        if let Some(n) = next { self.pages.get_mut(&n).unwrap().previous = previous; }
+        if self.newest == Some(id) {
+            return;
+        }
+        let Some((previous, next)) = self.pages.get(&id).map(|e| (e.previous, e.next)) else {
+            return;
+        };
+        if let Some(p) = previous {
+            self.pages.get_mut(&p).unwrap().next = next;
+        } else {
+            self.oldest = next;
+        }
+        if let Some(n) = next {
+            self.pages.get_mut(&n).unwrap().previous = previous;
+        }
         let tail = self.newest;
-        let e = self.pages.get_mut(&id).unwrap(); e.previous = tail; e.next = None;
-        if let Some(tail) = tail { self.pages.get_mut(&tail).unwrap().next = Some(id); } else { self.oldest = Some(id); }
+        let e = self.pages.get_mut(&id).unwrap();
+        e.previous = tail;
+        e.next = None;
+        if let Some(tail) = tail {
+            self.pages.get_mut(&tail).unwrap().next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
         self.newest = Some(id);
     }
     fn insert_mru(&mut self, id: usize, page: Arc<Page>) {
         let previous = self.newest;
-        self.pages.insert(id, Entry { page, previous, next: None });
-        if let Some(p) = previous { self.pages.get_mut(&p).unwrap().next = Some(id); } else { self.oldest = Some(id); }
+        self.pages.insert(
+            id,
+            Entry {
+                page,
+                previous,
+                next: None,
+            },
+        );
+        if let Some(p) = previous {
+            self.pages.get_mut(&p).unwrap().next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
         self.newest = Some(id);
     }
     fn pop_lru(&mut self) -> Option<Entry> {

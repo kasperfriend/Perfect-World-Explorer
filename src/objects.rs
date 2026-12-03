@@ -530,7 +530,11 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
                         path.display()
                     );
                     let parts = package.part_list();
-                    Ok(SceneryArchive::Angelica { package, entries, parts })
+                    Ok(SceneryArchive::Angelica {
+                        package,
+                        entries,
+                        parts,
+                    })
                 }
                 Err(angelica) => Err(format!(
                     "{}: neither container; retail: {retail}; Angelica: {angelica}",
@@ -846,7 +850,10 @@ impl Objects {
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
             missing_models.retain(|(_, name, _entry)| {
-                let key = format!("{namespace}|{}|{name}", self.litmodel_map_id.to_ascii_lowercase());
+                let key = format!(
+                        "{namespace}|{}|{name}",
+                        self.litmodel_map_id.to_ascii_lowercase()
+                    );
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
                     false
@@ -919,7 +926,10 @@ impl Objects {
                         Ok(model) => {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
-                                let key = format!("{namespace}|{}|{name}", self.litmodel_map_id.to_ascii_lowercase());
+                                let key = format!(
+                        "{namespace}|{}|{name}",
+                        self.litmodel_map_id.to_ascii_lowercase()
+                    );
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
@@ -1036,7 +1046,11 @@ impl Objects {
                                     let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                     for job in jobs_batch {
                                         if let ResolvedJob::Archive { key, mount, entry } = job {
-                                            let available = if *mount == 0 { lit_available } else { tex_available };
+                                            let available = if *mount == 0 {
+                                                lit_available
+                                            } else {
+                                                tex_available
+                                            };
                                             if !available {
                                                 let archive = if *mount == 0 {
                                                     "litmodels.pck"
@@ -1056,7 +1070,9 @@ impl Objects {
                                             }
                                         }
                                     }
-                                    for (mount, archive_jobs) in [(0usize, lit_jobs), (1usize, tex_jobs)] {
+                                    for (mount, archive_jobs) in
+                                        [(0usize, lit_jobs), (1usize, tex_jobs)]
+                                    {
                                         if archive_jobs.is_empty() {
                                             continue;
                                         }
@@ -1286,7 +1302,9 @@ impl Objects {
     fn global_texture_key(&mut self, key: &str) -> Option<String> {
         let namespace = self.texture_cache_namespace.as_deref()?;
         match self.resolver.resolve(key) {
-            Resolution::Archive { mount, key } => Some(format!("{namespace}|archive:{mount}|{key}")),
+            Resolution::Archive { mount, key } => {
+                Some(format!("{namespace}|archive:{mount}|{key}"))
+            }
             Resolution::Disk { path } => {
                 let stamp = model_cache_namespace(&path)?;
                 Some(format!("{namespace}|disk:{stamp}"))
