@@ -490,6 +490,9 @@ jobs:
           # step succeed and the sRGB window test behind it fail with exit 41
           # ("no lavapipe ICD"). Require the driver file the test actually
           # loads, and reinstall when the package is present but the file is not.
+          # apt-get is piped through tee below; pipefail is essential or tee can
+          # hide a failed package download and incorrectly end the retry loop.
+          set -o pipefail
           icd_present() {
             local icd
             icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json$' | head -n 1 || true)"
@@ -505,17 +508,19 @@ jobs:
             echo "mesa-vulkan-drivers is installed but its lavapipe ICD is missing; reinstalling"
             reinstall="--reinstall"
           fi
-          if dpkg -s mesa-vulkan-drivers >/dev/null 2>&1; then
-            echo "mesa-vulkan-drivers claims to be installed but the lavapipe ICD is missing; reinstalling"
-          fi
           status=1
           for attempt in 1 2 3; do
             if timeout 240 sudo apt-get install -y --no-install-recommends $reinstall \
               mesa-vulkan-drivers 2>&1 | tee /tmp/vulkan-apt.log; then
-              status=0
-              break
+              if icd_present; then
+                status=0
+                break
+              fi
+              echo "apt attempt ${attempt} completed but the lavapipe ICD is still missing; retrying reinstall" >&2
+              reinstall="--reinstall"
+            else
+              echo "apt attempt ${attempt} failed; retrying" >&2
             fi
-            echo "apt attempt ${attempt} failed; retrying" >&2
             sleep 10
           done
           if [ "$status" -ne 0 ]; then
