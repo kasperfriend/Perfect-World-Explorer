@@ -700,9 +700,8 @@ impl ModelAsset {
         for (skin_index, asset) in self.skins.iter().enumerate() {
             // This also validates every v9 skin-bone name, including on skins
             // that happen to contain rigid meshes only.
-            let palette = std::sync::Arc::new(
-                skeleton_pose::palette(&asset.data, &self.skeleton, pose)?,
-            );
+            let palette =
+                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
                 let rigid = data
                     .rigid_bone
@@ -714,9 +713,10 @@ impl ModelAsset {
                     // its corresponding weight is zero.
                     for vertex in &data.vertices {
                         if !has_nonfinite_weights(vertex)
-                            && vertex.joints.iter().any(|&joint| {
-                                palette.get(joint as usize).is_none()
-                            })
+                            && vertex
+                                .joints
+                                .iter()
+                                .any(|&joint| palette.get(joint as usize).is_none())
                         {
                             return Err("skin palette index out of bounds".into());
                         }

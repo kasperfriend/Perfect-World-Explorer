@@ -504,7 +504,9 @@ impl Draw {
                 textures[glosses[index].unwrap_or(texture)].create_view(&Default::default());
             let alpha = state.queue == model_queue::Queue::Alpha;
             let retained_mesh = if let Some(gpu_skin) = m.gpu_skin.as_ref() {
-                let source = asset.skins.get(m.skin)
+                let source = asset
+                    .skins
+                    .get(m.skin)
                     .and_then(|skin| skin.data.meshes.get(m.mesh))
                     .ok_or("GPU-skinned draw lost its source SKI mesh")?;
                 receiver.new_skinned_mesh(device, source, m.indices.as_ref(), gpu_skin)?
@@ -592,7 +594,8 @@ impl Draw {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
-        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
         let prepared = model_draw::prepare(asset, poses)?;
         if prepared.len() != self.meshes.len() {
             return Err("model draw mesh count changed".into());
@@ -662,7 +665,8 @@ impl Draw {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
-        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
 
         // Validate every retained pose and cache all material parameters before
@@ -679,7 +683,9 @@ impl Draw {
                 .and_then(|&pose| poses.get(pose))
                 .ok_or("model pose does not cover every retained mesh")?;
             if pose.gpu_skin.is_some() || gpu.mesh.is_gpu_skinned() {
-                return Err("GPU-skinned model updates require the staged command-encoder path".into());
+                return Err(
+                    "GPU-skinned model updates require the staged command-encoder path".into(),
+                );
             }
             if (pose.skin, pose.mesh) != gpu.key || pose.vertices.len() != gpu.vertices {
                 return Err("model pose no longer matches the retained draw".into());
@@ -751,7 +757,8 @@ impl Draw {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
-        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -797,7 +804,8 @@ impl Draw {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
-        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
 
         // Validate every retained pose and cache all material parameters before
@@ -852,22 +860,19 @@ impl Draw {
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                self.receiver.update_skin_staged(upload, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
+                self.receiver
+                    .update_skin_staged(upload, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
-                scratch.extend(
-                    source
-                        .vertices
-                        .iter()
-                        .zip(&pose.vertices)
-                        .map(|(source, posed)| raster::Vertex {
-                            position: posed.position,
-                            normal: posed.normal,
-                            uv: source.uv,
-                            fog: frame.vertex_fog,
-                        }),
-                );
+                scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
+                    |(source, posed)| raster::Vertex {
+                        position: posed.position,
+                        normal: posed.normal,
+                        uv: source.uv,
+                        fog: frame.vertex_fog,
+                    },
+                ));
                 gpu.mesh.update_staged(upload, scratch)?;
             }
             let params = constants
@@ -888,7 +893,8 @@ impl Draw {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
-        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -943,7 +949,8 @@ impl Draw {
             if self.alpha_meshes.binary_search(&index).is_ok() || !visible(mesh.key) {
                 continue;
             }
-            self.receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
+            self.receiver
+                .draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
         }
         if let Some(receiver) = &self.alpha_receiver {
             let mut pipeline_set = false;
@@ -1042,7 +1049,8 @@ impl Draw {
             if self.alpha_meshes.binary_search(&index).is_ok() {
                 continue;
             }
-            self.receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
+            self.receiver
+                .draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
         }
     }
     pub fn alpha_receiver_key(&self) -> Option<usize> {
@@ -1136,8 +1144,8 @@ mod view_uniform_tests {
 
     #[test]
     fn view_matrix_selects_a_stable_in_range_ring_slot() {
-        let matrix = glam::Mat4::from_translation(glam::Vec3::new(13.0, -2.0, 5.0))
-            .to_cols_array_2d();
+        let matrix =
+            glam::Mat4::from_translation(glam::Vec3::new(13.0, -2.0, 5.0)).to_cols_array_2d();
         let slot = uniform_slot_for_matrix(matrix);
         assert!(slot < crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS);
         assert_eq!(slot, uniform_slot_for_matrix(matrix));
@@ -1145,8 +1153,13 @@ mod view_uniform_tests {
 
     #[test]
     fn view_uniform_slot_is_bounded_for_zero_and_identity_matrices() {
-        for matrix in [glam::Mat4::ZERO.to_cols_array_2d(), glam::Mat4::IDENTITY.to_cols_array_2d()] {
-            assert!(uniform_slot_for_matrix(matrix) < crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS);
+        for matrix in [
+            glam::Mat4::ZERO.to_cols_array_2d(),
+            glam::Mat4::IDENTITY.to_cols_array_2d(),
+        ] {
+            assert!(
+                uniform_slot_for_matrix(matrix) < crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS
+            );
         }
     }
 }

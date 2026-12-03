@@ -110,13 +110,25 @@ impl<'a> UploadContext<'a> {
     pub fn write(&mut self, target: &wgpu::Buffer, bytes: &[u8]) -> Result<(), String> {
         self.write_at(target, 0, bytes)
     }
-    pub fn write_at(&mut self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) -> Result<(), String> {
-        if bytes.is_empty() || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0
-            || offset % wgpu::COPY_BUFFER_ALIGNMENT != 0 {
-            return Err("GPU staging upload size and offset must be nonzero/four-byte aligned".into());
+    pub fn write_at(
+        &mut self,
+        target: &wgpu::Buffer,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if bytes.is_empty()
+            || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0
+            || offset % wgpu::COPY_BUFFER_ALIGNMENT != 0
+        {
+            return Err(
+                "GPU staging upload size and offset must be nonzero/four-byte aligned".into(),
+            );
         }
-        let size = std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
-        let mut mapped = self.belt.write_buffer(self.encoder, target, offset, size, self.device);
+        let size =
+            std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
+        let mut mapped = self
+            .belt
+            .write_buffer(self.encoder, target, offset, size, self.device);
         mapped.copy_from_slice(bytes);
         Ok(())
     }
@@ -165,11 +177,14 @@ struct SkinBuffers {
     rigid: bool,
 }
 fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
-    vertices.iter().map(|v| GpuVertex {
-        position: [v.position[0], v.position[1], v.position[2], 1.0],
-        normal: [v.normal[0], v.normal[1], v.normal[2], 0.0],
-        uv_fog: [v.uv[0], v.uv[1], v.fog, 0.0],
-    }).collect()
+    vertices
+        .iter()
+        .map(|v| GpuVertex {
+            position: [v.position[0], v.position[1], v.position[2], 1.0],
+            normal: [v.normal[0], v.normal[1], v.normal[2], 0.0],
+            uv_fog: [v.uv[0], v.uv[1], v.fog, 0.0],
+        })
+        .collect()
 }
 impl Mesh {
     pub fn new(
@@ -177,8 +192,11 @@ impl Mesh {
         vertices: &[Vertex],
         indices: &[u16],
     ) -> Result<Self, String> {
-        if vertices.is_empty() || indices.is_empty() || indices.len() % 3 != 0
-            || indices.iter().any(|&i| i as usize >= vertices.len()) {
+        if vertices.is_empty()
+            || indices.is_empty()
+            || indices.len() % 3 != 0
+            || indices.iter().any(|&i| i as usize >= vertices.len())
+        {
             return Err("invalid model receiver triangle data".into());
         }
         validate_vertices(vertices)?;
@@ -212,8 +230,11 @@ impl Mesh {
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Self, String> {
-        if source.vertices.is_empty() || indices.is_empty() || indices.len() % 3 != 0
-            || indices.iter().any(|&i| i as usize >= source.vertices.len()) {
+        if source.vertices.is_empty()
+            || indices.is_empty()
+            || indices.len() % 3 != 0
+            || indices.iter().any(|&i| i as usize >= source.vertices.len())
+        {
             return Err("invalid GPU-skinned model triangle data".into());
         }
         let rigid = pose.rigid.is_some();
@@ -227,11 +248,21 @@ impl Mesh {
         }
         let mut input = Vec::with_capacity(source.vertices.len());
         for v in &source.vertices {
-            if !v.position.iter().chain(v.normal.iter()).chain(v.uv.iter()).all(|x| x.is_finite()) {
+            if !v
+                .position
+                .iter()
+                .chain(v.normal.iter())
+                .chain(v.uv.iter())
+                .all(|x| x.is_finite())
+            {
                 return Err("nonfinite GPU skin source vertex".into());
             }
-            if !rigid && !crate::model_asset::has_nonfinite_weights(v)
-                && v.joints.iter().any(|&joint| joint as usize >= palette.len()) {
+            if !rigid
+                && !crate::model_asset::has_nonfinite_weights(v)
+                && v.joints
+                    .iter()
+                    .any(|&joint| joint as usize >= palette.len())
+            {
                 return Err("skin palette index out of bounds".into());
             }
             input.push(SkinSourceVertex {
@@ -244,13 +275,17 @@ impl Mesh {
                 weights: [v.weights[0], v.weights[1], v.weights[2], 0.0],
             });
         }
-        let palette_arrays: Vec<[[f32; 4]; 4]> = palette.iter().map(|m| m.to_cols_array_2d()).collect();
+        let palette_arrays: Vec<[[f32; 4]; 4]> =
+            palette.iter().map(|m| m.to_cols_array_2d()).collect();
         let initial_params = SkinParams {
             vertex_count: source.vertices.len() as u32,
             palette_count: palette.len() as u32,
             rigid: u32::from(rigid),
             fog: 0.0,
-            rigid_matrix: pose.rigid.unwrap_or(glam::Mat4::IDENTITY).to_cols_array_2d(),
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
         };
         let source_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -280,7 +315,9 @@ impl Mesh {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GPU-deformed model vertices"),
                 size: source.vertices.len() as u64 * std::mem::size_of::<GpuVertex>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
             crate::mem_stats::Category::Other,
@@ -297,10 +334,22 @@ impl Mesh {
             label: Some("retained GPU model skinning resources"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: source_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: palette_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vertex_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: source_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: palette_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vertex_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buffer.as_entire_binding(),
+                },
             ],
         });
         Ok(Self {
@@ -309,8 +358,12 @@ impl Mesh {
             count: indices.len() as u32,
             vertices: source.vertices.len(),
             skin: Some(SkinBuffers {
-                source: source_buffer, palette: palette_buffer, params: params_buffer, bind,
-                palette_count: palette.len(), rigid,
+                source: source_buffer,
+                palette: palette_buffer,
+                params: params_buffer,
+                bind,
+                palette_count: palette.len(),
+                rigid,
             }),
         })
     }
@@ -318,16 +371,22 @@ impl Mesh {
         self.skin.is_some()
     }
     pub fn update(&self, queue: &wgpu::Queue, vertices: &[Vertex]) -> Result<(), String> {
-        if vertices.len() != self.vertices { return Err("model receiver update changes vertex count".into()); }
+        if vertices.len() != self.vertices {
+            return Err("model receiver update changes vertex count".into());
+        }
         validate_vertices(vertices)?;
         let converted = gpu_vertices(vertices);
         queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(&converted));
         Ok(())
     }
     pub fn update_staged(
-        &self, upload: &mut UploadContext<'_>, vertices: &[Vertex],
+        &self,
+        upload: &mut UploadContext<'_>,
+        vertices: &[Vertex],
     ) -> Result<(), String> {
-        if vertices.len() != self.vertices { return Err("model receiver update changes vertex count".into()); }
+        if vertices.len() != self.vertices {
+            return Err("model receiver update changes vertex count".into());
+        }
         validate_vertices(vertices)?;
         let converted = gpu_vertices(vertices);
         upload.write(&self.vertex, bytemuck::cast_slice(&converted))
@@ -356,43 +415,78 @@ impl Binding {
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
         self.update_slot(queue, params, 0)
     }
-    pub fn update_slot(&self, queue: &wgpu::Queue, params: &Params, slot: usize) -> Result<(), String> {
+    pub fn update_slot(
+        &self,
+        queue: &wgpu::Queue,
+        params: &Params,
+        slot: usize,
+    ) -> Result<(), String> {
         let slot = slot % VIEW_UNIFORM_SLOTS;
-        let mut previous = self.last_params.lock().map_err(|_| "model binding cache lock poisoned")?;
-        if previous[slot].is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params)) {
+        let mut previous = self
+            .last_params
+            .lock()
+            .map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot]
+            .is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params))
+        {
             return Ok(());
         }
         validate_params(params)?;
-        queue.write_buffer(&self.uniform, self.dynamic_offset(slot) as u64, bytemuck::bytes_of(params));
+        queue.write_buffer(
+            &self.uniform,
+            self.dynamic_offset(slot) as u64,
+            bytemuck::bytes_of(params),
+        );
         previous[slot] = Some(*params);
         Ok(())
     }
     pub fn update_instances_staged(
-        &self, upload: &mut UploadContext<'_>, instances: &[InstanceData],
+        &self,
+        upload: &mut UploadContext<'_>,
+        instances: &[InstanceData],
     ) -> Result<(), String> {
         if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
             return Err("model instance batch exceeds the retained GPU buffer capacity".into());
         }
-        if instances.iter().flat_map(|i| i.model.iter().chain(i.normal.iter())).flatten().any(|v| !v.is_finite()) {
+        if instances
+            .iter()
+            .flat_map(|i| i.model.iter().chain(i.normal.iter()))
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
             return Err("non-finite model instance transform".into());
         }
         upload.write(&self.instances, bytemuck::cast_slice(instances))
     }
     pub fn update_staged(
-        &self, upload: &mut UploadContext<'_>, params: &Params,
+        &self,
+        upload: &mut UploadContext<'_>,
+        params: &Params,
     ) -> Result<(), String> {
         self.update_staged_slot(upload, params, 0)
     }
     pub fn update_staged_slot(
-        &self, upload: &mut UploadContext<'_>, params: &Params, slot: usize,
+        &self,
+        upload: &mut UploadContext<'_>,
+        params: &Params,
+        slot: usize,
     ) -> Result<(), String> {
         let slot = slot % VIEW_UNIFORM_SLOTS;
-        let mut previous = self.last_params.lock().map_err(|_| "model binding cache lock poisoned")?;
-        if previous[slot].is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params)) {
+        let mut previous = self
+            .last_params
+            .lock()
+            .map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot]
+            .is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params))
+        {
             return Ok(());
         }
         validate_params(params)?;
-        upload.write_at(&self.uniform, self.dynamic_offset(slot) as u64, bytemuck::bytes_of(params))?;
+        upload.write_at(
+            &self.uniform,
+            self.dynamic_offset(slot) as u64,
+            bytemuck::bytes_of(params),
+        )?;
         previous[slot] = Some(*params);
         Ok(())
     }
@@ -493,12 +587,62 @@ impl Receiver {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("retained model material/view binding layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: Some(params_size) }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(params_size),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -687,7 +831,10 @@ impl Receiver {
             palette_count: matrices.len() as u32,
             rigid: u32::from(skin.rigid),
             fog,
-            rigid_matrix: pose.rigid.unwrap_or(glam::Mat4::IDENTITY).to_cols_array_2d(),
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
         };
         let matrix_arrays: Vec<[[f32; 4]; 4]> =
             matrices.iter().map(|matrix| matrix.to_cols_array_2d()).collect();

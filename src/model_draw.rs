@@ -121,11 +121,20 @@ pub fn prepare<'a>(
                 (pose.vertices[index].position, pose.vertices[index].normal)
             };
             let uv = source.uv;
-            if !(position.iter().chain(normal.iter()).chain(uv.iter()).all(|v| v.is_finite())) {
+            if !(position
+                .iter()
+                .chain(normal.iter())
+                .chain(uv.iter())
+                .all(|v| v.is_finite()))
+            {
                 return Err("nonfinite posed model geometry/UV".into());
             }
             if !gpu_skin {
-                vertices.push(Vertex { position, normal, uv });
+                vertices.push(Vertex {
+                    position,
+                    normal,
+                    uv,
+                });
             }
         }
         if asset.hidden_meshes.contains(&(pose.skin, pose.mesh)) {
