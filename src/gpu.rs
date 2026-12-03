@@ -12201,6 +12201,9 @@ mod world_stream_tests {
             page_min: [0.; 3],
             page_max: [1.; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_diag: crate::world_objects::RtPageDiag::default(),
+            rt_atlas_thumb: None,
         }
     }
 
