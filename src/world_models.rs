@@ -244,7 +244,16 @@ fn model_archive_namespace(element: &Path) -> Option<String> {
     // Identity is only an optional parse-cache optimization. If the archive
     // identity cannot be made reliable, bypass the cache and let the normal
     // package reader report any real archive/open/decode error.
-    let archive = std::fs::canonicalize(element.join("models.pck")).ok()?;
+    let archive = match std::fs::canonicalize(element.join("models.pck")) {
+        Ok(archive) => archive,
+        Err(error) => {
+            eprintln!(
+                "[WorldModels] cannot canonicalize {} for optional model cache identity: {error}",
+                element.join("models.pck").display()
+            );
+            return None;
+        }
+    };
     let mut parts = vec![archive.clone()];
     let stem = archive.file_stem()?.to_os_string();
     let parent = archive.parent()?;
