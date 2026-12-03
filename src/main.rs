@@ -1456,7 +1456,7 @@ pub(crate) fn terrain(
         models,
         environments,
         scene_lights: std::sync::Arc::new(scene_lights),
-        scene: std::sync::Arc::new(world_scene),
+        scene: world_scene,
         scenery_residency: scenery_visibility::RegionResidency::default(),
         scenery_placements: None,
         terrain_material_window: None,
