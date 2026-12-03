@@ -153,3 +153,19 @@ The branch now applies a conservative runtime mitigation: when whole-world loadi
 Additional diagnostics now install WGPU device-lost and uncaptured-error callbacks, sample/log DXGI local-memory usage and budget plus process memory when page upload fails, and record D3D12 `GetDeviceRemovedReason()` at that point. FSR PrepareV2 now has fine-grained markers around its WGPU parameter write, texture views, bind group, motion pass encoding and queue submission. Relevant commits: `4351ac227349c61bedfe89b89e3dc31c5edb6949`, `9446da67b54e8c165e73436d6c6242e8d2bb2cad`, `4f0fd38dc7b9892fe12c1d5d51fae4f293210712`, and `c985c94f4d95f53276572a311b44da8bc7615fd2`.
 
 This is a targeted mitigation based on the confirmed ordering in the capture, not yet a verified hardware fix. The next Windows run must confirm that all world pages upload on the ordinary surface, then FSR activates and runs normally afterward. If a buffer allocation still fails before FSR activation, the captured DXGI budget and D3D12 removal reason will distinguish the next line of investigation.
+
+## FSR works through frame 0; frame 1 stops during WGPU prepare (user capture, 2026-12-03)
+
+The next hardware retest confirms the world-preload deferral removed the previous post-Present world-buffer overlap from this session:
+
+- The preload has 1,234 GPU pages already resident and the worker channel is disconnected, indicating that page streaming has ended.
+- FSR is activated only after the preload. Frame 0 completes the WGPU motion-vector submission, native PrepareV2 dispatch, proxy callback and Present.
+- Frame 1 also completes the enabled configure call, parameter upload, texture-view creation, bind-group creation and motion-pass encoding. The log ends before the next WGPU prepare marker, `prepare WGPU submission begin`.
+
+In the source sequence used by that build, the next operation after `prepare WGPU motion pass encoded` is the optional composition-to-UI texture copy (the default separate HUD-less UI path), followed by command-encoder finish and queue submission. The old log did not distinguish those operations, so it does **not** prove which one crashes. Commit `1fab737fef86c3ca3b4184d73c870ac616c1a3ce` adds explicit branch, texture-copy, encoder-finish and queue-submit markers, and logs whether `PW_FSRFG_UI_COMPOSITION` is active.
+
+A second likely synchronization risk is the unconditional FSR async-compute mode. AMD's current integration manual explicitly recommends starting with asynchronous workloads disabled while validating integration; when enabled, interpolation runs on an async compute queue and overlaps with the next frame's graphics work. The user trace already shows the remaining stop during this cross-frame interval. The branch therefore removes `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT` from the FG context creation descriptor and sets per-frame `allow_async_workloads=false`. FSR's SDK-owned asynchronous UI-composition/presentation queue remains available; only async interpolation/optical-flow compute is disabled for stability validation.
+
+Relevant commits: `1fab737fef86c3ca3b4184d73c870ac616c1a3ce` (fine-grained WGPU prepare checkpoints), `fa24a637dc5a30c62e48fd12694f9e5bb1680577` (disable FSR async compute), and `943c629714d61ba58b23b2b7759045e4aea9ff6a` (remove stale async-compute declarations/comments).
+
+This is a conservative synchronization reduction, not yet a verified fix. The next capture should show `async compute disabled for stability`, `allow_async_workloads=false`, and the exact last UI-copy / encoder-finish / queue-submit marker. If frame 1 then completes, FSR async interpolation can be reconsidered separately after a stable serial baseline.
