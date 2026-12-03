@@ -1393,26 +1393,40 @@ pub(crate) fn terrain(
     {
         return Err(format!("Some prepared tree types could not be loaded. Close Perfect World Explorer, remove this cache folder, and try again:\n{}",tree_cache.display()));
     }
-    let environments = environment::Environments::load(&world_scene, &dir)?;
-    // Ordinary world-model receivers query these actual client records.
-    // Do not also add them to static baked BMDs or terrain: those surfaces
-    // use their separately traced baked-light paths.
-    let scene_lights = match scene_lights::SceneLights::load(&world_catalog::named_file(
-        &dir,
-        "scenelights.dat",
-    )) {
-        Ok(lights) => {
-            eprintln!(
-                "Loaded {} client scene lights (static query only)",
-                lights.lights.len()
-            );
-            lights
-        }
-        Err(e) => {
-            eprintln!("Scene lights unavailable: {e}");
-            scene_lights::SceneLights::default()
-        }
-    };
+    // Environment and static scene-light files are independent. Read and parse
+    // them concurrently after the scene/material data is available.
+    let (environments, scene_lights) = std::thread::scope(|scope| {
+        let environment_task =
+            scope.spawn(|| environment::Environments::load(&world_scene, &dir));
+        // Ordinary world-model receivers query these actual client records.
+        // Do not also add them to static baked BMDs or terrain: those surfaces
+        // use their separately traced baked-light paths.
+        let lights_task = scope.spawn(|| {
+            match scene_lights::SceneLights::load(&world_catalog::named_file(
+                &dir,
+                "scenelights.dat",
+            )) {
+                Ok(lights) => {
+                    eprintln!(
+                        "Loaded {} client scene lights (static query only)",
+                        lights.lights.len()
+                    );
+                    lights
+                }
+                Err(error) => {
+                    eprintln!("Scene lights unavailable: {error}");
+                    scene_lights::SceneLights::default()
+                }
+            }
+        });
+        let environments = environment_task
+            .join()
+            .map_err(|_| "environment loader panicked".to_string())??;
+        let scene_lights = lights_task
+            .join()
+            .map_err(|_| "scene-light loader panicked".to_string())?;
+        Ok::<_, String>((environments, scene_lights))
+    })?;
     load_mark!("environment and scene lights");
     eprintln!(
         "[LoadTiming][{}] terrain() total: {:.3}s",
