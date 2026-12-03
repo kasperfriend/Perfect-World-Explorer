@@ -2766,7 +2766,7 @@ fn gpu_pose_bounds(
             let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
 
             for vertex in &mesh.vertices {
-                if crate::model_asset::has_nonfinite_weights(vertex) {
+                if rigid.is_none() && crate::model_asset::has_nonfinite_weights(vertex) {
                     continue;
                 }
                 if rigid.is_none() {
