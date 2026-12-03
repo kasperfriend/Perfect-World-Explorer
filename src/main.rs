@@ -1339,16 +1339,6 @@ pub(crate) fn terrain(
                     ))
                 })?;
             let (grass, trees) = std::thread::scope(|s| {
-                let models_task = s.spawn(|| {
-                    timed_load_task("EC world model assets", || {
-                        match world_models::Assets::open(element, placements.clone()) {
-                            Ok(models) => models,
-                            Err(e) => {
-                                world_models::Assets::load_with(placements, |_| Err(e.clone()))
-                            }
-                        }
-                    })
-                });
                 let grass_task = s.spawn(|| {
                     timed_load_task("grass records and textures", || {
                         grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
@@ -1366,7 +1356,6 @@ pub(crate) fn terrain(
                 });
 
                 Ok::<_, String>((
-                    models_task.join().unwrap(),
                     grass_task.join().unwrap()?,
                     trees_task.join().unwrap()?,
                 ))
