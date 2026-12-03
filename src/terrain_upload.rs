@@ -141,13 +141,22 @@ impl TextureStager {
         Ok(())
     }
 
-    /// Submit pending copies and poll without waiting for the GPU.
-    pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// Submit one staging batch. This deliberately does not poll or wait:
+    /// a later batch may immediately reuse the same buffer, and queue ordering
+    /// keeps its writes behind the submitted copies.
+    pub fn flush(&mut self, _device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Some(encoder) = self.encoder.take() {
             queue.submit(Some(encoder.finish()));
             self.offset = 0;
-            device.poll(wgpu::Maintain::Poll);
         }
+    }
+
+    /// Finish a complete upload set. Batches may have been submitted by write
+    /// as the 64 MiB staging budget filled; perform the only blocking poll after
+    /// the final batch, never between those batches.
+    pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.flush(device, queue);
+        device.poll(wgpu::Maintain::Wait);
     }
 }
 
