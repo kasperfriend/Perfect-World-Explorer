@@ -453,7 +453,7 @@ pub struct World {
     /// this module is also compiled into binaries whose crate root has no
     /// `navigation` (the shipped survey tools), and the query is all the effect
     /// pass needs anyway.
-    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32>> + Send>,
+    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
     producers: Vec<Producer>,
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
