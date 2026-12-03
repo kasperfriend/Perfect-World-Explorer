@@ -11709,7 +11709,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     teleport_query.clear();
                                     selected_world_ui = current_map.id.clone();
                                     prefetch_selection = current_map.id.clone();
-                                    world_change_notice = replacement_startup_notice;
+                                    world_change_notice = replacement_startup_notice.clone();
                                     world_change_error = None;
                                     // A failed selected map falls back to the main
                                     // world for this session, but keep the user's
