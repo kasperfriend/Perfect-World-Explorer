@@ -49,8 +49,9 @@ pub struct Params {
     /// Water plane Y, absorption density, enabled for clipped refraction, reserved.
     pub water_fog: [f32; 4],
 }
-/// Per-frame reusable upload context. A single staging belt batches many
-/// small model vertex/uniform writes into one command submission.
+/// Per-view reusable upload context. Staging copies are appended to the
+/// caller's command encoder, preserving update-before-draw order without a
+/// separate queue submission for every main/reflection/refraction model pass.
 pub struct UploadContext<'a> {
     device: &'a wgpu::Device,
     encoder: &'a mut wgpu::CommandEncoder,
