@@ -374,9 +374,9 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
-/// A spatial bucket containing all class placements owned by one scene block.
-/// The per-quality maximum radius lets the hot selection path reject an entirely
-/// distant block before touching its individual placements.
+/// A block-sized spatial cell grouping nearby class placements. Every entry
+/// retains its exact centre for the native per-placement distance test; the
+/// per-quality maximum radius lets the hot path reject distant cells up front.
 #[derive(Clone, Debug)]
 struct PlacementBlock {
     min: [f32; 2],
@@ -388,8 +388,8 @@ struct PlacementBlock {
 
 /// The client's regional lifecycle, reproduced with the `+0x64` resident bits
 /// and the `threshold + half-extent` hysteresis at `0x424020`. Placements are
-/// grouped once by block centre so distant blocks can be rejected in O(blocks)
-/// rather than visiting every one of the world's ~138k class entries each tick.
+/// grouped once into block-sized spatial cells so distant cells can be rejected
+/// before visiting every one of the world's ~138k class entries per selection.
 #[derive(Clone, Debug, Default)]
 pub struct RegionResidency {
     resident: HashSet<usize>,
@@ -922,7 +922,10 @@ mod tests {
         let hidden = Visibility { reflect: false, refract: false };
         let mut placements = Vec::new();
         for block in 0..48 {
-            let center = [(block % 8) as f32 * 64.0, (block / 8) as f32 * 64.0];
+            let center = [
+                (block % 8) as f32 * 64.0 - 256.0,
+                (block / 8) as f32 * 64.0 - 128.0,
+            ];
             for (class_index, class) in Class::ALL.into_iter().enumerate() {
                 for duplicate in 0..(1 + block % 3) {
                     placements.push(Placement {
