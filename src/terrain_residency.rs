@@ -620,26 +620,47 @@ pub fn visible_runs(spans: &[Span], matrix: Mat4) -> Vec<(u32, u32)> {
 /// handing out a fresh `Vec` each time. The result is identical: `runs` is
 /// emptied first and refilled in span order.
 pub fn visible_runs_into(spans: &[Span], matrix: Mat4, runs: &mut Vec<(u32, u32)>) {
-    visible_runs_with_planes_into(spans, &planes(matrix), runs);
+    visible_runs_with_planes_into(spans, &planes(matrix), runs, true);
 }
 
-/// Restrict a view's terrain block runs to a scissor rectangle in NDC
-/// (left, right, bottom, top). Used by water views whose render targets are
-/// sampled only in the expanded water-surface rectangle.
+/// Near terrain uses one draw record per resident block because each block's
+/// local index buffer is based at a different vertex slot. Far meshes keep the
+/// adjacent-run merge used by their single shared vertex buffer.
+pub fn visible_block_runs_into(
+    spans: &[Span],
+    matrix: Mat4,
+    runs: &mut Vec<(u32, u32)>,
+) {
+    visible_runs_with_planes_into(spans, &planes(matrix), runs, false);
+}
+
+/// Restrict a view's terrain runs to a scissor rectangle in NDC
+/// (left, right, bottom, top). Used by far-water views.
 pub fn visible_runs_rect_into(
     spans: &[Span],
     matrix: Mat4,
     rect: [f32; 4],
     runs: &mut Vec<(u32, u32)>,
 ) {
-    let planes = planes_rect(matrix, rect);
-    visible_runs_with_planes_into(spans, &planes, runs);
+    visible_runs_with_planes_into(spans, &planes_rect(matrix, rect), runs, true);
+}
+
+/// Near-terrain variant of visible_runs_rect_into, retaining one command per
+/// block so each command can carry its own base vertex.
+pub fn visible_block_runs_rect_into(
+    spans: &[Span],
+    matrix: Mat4,
+    rect: [f32; 4],
+    runs: &mut Vec<(u32, u32)>,
+) {
+    visible_runs_with_planes_into(spans, &planes_rect(matrix, rect), runs, false);
 }
 
 fn visible_runs_with_planes_into(
     spans: &[Span],
     planes: &[[f32; 4]; 6],
     runs: &mut Vec<(u32, u32)>,
+    merge_adjacent: bool,
 ) {
     runs.clear();
     runs.reserve(spans.len().min(256));
@@ -647,10 +668,15 @@ fn visible_runs_with_planes_into(
         if span.count == 0 || !intersects(planes, span.bounds) {
             continue;
         }
-        match runs.last_mut() {
-            Some(last) if last.0 + last.1 == span.start => last.1 += span.count,
-            _ => runs.push((span.start, span.count)),
+        if merge_adjacent {
+            if let Some(last) = runs.last_mut() {
+                if last.0 + last.1 == span.start {
+                    last.1 += span.count;
+                    continue;
+                }
+            }
         }
+        runs.push((span.start, span.count));
     }
 }
 
