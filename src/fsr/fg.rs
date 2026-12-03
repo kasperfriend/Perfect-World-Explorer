@@ -1406,17 +1406,21 @@ impl FrameGeneration {
         let present_started = std::time::Instant::now();
         let hr = unsafe { (*sc).Present(1, 0) };
         let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+        // Present can block on every vsynced frame; sample at most once
+        // every 60 frames so the diagnostic cannot become the bottleneck.
+        static PRESENT_FRAME_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static LAST_PRESENT_LOG_FRAME: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(u64::MAX);
+        let present_frame =
+            PRESENT_FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if present_ms >= 5.0 {
-            // Present can block on every vsynced frame; sample at most once
-            // every 60 frames so the diagnostic cannot become the bottleneck.
-            static LAST_PRESENT_LOG_FRAME: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(u64::MAX);
             let last = LAST_PRESENT_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-            if (last == u64::MAX || self.frame_index.saturating_sub(last) >= 60)
+            if (last == u64::MAX || present_frame.saturating_sub(last) >= 60)
                 && LAST_PRESENT_LOG_FRAME
                     .compare_exchange(
                         last,
-                        self.frame_index,
+                        present_frame,
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
                     )
