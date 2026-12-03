@@ -403,6 +403,7 @@ impl FrameGeneration {
         display_extent: (u32, u32),
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
+        prefer_tearing: bool,
     ) -> Result<FrameGeneration, String> {
         let loader = FfxLoader::load(sdk_dir)?;
         let (raw_device, raw_queue) = raw_dx12(device)?;
@@ -1279,8 +1280,8 @@ impl FrameGeneration {
     }
 
     /// Copy the presented frame into the proxy backbuffer, hand the UI and
-    /// HUD-less inputs to FFX, configure frame generation, dispatch the
-    /// interpolation workload, and present through the proxy swapchain.
+    /// HUD-less inputs to FFX, dispatch the already-configured interpolation
+    /// workload, and present through the proxy swapchain.
     ///
     /// `ui_visible` must reflect whether the UI was drawn into [`Self::ui_view`]
     /// this frame. It only matters on the legacy in-composition path, where the
