@@ -2186,9 +2186,49 @@ impl GpuPage {
                 page.indices.len()
             );
         }
-        // RT extraction at the top of geometry() and GPU buffer creation are
-        // finished. Keep draw metadata and the compact RT triangles, not the
-        // source arrays needed only for upload.
+        Self::from_uploaded_parts(
+            page,
+            normal,
+            reflected,
+            atlas_thumb,
+            atlas_format,
+            atlas_allocation,
+            rt_triangles,
+            rt_diag,
+            vertex,
+            index,
+            index_format,
+            index_bytes_saved,
+        )
+    }
+
+    /// Assemble a streamed or synchronous page after its buffers and atlas
+    /// have been uploaded. Shared by both paths so ownership and release of
+    /// retained CPU sources stay identical.
+    fn from_uploaded_parts(
+        mut page: Page,
+        normal: Arc<wgpu::BindGroup>,
+        reflected: Arc<wgpu::BindGroup>,
+        mut atlas_thumb: AtlasThumb,
+        atlas_format: wgpu::TextureFormat,
+        atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
+        rt_triangles: Arc<[RtMeshTriangle]>,
+        rt_diag: RtPageDiag,
+        vertex: wgpu::Buffer,
+        index: wgpu::Buffer,
+        index_format: wgpu::IndexFormat,
+        index_bytes_saved: u64,
+    ) -> Self {
+        if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
+            let saved = page.atlas.len();
+            atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
+            eprintln!(
+                "[MEM] thumb saved {:.1} MiB (moved fallback atlas after RT extraction)",
+                saved as f64 / (1024.0 * 1024.0)
+            );
+        }
+        // Buffers are complete. Keep draw metadata and RT triangles, not the
+        // source arrays that were needed only while preparing the upload.
         let count = page.indices.len() as u32;
         let vertex_bytes = page.vertices.capacity() * std::mem::size_of::<Vertex>();
         let index_bytes = page.indices.capacity() * std::mem::size_of::<u32>();
@@ -2235,6 +2275,7 @@ impl GpuPage {
             rt_diag,
         }
     }
+
     pub fn index_bytes_saved(&self) -> u64 {
         self.index_bytes_saved
     }
