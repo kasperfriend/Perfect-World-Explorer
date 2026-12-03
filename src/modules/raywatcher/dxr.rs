@@ -822,11 +822,17 @@ mod imp {
                 Some("DXR 1.1 shader was not compiled into this build (dxc.exe missing); Software mode runs instead".into()),
             );
         }
-        let (raw_device, _) = match raw_dx12(device) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return (false, Some(format!("{err}; Software mode runs instead")));
-            }
+        let raw_device = unsafe {
+            device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
+                hal_device.map(|hal_device| hal_device.raw_device().clone())
+            })
+        }
+        .flatten();
+        let Some(raw_device) = raw_device else {
+            return (
+                false,
+                Some("DXR requires the wgpu Direct3D 12 backend; Software mode runs instead".into()),
+            );
         };
         let mut opts5 = D3d12Options5::default();
         let hr = unsafe {
