@@ -427,7 +427,7 @@ pub struct World {
     assets: Assets,
     keep_unbounded: bool,
     slots: Vec<Slot>,
-    read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
+    read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
     textures: HashMap<
         String,
         (
@@ -550,7 +550,7 @@ impl World {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         assets: Assets,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
     ) -> Result<Self, String> {
         Self::with_reader_and_texture_pool(
             device,
@@ -565,7 +565,7 @@ impl World {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         mut assets: Assets,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
         content_textures: std::sync::Arc<TexturePool>,
     ) -> Result<Self, String> {
         if assets
@@ -2156,7 +2156,7 @@ fn draw_one(
     grid: &StaticGrid,
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
-    read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
+    read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
     textures: &mut HashMap<
         String,
         (
