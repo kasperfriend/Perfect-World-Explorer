@@ -492,14 +492,9 @@ jobs:
           # loads, and reinstall when the package is present but the file is not.
           icd_present() {
             local icd
-            icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null |
-              grep -E '/vulkan/icd.d/[^/]*lvp[^/]*\\.json$' | head -n 1 || true)"
-            if [ -n "$icd" ] && [ -f "$icd" ]; then
-              return 0
-            fi
-            find /usr/lib /lib /usr/share /usr/local/share /etc \\
-              -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' \\
-              -print -quit 2>/dev/null | grep -q .
+            icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json$' | head -n 1 || true)"
+            if [ -n "$icd" ] && [ -f "$icd" ]; then return 0; fi
+            find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null | grep -q .
           }
           reinstall=""
           if dpkg -s mesa-vulkan-drivers >/dev/null 2>&1; then
@@ -534,8 +529,10 @@ jobs:
           WGPU_BACKEND: vulkan
           XDG_RUNTIME_DIR: /tmp
         run: |
-          icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null |
-            grep -E '/vulkan/icd.d/[^/]*lvp[^/]*\\.json$' | head -n 1 || true)"
+          icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json$' | head -n 1 || true)"
+          if [ -z "$icd" ] || [ ! -f "$icd" ]; then
+            icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null || true)"
+          fi
           if [ -z "$icd" ] || [ ! -f "$icd" ]; then
             icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc \\
               -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' \\
