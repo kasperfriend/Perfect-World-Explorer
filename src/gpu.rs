@@ -2778,6 +2778,8 @@ struct RendererShared {
     model_archive_pool: std::sync::Arc<crate::world_models_gpu::ModelArchivePool>,
     /// Bounded local scenery atlas free-list shared across map renderers.
     local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
+    /// Device-lifetime terrain material layouts and shader pipelines.
+    terrain_pipelines: std::sync::Arc<crate::terrain_gpu::TerrainGpuShared>,
 }
 
 struct Renderer {
@@ -3426,6 +3428,9 @@ impl Renderer {
             &uniform,
             &reflected_uniform,
             std::sync::Arc::clone(&terrain_stager),
+            shared
+                .as_ref()
+                .map(|resources| std::sync::Arc::clone(&resources.terrain_pipelines)),
         )?;
         let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
             terrain_gpu.update_block_arena(&device, &queue, &m.terrain_blocks)?;
@@ -3634,6 +3639,7 @@ impl Renderer {
                 model_texture_pool: std::sync::Arc::new(crate::world_models_gpu::TexturePool::default()),
                 model_archive_pool: std::sync::Arc::new(crate::world_models_gpu::ModelArchivePool::default()),
                 local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(crate::world_objects::AtlasPagePool::default())),
+                terrain_pipelines: terrain_gpu.shared_pipelines(),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
