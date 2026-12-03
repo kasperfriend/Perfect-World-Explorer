@@ -851,8 +851,7 @@ impl Objects {
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
             missing_models.retain(|(_, name, _entry)| {
                 let key = format!(
-                        "{namespace}|{}|{name}",
-                        self.litmodel_map_id.to_ascii_lowercase()
+                        "{namespace}|{name}"
                     );
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
@@ -927,8 +926,7 @@ impl Objects {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
                                 let key = format!(
-                        "{namespace}|{}|{name}",
-                        self.litmodel_map_id.to_ascii_lowercase()
+                        "{namespace}|{name}"
                     );
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
