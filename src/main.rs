@@ -909,6 +909,44 @@ fn timed_load_task<T>(label: &'static str, load: impl FnOnce() -> T) -> T {
     result
 }
 
+fn load_map_trees(
+    element: &Path,
+    scene_path: &Path,
+    scene: &scene::Scene,
+    override_dir: Option<PathBuf>,
+) -> Result<trees::Trees, String> {
+    #[cfg(windows)]
+    windows_setup::loading_progress(
+        "Preparing trees (first run may take several minutes)...".into(),
+    );
+    let automatic_cache = override_dir.is_none();
+    let tree_cache = if let Some(dir) = override_dir {
+        dir
+    } else {
+        #[cfg(windows)]
+        {
+            windows_setup::prepare_trees_for_scene(
+                element,
+                scene_path,
+                scene.tree_types.len(),
+            )?
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("tree-cache")
+        }
+    };
+    let trees = trees::Trees::open(element, scene, &tree_cache)?;
+    #[cfg(windows)]
+    if automatic_cache && trees.types.iter().any(|tree| tree.is_none()) {
+        return Err(format!(
+            "Some prepared tree types could not be loaded. Close Perfect World Explorer, remove this cache folder, and try again:\n{}",
+            tree_cache.display()
+        ));
+    }
+    Ok(trees)
+}
+
 pub(crate) fn terrain(
     root: &Path,
     all_to_vram: bool,
@@ -1220,27 +1258,7 @@ pub(crate) fn terrain(
         .iter()
         .flat_map(|b| b.models.iter().cloned())
         .collect();
-    #[cfg(windows)]
-    windows_setup::loading_progress(
-        "Preparing trees (first run may take several minutes)...".into(),
-    );
-    let tree_cache = if let Some(dir) = std::env::var_os("PW_TREE_CACHE") {
-        PathBuf::from(dir)
-    } else {
-        #[cfg(windows)]
-        {
-            windows_setup::prepare_trees_for_scene(
-                element,
-                &scene_path,
-                world_scene.tree_types.len(),
-            )?
-        }
-        #[cfg(not(windows))]
-        {
-            PathBuf::from("tree-cache")
-        }
-    };
-    load_mark!("tree cache preparation");
+    let tree_cache_override = std::env::var_os("PW_TREE_CACHE").map(PathBuf::from);
     let (water, materials, (water_normals, water_simple_frames), objects, models, grass, trees) =
         if all_to_vram {
             std::thread::scope(|s| {
@@ -1284,9 +1302,13 @@ pub(crate) fn terrain(
                     })
                 });
                 let trees_task = s.spawn(|| {
-                    timed_load_task("tree types and textures", || {
-                        trees::Trees::open(element, &world_scene, &tree_cache)
-                            .map_err(|e| e.to_string())
+                    timed_load_task("tree cache preparation and textures", || {
+                        load_map_trees(
+                            element,
+                            &scene_path,
+                            &world_scene,
+                            tree_cache_override.clone(),
+                        )
                     })
                 });
 
@@ -1352,9 +1374,13 @@ pub(crate) fn terrain(
                     })
                 });
                 let trees_task = s.spawn(|| {
-                    timed_load_task("tree types and textures", || {
-                        trees::Trees::open(element, &world_scene, &tree_cache)
-                            .map_err(|e| e.to_string())
+                    timed_load_task("tree cache preparation and textures", || {
+                        load_map_trees(
+                            element,
+                            &scene_path,
+                            &world_scene,
+                            tree_cache_override.clone(),
+                        )
                     })
                 });
 
@@ -1387,11 +1413,6 @@ pub(crate) fn terrain(
     );
     for failure in &models.failures {
         eprintln!("EC model dependency: {failure}");
-    }
-    #[cfg(windows)]
-    if std::env::var_os("PW_TREE_CACHE").is_none() && trees.types.iter().any(|tree| tree.is_none())
-    {
-        return Err(format!("Some prepared tree types could not be loaded. Close Perfect World Explorer, remove this cache folder, and try again:\n{}",tree_cache.display()));
     }
     // Environment and static scene-light files are independent. Read and parse
     // them concurrently after the scene/material data is available.
