@@ -325,6 +325,42 @@ struct SceneCache {
 
 static SCENE_CACHE: OnceLock<Mutex<SceneCache>> = OnceLock::new();
 
+#[derive(Default)]
+struct OrnamentCache {
+    entries: HashMap<[u8; 32], Arc<[Ornament]>>,
+    lru: VecDeque<[u8; 32]>,
+}
+
+static ORNAMENT_CACHE: OnceLock<Mutex<OrnamentCache>> = OnceLock::new();
+
+fn ornament_cache_key(
+    path: &Path,
+    len: u64,
+    modified: Option<SystemTime>,
+    scene: &Scene,
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"PWE-ecbsd-ornaments-v1");
+    digest.update(path.to_string_lossy().as_bytes());
+    digest.update(len.to_le_bytes());
+    if let Some(modified) = modified {
+        if let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH) {
+            digest.update(duration.as_secs().to_le_bytes());
+            digest.update(duration.subsec_nanos().to_le_bytes());
+        }
+    }
+    digest.update(map_id_from_ecbsd_path(path).as_bytes());
+    for block in &scene.blocks {
+        digest.update((block.ornaments.len() as u64).to_le_bytes());
+        for reference in &block.ornaments {
+            digest.update(reference.export_id.to_le_bytes());
+            digest.update(reference.offset.to_le_bytes());
+        }
+    }
+    digest.finalize().into()
+}
+
 impl Scene {
     pub fn load(path: &Path) -> Result<Self, String> {
         let b = fs::read(path).map_err(|e| e.to_string())?;
@@ -647,46 +683,110 @@ fn map_id_from_ecbsd_path(path: &Path) -> String {
 impl Scene {
     /// Read placed lit-model references in the ECWLD's associated EC-BSD file.
     /// Blocks can refer to the same export ID, so each instance is returned once.
-    pub fn load_ornaments(&self, path: &Path) -> Result<Vec<Ornament>, String> {
-        let b = fs::read(path).map_err(|e| e.to_string())?;
-        ecbsd_header(&b)?;
-        let map_id = map_id_from_ecbsd_path(path);
+    fn parse_ornaments(&self, bytes: &[u8], source_path: &Path) -> Result<Vec<Ornament>, String> {
+        ecbsd_header(bytes)?;
+        let map_id = map_id_from_ecbsd_path(source_path);
         let mut seen = std::collections::HashMap::<u32, u32>::new();
         let mut result = Vec::new();
         for block in &self.blocks {
-            for r in &block.ornaments {
-                if let Some(old) = seen.insert(r.export_id, r.offset) {
-                    if old != r.offset {
-                        return Err(format!("ornament {} has inconsistent offsets", r.export_id));
+            for reference in &block.ornaments {
+                if let Some(old) = seen.insert(reference.export_id, reference.offset) {
+                    if old != reference.offset {
+                        return Err(format!(
+                            "ornament {} has inconsistent offsets",
+                            reference.export_id
+                        ));
                     }
                     continue;
                 }
-                let p = r.offset as usize;
-                let position = vec3(&b, p)?;
-                let direction = vec3(&b, p + 12)?;
-                let up = vec3(&b, p + 24)?;
-                let extra = u32at(&b, p + 36)?;
-                let mut pos = p + 40;
-                let path = string(&b, &mut pos)?;
-                if path.is_empty() || !path.to_lowercase().ends_with(".bmd") {
+                let offset = reference.offset as usize;
+                let position = vec3(bytes, offset)?;
+                let direction = vec3(bytes, offset + 12)?;
+                let up = vec3(bytes, offset + 24)?;
+                let extra = u32at(bytes, offset + 36)?;
+                let mut cursor = offset + 40;
+                let model_path = string(bytes, &mut cursor)?;
+                if model_path.is_empty() || !model_path.to_lowercase().ends_with(".bmd") {
                     return Err(format!(
-                        "ornament {} has unexpected BMD path {path:?}",
-                        r.export_id
+                        "ornament {} has unexpected BMD path {model_path:?}",
+                        reference.export_id
                     ));
                 }
                 result.push(Ornament {
-                    export_id: r.export_id,
-                    offset: r.offset,
+                    export_id: reference.export_id,
+                    offset: reference.offset,
                     position,
                     direction,
                     up,
                     extra,
-                    path,
+                    path: model_path,
                     map_id: map_id.clone(),
                 });
             }
         }
         Ok(result)
+    }
+
+    pub fn load_ornaments(&self, path: &Path) -> Result<Vec<Ornament>, String> {
+        let bytes = fs::read(path).map_err(|error| error.to_string())?;
+        self.parse_ornaments(&bytes, path)
+    }
+
+    /// Reuse the parsed EC-BSD placement list when revisiting an unchanged map.
+    /// The key includes both the EC-BSD file stamp and the ECWLD ornament
+    /// references, because two map scenes may share a sidecar but select
+    /// different record subsets from it.
+    pub fn load_ornaments_cached(&self, path: &Path) -> Result<Arc<[Ornament]>, String> {
+        let canonical = fs::canonicalize(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let cache = ORNAMENT_CACHE.get_or_init(|| Mutex::new(OrnamentCache::default()));
+        for _ in 0..2 {
+            let before = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            let key = ornament_cache_key(
+                &canonical,
+                before.len(),
+                before.modified().ok(),
+                self,
+            );
+            {
+                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(ornaments) = cache.entries.get(&key).cloned() {
+                    cache.lru.retain(|cached| cached != &key);
+                    cache.lru.push_back(key);
+                    return Ok(ornaments);
+                }
+            }
+
+            let bytes = fs::read(&canonical).map_err(|error| error.to_string())?;
+            let after = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+                continue;
+            }
+            let ornaments = Arc::<[Ornament]>::from(
+                self.parse_ornaments(&bytes, &canonical)?.into_boxed_slice(),
+            );
+            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = cache.entries.get(&key).cloned() {
+                cache.lru.retain(|cached| cached != &key);
+                cache.lru.push_back(key);
+                return Ok(existing);
+            }
+            cache.entries.insert(key, Arc::clone(&ornaments));
+            cache.lru.retain(|cached| cached != &key);
+            cache.lru.push_back(key);
+            while cache.entries.len() > SCENE_CACHE_CAPACITY {
+                if let Some(oldest) = cache.lru.pop_front() {
+                    cache.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            return Ok(ornaments);
+        }
+        Err(format!(
+            "{} changed repeatedly while its EC-BSD placements were being read",
+            canonical.display()
+        ))
     }
 }
 #[cfg(test)]
