@@ -18,8 +18,10 @@ const DXR_PSO_CACHE_MAGIC: &[u8; 8] = b"PWEDXRP2";
 const DXR_PSO_CACHE_VERSION: u32 = 2;
 const DXR_PSO_CACHE_HEADER_BYTES: usize = 28;
 const DXR_PSO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DXR_TRACE_SOURCE: &[u8] = include_bytes!("dxr_trace.hlsl");
 
 fn dxr_pso_cache_key(
+    shader_source: &[u8],
     shader_bytecode: &[u8],
     root_signature: &[u8],
     adapter_luid: [u8; 8],
@@ -31,6 +33,7 @@ fn dxr_pso_cache_key(
         .chain(adapter_luid.iter())
         .chain(driver_version.to_le_bytes().iter())
         .chain(root_signature.iter())
+        .chain(shader_source.iter())
         .chain(shader_bytecode.iter())
     {
         hash ^= u64::from(*byte);
@@ -193,10 +196,23 @@ mod imp {
         TERRAIN_MAP_SIZE,
     };
 
+    /// This cache is deliberately opt-in. D3D12 driver blobs are opaque and
+    /// can be large; by default the renderer compiles normally and creates no
+    /// persistent pipeline state.
+    fn pipeline_library_enabled() -> bool {
+        std::env::var_os("PWE_PIPELINE_LIBRARY").is_some_and(|value| value == "1")
+    }
+
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
-        crate::app_paths::cache_root()
-            .join("raywatcher")
-            .join(format!("dxr-pso-v2-{key:016x}.bin"))
+        let root = crate::app_paths::cache_root().join("raywatcher");
+        if pipeline_library_enabled() {
+            // One portable, versioned cache file for the DXR compute PSO. The
+            // envelope still binds its payload to shader, root signature,
+            // adapter LUID and driver version; a mismatch is discarded.
+            root.join("pipeline_library.bin")
+        } else {
+            root.join(format!("dxr-pso-v2-{key:016x}.bin"))
+        }
     }
 
     fn remove_cache_file(path: &std::path::Path, operation: &str) {
@@ -269,7 +285,7 @@ mod imp {
             );
             return;
         }
-        let temp = path.with_file_name(format!("dxr-pso-v2-{key:016x}.{}.tmp", std::process::id()));
+        let temp = path.with_file_name(format!("pipeline-library-{key:016x}.{}.tmp", std::process::id()));
         let write_result = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&temp)?;
             file.write_all(&encoded)?;
@@ -1305,11 +1321,13 @@ mod imp {
             );
             let driver_version = dxgi_driver_version(adapter_luid);
             let cache_key = super::dxr_pso_cache_key(
+                super::DXR_TRACE_SOURCE,
                 DXR_TRACE_DXIL,
                 root_signature_bytes,
                 adapter_luid_bytes,
                 driver_version.unwrap_or(0),
             );
+            let pipeline_library_enabled = pipeline_library_enabled();
             if let Some(version) = driver_version {
                 eprintln!(
                     "[Raywatcher] DXR PSO cache identity: adapter {:02x?}, driver {version:016x}, key {cache_key:016x}",
@@ -1333,7 +1351,16 @@ mod imp {
                 return Err(format!("DXR CreateRootSignature failed (0x{hr:08x})"));
             }
 
-            let cached_pso = driver_version.and_then(|_| load_pso_cache(cache_key));
+            if !pipeline_library_enabled {
+                eprintln!(
+                    "[Raywatcher] D3D12 pipeline library disabled; set PWE_PIPELINE_LIBRARY=1 to reuse pipeline_library.bin"
+                );
+            }
+            let cached_pso = if pipeline_library_enabled && driver_version.is_some() {
+                load_pso_cache(cache_key)
+            } else {
+                None
+            };
             let mut cache_rejected = false;
             if cached_pso.is_some() {
                 eprintln!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
@@ -1393,7 +1420,10 @@ mod imp {
             // A stale driver blob was removed above; save the freshly
             // compiled replacement now instead of forcing another cold compile
             // on the next launch.
-            if driver_version.is_some() && (cached_pso.is_none() || cache_rejected) {
+            if pipeline_library_enabled
+                && driver_version.is_some()
+                && (cached_pso.is_none() || cache_rejected)
+            {
                 let mut cached_blob: *mut ID3DBlob = null_mut();
                 let cache_hr = (*pso).GetCachedBlob(&mut cached_blob);
                 if cache_hr >= 0 && !cached_blob.is_null() {
@@ -2835,7 +2865,8 @@ mod dxr_pso_cache_tests {
     #[test]
     fn cached_pso_round_trips_and_is_bound_to_its_key() {
         let key = dxr_pso_cache_key(
-            b"shader",
+            b"shader-source",
+            b"shader-bytecode",
             b"root-signature",
             [1, 2, 3, 4, 5, 6, 7, 8],
             0x1234_5678,
@@ -2861,10 +2892,11 @@ mod dxr_pso_cache_tests {
 
     #[test]
     fn cached_pso_key_changes_with_shader_root_signature_or_adapter() {
-        let base = dxr_pso_cache_key(b"shader", b"root", [0; 8], 1);
-        assert_ne!(base, dxr_pso_cache_key(b"shader2", b"root", [0; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root2", [0; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [1; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [0; 8], 2));
+        let base = dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 1);
+        assert_ne!(base, dxr_pso_cache_key(b"source2", b"shader", b"root", [0; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader2", b"root", [0; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root2", [0; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root", [1; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2));
     }
 }
