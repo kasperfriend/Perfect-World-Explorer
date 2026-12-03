@@ -6741,6 +6741,9 @@ impl Renderer {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
         self.queue.submit(Some(e.finish()));
+        if let Some(models) = &mut self.models {
+            models.recall_uploads();
+        }
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
@@ -7092,6 +7095,9 @@ impl Renderer {
                     batch.end,
                 );
                 self.queue.submit(Some(re.finish()));
+                if let Some(models) = &mut self.models {
+                    models.recall_uploads();
+                }
                 continue;
             }
             if rt_water_reflections {
@@ -7238,6 +7244,9 @@ impl Renderer {
                 batch.end,
             );
             self.queue.submit(Some(e.finish()));
+            if let Some(models) = &mut self.models {
+                models.recall_uploads();
+            }
         }
         if let Some(e) = simple_encoder {
             self.queue.submit(Some(e.finish()));
