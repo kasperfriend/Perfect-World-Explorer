@@ -50,7 +50,7 @@ fn decode_pipeline_library(
     if bytes.len() < PIPELINE_LIBRARY_HEADER_BYTES
         || &bytes[..8] != PIPELINE_LIBRARY_MAGIC
         || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION
-        || bytes[12..20] != adapter_luid
+        || bytes[12..20] != adapter_luid[..]
         || u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version
     {
         return None;
