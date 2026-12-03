@@ -337,6 +337,8 @@ pub struct World {
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
+    /// Main-view frame number used to stagger distant skeletal pose evaluation.
+    pose_frame_index: u64,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -440,6 +442,7 @@ impl World {
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             pose_culling: false,
+            pose_frame_index: 0,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -1018,7 +1021,7 @@ impl World {
     ) {
         if advance {
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms);
+            self.advance_poses(delta_ms, center);
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -1339,7 +1342,9 @@ impl World {
     /// Tick every resident playback clock once and evaluate poses needed by
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
-    fn advance_poses(&mut self, delta_ms: u32) {
+    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
+        self.pose_frame_index = self.pose_frame_index.wrapping_add(1);
+        let frame_index = self.pose_frame_index;
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         // Hook-attached effects need their parent bone matrices even when the
@@ -1407,6 +1412,13 @@ impl World {
                                 })
                             {
                                 slot.pose_stale = true;
+                                continue;
+                            }
+                            if defer_offscreen_poses
+                                && matches!(&slot.posed, Some(Ok(_)))
+                                && !slot.pose_stale
+                                && pose_update_deferred(instance.placement.position, eye, frame_index)
+                            {
                                 continue;
                             }
                             if !slot.pose_stale {
@@ -1485,6 +1497,13 @@ impl World {
                 })
             {
                 slot.pose_stale = true;
+                continue;
+            }
+            if defer_offscreen_poses
+                && matches!(&slot.posed, Some(Ok(_)))
+                && !slot.pose_stale
+                && pose_update_deferred(instance.placement.position, eye, frame_index)
+            {
                 continue;
             }
             if !slot.pose_stale
@@ -1931,6 +1950,25 @@ fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
     planes
 }
 
+/// Distance-tiered pose cadence for visible, unattached world models.
+/// Playback clocks still advance every frame; only expensive skeleton/mesh
+/// evaluation is staggered. Thresholds are intentionally conservative so
+/// nearby and hook-dependent models retain full-rate animation.
+fn pose_update_deferred(position: [f32; 3], eye: [f32; 3], frame_index: u64) -> bool {
+    let dx = position[0] - eye[0];
+    let dy = position[1] - eye[1];
+    let dz = position[2] - eye[2];
+    let distance_sq = dx * dx + dy * dy + dz * dz;
+    let interval = if distance_sq >= 600.0 * 600.0 {
+        4
+    } else if distance_sq >= 300.0 * 300.0 {
+        2
+    } else {
+        1
+    };
+    interval > 1 && frame_index % interval != 0
+}
+
 fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> bool {
     for &[a, b, c, d] in planes {
         // Planes are normalized by set_frustum; the hot loop is just a dot
@@ -2073,6 +2111,15 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_pose_cadence_keeps_near_models_full_rate() {
+        assert!(!pose_update_deferred([299.0, 0.0, 0.0], [0.0; 3], 1));
+        assert!(pose_update_deferred([300.0, 0.0, 0.0], [0.0; 3], 1));
+        assert!(!pose_update_deferred([300.0, 0.0, 0.0], [0.0; 3], 2));
+        assert!(pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 2));
+        assert!(!pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 4));
+    }
 
     #[test]
     fn texture_digest_aliases_only_identical_source_bytes() {
