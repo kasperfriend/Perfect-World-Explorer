@@ -949,11 +949,13 @@ mod tests {
             ([900.0, 900.0], 0),
         ] {
             let expected = reference(&mut reference_resident, &placements, eye, quality, 32.0);
+            let previous_culls = optimized.distance_culls;
+            let previous_evictions = optimized.evictions;
             let actual = optimized.select(&placements, eye, quality, 32.0);
             assert!(optimized.blocks.len() < placements.len());
             assert_eq!(actual, expected.0);
-            assert_eq!(optimized.distance_culls, expected.1);
-            assert_eq!(optimized.evictions, expected.2);
+            assert_eq!(optimized.distance_culls - previous_culls, expected.1);
+            assert_eq!(optimized.evictions - previous_evictions, expected.2);
             assert_eq!(optimized.resident_len(), reference_resident.len());
         }
     }
