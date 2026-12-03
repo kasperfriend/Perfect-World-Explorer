@@ -693,7 +693,7 @@ impl FrameGeneration {
             };
             if rc == super::imp::FFX_API_RETURN_OK && !fg_context.is_null() {
                 super::diag(&format!(
-                    "[FSR FG] frame generation context created{} (async workload support enabled)",
+                    "[FSR FG] frame generation context created{} (async compute disabled; SDK async presentation retained)",
                     candidate.map_or_else(String::new, |id| format!(" with override 0x{id:x}"))
                 ));
                 fg_created = true;
