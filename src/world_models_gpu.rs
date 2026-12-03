@@ -1815,6 +1815,19 @@ impl World {
             }
             let asset_index = leader_instance.asset;
             let fog = leader_slot.vertex_fog;
+            let Some(base) = leader_slot.transform.as_ref().ok().copied() else {
+                cursor += 1;
+                continue;
+            };
+            let Some(base_bounds) = leader_slot
+                .draw
+                .as_ref()
+                .and_then(|draw| transformed_model_bounds(draw, base))
+            else {
+                cursor += 1;
+                continue;
+            };
+            let mut batch_bounds = vec![base_bounds];
             let end_limit = (cursor + crate::model_receiver_gpu::InstanceData::CAPACITY)
                 .min(visible_slots.len());
             let mut end = cursor + 1;
@@ -1828,16 +1841,32 @@ impl World {
                 {
                     break;
                 }
+                let Some(member_transform) = member_slot.transform.as_ref().ok().copied() else {
+                    break;
+                };
+                let Some(member_bounds) = member_slot
+                    .draw
+                    .as_ref()
+                    .and_then(|draw| transformed_model_bounds(draw, member_transform))
+                else {
+                    break;
+                };
+                // Disjoint conservative world AABBs ensure no two instances
+                // can touch the same pixel. This keeps equal-depth behavior
+                // independent of the GPU's scheduling of instances in a draw.
+                if batch_bounds
+                    .iter()
+                    .any(|bounds| !world_bounds_disjoint(*bounds, member_bounds))
+                {
+                    break;
+                }
+                batch_bounds.push(member_bounds);
                 end += 1;
             }
             if end - cursor < 2 {
                 cursor += 1;
                 continue;
             }
-            let Some(base) = slots[leader_index].transform.as_ref().ok().copied() else {
-                cursor += 1;
-                continue;
-            };
             let inverse = base.inverse();
             if !inverse.is_finite() {
                 cursor += 1;
@@ -2268,6 +2297,42 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
         }
     }
     true
+}
+
+fn transformed_model_bounds(
+    draw: &Draw,
+    transform: glam::Mat4,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut min = glam::Vec3::splat(f32::INFINITY);
+    let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for mesh in 0..draw.mesh_count() {
+        let Some((mesh_min, mesh_max)) = draw.mesh_bounds(mesh) else {
+            continue;
+        };
+        found = true;
+        for corner in 0..8 {
+            let local = glam::Vec3::new(
+                if corner & 1 == 0 { mesh_min[0] } else { mesh_max[0] },
+                if corner & 2 == 0 { mesh_min[1] } else { mesh_max[1] },
+                if corner & 4 == 0 { mesh_min[2] } else { mesh_max[2] },
+            );
+            let world = transform.transform_point3(local);
+            if !world.is_finite() {
+                return None;
+            }
+            min = min.min(world);
+            max = max.max(world);
+        }
+    }
+    found.then_some((min.to_array(), max.to_array()))
+}
+
+fn world_bounds_disjoint(
+    a: ([f32; 3], [f32; 3]),
+    b: ([f32; 3], [f32; 3]),
+) -> bool {
+    (0..3).any(|axis| a.1[axis] + 1.0e-3 < b.0[axis] || b.1[axis] + 1.0e-3 < a.0[axis])
 }
 
 fn instancing_eligible(instance: &crate::world_models::Instance, slot: &Slot) -> bool {
