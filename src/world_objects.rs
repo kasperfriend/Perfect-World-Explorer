@@ -21,7 +21,7 @@ pub(crate) const SIDE: usize = 4096;
 // default could create 49-131 ms render-thread uploads on large pages; smaller
 // worker-built pages keep the same geometry/order while making each upload a
 // much shorter unit for the frame-budgeted queue.
-const DEFAULT_MAX_VERTICES: usize = 262_144;
+const DEFAULT_MAX_VERTICES: usize = 131_072;
 const MIN_PAGE_VERTICES: usize = 65_536;
 const MAX_PAGE_VERTICES: usize = 8_000_000;
 
@@ -2517,7 +2517,7 @@ mod page_tests {
 
     #[test]
     fn upload_page_vertex_limit_has_a_smaller_bounded_default_and_override() {
-        assert_eq!(parse_page_vertex_limit(None), 262_144);
+        assert_eq!(parse_page_vertex_limit(None), 131_072);
         assert_eq!(parse_page_vertex_limit(Some("131072")), 131_072);
         assert_eq!(parse_page_vertex_limit(Some("1")), MIN_PAGE_VERTICES);
         assert_eq!(parse_page_vertex_limit(Some("99999999")), MAX_PAGE_VERTICES);
