@@ -1634,10 +1634,18 @@ mod imp {
             let mut pso_from_library = false;
             if let Some(library) = pipeline_library_guard.as_ref() {
                 let mut loaded: *mut c_void = null_mut();
+                // The pipeline library stores its own driver-managed state.
+                // Keep CachedPSO only for the CreateComputePipelineState
+                // fallback, not as part of the library load descriptor.
+                let mut library_desc = pso_desc;
+                library_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: null(),
+                    CachedBlobSizeInBytes: 0,
+                };
                 let library_hr = (*(library.0 as *mut d12::ID3D12PipelineLibrary))
                     .LoadComputePipeline(
                         pipeline_library_name.as_ptr(),
-                        &pso_desc,
+                        &library_desc,
                         &IID_ID3D12_PIPELINE_STATE,
                         &mut loaded,
                     );
