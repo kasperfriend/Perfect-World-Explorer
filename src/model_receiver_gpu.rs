@@ -639,6 +639,26 @@ mod instance_data_tests {
     }
 
     #[test]
+    fn relative_instance_transform_reproduces_another_world_placement() {
+        let base = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(1.5, 2.0, 0.75),
+            glam::Quat::from_rotation_y(0.35),
+            glam::Vec3::new(12.0, 0.0, -4.0),
+        );
+        let target = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(1.5, 2.0, 0.75),
+            glam::Quat::from_rotation_y(-0.8),
+            glam::Vec3::new(-31.0, 3.0, 18.0),
+        );
+        let relative = InstanceData::from_model(target * base.inverse()).unwrap();
+        let relative = glam::Mat4::from_cols_array_2d(&relative.model);
+        let local = glam::Vec3::new(2.0, -1.0, 5.0);
+        let base_world = base.transform_point3(local);
+        let instanced_world = relative.transform_point3(base_world);
+        assert!((instanced_world - target.transform_point3(local)).length() < 1.0e-4);
+    }
+
+    #[test]
     fn instance_data_rejects_singular_transforms() {
         let singular = glam::Mat4::from_scale(glam::Vec3::new(1.0, 0.0, 1.0));
         assert!(InstanceData::from_model(singular).is_err());
