@@ -1211,6 +1211,12 @@ impl FrameGeneration {
         }
 
         // --- wgpu side: raw depth copy + MV pass (same math as FSR).
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU params upload begin",
+                self.frame_index
+            ));
+        }
         let inv_vp = unjittered_vp.inverse();
         let prev_vp = self.prev_view_proj.unwrap_or(*unjittered_vp);
         let params = FsrMvParams {
@@ -1221,6 +1227,12 @@ impl FrameGeneration {
             pad: 0,
         };
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU params upload completed",
+                self.frame_index
+            ));
+        }
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
             ..Default::default()
@@ -1233,6 +1245,12 @@ impl FrameGeneration {
             .depth
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU texture views created",
+                self.frame_index
+            ));
+        }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("framegen motion vector bind group"),
             layout: self.mv_pass.layout(),
@@ -1255,6 +1273,12 @@ impl FrameGeneration {
                 },
             ],
         });
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU bind group created",
+                self.frame_index
+            ));
+        }
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1285,6 +1309,12 @@ impl FrameGeneration {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU motion pass encoded",
+                self.frame_index
+            ));
+        }
         if !self.ui_in_composition {
             // The presented frame is the composition with the UI on top: start
             // it as an exact copy, then the caller draws the UI into
@@ -1299,6 +1329,12 @@ impl FrameGeneration {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU submission begin",
+                self.frame_index
+            ));
         }
         queue.submit(Some(encoder.finish()));
         if self.frame_index < 3 {
