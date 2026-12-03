@@ -11711,7 +11711,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     prefetch_selection = current_map.id.clone();
                                     world_change_notice = replacement_startup_notice;
                                     world_change_error = None;
-                                    settings.selected_world = current_map.id.to_ascii_lowercase();
+                                    // A failed selected map falls back to the main
+                                    // world for this session, but keep the user's
+                                    // requested selection persisted so it can be retried
+                                    // on the next launch (same rule as startup fallback).
+                                    if replacement_startup_notice.is_none() {
+                                        settings.selected_world = current_map.id.to_ascii_lowercase();
+                                    }
                                     if let Err(error) = settings.save() {
                                         eprintln!("Settings save after in-process world swap: {error}");
                                     } else {
