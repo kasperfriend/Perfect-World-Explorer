@@ -383,9 +383,8 @@ impl TextureLoader {
                         };
                         if result_tx.send((path, decoded)).is_err() { break; }
                     }
-                })
-                .expect("could not start model texture decode worker");
-            Some(AsyncTextureReader {
+                });
+            handle.ok().map(|handle| AsyncTextureReader {
                 requests: Some(request_tx),
                 results: Some(result_rx),
                 pending: HashSet::new(),
@@ -531,8 +530,8 @@ impl PoseWorkerPool {
                         if result.is_err() { job.panicked.store(true, Ordering::Relaxed); }
                         job.done.wait();
                     }
-                })
-                .expect("could not start persistent world-model pose worker");
+                });
+            let Ok(handle) = handle else { break; };
             workers.push(PoseWorker { sender, handle: Some(handle) });
         }
         Self { workers }
