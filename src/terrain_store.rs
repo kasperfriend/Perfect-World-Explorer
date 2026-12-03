@@ -934,16 +934,37 @@ fn safe_name(name: &str) -> bool {
 /// cached grid. Reading the sources is one sequential pass; it replaces the
 /// per-block zlib decode, XOR plane encode, SHA-256 and write of a cold build.
 pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<String, String> {
-    source_identity_with_cancel(header, dir, names, || false)
+    source_identity_with_stamp_dir(header, dir, names, dir)
 }
 
-/// Same source identity calculation with a cooperative cancellation point
-/// between source members. Map prefetch uses this so a newer selection can
-/// supersede an old cold hash without waiting for every archive block to read.
+/// Calculate source identity while storing the metadata stamp beside the
+/// terrain cache index. The full content identity remains the index key.
+pub fn source_identity_with_stamp_dir(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    stamp_dir: &Path,
+) -> Result<String, String> {
+    source_identity_with_cancel_and_stamp_dir(header, dir, names, stamp_dir, || false)
+}
+
+/// Cancellation-aware identity calculation; the compatibility wrapper keeps
+/// its stamp beside the source, while map load/prefetch stores it beside the index.
 pub fn source_identity_with_cancel(
     header: &[u8],
     dir: &Path,
     names: &[String],
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    source_identity_with_cancel_and_stamp_dir(header, dir, names, dir, cancelled)
+}
+
+/// Full cancellation-aware source identity with its stamp in the cache-index directory.
+pub fn source_identity_with_cancel_and_stamp_dir(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    stamp_dir: &Path,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     if cancelled() {
@@ -979,7 +1000,7 @@ pub fn source_identity_with_cancel(
     }
     let stamp_signature = stamp_hash.finalize();
     let stamp_id = hex(stamp_signature.as_slice());
-    let stamp_path = dir.join(format!("{stamp_id}.stamp"));
+    let stamp_path = stamp_dir.join(format!("{stamp_id}.stamp"));
     if metadata_ok {
         if let Ok(stamp) = fs::read(&stamp_path) {
             if stamp.len() == 96 && stamp[..32] == stamp_signature[..] {
@@ -1014,7 +1035,8 @@ pub fn source_identity_with_cancel(
         let mut stamp = Vec::with_capacity(96);
         stamp.extend_from_slice(stamp_signature.as_slice());
         stamp.extend_from_slice(identity.as_bytes());
-        let temp = dir.join(format!("{stamp_id}-{}.stamp.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::create_dir_all(stamp_dir);
+        let temp = stamp_dir.join(format!("{stamp_id}-{}.stamp.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
         if fs::write(&temp, &stamp).is_ok() {
             if let Err(error) = fs::rename(&temp, &stamp_path) {
                 let _ = fs::remove_file(&temp);
@@ -1809,6 +1831,35 @@ mod tests {
             one
         );
         assert!(source_identity(header, &sub, &["missing".to_string()]).is_err());
+    }
+
+    #[test]
+    fn source_identity_stamp_is_stored_next_to_the_cache_index() {
+        let source = Temp::new();
+        let cache = Temp::new();
+        let header = b"world.trn2 header";
+        fs::write(source.0.join("a.t2bk"), b"terrain payload").unwrap();
+        let names = vec!["a".to_string()];
+
+        let identity =
+            source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap();
+        assert_eq!(identity.len(), 64);
+        assert!(
+            cache.0.read_dir().unwrap().any(|entry| {
+                entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
+            }),
+            "the stamp must live beside the cache index"
+        );
+        assert!(
+            !source.0.read_dir().unwrap().any(|entry| {
+                entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
+            }),
+            "production identity stamps must not be written beside client terrain files"
+        );
+        assert_eq!(
+            source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap(),
+            identity
+        );
     }
 
     #[test]

@@ -792,16 +792,17 @@ fn prefetch_terrain_map(
         names.push(read_string(&header, &mut position)?);
     }
 
-    let identity = terrain_store::source_identity_with_cancel(
+    let cache_root = crate::app_paths::cache_root().join("terrain-v1");
+    let identity = terrain_store::source_identity_with_cancel_and_stamp_dir(
         &header,
         &dir,
         &names,
+        &cache_root,
         cancelled,
     )?;
     if cancelled() {
         return Ok(());
     }
-    let cache_root = crate::app_paths::cache_root().join("terrain-v1");
     if let Some((heights, _normals)) = terrain_store::restore(
         &cache_root,
         &identity,
@@ -1120,7 +1121,7 @@ pub(crate) fn terrain(
     let identity = if all_to_vram {
         String::new()
     } else {
-        terrain_store::source_identity(&t, &dir, &names)?
+        terrain_store::source_identity_with_stamp_dir(&t, &dir, &names, &cache_root)?
     };
     load_mark!("terrain source identity");
     let cached = if all_to_vram {
