@@ -35,8 +35,8 @@ struct AssetCache {
 static MODEL_ASSET_CACHE: OnceLock<Mutex<AssetCache>> = OnceLock::new();
 
 fn model_asset_size(asset: &ModelAsset) -> usize {
-    fn add_string(total: &mut usize, value: &str) {
-        *total = total.saturating_add(value.len());
+    fn add_string(total: &mut usize, value: &String) {
+        *total = total.saturating_add(value.capacity());
     }
     let mut bytes = std::mem::size_of::<ModelAsset>();
 
@@ -231,7 +231,7 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
     }
     for shader in asset.face_shaders.values() {
         if let Some(path) = shader.highlight() {
-            add_string(&mut bytes, path);
+            bytes = bytes.saturating_add(path.len());
         }
         if let Some(path) = shader.gloss() {
             let _ = path;
