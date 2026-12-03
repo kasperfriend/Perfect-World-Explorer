@@ -208,6 +208,9 @@ struct Targets {
     width: u32,
     height: u32,
     bind: wgpu::BindGroup,
+    /// Uses the scene view for both water color slots so it can be bound while
+    /// the refraction texture itself is the downsample render attachment.
+    downsample_bind: wgpu::BindGroup,
 }
 /// The largest `|x|` or `|z|` a decoded texel of the water normal map holds,
 /// where a decoded component is `texel * 2 - 1`.
@@ -759,6 +762,50 @@ impl WaterGpu {
         let reflect_view = reflection.create_view(&raw_view);
         let refract_view = refraction.create_view(&raw_view);
         let scene_view = scene.create_view(&raw_view);
+        let downsample_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water scene downsample"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                // The blit shader samples only scene_color; binding the scene
+                // here instead of the refraction target avoids attachment aliasing.
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(screen),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(tile),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&sample_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&terrain_depth_view),
+                },
+            ],
+        });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
             layout,
@@ -811,6 +858,7 @@ impl WaterGpu {
             width: w.max(1),
             height: h.max(1),
             bind,
+            downsample_bind,
         }
     }
     /// See [`normal_extent`]. Bounded to `0..1`.
@@ -960,7 +1008,7 @@ impl WaterGpu {
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.blit_pipeline);
-        pass.set_bind_group(0, &self.targets.bind, &[]);
+        pass.set_bind_group(0, &self.targets.downsample_bind, &[]);
         pass.draw(0..3, 0..1);
     }
     pub fn reflection(&self) -> wgpu::TextureView {
