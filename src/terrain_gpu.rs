@@ -885,7 +885,7 @@ impl TerrainGpu {
         let masks = upload_masks(device, queue, &mut stager, m, &tex_map)?;
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
             load_lightmaps(device, queue, &mut stager, t, m, mask_side)?;
-        stager.flush(device, queue);
+        stager.finish(device, queue);
         drop(stager);
         let settings = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1322,16 +1322,13 @@ impl TerrainGpu {
             &upload.materials,
             &self.tex_map,
         )?;
-        stager.flush(device, queue);
+        stager.finish(device, queue);
         self.mask_bytes = masks.bytes;
         self.bind = self.resources.bind(device, normal, &masks);
         self.reflect_bind = self.resources.bind(device, reflection, &masks);
         self.far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         self.last_near_runs.clear();
         self.last_far_runs.clear();
-        // Non-blocking poll lets wgpu retire old in-flight atlas/buffer
-        // references without stalling the CPU/GPU pipeline.
-        device.poll(wgpu::Maintain::Poll);
         Ok(())
     }
     /// `runs` is the per-view visibility result (`block+0x74`): `None` draws the
