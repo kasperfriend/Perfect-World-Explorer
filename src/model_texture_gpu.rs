@@ -1329,9 +1329,9 @@ mod tests {
 
     #[test]
     fn worker_decode_produces_complete_rgba_mip_chain_and_budget_size() {
-        let image = image::RgbaImage::from_pixel(9, 5, image::Rgba([20, 40, 60, 255]));
+        let image = image::RgbImage::from_pixel(9, 5, image::Rgb([20, 40, 60]));
         let mut encoded = Vec::new();
-        image::DynamicImage::ImageRgba8(image)
+        image::DynamicImage::ImageRgb8(image)
             .write_to(
                 &mut std::io::Cursor::new(&mut encoded),
                 image::ImageFormat::Png,
