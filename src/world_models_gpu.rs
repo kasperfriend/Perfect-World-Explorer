@@ -268,6 +268,9 @@ pub struct World {
     assets: Assets,
     keep_unbounded: bool,
     slots: Vec<Slot>,
+    /// Dense draw list rebuilt with the current view's culling result.
+    /// Secondary passes iterate only visible slots instead of rescanning every resident.
+    visible_slots: Vec<usize>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: HashMap<
         String,
@@ -416,6 +419,7 @@ impl World {
             assets,
             keep_unbounded: false,
             slots,
+            visible_slots: Vec::new(),
             read: Box::new(read),
             textures: HashMap::new(),
             content_textures: HashMap::new(),
@@ -1357,10 +1361,7 @@ impl World {
                 .iter()
                 .any(|producer| producer.hook.is_some());
         let len = self.slots.len();
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16);
+        let threads = pose_worker_count();
         if len >= 64 && threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
@@ -1613,6 +1614,7 @@ impl World {
         let Self {
             assets,
             slots,
+            visible_slots,
             read,
             textures,
             content_textures,
@@ -1624,7 +1626,8 @@ impl World {
             counters,
             ..
         } = self;
-        for (instance, slot) in assets.instances.iter().zip(slots.iter_mut()) {
+        visible_slots.clear();
+        for (slot_index, (instance, slot)) in assets.instances.iter().zip(slots.iter_mut()).enumerate() {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 slot.visible = false;
                 if !keep_unbounded {
@@ -1649,6 +1652,7 @@ impl World {
                 }
             }
             slot.visible = true;
+            visible_slots.push(slot_index);
             let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
@@ -1849,14 +1853,11 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        for slot in &self.slots {
-            if !slot.visible {
-                self.counters
-                    .draw_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if let Some(draw) = &slot.draw {
+        // `draw_models` already performed bounds/frustum/failure checks and
+        // rebuilt this dense list for the current view. Avoid walking every
+        // resident slot again in each colour pass.
+        for &slot_index in &self.visible_slots {
+            if let Some(draw) = self.slots.get(slot_index).and_then(|slot| slot.draw.as_ref()) {
                 draw.draw_opaque(pass);
             }
         }
@@ -1958,6 +1959,16 @@ fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
 /// Playback clocks still advance every frame; only expensive skeleton/mesh
 /// evaluation is staggered. Thresholds are intentionally conservative so
 /// nearby and hook-dependent models retain full-rate animation.
+fn pose_worker_count() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+    })
+}
+
 fn pose_update_deferred(position: [f32; 3], eye: [f32; 3], frame_index: u64) -> bool {
     let dx = position[0] - eye[0];
     let dy = position[1] - eye[1];
