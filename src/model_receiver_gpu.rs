@@ -91,18 +91,18 @@ impl<'a> UploadContext<'a> {
         encoder: &'a mut wgpu::CommandEncoder,
         belt: &'a mut wgpu::util::StagingBelt,
     ) -> Self {
-        Self { device, encoder, belt }
+        Self {
+            device,
+            encoder,
+            belt,
+        }
     }
-    pub fn write(
-        &mut self,
-        target: &wgpu::Buffer,
-        bytes: &[u8],
-    ) -> Result<(), String> {
+    pub fn write(&mut self, target: &wgpu::Buffer, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0 {
             return Err("GPU staging upload size must be nonzero and four-byte aligned".into());
         }
-        let size = std::num::NonZeroU64::new(bytes.len() as u64)
-            .ok_or("empty GPU staging upload")?;
+        let size =
+            std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
         let mut mapped = self
             .belt
             .write_buffer(self.encoder, target, 0, size, self.device);
@@ -208,8 +208,11 @@ impl Binding {
         if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
             return Err("model instance batch exceeds the retained GPU buffer capacity".into());
         }
-        if instances.iter().flat_map(|i| i.model.iter().chain(i.normal.iter()))
-            .flatten().any(|v| !v.is_finite())
+        if instances
+            .iter()
+            .flat_map(|i| i.model.iter().chain(i.normal.iter()))
+            .flatten()
+            .any(|v| !v.is_finite())
         {
             return Err("non-finite model instance transform".into());
         }
@@ -476,20 +479,21 @@ impl Receiver {
         meshes: &[(&Mesh, &Binding)],
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(self.format)];
-        let depth_stencil = self.depth_format.map(|format| wgpu::RenderBundleDepthStencil {
-            format,
-            depth_read_only: false,
-            stencil_read_only: false,
-        });
-        let mut encoder = device.create_render_bundle_encoder(
-            &wgpu::RenderBundleEncoderDescriptor {
+        let depth_stencil = self
+            .depth_format
+            .map(|format| wgpu::RenderBundleDepthStencil {
+                format,
+                depth_read_only: false,
+                stencil_read_only: false,
+            });
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some("retained opaque model commands"),
                 color_formats: &color_formats,
                 depth_stencil,
                 sample_count: 1,
                 multiview: None,
-            },
-        );
+            });
         encoder.set_pipeline(&self.pipeline);
         for (mesh, binding) in meshes {
             encoder.set_bind_group(0, &binding.bind, &[]);
@@ -633,7 +637,10 @@ mod instance_data_tests {
         let restored_normal = glam::Mat4::from_cols_array_2d(&instance.normal);
         let point = glam::Vec3::new(1.0, 2.0, -3.0);
         let normal = glam::Vec3::new(0.0, 1.0, 0.0);
-        assert!((restored_model.transform_point3(point) - model.transform_point3(point)).length() < 1.0e-5);
+        assert!(
+            (restored_model.transform_point3(point) - model.transform_point3(point)).length()
+                < 1.0e-5
+        );
         let expected_normal = model.inverse().transpose().transform_vector3(normal);
         assert!((restored_normal.transform_vector3(normal) - expected_normal).length() < 1.0e-5);
     }
