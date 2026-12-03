@@ -1047,82 +1047,100 @@ pub(crate) fn terrain(
                 .unwrap_or(1)
         });
     // A warm start already owns the grid, so the block loop is skipped entirely.
+    // On a cold load, read the next tile while the current tile's decode workers
+    // are busy. The one-entry channel caps read-ahead memory at one T2BK and the
+    // consumer still writes pages in the original deterministic row-major order.
     if terrain_pages.is_some() {
-        for (si, name) in names.iter().enumerate() {
+        for name in &names {
             if name.contains('/') || name.contains('\\') || name.contains("..") {
                 return Err("unsafe subterrain path".into());
             }
-            // A terrain block that cannot be read costs that block, not the
-            // map: the rest of the terrain, the scenery, the water and the
-            // effects are all still worth showing, and a named block is
-            // something an author can act on. The version check and the layout
-            // check below both report by block name.
-            let Ok(data) = fs::read(dir.join(format!("{name}.t2bk"))) else {
-                eprintln!("terrain block {name}: missing or unreadable, skipped");
-                continue;
-            };
-            if u32at(&data, 0)? != 0x54424b42 {
-                eprintln!("terrain block {name}: not a T2BK, skipped");
-                continue;
-            };
-            let v = u32at(&data, 4)?;
-            if !terrain_block::KNOWN_VERSIONS.contains(&v) {
-                eprintln!(
-                    "terrain block {name}: unsupported T2BK version {v} \
-                     (this build reads {}..={}), skipped",
-                    terrain_block::KNOWN_VERSIONS.start(),
-                    terrain_block::KNOWN_VERSIONS.end()
-                );
-                continue;
-            }
-            let n = u32at(&data, 8)? as usize;
-            if n < per * per {
-                return Err(format!("{name}: missing blocks"));
-            };
-            let flags = if v < 5 {
-                if data[12] != 0 {
-                    0x15
-                } else {
-                    0
-                }
-            } else {
-                data[12]
-            };
-            // Validate the whole offset table and section layout before reading any
-            // heights: this is what catches a flags bit the reader does not implement,
-            // and it is what found the missing per-vertex colour section.
-            let block_layout =
-                terrain_block::layout(&data, grid).map_err(|e| format!("{name}: {e}"))?;
-            let tile = TileDecode {
-                data: std::sync::Arc::from(data),
-                name: std::sync::Arc::from(name.as_str()),
-                version: v,
-                flags,
-                layout: std::sync::Arc::new(block_layout),
-                grid,
-                sin_table: std::sync::Arc::clone(&sin_table),
-                cos_table: std::sync::Arc::clone(&cos_table),
-                blocks: per * per,
-            };
-            decode_blocks(&tile, threads, !all_to_vram, |bi, output| {
-                let br = (si / subs_x) * per + bi / per;
-                let bc = (si % subs_x) * per + bi % per;
-                let builder = terrain_pages
-                    .as_mut()
-                    .expect("terrain builder present while parsing blocks");
-                match output {
-                    BlockOutput::Decoded { heights, normals } => {
-                        builder.block(bc, br, &heights, &normals)
-                    }
-                    BlockOutput::Encoded(encoded) => {
-                        builder.write_encoded_block(bc, br, encoded)
-                    }
-                }
-            })?;
-            eprintln!("Loaded terrain tile {}/{}: {}", si + 1, count, name);
-            #[cfg(windows)]
-            windows_setup::loading_progress(format!("Loading terrain tiles {}/{}", si + 1, count));
         }
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (read_tx, read_rx) = std::sync::mpsc::sync_channel(1);
+            let reader = scope.spawn(|| {
+                for (si, name) in names.iter().enumerate() {
+                    let read = fs::read(dir.join(format!("{name}.t2bk")));
+                    if read_tx.send((si, name.clone(), read)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for expected_si in 0..names.len() {
+                let (si, name, read) = read_rx
+                    .recv()
+                    .map_err(|error| format!("terrain tile reader stopped early: {error}"))?;
+                if si != expected_si || name != names[si] {
+                    return Err("terrain tile reader returned tiles out of order".into());
+                }
+                // An unreadable tile costs that tile, not the map: the rest of
+                // the terrain, scenery, water and effects are still useful.
+                let Ok(data) = read else {
+                    eprintln!("terrain block {name}: missing or unreadable, skipped");
+                    continue;
+                };
+                if u32at(&data, 0)? != 0x54424b42 {
+                    eprintln!("terrain block {name}: not a T2BK, skipped");
+                    continue;
+                };
+                let v = u32at(&data, 4)?;
+                if !terrain_block::KNOWN_VERSIONS.contains(&v) {
+                    eprintln!(
+                        "terrain block {name}: unsupported T2BK version {v} \
+                         (this build reads {}..={}), skipped",
+                        terrain_block::KNOWN_VERSIONS.start(),
+                        terrain_block::KNOWN_VERSIONS.end()
+                    );
+                    continue;
+                }
+                let n = u32at(&data, 8)? as usize;
+                if n < per * per {
+                    return Err(format!("{name}: missing blocks"));
+                };
+                let flags = if v < 5 {
+                    if data[12] != 0 { 0x15 } else { 0 }
+                } else {
+                    data[12]
+                };
+                // Validate the whole offset table and section layout before
+                // sending any data to decode workers.
+                let block_layout =
+                    terrain_block::layout(&data, grid).map_err(|e| format!("{name}: {e}"))?;
+                let tile = TileDecode {
+                    data: std::sync::Arc::from(data),
+                    name: std::sync::Arc::from(name.as_str()),
+                    version: v,
+                    flags,
+                    layout: std::sync::Arc::new(block_layout),
+                    grid,
+                    sin_table: std::sync::Arc::clone(&sin_table),
+                    cos_table: std::sync::Arc::clone(&cos_table),
+                    blocks: per * per,
+                };
+                decode_blocks(&tile, threads, !all_to_vram, |bi, output| {
+                    let br = (si / subs_x) * per + bi / per;
+                    let bc = (si % subs_x) * per + bi % per;
+                    let builder = terrain_pages
+                        .as_mut()
+                        .expect("terrain builder present while parsing blocks");
+                    match output {
+                        BlockOutput::Decoded { heights, normals } => {
+                            builder.block(bc, br, &heights, &normals)
+                        }
+                        BlockOutput::Encoded(encoded) => {
+                            builder.write_encoded_block(bc, br, encoded)
+                        }
+                    }
+                })?;
+                eprintln!("Loaded terrain tile {}/{}: {}", si + 1, count, name);
+                #[cfg(windows)]
+                windows_setup::loading_progress(format!("Loading terrain tiles {}/{}", si + 1, count));
+            }
+            reader
+                .join()
+                .map_err(|_| "terrain tile reader panicked".to_string())?;
+            Ok(())
+        })?;
     }
     load_mark!("terrain block decode");
     #[cfg(windows)]
