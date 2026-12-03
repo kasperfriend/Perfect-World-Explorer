@@ -234,7 +234,7 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
             bytes = bytes.saturating_add(path.len());
         }
         if let Some(path) = shader.gloss() {
-            let _ = path;
+            bytes = bytes.saturating_add(path.len());
         }
     }
     bytes
