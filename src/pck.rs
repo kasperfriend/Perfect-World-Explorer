@@ -1464,6 +1464,49 @@ pub fn read_entries_at(
     read_entries_parts(f, None, &Layout::single(u64::MAX), entries)
 }
 
+fn read_entry_range(
+    first_and_rest: &[(File, u64)],
+    layout: &Layout,
+    entry: &Entry,
+    bytes: &mut [u8],
+) -> Result<(), String> {
+    let mut read = 0usize;
+    // Walk all package pieces in logical order. A member crossing any number
+    // of split files remains one independent positioned read operation.
+    while read < bytes.len() {
+        let cursor = entry.offset as u64 + read as u64;
+        let piece = (0..layout.len())
+            .rev()
+            .find(|&i| {
+                layout.start_of(i).is_some_and(|start| {
+                    cursor >= start && cursor < start + first_and_rest[i].1
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "PCK entry {} runs past the last piece of the package",
+                    entry.name
+                )
+            })?;
+        let start = layout.start_of(piece).unwrap_or(0);
+        let (file, file_len) = &first_and_rest[piece];
+        let off = cursor - start;
+        let remaining = start + *file_len - cursor;
+        let room = remaining.min((bytes.len() - read) as u64) as usize;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut bytes[read..read + room], off)
+            .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut bytes[read..read + room], off)
+            .map_err(|error| error.to_string())?;
+        if n == 0 {
+            return Err(format!("unexpected EOF in PCK entry {}", entry.name));
+        }
+        read += n;
+    }
+    Ok(())
+}
+
 /// Read a batch of entries out of a package that may be split in two.
 ///
 /// Everything is positioned I/O, so the same batch can span both halves without
@@ -1543,47 +1586,53 @@ pub fn read_entries_in(
         }
     }
 
-    for ((entry, bytes), used_direct_storage) in
-        entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
-    {
-        if used_direct_storage {
-            continue;
-        }
-        let mut read = 0usize;
-        // Walk the pieces in order, so an entry that begins in one and ends in
-        // another is read from each in turn -- with any number of continuations,
-        // not just one.
-        while read < bytes.len() {
-            let cursor = entry.offset as u64 + read as u64;
-            // The piece whose logical range holds this position. Starts come from
-            // the layout, so a file wider than one split needs no special case.
-            let piece = (0..layout.len())
-                .rev()
-                .find(|&i| {
-                    layout.start_of(i).is_some_and(|start| {
-                        cursor >= start && cursor < start + first_and_rest[i].1
-                    })
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "PCK entry {} runs past the last piece of the package",
-                        entry.name
-                    )
-                })?;
-            let start = layout.start_of(piece).unwrap_or(0);
-            let (file, file_len) = &first_and_rest[piece];
-            let off = cursor - start;
-            let remaining = start + *file_len - cursor;
-            let room = remaining.min((bytes.len() - read) as u64) as usize;
-            #[cfg(windows)]
-            let n =
-                std::os::windows::fs::FileExt::seek_read(file, &mut bytes[read..read + room], off)?;
-            #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::read_at(file, &mut bytes[read..read + room], off)?;
-            if n == 0 {
-                return Err(format!("unexpected EOF in PCK entry {}", entry.name).into());
+    let fallback_count = direct_storage_done.iter().filter(|done| !**done).count();
+    if fallback_count >= 4 {
+        // Positioned reads are independent, including entries which cross a
+        // split boundary. Keep DirectStorage's successful batch members out of
+        // this path, and cap worker creation for large directory tables.
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(fallback_count)
+            .min(8);
+        let chunk_size = raw.len().div_ceil(workers);
+        let read_errors = std::sync::Mutex::new(vec![None; entries.len()]);
+        std::thread::scope(|scope| {
+            for (chunk_index, bytes_chunk) in raw.chunks_mut(chunk_size).enumerate() {
+                let first_entry = chunk_index * chunk_size;
+                let entry_chunk = &entries[first_entry..first_entry + bytes_chunk.len()];
+                let direct_chunk =
+                    &direct_storage_done[first_entry..first_entry + bytes_chunk.len()];
+                let read_errors = &read_errors;
+                scope.spawn(move || {
+                    for (offset, ((entry, bytes), used_direct_storage)) in entry_chunk
+                        .iter()
+                        .zip(bytes_chunk.iter_mut())
+                        .zip(direct_chunk)
+                        .enumerate()
+                    {
+                        if !used_direct_storage {
+                            if let Err(error) = read_entry_range(first_and_rest, layout, entry, bytes)
+                            {
+                                read_errors.lock().unwrap()[first_entry + offset] = Some(error);
+                            }
+                        }
+                    }
+                });
             }
-            read += n;
+        });
+        if let Some(error) = read_errors.into_inner().unwrap().into_iter().flatten().next() {
+            return Err(error.into());
+        }
+    } else {
+        for ((entry, bytes), used_direct_storage) in
+            entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
+        {
+            if !used_direct_storage {
+                read_entry_range(first_and_rest, layout, entry, bytes)
+                    .map_err(Into::into)?;
+            }
         }
     }
 
