@@ -2572,8 +2572,14 @@ mod tests {
         assert!(phase_hg(1.0, 0.3) > phase_hg(-1.0, 0.3));
         let sun_forward_to_side = phase_hg(1.0, 0.6) / phase_hg(0.0, 0.6);
         let moon_forward_to_side = phase_hg(1.0, 0.3) / phase_hg(0.0, 0.3);
-        assert!(sun_forward_to_side > 20.0, "Sun scattering should form a focused beam: {sun_forward_to_side}");
-        assert!(moon_forward_to_side > 3.0, "Moon scattering should remain directional: {moon_forward_to_side}");
+        assert!(
+            sun_forward_to_side > 20.0,
+            "Sun scattering should form a focused beam: {sun_forward_to_side}"
+        );
+        assert!(
+            moon_forward_to_side > 3.0,
+            "Moon scattering should remain directional: {moon_forward_to_side}"
+        );
     }
 
     #[test]
