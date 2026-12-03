@@ -7253,7 +7253,12 @@ impl Renderer {
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
                 half_resolution_scissor(water_view_scissor(
-                    matrix * flip, w, h, batch.bounds, plane, water_margin
+                    matrix * flip,
+                    w,
+                    h,
+                    batch.bounds,
+                    plane,
+                    water_margin,
                 )),
             );
             if let Some(cloud) = &self.cloud {
@@ -8674,8 +8679,7 @@ pub fn run(
     let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();
     let world_upload_budget_ms =
         parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
-    let world_upload_budget_bytes_setting =
-        std::env::var("PW_WORLD_UPLOAD_BUDGET_BYTES").ok();
+    let world_upload_budget_bytes_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_BYTES").ok();
     let world_upload_budget_bytes =
         parse_world_upload_budget_bytes(world_upload_budget_bytes_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
@@ -12376,8 +12380,14 @@ mod water_scissor_tests {
 
     #[test]
     fn half_resolution_scissor_rounds_outward_and_handles_odd_extents() {
-        assert_eq!(half_resolution_scissor(Some([3, 5, 6, 8])), Some([1, 2, 4, 5]));
-        assert_eq!(half_resolution_scissor(Some([0, 0, 1, 1])), Some([0, 0, 1, 1]));
+        assert_eq!(
+            half_resolution_scissor(Some([3, 5, 6, 8])),
+            Some([1, 2, 4, 5])
+        );
+        assert_eq!(
+            half_resolution_scissor(Some([0, 0, 1, 1])),
+            Some([0, 0, 1, 1])
+        );
         assert_eq!(
             half_resolution_scissor(Some([3439, 1368, 1, 1])),
             Some([1719, 684, 1, 1])
@@ -12839,7 +12849,10 @@ mod frame_pacing_budget_tests {
         assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
         assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
         assert_eq!(parse_world_upload_budget_bytes(None), 512 * 1024);
-        assert_eq!(parse_world_upload_budget_bytes(Some("1048576")), 1024 * 1024);
+        assert_eq!(
+            parse_world_upload_budget_bytes(Some("1048576")),
+            1024 * 1024
+        );
         assert_eq!(parse_world_upload_budget_bytes(Some("1")), 64 * 1024);
         assert_eq!(
             parse_world_upload_budget_bytes(Some("99999999")),
