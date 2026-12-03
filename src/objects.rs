@@ -385,11 +385,16 @@ fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
     let clock = cache.clock;
-    let entry = cache.entries.get_mut(key)?;
-    cache.lru.remove(&(entry.last_used, key.to_string()));
-    entry.last_used = clock;
-    cache.lru.insert((entry.last_used, key.to_string()));
-    Some(Arc::clone(&entry.model))
+    let (previous, model) = {
+        let entry = cache.entries.get(key)?;
+        (entry.last_used, Arc::clone(&entry.model))
+    };
+    cache.lru.remove(&(previous, key.to_string()));
+    if let Some(entry) = cache.entries.get_mut(key) {
+        entry.last_used = clock;
+    }
+    cache.lru.insert((clock, key.to_string()));
+    Some(model)
 }
 
 fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
