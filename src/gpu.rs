@@ -8297,7 +8297,7 @@ fn start_world_streamer(
 
 struct PreparedWorldSwap {
     terrain: crate::Terrain,
-    mesh: MeshData,
+    renderer: Renderer,
 }
 
 fn spawn_world_swap(
@@ -8306,6 +8306,12 @@ fn spawn_world_swap(
     all_to_vram: bool,
     detail: DetailSettings,
     vegetation_authored_mips: bool,
+    device: std::sync::Arc<wgpu::Device>,
+    queue: std::sync::Arc<wgpu::Queue>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    shared: std::sync::Arc<RendererShared>,
 ) -> Result<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>, String> {
     crate::world_catalog::validate_selection(&map_id)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -8346,7 +8352,21 @@ fn spawn_world_swap(
                     false,
                     0,
                 )?;
-                Ok(PreparedWorldSwap { terrain, mesh })
+                // Renderer resource creation and GPU uploads are also performed
+                // on this worker. The live renderer continues presenting the
+                // previous world until this fully initialized replacement arrives.
+                let renderer = Renderer::new(
+                    device,
+                    queue,
+                    format,
+                    width,
+                    height,
+                    mesh,
+                    &mut terrain,
+                    vegetation_authored_mips,
+                    Some(shared),
+                )?;
+                Ok(PreparedWorldSwap { terrain, renderer })
             })();
             if tx.send(result).is_err() {
                 eprintln!("[WorldSwap] receiver closed before the replacement world finished loading");
