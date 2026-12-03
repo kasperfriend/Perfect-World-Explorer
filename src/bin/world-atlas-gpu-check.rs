@@ -83,6 +83,9 @@ fn page(right: bool, shared: bool) -> Page {
         page_min: [f32::INFINITY; 3],
         page_max: [f32::NEG_INFINITY; 3],
         page_has_sdr: false,
+        rt_triangles: None,
+        rt_diag: world_objects::RtPageDiag::default(),
+        rt_atlas_thumb: None,
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,
