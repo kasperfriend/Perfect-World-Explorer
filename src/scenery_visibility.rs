@@ -480,7 +480,7 @@ impl RegionResidency {
             // If no entry in this cell is resident and even its closest point
             // is beyond every class's load radius, skip all per-entry work.
             if block.resident_count == 0
-                && min_distance_sq > (max_radius + margin) * (max_radius + margin)
+                && min_distance_sq > max_radius * max_radius
             {
                 self.distance_culls += block.entries.len();
                 continue;
@@ -914,12 +914,14 @@ mod tests {
                 for duplicate in 0..(1 + block % 3) {
                     placements.push(Placement {
                         index: placements.len(),
-                        center,
+                        center: [
+                            center[0] + 4.0 + class_index as f32 * 2.0 + duplicate as f32,
+                            center[1] + 4.0 + duplicate as f32,
+                        ],
                         visibility: hidden,
                         class,
                     });
                 }
-                assert!(class_index < Class::ALL.len());
             }
         }
 
@@ -934,6 +936,7 @@ mod tests {
         ] {
             let expected = reference(&mut reference_resident, &placements, eye, quality, 32.0);
             let actual = optimized.select(&placements, eye, quality, 32.0);
+            assert!(optimized.blocks.len() < placements.len());
             assert_eq!(actual, expected.0);
             assert_eq!(optimized.distance_culls, expected.1);
             assert_eq!(optimized.evictions, expected.2);
