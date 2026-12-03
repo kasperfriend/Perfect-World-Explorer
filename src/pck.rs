@@ -1392,6 +1392,71 @@ pub fn read_entry(f: &mut File, e: &Entry) -> Result<Vec<u8>, String> {
 /// Read a bounded set of entries from one archive. Large reads are queued
 /// together on DirectStorage when available; ordinary positioned I/O remains
 /// the correctness-preserving fallback for every failed batch.
+fn inflate_entries_parallel(
+    entries: &[Entry],
+    raw: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, String> {
+    if entries.len() != raw.len() {
+        return Err("PCK batch entry/data count mismatch".into());
+    }
+    let compressed_count = entries
+        .iter()
+        .filter(|entry| entry.compressed < entry.size)
+        .count();
+    if compressed_count < 4 {
+        return entries
+            .iter()
+            .zip(raw)
+            .map(|(entry, bytes)| {
+                if entry.compressed < entry.size {
+                    inflate(&bytes, entry.size as usize)
+                } else {
+                    Ok(bytes)
+                }
+            })
+            .collect();
+    }
+
+    // File I/O remains batched and ordered. Independent zlib streams can be
+    // inflated in parallel without sharing a decoder or changing entry order.
+    // Bound workers: archives can contain thousands of small members.
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(compressed_count)
+        .min(8);
+    let chunk_size = raw.len().div_ceil(workers);
+    let mut decoded: Vec<Option<Result<Vec<u8>, String>>> =
+        raw.into_iter().map(|bytes| Some(Ok(bytes))).collect();
+
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in decoded.chunks_mut(chunk_size).enumerate() {
+            let first_entry = chunk_index * chunk_size;
+            let entry_chunk = &entries[first_entry..first_entry + chunk.len()];
+            scope.spawn(move || {
+                for (slot, entry) in chunk.iter_mut().zip(entry_chunk) {
+                    let Some(Ok(bytes)) = slot.take() else {
+                        *slot = Some(Err("PCK decompression worker lost its input".into()));
+                        continue;
+                    };
+                    *slot = Some(if entry.compressed < entry.size {
+                        inflate(&bytes, entry.size as usize)
+                    } else {
+                        Ok(bytes)
+                    });
+                }
+            });
+        }
+    });
+
+    decoded
+        .into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| "PCK decompression worker produced no result".to_string())?
+        })
+        .collect()
+}
+
 pub fn read_entries_at(
     f: &File,
     entries: &[&Entry],
@@ -1522,65 +1587,7 @@ pub fn read_entries_in(
         }
     }
 
-    // File I/O above remains batched and ordered. Once the compressed byte
-    // ranges are resident, independent zlib streams can be inflated in
-    // parallel without sharing a decoder or changing the returned entry order.
-    // Bound the worker count: map archives can contain thousands of small
-    // members, and spawning one thread per member would cost more than decoding.
-    let compressed_count = entries
-        .iter()
-        .filter(|entry| entry.compressed < entry.size)
-        .count();
-    if compressed_count < 4 {
-        return entries
-            .iter()
-            .zip(raw)
-            .map(|(entry, bytes)| {
-                if entry.compressed < entry.size {
-                    inflate(&bytes, entry.size as usize).map_err(Into::into)
-                } else {
-                    Ok(bytes)
-                }
-            })
-            .collect();
-    }
-
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(compressed_count)
-        .min(8);
-    let chunk_size = raw.len().div_ceil(workers);
-    let mut decoded: Vec<Option<Result<Vec<u8>, String>>> =
-        raw.into_iter().map(|bytes| Some(Ok(bytes))).collect();
-
-    std::thread::scope(|scope| {
-        for (chunk_index, chunk) in decoded.chunks_mut(chunk_size).enumerate() {
-            let first_entry = chunk_index * chunk_size;
-            let entry_chunk = &entries[first_entry..first_entry + chunk.len()];
-            scope.spawn(move || {
-                for (slot, entry) in chunk.iter_mut().zip(entry_chunk) {
-                    let Some(Ok(bytes)) = slot.take() else {
-                        *slot = Some(Err("PCK decompression worker lost its input".into()));
-                        continue;
-                    };
-                    *slot = Some(if entry.compressed < entry.size {
-                        inflate(&bytes, entry.size as usize)
-                    } else {
-                        Ok(bytes)
-                    });
-                }
-            });
-        }
-    });
-
-    decoded
-        .into_iter()
-        .map(|slot| {
-            slot.ok_or_else(|| "PCK decompression worker produced no result".to_string())?
-                .map_err(Into::into)
-        })
-        .collect()
+    inflate_entries_parallel(entries, raw).map_err(Into::into)
 }
 
 pub fn read_entry_at(f: &File, e: &Entry) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1735,6 +1742,42 @@ pub fn skipped_corpus_tests() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_inflation_uses_bounded_workers_and_preserves_entry_order() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write as _;
+
+        let payloads: Vec<Vec<u8>> = (0..12)
+            .map(|index| vec![index as u8; 4096 + index * 17])
+            .collect();
+        let entries: Vec<Entry> = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(payload).unwrap();
+                let compressed = encoder.finish().unwrap();
+                Entry {
+                    name: format!("fixture/{index}.bin"),
+                    offset: 0,
+                    size: payload.len() as u32,
+                    compressed: compressed.len() as u32,
+                }
+            })
+            .collect();
+        let raw: Vec<Vec<u8>> = payloads
+            .iter()
+            .map(|payload| {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(payload).unwrap();
+                encoder.finish().unwrap()
+            })
+            .collect();
+
+        let decoded = inflate_entries_parallel(&entries, raw).unwrap();
+        assert_eq!(decoded, payloads);
+    }
 
     /// An enciphered package must be refused by *name*, not as corruption.
     ///
