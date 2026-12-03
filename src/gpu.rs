@@ -5107,7 +5107,7 @@ impl Renderer {
     /// Culls both terrain meshes to the top-down map's window and queues those
     /// records. `matrix` is the map's orthographic projection.
     fn queue_map_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_runs_into(
+        crate::terrain_residency::visible_block_runs_into(
             &self.spans,
             matrix,
             &mut self.map_terrain_runs,
@@ -5131,7 +5131,7 @@ impl Renderer {
         scissor: Option<[u32; 4]>,
     ) {
         if let Some(rect) = water_scissor_ndc_rect(extent, scissor) {
-            crate::terrain_residency::visible_runs_rect_into(
+            crate::terrain_residency::visible_block_runs_rect_into(
                 &self.spans,
                 matrix,
                 rect,
@@ -5143,7 +5143,7 @@ impl Renderer {
                 &mut self.water_far_terrain_runs,
             );
         } else {
-            crate::terrain_residency::visible_runs_into(
+            crate::terrain_residency::visible_block_runs_into(
                 &self.spans,
                 matrix,
                 &mut self.water_terrain_runs,
@@ -5163,7 +5163,7 @@ impl Renderer {
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
     fn queue_reflected_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_runs_into(
+        crate::terrain_residency::visible_block_runs_into(
             &self.spans,
             matrix,
             &mut self.reflected_terrain_runs,
@@ -6756,12 +6756,12 @@ impl Renderer {
             // more than running these small linear walks sequentially.
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs)
+                    crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs)
                 });
                 s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
             });
         } else {
-            crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs);
+            crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs);
             terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs);
         }
         // Snapshot counts before releasing the disjoint field borrows; the
