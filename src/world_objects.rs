@@ -276,6 +276,12 @@ pub struct Page {
     pub page_min: [f32; 3],
     pub page_max: [f32; 3],
     pub page_has_sdr: bool,
+    /// CPU RT geometry prepared on the world-builder worker, never on the
+    /// render thread. Cache hits rebuild these derived values after decoding.
+    pub rt_triangles: Option<Arc<[RtMeshTriangle]>>,
+    pub rt_diag: RtPageDiag,
+    /// Shared mip-2 atlas thumbnail used by this page and later shared pages.
+    pub rt_atlas_thumb: Option<Arc<(usize, usize, Vec<u8>)>>,
 }
 impl Page {
     /// Encode all atlas levels off the render thread. RGBA remains owned until
@@ -642,6 +648,9 @@ impl Builder {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_diag: RtPageDiag::default(),
+            rt_atlas_thumb: None,
         }
         .finish()
     }
@@ -806,6 +815,41 @@ fn allocate_slot_impl(
     Ok((slot, turned))
 }
 
+fn prepare_page_rt(
+    page: &mut Page,
+    page_index: usize,
+    atlas_sources: &mut HashMap<usize, Arc<(usize, usize, Vec<u8>)>>,
+) {
+    // Match the former GpuPage extraction input exactly: mip 2, shared by all
+    // geometry chunks that reuse this page's atlas.
+    let thumb = if let Some(source) = page.shared_atlas {
+        atlas_sources
+            .get(&source)
+            .cloned()
+            .expect("shared RT atlas source must be prepared before its geometry")
+    } else {
+        let (width, height, pixels) = if let Some(mip2) = page.mips.get(1) {
+            ((SIDE / 4).max(1), (page.used_height / 4).max(1), mip2.clone())
+        } else {
+            (SIDE, page.used_height, page.atlas.clone())
+        };
+        let thumb = Arc::new((width, height, pixels));
+        atlas_sources.insert(page_index, Arc::clone(&thumb));
+        thumb
+    };
+    let (triangles, diag) = extract_rt_triangles(
+        &page.vertices,
+        &page.indices,
+        &thumb.2,
+        thumb.0,
+        thumb.1,
+        true,
+    );
+    page.rt_triangles = Some(triangles.into());
+    page.rt_diag = diag;
+    page.rt_atlas_thumb = Some(thumb);
+}
+
 fn emit_page(
     tx: &SyncSender<Message>,
     cache: &mut Option<crate::world_page_cache::Writer>,
@@ -814,6 +858,7 @@ fn emit_page(
     atlas_fallback_bytes: &mut usize,
     atlas_bc1_pages: &mut usize,
     atlas_bc3_pages: &mut usize,
+    atlas_sources: &mut HashMap<usize, Arc<(usize, usize, Vec<u8>)>>,
     mut page: Page,
 ) -> bool {
     if let Err(error) = page.prepare_compressed_atlas() {
@@ -828,6 +873,7 @@ fn emit_page(
     } else if !page.atlas.is_empty() {
         *atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
     }
+    prepare_page_rt(&mut page, metadata.len(), atlas_sources);
     let write_error = cache
         .as_mut()
         .and_then(|writer| writer.write_page(&page).err());
@@ -891,6 +937,7 @@ fn run(
     let mut atlas_fallback_bytes = 0usize;
     let mut atlas_bc1_pages = 0usize;
     let mut atlas_bc3_pages = 0usize;
+    let mut atlas_sources: HashMap<usize, Arc<(usize, usize, Vec<u8>)>> = HashMap::new();
     if let Some(key) = cache_key {
         if let Some(mut reader) = crate::world_page_cache::Reader::open(&key) {
             let mut metadata = Vec::with_capacity(reader.page_count());
@@ -915,8 +962,9 @@ fn run(
                             valid = false;
                             break;
                         }
-                        metadata.push(WorldPageMeta::from_page(&page));
                         let mut page = page;
+                        prepare_page_rt(&mut page, index, &mut atlas_sources);
+                        metadata.push(WorldPageMeta::from_page(&page));
                         if let Err(error) = page.prepare_compressed_atlas() {
                             eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
                         }
@@ -1142,6 +1190,7 @@ fn run(
                         &mut atlas_fallback_bytes,
                         &mut atlas_bc1_pages,
                         &mut atlas_bc3_pages,
+                        &mut atlas_sources,
                         finished.page(id),
                     ) {
                         return Ok(());
@@ -1173,6 +1222,7 @@ fn run(
                             &mut atlas_fallback_bytes,
                             &mut atlas_bc1_pages,
                             &mut atlas_bc3_pages,
+                        &mut atlas_sources,
                             ready.page(id),
                         ) {
                             return Ok(());
@@ -1195,6 +1245,7 @@ fn run(
                             &mut atlas_fallback_bytes,
                             &mut atlas_bc1_pages,
                             &mut atlas_bc3_pages,
+                        &mut atlas_sources,
                             finished.page(id),
                         ) {
                             return Ok(());
@@ -1262,6 +1313,7 @@ fn run(
                     &mut atlas_fallback_bytes,
                     &mut atlas_bc1_pages,
                     &mut atlas_bc3_pages,
+                        &mut atlas_sources,
                     builder.page(end),
                 ) {
                     return Ok(());
@@ -1281,6 +1333,7 @@ fn run(
             &mut atlas_fallback_bytes,
             &mut atlas_bc1_pages,
             &mut atlas_bc3_pages,
+                        &mut atlas_sources,
             page.page(limit),
         ) {
             return Ok(());
@@ -1943,7 +1996,9 @@ impl GpuPage {
         // shared-atlas RT texture & 7x7 alpha cutout extraction. Only ~22 base atlases
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
         // instead of smearing transparent leaf margins into solid quads at mip 4.
-        let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get(1) {
+        let atlas_thumb: AtlasThumb = if let Some(prepared) = page.rt_atlas_thumb.take() {
+            prepared
+        } else if let Some(mip2) = page.mips.get(1) {
             let saved = page.atlas.len().saturating_sub(mip2.len());
             eprintln!(
                 "[MEM] thumb saved {:.1} MiB (mip-2 atlas thumbnail)",
@@ -2029,27 +2084,36 @@ impl GpuPage {
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
-        let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
-            let atlas_h = page.atlas.len() / (SIDE * 4);
-            extract_rt_triangles(
-                &page.vertices,
-                &page.indices,
-                &page.atlas,
-                SIDE,
-                atlas_h,
-                false,
-            )
+        if let Some(prepared) = page.rt_atlas_thumb.take() {
+            atlas_thumb = prepared;
+        }
+        let (rt_triangles, rt_diag) = if let Some(prepared) = page.rt_triangles.take() {
+            (prepared, page.rt_diag)
         } else {
-            extract_rt_triangles(
-                &page.vertices,
-                &page.indices,
-                &atlas_thumb.2,
-                atlas_thumb.0,
-                atlas_thumb.1,
-                true,
-            )
+            // Local/non-streamed pages keep the fallback; whole-world pages are
+            // prepared by the loader worker before the renderer sees them.
+            let (triangles, diag) = if !page.atlas.is_empty() {
+                let atlas_h = page.atlas.len() / (SIDE * 4);
+                extract_rt_triangles(
+                    &page.vertices,
+                    &page.indices,
+                    &page.atlas,
+                    SIDE,
+                    atlas_h,
+                    false,
+                )
+            } else {
+                extract_rt_triangles(
+                    &page.vertices,
+                    &page.indices,
+                    &atlas_thumb.2,
+                    atlas_thumb.0,
+                    atlas_thumb.1,
+                    true,
+                )
+            };
+            (triangles.into(), diag)
         };
-        let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
             atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
