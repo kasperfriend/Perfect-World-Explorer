@@ -11557,15 +11557,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             let replacement_dir = replacement.map_dir.clone();
                             let replacement_element = replacement.element.clone();
                             let replacement_startup_notice = replacement.startup_notice.clone();
-                            match renderer.rebuild_for_world(
-                                format,
-                                config.width,
-                                config.height,
-                                prepared.mesh,
-                                &mut replacement,
-                                vegetation_authored_mips,
-                            ) {
-                                Ok(()) => {
+                            // The replacement was fully constructed on the worker;
+                            // this is the single atomic renderer hand-off on the
+                            // event-loop thread.
+                            renderer = prepared.renderer;
+                            {
                                     // Stop any whole-world object preload tied to
                                     // the old map before replacing its scene.
                                     if let Some(cancel) = world_cancel.take() {
@@ -11784,19 +11780,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     menu_page = MenuPage::Main;
                                     keys.clear();
                                     eprintln!("[WorldSwap] now displaying {} ({}) in the existing window and GPU device", current_map.display_name, current_map.id);
-                                }
-                                Err(error) => {
-                                    settings.selected_world = current_map.id.clone();
-                                    if let Err(save_error) = settings.save() {
-                                        eprintln!("Settings save after renderer rebuild failure: {save_error}");
-                                    } else {
-                                        saved_settings = settings.clone();
-                                    }
-                                    selected_world_ui = current_map.id.clone();
-                                    world_change_error = Some(format!("Could not switch worlds: {error}"));
-                                    world_loading_active = false;
-                                    world_loading_overlay = None;
-                                    menu_page = MenuPage::Main;
                                 }
                             }
                         }
