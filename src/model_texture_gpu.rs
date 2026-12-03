@@ -116,8 +116,7 @@ fn decode_dds_for_gpu(
             append_mip(bytes, dds.format, last, &mut current)?;
             let (mut width, mut height) = (last.width, last.height);
             for _ in dds.mips.len()..target_mips {
-                let (next_width, next_height, next_rgba) =
-                    rgba_mip_next(width, height, &current);
+                let (next_width, next_height, next_rgba) = rgba_mip_next(width, height, &current);
                 let encoded = encode_dxt_mip(dds.format, next_width, next_height, &next_rgba);
                 mips.push(DecodedMip {
                     width: next_width,
@@ -181,10 +180,8 @@ fn decode_image_for_gpu(
     if width.max(height) > max_texture_dimension {
         return Err("model image exceeds device texture dimensions".into());
     }
-    let native_bc = matches!(mode, UploadMode::Auto)
-        && width % 4 == 0
-        && height % 4 == 0
-        && supports_bc;
+    let native_bc =
+        matches!(mode, UploadMode::Auto) && width % 4 == 0 && height % 4 == 0 && supports_bc;
     let mut current = image.into_raw();
     let (mut mip_width, mut mip_height) = (width, height);
     let mip_count = full_mip_count(width, height);
@@ -245,7 +242,9 @@ pub fn upload_decoded(
         DecodedFormat::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
     };
     if decoded.format != DecodedFormat::Rgba8
-        && !device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        && !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
     {
         return Err("decoded BC texture requires unsupported device compression".into());
     }
@@ -277,9 +276,24 @@ pub fn upload_decoded(
     };
     for (level, mip) in decoded.mips.iter().enumerate() {
         if let Some(bc_format) = bc_format {
-            write_bc_mip(queue, &texture, level as u32, mip.width, mip.height, bc_format, &mip.bytes);
+            write_bc_mip(
+                queue,
+                &texture,
+                level as u32,
+                mip.width,
+                mip.height,
+                bc_format,
+                &mip.bytes,
+            );
         } else {
-            write_rgba_mip(queue, &texture, level as u32, mip.width, mip.height, &mip.bytes);
+            write_rgba_mip(
+                queue,
+                &texture,
+                level as u32,
+                mip.width,
+                mip.height,
+                &mip.bytes,
+            );
         }
     }
     Ok((
@@ -1340,7 +1354,11 @@ mod tests {
         let decoded = decode_for_gpu(&encoded, UploadMode::Decoded, false, 8192).unwrap();
         assert_eq!(decoded.format, DecodedFormat::Rgba8);
         assert_eq!(
-            decoded.mips.iter().map(|mip| (mip.width, mip.height)).collect::<Vec<_>>(),
+            decoded
+                .mips
+                .iter()
+                .map(|mip| (mip.width, mip.height))
+                .collect::<Vec<_>>(),
             vec![(9, 5), (4, 2), (2, 1), (1, 1)]
         );
         assert_eq!(decoded.cpu_bytes(), 9 * 5 * 4 + 4 * 2 * 4 + 2 * 1 * 4 + 4);
