@@ -34,8 +34,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 1961 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 2007 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 6297 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7271 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 6316 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7290 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -56,11 +56,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/sky_gpu.rs` | 1550 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
-| `src/terrain_store.rs` | 966 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
-| `src/terrain_store.rs` | 978 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 985 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 1020 | `ok-question` | **probe** | `.ok()?` |
-| `src/terrain_store.rs` | 1042 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1020 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
+| `src/terrain_store.rs` | 1032 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1039 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1074 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 1096 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
