@@ -88,6 +88,14 @@ struct SlotPose {
     meshes: Vec<crate::model_asset::PosedMesh>,
 }
 
+/// Conservative spatial group for broad-phase model frustum culling.
+/// The exact per-model sphere test remains authoritative after a cell passes.
+struct ModelCell {
+    min: [f32; 3],
+    max: [f32; 3],
+    slots: Vec<usize>,
+}
+
 struct Slot {
     draw: Option<Draw>,
     failed: bool,
@@ -277,6 +285,10 @@ pub struct World {
     /// Secondary passes iterate only visible slots instead of rescanning every
     /// resident.
     visible_slots: Vec<usize>,
+    /// Stable spatial groups used to reject entire model clusters per view.
+    model_cells: Vec<ModelCell>,
+    /// Reused candidate indices; sorted to preserve the source instance order.
+    candidate_slots: Vec<usize>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: HashMap<
         String,
@@ -398,6 +410,7 @@ impl World {
                 clock.tick(initial)?;
             }
         }
+        let model_cells = build_model_cells(&assets.instances);
         let slots = assets
             .instances
             .iter()
@@ -430,6 +443,8 @@ impl World {
             keep_unbounded: false,
             slots,
             visible_slots: Vec::new(),
+            model_cells,
+            candidate_slots: Vec::new(),
             read: Box::new(read),
             textures: HashMap::new(),
             content_textures: HashMap::new(),
@@ -1625,6 +1640,8 @@ impl World {
             assets,
             slots,
             visible_slots,
+            model_cells,
+            candidate_slots,
             read,
             textures,
             content_textures,
@@ -1637,12 +1654,22 @@ impl World {
             ..
         } = self;
         visible_slots.clear();
-        for (slot_index, (instance, slot)) in assets
-            .instances
-            .iter()
-            .zip(slots.iter_mut())
-            .enumerate()
-        {
+        candidate_slots.clear();
+        for cell in model_cells.iter() {
+            if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
+                counters
+                    .draw_frustum_culls
+                    .fetch_add(cell.slots.len(), Ordering::Relaxed);
+                continue;
+            }
+            candidate_slots.extend_from_slice(&cell.slots);
+        }
+        // Cells are spatially ordered; restore original placement order so
+        // texture residency, diagnostics and alpha tie-breaks stay deterministic.
+        candidate_slots.sort_unstable();
+        for slot_index in candidate_slots.iter().copied() {
+            let instance = &assets.instances[slot_index];
+            let slot = &mut slots[slot_index];
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 slot.visible = false;
                 if !keep_unbounded {
@@ -1945,6 +1972,58 @@ impl World {
         }
         status
     }
+}
+
+const MODEL_CULL_CELL_SIZE: f32 = 256.0;
+const MODEL_CULL_RADIUS: f32 = 128.0;
+
+fn build_model_cells(instances: &[crate::world_models::Instance]) -> Vec<ModelCell> {
+    let mut lookup = HashMap::<(i32, i32), usize>::new();
+    let mut cells = Vec::<ModelCell>::new();
+    for (slot, instance) in instances.iter().enumerate() {
+        let p = instance.placement.position;
+        let key = (
+            (p[0] / MODEL_CULL_CELL_SIZE).floor() as i32,
+            (p[2] / MODEL_CULL_CELL_SIZE).floor() as i32,
+        );
+        let index = *lookup.entry(key).or_insert_with(|| {
+            cells.push(ModelCell {
+                min: p,
+                max: p,
+                slots: Vec::new(),
+            });
+            cells.len() - 1
+        });
+        let cell = &mut cells[index];
+        for axis in 0..3 {
+            cell.min[axis] = cell.min[axis].min(p[axis]);
+            cell.max[axis] = cell.max[axis].max(p[axis]);
+        }
+        cell.slots.push(slot);
+    }
+    // Match the exact per-instance sphere culling with a conservative AABB
+    // superset. A cell is rejected only when even this expanded box is outside.
+    for cell in &mut cells {
+        for axis in 0..3 {
+            cell.min[axis] -= MODEL_CULL_RADIUS;
+            cell.max[axis] += MODEL_CULL_RADIUS;
+        }
+    }
+    cells
+}
+
+fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
+    for &[a, b, c, d] in planes {
+        let p = [
+            if a >= 0.0 { max[0] } else { min[0] },
+            if b >= 0.0 { max[1] } else { min[1] },
+            if c >= 0.0 { max[2] } else { min[2] },
+        ];
+        if a * p[0] + b * p[1] + c * p[2] + d < 0.0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
