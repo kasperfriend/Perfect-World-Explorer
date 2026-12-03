@@ -683,6 +683,15 @@ fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
         .unwrap_or(4)
 }
 
+/// Byte cap complements the elapsed-time deadline. Each upload step schedules
+/// at most this many bytes, even when a single page is much larger.
+fn parse_world_upload_budget_bytes(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|value| value.clamp(64 * 1024, 16 * 1024 * 1024))
+        .unwrap_or(512 * 1024)
+}
+
 /// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
 /// complete redraw transaction, including vendor upscalers, FG preparation,
 /// queue waits and the final present call. It deliberately does not claim to
@@ -8652,6 +8661,8 @@ pub fn run(
         };
     let mut world_rx: Option<std::sync::mpsc::Receiver<crate::world_objects::Message>> = None;
     let mut world_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+    let mut world_pending_upload: Option<crate::world_objects::PendingWorldPageUpload> = None;
+    let mut world_pending_upload_cpu_ms = 0.0f64;
     let mut world_enabled = false;
     let mut world_started_at: Option<std::time::Instant> = None;
     let mut world_status = String::from("Off");
@@ -8660,6 +8671,10 @@ pub fn run(
     let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();
     let world_upload_budget_ms =
         parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
+    let world_upload_budget_bytes_setting =
+        std::env::var("PW_WORLD_UPLOAD_BUDGET_BYTES").ok();
+    let world_upload_budget_bytes =
+        parse_world_upload_budget_bytes(world_upload_budget_bytes_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
     let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
@@ -9674,7 +9689,7 @@ pub fn run(
                     if want_world != world_enabled {
                         world_enabled=want_world;
                         if let Some(c)=world_cancel.take(){c.store(true,std::sync::atomic::Ordering::Relaxed);}
-                        world_rx=None;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;
+                        world_rx=None;world_pending_upload=None;world_pending_upload_cpu_ms=0.0;renderer.world_pages.clear();renderer.world_draw_cmds=Default::default();renderer.world_done=false;
                         if world_enabled {
                          crate::mem_stats::report("world-load-start");
                          memory_monitor.sample();
@@ -9697,63 +9712,85 @@ pub fn run(
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(world_upload_budget_ms);
+                    let mut upload_bytes_remaining = world_upload_budget_bytes;
                     let mut uploaded_this_frame = 0usize;
                     while uploaded_this_frame < 64
-                        && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
+                        && upload_bytes_remaining >= 4
+                        && std::time::Instant::now() < upload_deadline
                     {
-                        match rx.try_recv() {
-                            Ok(crate::world_objects::Message::Page(page)) => {
-                                let processed = page.processed;
-                                let upload_started = std::time::Instant::now();
-                                let uploaded = crate::world_objects::GpuPage::upload_world(
-                                    &renderer.device,
-                                    &renderer.queue,
-                                    &renderer.layout,
-                                    &renderer.sampler,
-                                    &renderer.uniform,
-                                    &renderer.reflected_uniform,
-                                    &renderer.world_pages,
-                                    page,
-                                );
-                                let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
-                                if upload_ms >= 5.0 {
-                                    // A slow page can arrive every frame during a
-                                    // whole-world preload. Keep the aggregate
-                                    // per-second timing ledger, but sample individual
-                                    // slow-page details to avoid making the log the
-                                    // next source of frame-time spikes.
-                                    static SLOW_PAGE_UPLOAD_LOG_COUNTER:
-                                        std::sync::atomic::AtomicU64 =
-                                        std::sync::atomic::AtomicU64::new(0);
-                                    let sample = SLOW_PAGE_UPLOAD_LOG_COUNTER
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if sample % 60 == 0 {
-                                        crate::diag!(
-                                            TimingFrame,
-                                            "[World] GPU page upload CPU {:.2} ms (page {}, slow-upload sample {})",
-                                            upload_ms,
-                                            renderer.world_pages.len() + 1,
-                                            sample + 1
-                                        );
-                                    }
-                                }
-                                renderer.world_pages.push(uploaded);
-                                uploaded_this_frame += 1;
-                                world_status = format!(
-                                    "Loading: {processed}/{} objects, {} GPU chunks (latest upload {:.1} ms)",
-                                    whole_ornaments.len(),
-                                    renderer.world_pages.len(),
-                                    upload_ms
-                                );
-                                if world_last_log_at.elapsed() >= std::time::Duration::from_secs(1)
-                                    || renderer.world_pages.len() >= world_last_logged_pages + 128
-                                {
-                                    eprintln!("{world_status}");
-                                    world_last_log_at = std::time::Instant::now();
-                                    world_last_logged_pages = renderer.world_pages.len();
+                        if world_pending_upload.is_some() {
+                            let (complete, bytes_written) = {
+                                let pending = world_pending_upload.as_mut().unwrap();
+                                let step_started = timing_enabled.then(Instant::now);
+                                let bytes = pending.upload_step(&renderer.queue, upload_bytes_remaining);
+                                world_pending_upload_cpu_ms += elapsed_ms(step_started);
+                                (pending.is_complete(), bytes)
+                            };
+                            upload_bytes_remaining =
+                                upload_bytes_remaining.saturating_sub(bytes_written);
+                            if !complete {
+                                // Preserve this page and resume it on the next redraw.
+                                break;
+                            }
+                            let pending = world_pending_upload
+                                .take()
+                                .expect("completed world page upload is present");
+                            let processed = pending.processed();
+                            let uploaded = pending.finish();
+                            let upload_ms = world_pending_upload_cpu_ms;
+                            world_pending_upload_cpu_ms = 0.0;
+                            if upload_ms >= 5.0 {
+                                static SLOW_PAGE_UPLOAD_LOG_COUNTER:
+                                    std::sync::atomic::AtomicU64 =
+                                    std::sync::atomic::AtomicU64::new(0);
+                                let sample = SLOW_PAGE_UPLOAD_LOG_COUNTER
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if sample % 60 == 0 {
+                                    crate::diag!(
+                                        TimingFrame,
+                                        "[World] GPU page upload CPU {:.2} ms (page {}, slow-upload sample {})",
+                                        upload_ms,
+                                        renderer.world_pages.len() + 1,
+                                        sample + 1
+                                    );
                                 }
                             }
+                            renderer.world_pages.push(uploaded);
+                            uploaded_this_frame += 1;
+                            world_status = format!(
+                                "Loading: {processed}/{} objects, {} GPU chunks (latest upload CPU {:.2} ms)",
+                                whole_ornaments.len(),
+                                renderer.world_pages.len(),
+                                upload_ms
+                            );
+                            if world_last_log_at.elapsed() >= std::time::Duration::from_secs(1)
+                                || renderer.world_pages.len() >= world_last_logged_pages + 128
+                            {
+                                eprintln!("{world_status}");
+                                world_last_log_at = std::time::Instant::now();
+                                world_last_logged_pages = renderer.world_pages.len();
+                            }
+                            continue;
+                        }
+                        match rx.try_recv() {
+                            Ok(crate::world_objects::Message::Page(page)) => {
+                                let begin_started = timing_enabled.then(Instant::now);
+                                world_pending_upload = Some(
+                                    crate::world_objects::PendingWorldPageUpload::begin(
+                                        &renderer.device,
+                                        &renderer.layout,
+                                        &renderer.sampler,
+                                        &renderer.uniform,
+                                        &renderer.reflected_uniform,
+                                        &renderer.world_pages,
+                                        page,
+                                    ),
+                                );
+                                world_pending_upload_cpu_ms += elapsed_ms(begin_started);
+                            }
                             Ok(crate::world_objects::Message::CacheInvalid) => {
+                                world_pending_upload = None;
+                                world_pending_upload_cpu_ms = 0.0;
                                 renderer.world_pages.clear();
                                 renderer.world_draw_cmds = Default::default();
                                 world_status = String::from("World cache invalid; rebuilding pages...");
@@ -12795,6 +12832,13 @@ mod frame_pacing_budget_tests {
         assert_eq!(parse_world_upload_budget_ms(Some("0")), 1);
         assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
         assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
+        assert_eq!(parse_world_upload_budget_bytes(None), 512 * 1024);
+        assert_eq!(parse_world_upload_budget_bytes(Some("1048576")), 1024 * 1024);
+        assert_eq!(parse_world_upload_budget_bytes(Some("1")), 64 * 1024);
+        assert_eq!(
+            parse_world_upload_budget_bytes(Some("99999999")),
+            16 * 1024 * 1024
+        );
     }
 
     #[test]
