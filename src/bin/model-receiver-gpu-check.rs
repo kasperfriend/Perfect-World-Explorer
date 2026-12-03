@@ -1,14 +1,29 @@
 //! Raster regression through production posed-mesh/material/light/texture,
 //! encoded fog and SRCALPHA blending, not merely a compute lighting helper.
 #![allow(dead_code)]
+#[path = "../animation.rs"]
+mod animation;
+#[path = "../ecmodel.rs"]
+mod ecmodel;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
+#[path = "../model_asset.rs"]
+mod model_asset;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
 mod model_material;
 #[path = "../model_receiver_gpu.rs"]
 mod model_receiver_gpu;
+#[path = "../skeleton.rs"]
+mod skeleton;
+#[path = "../skeleton_pose.rs"]
+mod skeleton_pose;
+#[path = "../skin.rs"]
+mod skin;
+#[path = "../skin_pose.rs"]
+mod skin_pose;
+#[path = "../model_light.rs"]
 use model_receiver_gpu::{InstanceData, Mesh, Params, Receiver, Vertex};
 fn main() {
     std::panic::set_hook(Box::new(|p| {
