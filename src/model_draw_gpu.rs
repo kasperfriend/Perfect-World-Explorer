@@ -457,20 +457,16 @@ impl Draw {
             None => None,
         };
         let mut meshes = Vec::with_capacity(prepared.len());
-        let initial_instances = vec![
-            raster::InstanceData::identity();
-            raster::InstanceData::CAPACITY
-        ];
-        let instance_buffer = std::sync::Arc::new(
-            crate::mem_stats::TrackedGpuBuffer::new(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("retained model instance transforms"),
-                    contents: bytemuck::cast_slice(&initial_instances),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                }),
-                crate::mem_stats::Category::Other,
-            ),
-        );
+        let initial_instances =
+            vec![raster::InstanceData::identity(); raster::InstanceData::CAPACITY];
+        let instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("retained model instance transforms"),
+                contents: bytemuck::cast_slice(&initial_instances),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
         let mut alpha_meshes = Vec::new();
         for index in 0..prepared.len() {
             let m = &prepared[index];
@@ -489,9 +485,15 @@ impl Draw {
             let vertices = vertices(m, frame.vertex_fog);
             let alpha = state.queue == model_queue::Queue::Alpha;
             let binding = match &alpha_receiver {
-                Some(receiver) if alpha => {
-                    receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index], &instance_buffer)
-                }
+                Some(receiver) if alpha => receiver.binding(
+                    device,
+                    &view,
+                    &highlight,
+                    &gloss,
+                    sampler,
+                    &params[index],
+                    &instance_buffer,
+                ),
                 _ => receiver.binding(
                     device,
                     &view,
@@ -924,8 +926,12 @@ impl Draw {
         if instances.len() < 2 || instances.len() > raster::InstanceData::CAPACITY {
             return Err("opaque model instance batch size is outside the supported range".into());
         }
-        let binding = self.meshes.iter().flatten()
-            .next().ok_or("instanced model has no retained mesh")?;
+        let binding = self
+            .meshes
+            .iter()
+            .flatten()
+            .next()
+            .ok_or("instanced model has no retained mesh")?;
         binding.binding.update_instances_staged(upload, instances)?;
         self.instance_count.set(instances.len() as u32);
         Ok(())
@@ -951,8 +957,11 @@ impl Draw {
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else { continue };
-            if self.alpha_meshes.binary_search(&index).is_ok() { continue; }
-            self.receiver.draw_bound_instanced(pass, &mesh.mesh, &mesh.binding, count);
+            if self.alpha_meshes.binary_search(&index).is_ok() {
+                continue;
+            }
+            self.receiver
+                .draw_bound_instanced(pass, &mesh.mesh, &mesh.binding, count);
         }
     }
     pub fn draw_opaque_with_pipeline<'a>(
