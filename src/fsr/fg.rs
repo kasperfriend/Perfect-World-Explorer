@@ -45,7 +45,7 @@ use super::mv::{FsrMotionVectorPass, FsrMvParams};
 use glam::Mat4;
 use std::cell::Cell;
 use std::ffi::c_void;
-use winapi::shared::dxgi::IDXGISwapChain;
+use winapi::shared::dxgi::{IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
 use winapi::shared::dxgi1_3::IDXGISwapChain2;
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
@@ -61,6 +61,10 @@ use winapi::um::synchapi::WaitForSingleObject;
 use winapi::um::winbase::WAIT_OBJECT_0;
 use winapi::um::winnt::HANDLE;
 use winapi::Interface;
+
+/// DXGI_PRESENT_ALLOW_TEARING (DXGI 1.5); the winapi version in use
+/// does not export this presentation flag by name.
+const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200;
 
 pub(crate) const FFX_FRAMEGENERATION_VERSION: u32 = (4 << 22) | (0 << 12) | 2;
 pub(crate) const FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION: u32 = (4 << 22) | (0 << 12) | 0;
