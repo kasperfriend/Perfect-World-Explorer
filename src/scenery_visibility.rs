@@ -919,7 +919,10 @@ mod tests {
             (selected, culled, evicted)
         }
 
-        let hidden = Visibility { reflect: false, refract: false };
+        let hidden = Visibility {
+            reflect: false,
+            refract: false,
+        };
         let mut placements = Vec::new();
         for block in 0..48 {
             let center = [
