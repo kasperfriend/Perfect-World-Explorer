@@ -19,6 +19,52 @@ const DXR_PSO_CACHE_VERSION: u32 = 2;
 const DXR_PSO_CACHE_HEADER_BYTES: usize = 28;
 const DXR_PSO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DXR_TRACE_SOURCE: &[u8] = include_bytes!("dxr_trace.hlsl");
+const PIPELINE_LIBRARY_MAGIC: &[u8; 8] = b"PWEPLIB1";
+const PIPELINE_LIBRARY_VERSION: u32 = 1;
+const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
+const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+fn encode_pipeline_library(
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > PIPELINE_LIBRARY_MAX_BYTES {
+        return None;
+    }
+    let mut encoded = Vec::with_capacity(PIPELINE_LIBRARY_HEADER_BYTES + payload.len());
+    encoded.extend_from_slice(PIPELINE_LIBRARY_MAGIC);
+    encoded.extend_from_slice(&PIPELINE_LIBRARY_VERSION.to_le_bytes());
+    encoded.extend_from_slice(&adapter_luid);
+    encoded.extend_from_slice(&driver_version.to_le_bytes());
+    encoded.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    encoded.extend_from_slice(payload);
+    Some(encoded)
+}
+
+fn decode_pipeline_library(
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+    bytes: &[u8],
+) -> Option<&[u8]> {
+    if bytes.len() < PIPELINE_LIBRARY_HEADER_BYTES
+        || &bytes[..8] != PIPELINE_LIBRARY_MAGIC
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION
+        || bytes[12..20] != adapter_luid
+        || u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version
+    {
+        return None;
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;
+    if payload_len == 0
+        || payload_len > PIPELINE_LIBRARY_MAX_BYTES
+        || bytes.len() != PIPELINE_LIBRARY_HEADER_BYTES.checked_add(payload_len)?
+    {
+        return None;
+    }
+    Some(&bytes[PIPELINE_LIBRARY_HEADER_BYTES..])
+}
+
 
 fn dxr_pso_cache_key(
     shader_source: &[u8],
@@ -2861,6 +2907,23 @@ mod imp {
 #[cfg(test)]
 mod dxr_pso_cache_tests {
     use super::{decode_dxr_pso_cache, dxr_pso_cache_key, encode_dxr_pso_cache};
+
+    #[test]
+    fn pipeline_library_envelope_binds_blob_to_adapter_and_driver() {
+        let luid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let encoded = super::encode_pipeline_library(luid, 0x1234, b"serialized d3d12 library")
+            .unwrap();
+        assert_eq!(
+            super::decode_pipeline_library(luid, 0x1234, &encoded),
+            Some(&b"serialized d3d12 library"[..])
+        );
+        assert!(super::decode_pipeline_library([0; 8], 0x1234, &encoded).is_none());
+        assert!(super::decode_pipeline_library(luid, 0x5678, &encoded).is_none());
+        assert!(super::decode_pipeline_library(luid, 0x1234, &encoded[..35]).is_none());
+        let mut corrupt = encoded;
+        corrupt[8] ^= 0xff;
+        assert!(super::decode_pipeline_library(luid, 0x1234, &corrupt).is_none());
+    }
 
     #[test]
     fn cached_pso_round_trips_and_is_bound_to_its_key() {
