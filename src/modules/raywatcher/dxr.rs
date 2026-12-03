@@ -250,15 +250,15 @@ mod imp {
     }
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
-        let root = crate::app_paths::cache_root().join("raywatcher");
-        if pipeline_library_enabled() {
-            // One portable, versioned cache file for the DXR compute PSO. The
-            // envelope still binds its payload to shader, root signature,
-            // adapter LUID and driver version; a mismatch is discarded.
-            root.join("pipeline_library.bin")
-        } else {
-            root.join(format!("dxr-pso-v2-{key:016x}.bin"))
-        }
+        crate::app_paths::cache_root()
+            .join("raywatcher")
+            .join(format!("dxr-pso-v2-{key:016x}.bin"))
+    }
+
+    fn pipeline_library_path() -> std::path::PathBuf {
+        crate::app_paths::cache_root()
+            .join("raywatcher")
+            .join("pipeline_library.bin")
     }
 
     fn remove_cache_file(path: &std::path::Path, operation: &str) {
@@ -354,6 +354,138 @@ mod imp {
             );
         }
     }
+
+    fn load_pipeline_library_blob(
+        adapter_luid: [u8; 8],
+        driver_version: u64,
+    ) -> Option<Vec<u8>> {
+        let path = pipeline_library_path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                eprintln!(
+                    "[Raywatcher] reading D3D12 pipeline library metadata {} failed: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        if metadata.len()
+            > (super::PIPELINE_LIBRARY_HEADER_BYTES + super::PIPELINE_LIBRARY_MAX_BYTES) as u64
+            || metadata.len() < super::PIPELINE_LIBRARY_HEADER_BYTES as u64
+        {
+            remove_cache_file(&path, "removing invalid D3D12 pipeline library");
+            return None;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "[Raywatcher] reading D3D12 pipeline library {} failed: {error}",
+                    path.display()
+                );
+                remove_cache_file(&path, "removing unreadable D3D12 pipeline library");
+                return None;
+            }
+        };
+        match super::decode_pipeline_library(adapter_luid, driver_version, &bytes) {
+            Some(payload) => Some(payload.to_vec()),
+            None => {
+                eprintln!(
+                    "[Raywatcher] D3D12 pipeline library identity/version mismatch; rebuilding empty library"
+                );
+                remove_cache_file(&path, "removing incompatible D3D12 pipeline library");
+                None
+            }
+        }
+    }
+
+    fn atomic_replace_file(temp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::um::winbase::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let to: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn store_pipeline_library_blob(
+        adapter_luid: [u8; 8],
+        driver_version: u64,
+        payload: &[u8],
+    ) {
+        let Some(encoded) =
+            super::encode_pipeline_library(adapter_luid, driver_version, payload)
+        else {
+            eprintln!(
+                "[Raywatcher] serialized D3D12 pipeline library exceeded the cache size limit"
+            );
+            return;
+        };
+        let path = pipeline_library_path();
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "[Raywatcher] creating D3D12 pipeline library folder {} failed: {error}",
+                parent.display()
+            );
+            return;
+        }
+
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let temp = path.with_file_name(format!(
+            "pipeline_library-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            atomic_replace_file(&temp, &path)
+        })();
+        if let Err(error) = result {
+            remove_cache_file(&temp, "removing temporary D3D12 pipeline library");
+            eprintln!(
+                "[Raywatcher] atomically writing D3D12 pipeline library {} failed: {error}",
+                path.display()
+            );
+        }
+    }
+
+    const IID_ID3D12_DEVICE1: GUID = GUID {
+        Data1: 0x77acce80,
+        Data2: 0x638e,
+        Data3: 0x4e65,
+        Data4: [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+    };
+    const IID_ID3D12_PIPELINE_LIBRARY: GUID = GUID {
+        Data1: 0xc64226a8,
+        Data2: 0x9201,
+        Data3: 0x46af,
+        Data4: [0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f],
+    };
 
     const IID_ID3D12_DEVICE_FOR_DRIVER_VERSION: GUID = GUID {
         Data1: 0x189819f1,
