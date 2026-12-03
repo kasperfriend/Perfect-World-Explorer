@@ -182,8 +182,38 @@ impl Hot {
         Some(entry)
     }
 }
+#[cfg(unix)]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let count = file.seek_read(&mut buffer[filled..], offset + filled as u64)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected end of terrain page data",
+            ));
+        }
+        filled += count;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(buffer)
+}
+
 struct Disk {
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
     side: usize,
     records: Vec<Record>,
@@ -300,6 +330,49 @@ impl Reader {
         let Data::Disk(disk) = &self.store.data else {
             return Err("memory fixture has no disk pages".into());
         };
+
+        // Keep the shared lock to the cache lookup and metadata snapshot only.
+        // Positional file reads and decompression are independent per page and
+        // can safely run concurrently for different terrain meshing workers.
+        let (file, path, record, side, cached) = {
+            let mut d = disk
+                .lock()
+                .map_err(|_| "terrain page cache lock poisoned")?;
+            if let Some(entry) = d.hot.pages.get(&id) {
+                let page = Arc::clone(&entry.page);
+                d.hot.touch(id);
+                self.current = Some((id, page));
+                return Ok(local);
+            }
+            (
+                Arc::clone(&d.file),
+                d.path.clone(),
+                d.records[id].clone(),
+                d.side,
+                d.hot.pages.contains_key(&id),
+            )
+        };
+        debug_assert!(!cached);
+        let mut packed = vec![0; record.size];
+        read_exact_at(&file, record.offset, &mut packed)
+            .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
+        let cells = side * side;
+        let mut bytes = Vec::with_capacity(cells * 7);
+        ZlibDecoder::new(&packed[..])
+            .take((cells * 7 + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("terrain cache block {id}: {error}; restart to rebuild cache"))?;
+        if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
+            return Err(format!(
+                "corrupt terrain cache block {id}; restart to rebuild cache"
+            ));
+        }
+        let page = Arc::new(decode(bytes, side));
+        let size = page.bytes();
+
+        // Another worker may have decoded this same page while this one was
+        // outside the lock. Prefer its resident copy and only account one LRU
+        // entry, otherwise publish our decoded page under the same key.
         let mut d = disk
             .lock()
             .map_err(|_| "terrain page cache lock poisoned")?;
@@ -309,26 +382,7 @@ impl Reader {
             self.current = Some((id, page));
             return Ok(local);
         }
-        let record = d.records[id].clone();
-        let mut packed = vec![0; record.size];
-        d.file
-            .seek(SeekFrom::Start(record.offset))
-            .and_then(|_| d.file.read_exact(&mut packed))
-            .map_err(|e| format!("terrain cache {}: {e}", d.path.display()))?;
-        let cells = d.side * d.side;
-        let mut bytes = Vec::with_capacity(cells * 7);
-        ZlibDecoder::new(&packed[..])
-            .take((cells * 7 + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("terrain cache block {id}: {e}; restart to rebuild cache"))?;
-        if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
-            return Err(format!(
-                "corrupt terrain cache block {id}; restart to rebuild cache"
-            ));
-        }
-        let page = Arc::new(decode(bytes, d.side));
-        let size = page.bytes();
-        while d.hot.stats.resident_bytes + size > d.hot.stats.budget_bytes
+        while d.hot.stats.resident_bytes.saturating_add(size) > d.hot.stats.budget_bytes
             && !d.hot.pages.is_empty()
         {
             let removed = d.hot.pop_lru().unwrap();
@@ -817,7 +871,7 @@ impl Builder {
             width: self.width,
             side: self.side,
             data: Data::Disk(Mutex::new(Disk {
-                file,
+                file: Arc::new(file),
                 path: self.path.clone(),
                 side: self.side,
                 records,
@@ -1241,7 +1295,7 @@ pub fn restore(
         width,
         side,
         data: Data::Disk(Mutex::new(Disk {
-            file,
+            file: Arc::new(file),
             path: pages_path,
             side,
             records,
