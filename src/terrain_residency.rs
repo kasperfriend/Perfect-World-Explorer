@@ -859,6 +859,44 @@ mod tests {
     }
 
     #[test]
+    fn serial_and_parallel_stitching_produce_identical_geometry_bytes() {
+        let win = window(0, 0, 5, 3);
+        let state = |_, _| (3, [0, 0, 0, 0]);
+        let mut serial = Residency::default();
+        let mut parallel = Residency::default();
+
+        serial
+            .update_stitched(&win, state, |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+        parallel
+            .update_stitched_parallel(&win, state, |x, _, _, _| {
+                Ok(block(x as f32))
+            })
+            .unwrap();
+
+        let serial_blocks = serial.snapshot(&win);
+        let parallel_blocks = parallel.snapshot(&win);
+        assert_eq!(serial_blocks.len(), parallel_blocks.len());
+        for (serial, parallel) in serial_blocks.iter().zip(&parallel_blocks) {
+            assert_eq!(serial.block, parallel.block);
+            assert_eq!(serial.fingerprint, parallel.fingerprint);
+            assert_eq!(
+                bytemuck::cast_slice::<Vertex, u8>(serial.vertices.as_ref()),
+                bytemuck::cast_slice::<Vertex, u8>(parallel.vertices.as_ref()),
+                "vertex payload differs for block {:?}",
+                serial.block
+            );
+            assert_eq!(
+                serial.indices.as_ref(),
+                parallel.indices.as_ref(),
+                "index payload differs for block {:?}",
+                serial.block
+            );
+            assert_eq!(serial.bounds, parallel.bounds);
+        }
+    }
+
+    #[test]
     fn neighbor_stitch_changes_invalidate_an_unchanged_level() {
         let mut r = Residency::default();
         let win = window(0, 0, 2, 1);
