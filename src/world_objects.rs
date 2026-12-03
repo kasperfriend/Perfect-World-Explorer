@@ -820,8 +820,9 @@ fn prepare_page_rt(
     page_index: usize,
     atlas_sources: &mut HashMap<usize, Arc<(usize, usize, Vec<u8>)>>,
 ) {
-    // Match the former GpuPage extraction input exactly: mip 2, shared by all
-    // geometry chunks that reuse this page's atlas.
+    // Retain mip 2 for geometry chunks that reuse this page's atlas. Unique
+    // pages still extract against their full-resolution atlas, exactly as the
+    // previous render-thread path did.
     let thumb = if let Some(source) = page.shared_atlas {
         atlas_sources
             .get(&source)
@@ -837,14 +838,26 @@ fn prepare_page_rt(
         atlas_sources.insert(page_index, Arc::clone(&thumb));
         thumb
     };
-    let (triangles, diag) = extract_rt_triangles(
-        &page.vertices,
-        &page.indices,
-        &thumb.2,
-        thumb.0,
-        thumb.1,
-        true,
-    );
+    let (triangles, diag) = if page.shared_atlas.is_none() && !page.atlas.is_empty() {
+        let atlas_height = page.atlas.len() / (SIDE * 4);
+        extract_rt_triangles(
+            &page.vertices,
+            &page.indices,
+            &page.atlas,
+            SIDE,
+            atlas_height,
+            false,
+        )
+    } else {
+        extract_rt_triangles(
+            &page.vertices,
+            &page.indices,
+            &thumb.2,
+            thumb.0,
+            thumb.1,
+            true,
+        )
+    };
     page.rt_triangles = Some(triangles.into());
     page.rt_diag = diag;
     page.rt_atlas_thumb = Some(thumb);
