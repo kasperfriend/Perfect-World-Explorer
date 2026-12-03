@@ -491,9 +491,9 @@ jobs:
           # ("no lavapipe ICD"). Require the driver file the test actually
           # loads, and reinstall when the package is present but the file is not.
           icd_present() {
-            find /usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d \
-              /etc/vulkan/icd.d -maxdepth 1 -name '*lvp*' -print -quit 2>/dev/null |
-              grep -q .
+            find /usr/lib /lib /usr/share /usr/local/share /etc \
+              -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' \
+              -print -quit 2>/dev/null | grep -q .
           }
           reinstall=""
           if dpkg -s mesa-vulkan-drivers >/dev/null 2>&1; then
@@ -528,8 +528,9 @@ jobs:
           WGPU_BACKEND: vulkan
           XDG_RUNTIME_DIR: /tmp
         run: |
-          icd="$(find /usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d \
-            /etc/vulkan/icd.d -maxdepth 1 -name '*lvp*' -print -quit 2>/dev/null || true)"
+          icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc \
+            -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' \
+            -print -quit 2>/dev/null || true)"
           if [ -z "$icd" ]; then
             echo "::error::no lavapipe ICD found for world culling compute regression"
             exit 41
