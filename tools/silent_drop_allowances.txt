@@ -15,3 +15,4 @@ src/objects.rs probe unavailable filesystem timestamp disables only optional par
 src/objects.rs probe modified timestamp unavailable disables only cache-key generation code: .ok()?
 src/objects.rs probe pre-epoch timestamp disables only cache-key generation code code: .ok()?;
 # Timestamp lookup failures only disable cross-map cache identity; no asset read is skipped.
+# Cache audit allowances describe expected cache misses, not skipped world assets.
