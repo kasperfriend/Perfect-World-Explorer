@@ -1483,12 +1483,43 @@ impl TerrainGpu {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: 256 * crate::indirect_args::DRAW_ARGS,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 }),
                 crate::mem_stats::Category::Other,
             )
         };
+        let cull_span_buffer = || {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain culling span bounds"),
+                    size: 256 * std::mem::size_of::<TerrainCullSpan>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            )
+        };
+        let cull_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain culling view matrix"),
+                size: std::mem::size_of::<TerrainCullUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let cull_counter = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain culling compacted command counter"),
+                size: std::mem::size_of::<u32>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Ok(Self {
             pipeline,
             far_pipeline,
@@ -1511,6 +1542,12 @@ impl TerrainGpu {
             near_records: 0,
             far_records: 0,
             multi_draw: crate::indirect_args::multi_draw(device),
+            gpu_culled_near: false,
+            near_cull_spans: cull_span_buffer(),
+            near_cull_uniform: cull_uniform,
+            near_cull_counter: cull_counter,
+            near_cull_capacity: 256,
+            cull_span_scratch: Vec::with_capacity(256),
             scratch_records: Vec::new(),
             last_near_runs: Vec::new(),
             last_far_runs: Vec::new(),
@@ -1701,6 +1738,136 @@ impl TerrainGpu {
         queue.write_buffer(buffer, 0, bytemuck::cast_slice(scratch));
         records
     }
+    /// GPU frustum culling for the near block arena. The two compute passes
+    /// first clear the fixed command list and then atomically compact visible
+    /// block commands. A fixed-size multi-draw is safe because unused commands
+    /// remain zero-index draws; adapters without multi-draw keep the CPU path.
+    pub fn prepare_gpu_culled_near(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        spans: &[crate::terrain_residency::Span],
+        matrix: glam::Mat4,
+    ) -> bool {
+        let enabled = self.multi_draw
+            && std::env::var("PWE_GPU_TERRAIN_CULLING")
+                .map(|value| value != "0")
+                .unwrap_or(true);
+        if !enabled {
+            self.gpu_culled_near = false;
+            return false;
+        }
+        if spans.is_empty() {
+            self.near_records = 0;
+            self.gpu_culled_near = true;
+            return true;
+        }
+
+        let count = spans.len();
+        if count > self.near_capacity as usize {
+            self.near_capacity = (count as u32).next_power_of_two();
+            self.near_args = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain near run args"),
+                    size: self.near_capacity as u64 * crate::indirect_args::DRAW_ARGS,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+        }
+        if count > self.near_cull_capacity as usize {
+            self.near_cull_capacity = (count as u32).next_power_of_two();
+            self.near_cull_spans = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain culling span bounds"),
+                    size: self.near_cull_capacity as u64
+                        * std::mem::size_of::<TerrainCullSpan>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+        }
+
+        self.cull_span_scratch.clear();
+        self.cull_span_scratch.extend(spans.iter().map(|span| TerrainCullSpan {
+            min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
+            max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
+            draw: [
+                span.count,
+                span.start,
+                span.vertex_start,
+                0,
+            ],
+        }));
+        queue.write_buffer(
+            &self.near_cull_spans,
+            0,
+            bytemuck::cast_slice(&self.cull_span_scratch),
+        );
+        let uniform = TerrainCullUniform {
+            matrix: matrix.to_cols_array_2d(),
+            params: [count as u32, 0, 0, 0],
+        };
+        queue.write_buffer(
+            &self.near_cull_uniform,
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
+
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain GPU culling resources"),
+            layout: &self.shared.cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.near_cull_spans.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.near_cull_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.near_args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.near_cull_counter.as_entire_binding(),
+                },
+            ],
+        });
+        let workgroups = count.div_ceil(64) as u32;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("terrain GPU culling and indirect compaction"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear terrain indirect commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shared.cull_clear_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact visible terrain blocks"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shared.cull_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        queue.submit(Some(encoder.finish()));
+        self.near_records = count as u32;
+        self.gpu_culled_near = true;
+        true
+    }
+
     pub fn draw<'a>(
         &'a self,
         p: &mut wgpu::RenderPass<'a>,
