@@ -1510,6 +1510,40 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_source_hash_leaves_no_partial_stamp_or_temporary_file() {
+        let dir = Temp::new();
+        fs::write(dir.0.join("first.t2bk"), b"first terrain block").unwrap();
+        fs::write(dir.0.join("second.t2bk"), b"second terrain block").unwrap();
+        let probes = std::cell::Cell::new(0usize);
+        let cancelled = || {
+            let probe = probes.get();
+            probes.set(probe + 1);
+            // Let the identity metadata pass complete, hash the first member,
+            // then cancel before reading the second member.
+            probe >= 4
+        };
+        let error = source_identity_with_cancel(
+            b"terrain header",
+            &dir.0,
+            &["first".to_string(), "second".to_string()],
+            cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error, "terrain prefetch superseded");
+
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "first.t2bk"));
+        assert!(names.iter().any(|name| name == "second.t2bk"));
+        assert!(
+            names.iter().all(|name| !name.ends_with(".stamp") && !name.ends_with(".tmp")),
+            "cancelled prefetch left derived files behind: {names:?}"
+        );
+    }
+
+    #[test]
     fn source_identity_separates_identical_bytes_in_different_map_folders() {
         let a = Temp::new();
         let b = Temp::new();
