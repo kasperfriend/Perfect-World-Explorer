@@ -844,6 +844,44 @@ struct TerrainPrefetchRequest {
     generation: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerrainPrefetchKey {
+    root: PathBuf,
+    map_id: String,
+}
+
+impl TerrainPrefetchKey {
+    fn new(root: &Path, map_id: &str) -> Self {
+        Self {
+            root: fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            map_id: map_id.to_ascii_lowercase(),
+        }
+    }
+}
+
+fn duplicate_terrain_prefetch(
+    previous: Option<&TerrainPrefetchKey>,
+    next: &TerrainPrefetchKey,
+) -> bool {
+    previous == Some(next)
+}
+
+fn last_terrain_prefetch_key() -> &'static std::sync::Mutex<Option<TerrainPrefetchKey>> {
+    static LAST: std::sync::OnceLock<
+        std::sync::Mutex<Option<TerrainPrefetchKey>>,
+    > = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn forget_terrain_prefetch(key: &TerrainPrefetchKey) {
+    let mut last = last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref() == Some(key) {
+        *last = None;
+    }
+}
+
 static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -851,18 +889,21 @@ static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
 /// another request (for example, when the picker moves back to the active map).
 fn cancel_terrain_prefetch() {
     TERRAIN_PREFETCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Queue only the latest highlighted map. The single long-lived worker drains
 /// superseded selections and the identity hashing loop checks the generation
-/// between source files.
+/// between source files. Re-highlighting the same map is idempotent: it neither
+/// restarts the hash nor invalidates a useful in-flight prefetch.
 fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     static SENDER: std::sync::OnceLock<
         Result<std::sync::mpsc::Sender<TerrainPrefetchRequest>, String>,
     > = std::sync::OnceLock::new();
 
-    let generation = TERRAIN_PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let sender = SENDER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<TerrainPrefetchRequest>();
         std::thread::Builder::new()
@@ -880,6 +921,10 @@ fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String>
                     {
                         if error != "terrain prefetch superseded" {
                             eprintln!("[TerrainPrefetch] {}: {error}", request.map_id);
+                            forget_terrain_prefetch(&TerrainPrefetchKey::new(
+                                &request.root,
+                                &request.map_id,
+                            ));
                         }
                     }
                 }
@@ -888,13 +933,26 @@ fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String>
         Ok(tx)
     });
     let sender = sender.as_ref().map_err(Clone::clone)?;
-    sender
-        .send(TerrainPrefetchRequest {
-            root,
-            map_id,
-            generation,
-        })
-        .map_err(|error| format!("could not queue map prefetch: {error}"))
+    let key = TerrainPrefetchKey::new(&root, &map_id);
+    let mut last = last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if duplicate_terrain_prefetch(last.as_ref(), &key) {
+        return Ok(());
+    }
+    *last = Some(key.clone());
+    let generation = TERRAIN_PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Err(error) = sender.send(TerrainPrefetchRequest {
+        root,
+        map_id,
+        generation,
+    }) {
+        if last.as_ref() == Some(&key) {
+            *last = None;
+        }
+        return Err(format!("could not queue map prefetch: {error}"));
+    }
+    Ok(())
 }
 
 fn timed_load_task<T>(label: &'static str, load: impl FnOnce() -> T) -> T {
@@ -5004,5 +5062,29 @@ mod ram_export_tests {
         assert_eq!(&pixels[..frame.buffer_size()], &[76u8, 93, 60].repeat(12));
         drop(reader);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod terrain_prefetch_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_prefetch_for_the_same_canonical_map_is_idempotent() {
+        let first = TerrainPrefetchKey::new(Path::new("."), "A01");
+        let duplicate = TerrainPrefetchKey::new(Path::new("./"), "a01");
+        assert_eq!(first, duplicate);
+        assert!(duplicate_terrain_prefetch(Some(&first), &duplicate));
+        let other_map = TerrainPrefetchKey::new(Path::new("."), "A02");
+        assert!(!duplicate_terrain_prefetch(Some(&first), &other_map));
+    }
+
+    #[test]
+    fn cancelling_a_prefetch_allows_the_same_map_to_be_queued_again() {
+        let key = TerrainPrefetchKey::new(Path::new("."), "A01");
+        let mut last = Some(key.clone());
+        assert!(duplicate_terrain_prefetch(last.as_ref(), &key));
+        last = None;
+        assert!(!duplicate_terrain_prefetch(last.as_ref(), &key));
     }
 }
