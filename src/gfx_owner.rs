@@ -2013,7 +2013,7 @@ mod tests {
             .insert(request_path(2, true, "gfx/scene/torch.gfx"))
             .unwrap();
         manager.update(16, &mut publications);
-        assert_eq!(reads.get(), 2);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// The world hands an effect its scale through the GFX node, not through the
