@@ -453,7 +453,7 @@ pub struct World {
     /// this module is also compiled into binaries whose crate root has no
     /// `navigation` (the shipped survey tools), and the query is all the effect
     /// pass needs anyway.
-    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32>>>,
+    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32>> + Send>,
     producers: Vec<Producer>,
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
@@ -1256,7 +1256,7 @@ impl World {
     /// the first frame.
     pub fn set_terrain<F>(&mut self, height: F)
     where
-        F: Fn(f32, f32) -> Option<f32> + 'static,
+        F: Fn(f32, f32) -> Option<f32> + Send + 'static,
     {
         let broken = std::cell::Cell::new(false);
         self.terrain = Some(Box::new(move |x: f32, z: f32| {
