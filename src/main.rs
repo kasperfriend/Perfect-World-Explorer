@@ -1237,7 +1237,7 @@ pub(crate) fn terrain(
     {
         return Err("ECWLD and TRN2 world dimensions differ".into());
     }
-    let ornaments = world_scene.load_ornaments(&world_catalog::ecbsd_path(&dir))?;
+    let ornaments = world_scene.load_ornaments_cached(&world_catalog::ecbsd_path(&dir))?;
     load_mark!("ECWLD, cloud, and EC-BSD placements");
     eprintln!(
         "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
