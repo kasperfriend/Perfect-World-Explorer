@@ -9336,9 +9336,21 @@ pub fn run(
                     }
                     // Frame generation transitions (enable / disable / extent
                     // change). Runs before any surface access this frame.
+                    // Avoid creating new whole-world D3D12 buffers after FSR's
+                    // asynchronous proxy Present has started. The hardware capture
+                    // shows the first page uploads before the first Present, while
+                    // the next page's CreateCommittedResource fails immediately
+                    // afterwards. Keep the standard swapchain until the preload
+                    // has finished (or failed/cancelled), then activate FSR normally.
+                    let whole_world_preload_pending = settings.whole_world
+                        && !settings.detail.terrain_cutoff
+                        && !renderer.detail.terrain_cutoff
+                        && (!world_enabled
+                            || (world_started_at.is_some() && !renderer.world_done));
                     let want_fg = settings.frame_generation == crate::FrameGenMethod::Fsr
                         && presented_once
                         && !fg_failed
+                        && !whole_world_preload_pending
                         && crate::support_framegen(
                             crate::FrameGenMethod::Fsr,
                             settings.upscaling,
@@ -9789,6 +9801,9 @@ pub fn run(
                             let c=cancel.clone();let root=whole_element.clone();let ornaments=whole_ornaments.clone();
                             std::thread::Builder::new().name("whole-world-objects".into()).spawn(move ||crate::world_objects::build(root,ornaments,tx,c)).expect("world preload thread");
                             world_rx=Some(rx);world_cancel=Some(cancel);world_started_at=Some(std::time::Instant::now());world_last_log_at=std::time::Instant::now();world_last_logged_pages=0;world_status=String::from("Loading world objects...");
+                            if settings.frame_generation == crate::FrameGenMethod::Fsr {
+                                crate::fsr::diag("FSR frame generation activation deferred until whole-world GPU page uploads finish");
+                            }
                         } else {world_started_at=None;world_status=String::from("Off");}
                     }
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world load state transition completed");
