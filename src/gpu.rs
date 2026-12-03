@@ -339,7 +339,12 @@ fn half_resolution_scissor(scissor: Option<[u32; 4]>) -> Option<[u32; 4]> {
     let y0 = y / 2;
     let x1 = x.saturating_add(width).div_ceil(2);
     let y1 = y.saturating_add(height).div_ceil(2);
-    Some([x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)])
+    Some([
+        x0,
+        y0,
+        x1.saturating_sub(x0).max(1),
+        y1.saturating_sub(y0).max(1),
+    ])
 }
 
 /// A compact prediction of fragment fog factors across the resident terrain window.
@@ -12330,7 +12335,10 @@ mod water_scissor_tests {
     fn half_resolution_scissor_rounds_outward_and_handles_odd_extents() {
         assert_eq!(half_resolution_scissor(Some([3, 5, 6, 8])), Some([1, 2, 4, 5]));
         assert_eq!(half_resolution_scissor(Some([0, 0, 1, 1])), Some([0, 0, 1, 1]));
-        assert_eq!(half_resolution_scissor(Some([3440, 1368, 0, 0])), Some([1720, 684, 1, 1]));
+        assert_eq!(
+            half_resolution_scissor(Some([3439, 1368, 1, 1])),
+            Some([1719, 684, 1, 1])
+        );
         assert_eq!(half_resolution_scissor(None), None);
     }
 
