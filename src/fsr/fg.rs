@@ -1276,9 +1276,8 @@ impl FrameGeneration {
                 self.frame_index
             ));
         }
-        let bind_group =
-            self.mv_pass
-                .bind_group(device, depth, object_mv, object_coverage);
+        self.mv_pass
+            .ensure_bind_group(device, depth, object_mv, object_coverage);
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} prepare WGPU bind group ready",
@@ -1312,7 +1311,7 @@ impl FrameGeneration {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, self.mv_pass.cached_bind_group(), &[]);
             pass.draw(0..3, 0..1);
         }
         if self.frame_index < 3 {
