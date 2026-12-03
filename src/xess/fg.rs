@@ -1443,12 +1443,22 @@ impl XessFrameGeneration {
             xell.marker(id, XELL_PRESENT_START);
         }
         let rc = unsafe { (self.loader.set_present_id)(self.loader.context, id) };
-        if rc != 0 {
+        if rc < 0 {
             if let Some(xell) = self.xell.as_mut() {
                 xell.marker(id, XELL_PRESENT_END);
             }
             return Err(format!(
                 "xefgSwapChainSetPresentId failed ({})",
+                xefg_result_name(rc)
+            ));
+        }
+        // XeSS-FG uses positive values for warnings, not failures. The
+        // initial TOO_FEW_FRAMES warning is expected while history warms up;
+        // keep the first one out of the session log, but surface later (or
+        // different) warnings so genuine regressions stay diagnosable.
+        if rc > 0 && !(self.frames == 0 && rc == 3) {
+            super::diag(&format!(
+                "[XeSS FG] xefgSwapChainSetPresentId warning for frame {id}: {}",
                 xefg_result_name(rc)
             ));
         }
@@ -1512,11 +1522,16 @@ impl XessFrameGeneration {
         // really interpolating, 1 means it is passing our frame straight
         // through. A black-frame report is impossible to triage without this.
         if rc == 0 && self.frames < 3 {
+            let generation_result = if self.frames == 0 && status.frame_gen_result == 3 {
+                "warm-up (initial frame history)"
+            } else {
+                xefg_result_name(status.frame_gen_result)
+            };
             super::diag(&format!(
                 "[XeSS FG] present id {}: {} frame(s) presented, generation {}, frame generation {}",
                 id,
                 status.frames_presented,
-                xefg_result_name(status.frame_gen_result),
+                generation_result,
                 if status.is_frame_gen_enabled != 0 {
                     "enabled"
                 } else {
