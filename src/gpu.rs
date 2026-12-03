@@ -8292,7 +8292,6 @@ fn spawn_world_swap(
     client_root: std::path::PathBuf,
     map_id: String,
     all_to_vram: bool,
-    camera: Vec3,
     detail: DetailSettings,
     vegetation_authored_mips: bool,
 ) -> Result<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>, String> {
@@ -8322,11 +8321,12 @@ fn spawn_world_swap(
                     }
                     Err(error) => return Err(error),
                 };
+                let spawn_camera = Camera::new(&terrain);
                 let mut residency = crate::terrain_residency::Residency::default();
                 let mesh = build(
                     &mut terrain,
-                    camera.x,
-                    camera.z,
+                    spawn_camera.pos.x,
+                    spawn_camera.pos.z,
                     detail,
                     &mut residency,
                     vegetation_authored_mips,
@@ -11108,7 +11108,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         client_root.clone(),
                                                         selected_world_ui.clone(),
                                                         all_to_vram,
-                                                        camera.pos,
                                                         settings.detail,
                                                         vegetation_authored_mips,
                                                     ) {
