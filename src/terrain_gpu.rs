@@ -1514,8 +1514,7 @@ impl TerrainGpu {
             let mut command =
                 crate::indirect_args::record(start..start + count, 0..1);
             if let Some(stride) = base_vertex_stride {
-                let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
-                command.base_vertex = (slot * stride) as i32;
+                command.base_vertex = terrain_base_vertex(start, stride);
             }
             command
         }));
@@ -1565,9 +1564,8 @@ impl TerrainGpu {
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else {
                         for &(start, count) in runs {
-                            let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
                             let base_vertex =
-                                (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32;
+                                terrain_base_vertex(start, TERRAIN_BLOCK_VERTEX_CAPACITY);
                             p.draw_indexed(start..start + count, base_vertex, 0..1);
                         }
                     }
@@ -1594,6 +1592,35 @@ impl Drop for TerrainGpu {
         }
     }
 }
+fn terrain_base_vertex(index_start: u32, vertex_stride: usize) -> i32 {
+    let slot = index_start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+    (slot * vertex_stride) as i32
+}
+
+#[cfg(test)]
+mod terrain_base_vertex_tests {
+    use super::*;
+
+    #[test]
+    fn each_fixed_index_slot_selects_its_matching_vertex_slot() {
+        assert_eq!(terrain_base_vertex(0, TERRAIN_BLOCK_VERTEX_CAPACITY), 0);
+        assert_eq!(
+            terrain_base_vertex(
+                TERRAIN_BLOCK_INDEX_CAPACITY as u32,
+                TERRAIN_BLOCK_VERTEX_CAPACITY
+            ),
+            TERRAIN_BLOCK_VERTEX_CAPACITY as i32
+        );
+        assert_eq!(
+            terrain_base_vertex(
+                (3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                TERRAIN_BLOCK_VERTEX_CAPACITY
+            ),
+            (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32
+        );
+    }
+}
+
 /// The single-call path is only taken for the exact list that was uploaded;
 /// anything else uses the per-run loop, so a caller that forgets
 /// `prepare_runs` still draws exactly what it asked for.
