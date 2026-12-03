@@ -8409,56 +8409,50 @@ fn spawn_world_swap(
     std::thread::Builder::new()
         .name(format!("world-load-{map_id}"))
         .spawn(move || {
-            let result = (|| {
-                let mut terrain = match crate::terrain(
-                    &client_root,
-                    all_to_vram,
-                    Some(&map_id),
-                    None,
-                ) {
-                    Ok(terrain) => terrain,
-                    Err(error) if !map_id.eq_ignore_ascii_case("world") => {
-                        let notice = format!(
-                            "Map {map_id} failed to load. Returning to the main world.\\n\\n{error}"
-                        );
-                        crate::terrain(
-                            &client_root,
-                            all_to_vram,
-                            Some("world"),
-                            Some(notice),
-                        )?
-                    }
-                    Err(error) => return Err(error),
-                };
-                let spawn_camera = Camera::new(&terrain);
-                let mut residency = crate::terrain_residency::Residency::default();
-                let mesh = build(
-                    &mut terrain,
-                    spawn_camera.pos.x,
-                    spawn_camera.pos.z,
-                    detail,
-                    &mut residency,
-                    vegetation_authored_mips,
-                    0,
-                    false,
-                    0,
-                )?;
-                // Renderer resource creation and GPU uploads are also performed
-                // on this worker. The live renderer continues presenting the
-                // previous world until this fully initialized replacement arrives.
-                let renderer = Renderer::new(
-                    device,
-                    queue,
-                    format,
-                    width,
-                    height,
-                    mesh,
-                    &mut terrain,
-                    vegetation_authored_mips,
-                    Some(shared),
-                )?;
-                Ok(PreparedWorldSwap { terrain, renderer })
-            })();
+            // The whole preparation is recoverable, not only terrain file loading:
+            // block stitching, model setup and GPU resource creation can also fail.
+            // Retry the main world after any returned error or worker panic while
+            // leaving the currently displayed renderer untouched.
+            let result = crate::world_load::load_with_main_world_fallback_notified(
+                &map_id,
+                |world_id, notice| {
+                    let mut terrain = crate::terrain(
+                        &client_root,
+                        all_to_vram,
+                        Some(world_id),
+                        notice,
+                    )?;
+                    let spawn_camera = Camera::new(&terrain);
+                    let mut residency = crate::terrain_residency::Residency::default();
+                    let mesh = build(
+                        &mut terrain,
+                        spawn_camera.pos.x,
+                        spawn_camera.pos.z,
+                        detail,
+                        &mut residency,
+                        vegetation_authored_mips,
+                        0,
+                        false,
+                        0,
+                    )?;
+                    // Renderer resource creation and GPU uploads are part of this
+                    // attempt too; an error here retries the main world just like
+                    // a malformed terrain source does.
+                    let renderer = Renderer::new(
+                        std::sync::Arc::clone(&device),
+                        std::sync::Arc::clone(&queue),
+                        format,
+                        width,
+                        height,
+                        mesh,
+                        &mut terrain,
+                        vegetation_authored_mips,
+                        Some(std::sync::Arc::clone(&shared)),
+                    )?;
+                    Ok(PreparedWorldSwap { terrain, renderer })
+                },
+            )
+            .map(|(prepared, _notice)| prepared);
             if tx.send(result).is_err() {
                 eprintln!("[WorldSwap] receiver closed before the replacement world finished loading");
             }
