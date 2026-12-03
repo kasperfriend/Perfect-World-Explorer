@@ -3,7 +3,7 @@ name: PR checks and Windows build
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, feature/volumetric-sun-moon-shafts]
   workflow_dispatch:
 
 permissions:
