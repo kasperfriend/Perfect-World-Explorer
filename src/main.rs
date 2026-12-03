@@ -1198,7 +1198,7 @@ pub(crate) fn terrain(
     // concurrently after terrain pages are ready instead of serializing their
     // filesystem latency and CPU work.
     let (world_scene, cloud_surface) = std::thread::scope(|scope| {
-        let scene_task = scope.spawn(|| scene::Scene::load(&scene_path));
+        let scene_task = scope.spawn(|| scene::Scene::load_cached(&scene_path));
         let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
             match fs::read(&cloud_path) {
                 Ok(bytes) => {
