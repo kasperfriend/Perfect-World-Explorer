@@ -17,6 +17,9 @@ use std::{
     },
 };
 pub(crate) const SIDE: usize = 4096;
+// Keep ordinary base-atlas uploads to at most one quarter of the full atlas
+// height. Oversized single textures remain valid and are allowed their own page.
+const MAX_PAGE_ATLAS_HEIGHT: usize = SIDE / 4;
 // Bound the indivisible GPU page upload. The former two-million-vertex
 // default could create 49-131 ms render-thread uploads on large pages; smaller
 // worker-built pages keep the same geometry/order while making each upload a
@@ -778,6 +781,17 @@ fn allocate_slot_impl(
     };
     let mut slot = allocate(page);
     let mut turned = None;
+    // A texture can fit the 4096-wide atlas but still push a mostly-filled page
+    // into a very tall texture upload. Turn the page before crossing the normal
+    // height budget; a single texture taller than the budget is still legal.
+    if slot.as_ref().is_some_and(|candidate| {
+        candidate.y + candidate.h > MAX_PAGE_ATLAS_HEIGHT
+    }) && !page.indices.is_empty()
+        && tex.height <= MAX_PAGE_ATLAS_HEIGHT
+    {
+        turned = Some(std::mem::replace(page, Builder::new()));
+        slot = allocate(page);
+    }
     if slot.is_none() && !page.indices.is_empty() {
         turned = Some(std::mem::replace(page, Builder::new()));
         slot = allocate(page);
@@ -2599,6 +2613,32 @@ mod page_tests {
         assert_eq!(parse_page_vertex_limit(Some("1")), MIN_PAGE_VERTICES);
         assert_eq!(parse_page_vertex_limit(Some("99999999")), MAX_PAGE_VERTICES);
         assert_eq!(parse_page_vertex_limit(Some("not-a-number")), DEFAULT_MAX_VERTICES);
+    }
+
+    #[test]
+    fn ordinary_atlas_pages_turn_before_the_height_upload_budget() {
+        let mut page = Builder::new();
+        let mut turns = 0;
+        for index in 0..17u64 {
+            // Stand in for earlier geometry so a full page can be emitted.
+            page.indices.push(0);
+            let texture = solid(index as u8, 512);
+            let (_, turned) = allocate_slot_impl(
+                &mut page,
+                TextureKey::Content(index + 1),
+                &texture,
+                None,
+            )
+            .unwrap();
+            if let Some(completed) = turned {
+                assert!(
+                    completed.used_height <= MAX_PAGE_ATLAS_HEIGHT,
+                    "emitted atlas exceeded the ordinary page-height budget"
+                );
+                turns += 1;
+            }
+        }
+        assert!(turns > 0, "the 17th aligned 512px tile should turn the page");
     }
 
     #[test]
