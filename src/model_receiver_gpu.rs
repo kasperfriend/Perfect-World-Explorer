@@ -3,6 +3,7 @@
 //! fog, clipping and sampler inputs; this does not schedule ECM actions/effects.
 //! Uses an encoded UNORM attachment so SRCALPHA blending happens in the client's
 //! encoded space. An sRGB scene must expose a compatible non-sRGB attachment view.
+use std::cell::Cell;
 use wgpu::util::DeviceExt;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -110,11 +111,18 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
 pub struct Binding {
     uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
+    last_params: Cell<Option<Params>>,
 }
 impl Binding {
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
         validate_params(params)?;
+        if self.last_params.get().is_some_and(|previous| {
+            bytemuck::bytes_of(&previous) == bytemuck::bytes_of(params)
+        }) {
+            return Ok(());
+        }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
+        self.last_params.set(Some(*params));
         Ok(())
     }
 }
@@ -306,7 +314,7 @@ impl Receiver {
                 },
             ],
         });
-        Ok(Binding { uniform, bind })
+        Ok(Binding {\n            uniform,\n            bind,\n            last_params: Cell::new(None),\n        })
     }
     pub fn draw<'a>(
         &'a self,
