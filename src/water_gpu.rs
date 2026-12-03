@@ -703,7 +703,11 @@ impl WaterGpu {
         tile: &wgpu::Sampler,
     ) -> Targets {
         let (half_w, half_h) = half_resolution_extent(w, h);
-        let (rw, rh) = if reflections { (half_w, half_h) } else { (1, 1) };
+        let (rw, rh) = if reflections {
+            (half_w, half_h)
+        } else {
+            (1, 1)
+        };
         let reflection = color(device, format, rw, rh);
         let refraction = color(device, format, half_w, half_h);
         let scene = color(device, format, w, h);
