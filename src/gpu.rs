@@ -2780,6 +2780,8 @@ struct RendererShared {
     local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
     /// Device-lifetime terrain material layouts and shader pipelines.
     terrain_pipelines: std::sync::Arc<crate::terrain_gpu::TerrainGpuShared>,
+    /// Device-lifetime water layouts and pipelines; screen targets remain map-specific.
+    water_pipelines: std::sync::Arc<crate::water_gpu::WaterGpuShared>,
 }
 
 struct Renderer {
@@ -3358,8 +3360,18 @@ impl Renderer {
                 }
             }
         });
-        let water =
-            crate::water_gpu::WaterGpu::new(&device, &queue, format, w, h, &t.water_normals);
+        let water = crate::water_gpu::WaterGpu::new_for_map_with_shared(
+            &device,
+            &queue,
+            format,
+            w,
+            h,
+            &t.water_normals,
+            true,
+            shared
+                .as_ref()
+                .map(|resources| std::sync::Arc::clone(&resources.water_pipelines)),
+        );
         let simple_water = crate::simple_water_gpu::SimpleWaterGpu::new(
             &device,
             &queue,
@@ -3640,6 +3652,7 @@ impl Renderer {
                 model_archive_pool: std::sync::Arc::new(crate::world_models_gpu::ModelArchivePool::default()),
                 local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(crate::world_objects::AtlasPagePool::default())),
                 terrain_pipelines: terrain_gpu.shared_pipelines(),
+                water_pipelines: water.shared_pipelines(),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
