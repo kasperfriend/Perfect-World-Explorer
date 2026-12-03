@@ -10,12 +10,12 @@ use crate::{
     scene_lights::{DynamicLight, LightPublications, SceneLights, StaticGrid},
     world_models::Assets,
 };
-use sha2::Digest;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Barrier},
+    thread::JoinHandle,
 };
 #[path = "terrain_cutoff.rs"]
 mod cutoff_residency;
@@ -25,6 +25,10 @@ const MODEL_EVENT_IDENTITY: u64 = 1 << 40;
 /// On-demand catalogue spawns. Scene effects take the low identities and model
 /// events take `1 << 40`, so a gallery spawn cannot collide with either.
 const CATALOG_EFFECT_IDENTITY: u64 = 3 << 40;
+/// Maximum first-time receiving-model draws initialized across all views in a frame.
+const MAX_NEW_MODEL_DRAWS_PER_FRAME: usize = 4;
+/// Small batches let workers balance models with different mesh/rig costs.
+const POSE_WORK_CHUNK: usize = 8;
 
 /// One light-producing owner installed from the scene or from a model event.
 struct Producer {
@@ -139,6 +143,8 @@ fn model_visibility_key(
 struct Slot {
     draw: Option<Draw>,
     failed: bool,
+    /// Prevents another first-time creation attempt in a secondary view this frame.
+    draw_attempt_frame: u64,
     transform: Result<glam::Mat4, String>,
     /// Last evaluated pose, reused by every pass of the same frame.
     posed: Option<Result<SlotPose, String>>,
@@ -300,6 +306,185 @@ struct AtomicWorldCounters {
     alpha_errors: AtomicUsize,
 }
 
+/// Borrowed per-frame pose inputs. Mutable arrays are addressed only at disjoint
+/// model indices and remain alive until every worker reaches the completion barrier.
+struct PoseWork<'a> {
+    assets: &'a [crate::model_asset::ModelAsset],
+    instances: *mut crate::world_models::Instance,
+    slots: *mut Slot,
+    counters: &'a AtomicWorldCounters,
+    bounds: Option<[f32; 4]>,
+    frustum: Option<[[f32; 4]; 6]>,
+    defer_offscreen_poses: bool,
+    delta_ms: u32,
+    eye: [f32; 3],
+    frame_index: u64,
+}
+
+type PoseTask = unsafe fn(usize, usize);
+
+struct PosePoolJob {
+    context: usize,
+    len: usize,
+    next: AtomicUsize,
+    panicked: AtomicBool,
+    done: Barrier,
+    run: PoseTask,
+}
+
+struct PoseWorker {
+    sender: mpsc::Sender<Option<Arc<PosePoolJob>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Fixed workers live for a world's lifetime. Workers and the render thread
+/// claim small ranges from one atomic cursor, balancing uneven model costs.
+struct PoseWorkerPool {
+    workers: Vec<PoseWorker>,
+}
+
+impl PoseWorkerPool {
+    fn new(worker_count: usize) -> Self {
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_index in 0..worker_count {
+            let (sender, receiver) = mpsc::channel::<Option<Arc<PosePoolJob>>>();
+            let handle = std::thread::Builder::new()
+                .name(format!("pw-model-pose-{worker_index}"))
+                .spawn(move || {
+                    while let Ok(message) = receiver.recv() {
+                        let Some(job) = message else { break };
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            loop {
+                                let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
+                                if first >= job.len { break; }
+                                for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
+                                    unsafe { (job.run)(job.context, index) };
+                                }
+                            }
+                        }));
+                        if result.is_err() { job.panicked.store(true, Ordering::Relaxed); }
+                        job.done.wait();
+                    }
+                })
+                .expect("could not start persistent world-model pose worker");
+            workers.push(PoseWorker { sender, handle: Some(handle) });
+        }
+        Self { workers }
+    }
+
+    fn worker_count(&self) -> usize { self.workers.len() }
+
+    fn run(&self, context: usize, len: usize, run: PoseTask) {
+        if self.workers.is_empty() {
+            for index in 0..len { unsafe { run(context, index) }; }
+            return;
+        }
+        let job = Arc::new(PosePoolJob {
+            context,
+            len,
+            next: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            done: Barrier::new(self.workers.len() + 1),
+            run,
+        });
+        for worker in &self.workers {
+            worker.sender.send(Some(job.clone()))
+                .expect("persistent world-model pose worker stopped unexpectedly");
+        }
+        // The render thread participates in the same queue. The barrier ensures
+        // all workers have stopped borrowing the stack-owned PoseWork on return.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+            let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
+            if first >= job.len { break; }
+            for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
+                unsafe { (job.run)(job.context, index) };
+            }
+        }));
+        if result.is_err() { job.panicked.store(true, Ordering::Relaxed); }
+        job.done.wait();
+        assert!(!job.panicked.load(Ordering::Relaxed), "world-model pose worker panicked");
+    }
+}
+
+impl Default for PoseWorkerPool {
+    fn default() -> Self { Self { workers: Vec::new() } }
+}
+
+impl Drop for PoseWorkerPool {
+    fn drop(&mut self) {
+        for worker in &self.workers { let _ = worker.sender.send(None); }
+        for worker in &mut self.workers {
+            if let Some(handle) = worker.handle.take() { let _ = handle.join(); }
+        }
+    }
+}
+
+fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
+    // SAFETY: atomic range claiming gives each index to exactly one participant.
+    // The caller waits for the pool barrier before either backing Vec can move.
+    let instance = unsafe { &mut *work.instances.add(index) };
+    let slot = unsafe { &mut *work.slots.add(index) };
+    if !cutoff_residency::contains(work.bounds, instance.placement.position) {
+        work.counters.pose_outside_bounds_skips.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if slot.failed {
+        work.counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let asset = &work.assets[instance.asset];
+    let sample = match instance.playback.as_mut() {
+        Ok(clock) => {
+            if work.delta_ms != 0 {
+                if let Err(error) = clock.tick(work.delta_ms) {
+                    work.counters.pose_playback_errors.fetch_add(1, Ordering::Relaxed);
+                    slot.posed = Some(Err(error));
+                    return;
+                }
+            }
+            clock.sample()
+        }
+        Err(error) => {
+            work.counters.pose_playback_errors.fetch_add(1, Ordering::Relaxed);
+            slot.posed = Some(Err(error.clone()));
+            return;
+        }
+    };
+    if work.defer_offscreen_poses && work.frustum.is_some_and(|planes| {
+        !sphere_in_frustum(&planes, instance.placement.position, 128.0)
+    }) {
+        slot.pose_stale = true;
+        return;
+    }
+    if work.defer_offscreen_poses && matches!(&slot.posed, Some(Ok(_)))
+        && !slot.pose_stale
+        && pose_update_deferred(instance.placement.position, work.eye, work.frame_index)
+    { return; }
+    if !slot.pose_stale && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample) {
+        work.counters.pose_unchanged_skips.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let result = (|| -> Result<SlotPose, String> {
+        let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+        let pose = match sample {
+            Some((action, time)) => asset.action_pose(action, time, transform)?,
+            None => asset.bind_pose(transform)?,
+        };
+        let meshes = asset.meshes_from_pose(&pose)?;
+        let world_bounds = if sample.is_none() { posed_mesh_bounds(&meshes) } else { None };
+        Ok(SlotPose { sample, pose, meshes, world_bounds })
+    })();
+    slot.geometry_dirty = true;
+    slot.pose_stale = false;
+    slot.posed = Some(result);
+}
+
+unsafe fn run_pose_task(context: usize, index: usize) {
+    // advance_poses keeps this stack context valid until every worker reaches the barrier.
+    let work = unsafe { &*(context as *const PoseWork<'_>) };
+    evaluate_pose_index(work, index);
+}
+
 fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for msg in messages {
@@ -342,15 +527,6 @@ pub struct World {
         String,
         (
             std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
-            bool,
-        ),
-    >,
-    /// Weak content index lets different archive paths share an identical GPU
-    /// texture without extending its residency beyond the owning draws/cache.
-    content_textures: HashMap<
-        [u8; 32],
-        (
-            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
             bool,
         ),
     >,
@@ -410,6 +586,9 @@ pub struct World {
     pose_culling: bool,
     /// Main-view frame number used to stagger distant skeletal pose evaluation.
     pose_frame_index: u64,
+    pose_pool: PoseWorkerPool,
+    /// Count first-time draw constructions shared by the frame's main/water views.
+    model_creations_this_frame: usize,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -461,12 +640,18 @@ impl World {
             }
         }
         let model_cells = build_model_cells(&assets.instances);
+        let pose_pool = if assets.instances.len() >= 64 {
+            PoseWorkerPool::new(pose_worker_count().saturating_sub(1))
+        } else {
+            PoseWorkerPool::default()
+        };
         let slots = assets
             .instances
             .iter()
             .map(|i| Slot {
                 draw: None,
                 failed: false,
+                draw_attempt_frame: u64::MAX,
                 transform: crate::world_models::transform(&i.placement),
                 posed: None,
                 geometry_dirty: true,
@@ -499,7 +684,6 @@ impl World {
             visibility_cache: HashMap::new(),
             read: Box::new(read),
             textures: HashMap::new(),
-            content_textures: HashMap::new(),
             receivers: Default::default(),
             upload_belt: wgpu::util::StagingBelt::new(1024 * 1024),
             sampler,
@@ -525,6 +709,8 @@ impl World {
             scratch_failures: Vec::new(),
             pose_culling: false,
             pose_frame_index: 0,
+            pose_pool,
+            model_creations_this_frame: 0,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -909,8 +1095,6 @@ impl World {
             // texture and pipeline ever visited after its last draw is evicted.
             self.textures
                 .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
-            self.content_textures
-                .retain(|_, (texture, _)| texture.strong_count() > 0);
             self.receivers.trim_unreferenced();
         }
     }
@@ -1138,6 +1322,7 @@ impl World {
         advance: bool,
     ) {
         if advance {
+            self.model_creations_this_frame = 0;
             // Visibility outputs are valid for one scene frame only. Keep them
             // across that frame's reflection/refraction passes, then discard them
             // before poses, residency and scene-light publications advance.
@@ -1462,209 +1647,29 @@ impl World {
     }
 
     /// Tick every resident playback clock once and evaluate poses needed by
-    /// the current view. Main-only frames can defer off-frustum skinning; hook
-    /// parents and secondary-view frames retain full pose evaluation.
+    /// the current view. Dynamic small batches balance models with uneven costs.
     fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
         self.pose_frame_index = self.pose_frame_index.wrapping_add(1);
-        let frame_index = self.pose_frame_index;
-        let bounds = self.resident_bounds;
-        let frustum = self.frustum;
-        // Hook-attached effects need their parent bone matrices even when the
-        // parent is outside the camera view. In worlds without such attachments,
-        // defer expensive skinning/mesh generation for off-frustum models while
-        // still advancing their playback clocks.
         let defer_offscreen_poses = self.pose_culling
-            && !self
-                .producers
-                .iter()
-                .any(|producer| producer.hook.is_some());
+            && !self.producers.iter().any(|producer| producer.hook.is_some());
         let len = self.slots.len();
-        let threads = pose_worker_count();
-        if len >= 64 && threads > 1 {
-            let assets = &self.assets.assets;
-            let counters = &self.counters;
-            let chunk_size = (len + threads - 1) / threads;
-            std::thread::scope(|s| {
-                for (inst_chunk, slot_chunk) in self
-                    .assets
-                    .instances
-                    .chunks_mut(chunk_size)
-                    .zip(self.slots.chunks_mut(chunk_size))
-                {
-                    s.spawn(move || {
-                        for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
-                            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                                counters
-                                    .pose_outside_bounds_skips
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            if slot.failed {
-                                counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let asset = &assets[instance.asset];
-                            let sample = match instance.playback.as_mut() {
-                                Ok(clock) => {
-                                    if delta_ms != 0 {
-                                        if let Err(e) = clock.tick(delta_ms) {
-                                            counters
-                                                .pose_playback_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            slot.posed = Some(Err(e));
-                                            continue;
-                                        }
-                                    }
-                                    clock.sample()
-                                }
-                                Err(e) => {
-                                    counters
-                                        .pose_playback_errors
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    slot.posed = Some(Err(e.clone()));
-                                    continue;
-                                }
-                            };
-                            if defer_offscreen_poses
-                                && frustum.is_some_and(|planes| {
-                                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                                })
-                            {
-                                slot.pose_stale = true;
-                                continue;
-                            }
-                            if defer_offscreen_poses
-                                && matches!(&slot.posed, Some(Ok(_)))
-                                && !slot.pose_stale
-                                && pose_update_deferred(
-                                    instance.placement.position,
-                                    eye,
-                                    frame_index,
-                                )
-                            {
-                                continue;
-                            }
-                            if !slot.pose_stale {
-                                if let Some(Ok(previous)) = &slot.posed {
-                                    if previous.sample == sample {
-                                        counters
-                                            .pose_unchanged_skips
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                }
-                            }
-                            let result = (|| -> Result<SlotPose, String> {
-                                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                                let pose = match sample {
-                                    Some((action, time)) => {
-                                        asset.action_pose(action, time, transform)?
-                                    }
-                                    None => asset.bind_pose(transform)?,
-                                };
-                                let meshes = asset.meshes_from_pose(&pose)?;
-                                let world_bounds = if sample.is_none() {
-                                    posed_mesh_bounds(&meshes)
-                                } else {
-                                    None
-                                };
-                                Ok(SlotPose {
-                                    sample,
-                                    pose,
-                                    meshes,
-                                    world_bounds,
-                                })
-                            })();
-                            slot.geometry_dirty = true;
-                            slot.pose_stale = false;
-                            slot.posed = Some(result);
-                        }
-                    });
-                }
-            });
-            return;
-        }
-
-        for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                self.counters
-                    .pose_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if slot.failed {
-                self.counters
-                    .pose_failed_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let asset = &self.assets.assets[instance.asset];
-            let sample = match instance.playback.as_mut() {
-                Ok(clock) => {
-                    if delta_ms != 0 {
-                        if let Err(e) = clock.tick(delta_ms) {
-                            self.counters
-                                .pose_playback_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            slot.posed = Some(Err(e));
-                            continue;
-                        }
-                    }
-                    clock.sample()
-                }
-                Err(e) => {
-                    self.counters
-                        .pose_playback_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    slot.posed = Some(Err(e.clone()));
-                    continue;
-                }
-            };
-            if defer_offscreen_poses
-                && frustum.is_some_and(|planes| {
-                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                })
-            {
-                slot.pose_stale = true;
-                continue;
-            }
-            if defer_offscreen_poses
-                && matches!(&slot.posed, Some(Ok(_)))
-                && !slot.pose_stale
-                && pose_update_deferred(instance.placement.position, eye, frame_index)
-            {
-                continue;
-            }
-            if !slot.pose_stale
-                && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
-            {
-                self.counters
-                    .pose_unchanged_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let result = (|| -> Result<SlotPose, String> {
-                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                let pose = match sample {
-                    Some((action, time)) => asset.action_pose(action, time, transform)?,
-                    None => asset.bind_pose(transform)?,
-                };
-                let meshes = asset.meshes_from_pose(&pose)?;
-                let world_bounds = if sample.is_none() {
-                    posed_mesh_bounds(&meshes)
-                } else {
-                    None
-                };
-                Ok(SlotPose {
-                    sample,
-                    pose,
-                    meshes,
-                    world_bounds,
-                })
-            })();
-            slot.geometry_dirty = true;
-            slot.pose_stale = false;
-            slot.posed = Some(result);
+        let work = PoseWork {
+            assets: &self.assets.assets,
+            instances: self.assets.instances.as_mut_ptr(),
+            slots: self.slots.as_mut_ptr(),
+            counters: &self.counters,
+            bounds: self.resident_bounds,
+            frustum: self.frustum,
+            defer_offscreen_poses,
+            delta_ms,
+            eye,
+            frame_index: self.pose_frame_index,
+        };
+        if len >= 64 && self.pose_pool.worker_count() > 0 {
+            let context = &work as *const PoseWork<'_> as usize;
+            self.pose_pool.run(context, len, run_pose_task);
+        } else {
+            for index in 0..len { evaluate_pose_index(&work, index); }
         }
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
@@ -1741,6 +1746,7 @@ impl World {
     ) {
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
+        let frame_index = self.pose_frame_index;
         let keep_unbounded = self.keep_unbounded;
         let visibility_key = model_visibility_key(frustum, bounds, keep_unbounded);
         let cached_visibility = self.visibility_cache.get(&visibility_key).cloned();
@@ -1765,8 +1771,8 @@ impl World {
             visibility_cache,
             read,
             textures,
-            content_textures,
             receivers,
+            model_creations_this_frame,
             upload_belt,
             sampler,
             format,
@@ -1872,6 +1878,13 @@ impl World {
             let instance = &assets.instances[slot_index];
             let slot = &mut slots[slot_index];
             let asset = &assets.assets[instance.asset];
+            if slot.draw.is_none() {
+                if slot.draw_attempt_frame == frame_index
+                    || *model_creations_this_frame >= MAX_NEW_MODEL_DRAWS_PER_FRAME
+                { continue; }
+                slot.draw_attempt_frame = frame_index;
+                *model_creations_this_frame += 1;
+            }
             let outcome = draw_one(
                 device,
                 queue,
@@ -1886,16 +1899,18 @@ impl World {
                 *format,
                 read,
                 textures,
-                content_textures,
                 receivers,
             );
             if let Err(e) = outcome {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
-                reported.push(format!(
-                    "world model {} ({}): {e}",
-                    instance.placement.export_id, instance.placement.path
-                ));
-                slot.failed = true;
+                if !e.starts_with("retryable texture read:") {
+                    reported.push(format!(
+                        "world model {} ({}): {e}",
+                        instance.placement.export_id, instance.placement.path
+                    ));
+                    slot.failed = true;
+                }
+                // Transient archive errors remain eligible for the next frame.
                 slot.draw = None;
             }
         }
@@ -2092,6 +2107,9 @@ impl World {
     }
 
     pub fn detailed_status(&self) -> WorldModelStatus {
+        if std::env::var_os("PW_MODEL_DIAGNOSTICS").is_none() {
+            return WorldModelStatus::default();
+        }
         let selected = self.slots.iter().filter(|s| s.visible).count();
         let drawn = self
             .slots
@@ -2259,6 +2277,9 @@ impl World {
     /// visibly different problems. These counters separate them without
     /// inventing geometry.
     pub fn alpha_status(&self) -> AlphaStatus {
+        if std::env::var_os("PW_MODEL_DIAGNOSTICS").is_none() {
+            return AlphaStatus::default();
+        }
         let mut status = AlphaStatus {
             ordered: self.alpha.len(),
             slots: self.slots.len(),
@@ -2272,9 +2293,6 @@ impl World {
                 status.failed += 1;
             }
             let Some(draw) = &entry.draw else {
-                self.counters
-                    .alpha_unready_skips
-                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             for &mesh in draw.alpha_meshes() {
@@ -2464,13 +2482,6 @@ fn draw_one(
             bool,
         ),
     >,
-    content_textures: &mut HashMap<
-        [u8; 32],
-        (
-            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
-            bool,
-        ),
-    >,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
@@ -2535,18 +2546,12 @@ fn draw_one(
             if let Some(texture) = textures.get(path) {
                 return Ok(texture.clone());
             }
-            let data = read(path)?;
-            // Exact source bytes imply the same GPU format, mip contents and
-            // alpha metadata. Share an existing live allocation across alias
-            // paths rather than uploading an identical texture a second time.
-            // The weak index does not pin memory when the last draw goes away.
-            let digest: [u8; 32] = sha2::Sha256::digest(&data).into();
-            if let Some((cached, alpha)) = content_textures.get(&digest) {
-                if let Some(texture) = cached.upgrade() {
-                    textures.insert(path.into(), (texture.clone(), *alpha));
-                    return Ok((texture, *alpha));
-                }
-            }
+            let data = read(path).map_err(|error| {
+                if error.starts_with("missing model texture:") { error }
+                else { format!("retryable texture read: {error}") }
+            })?;
+            // The normalized archive path is the stable per-world key. Avoid
+            // hashing all first-use texture payloads on the render thread.
             let (texture, alpha) = crate::model_texture_gpu::upload_with_alpha(
                 device,
                 queue,
@@ -2554,7 +2559,6 @@ fn draw_one(
                 crate::model_texture_gpu::UploadMode::Auto,
             )?;
             let texture = std::sync::Arc::new(texture);
-            content_textures.insert(digest, (std::sync::Arc::downgrade(&texture), alpha));
             textures.insert(path.into(), (texture.clone(), alpha));
             Ok((texture, alpha))
         },
@@ -2649,16 +2653,6 @@ mod tests {
         assert!(!pose_update_deferred([300.0, 0.0, 0.0], [0.0; 3], 2));
         assert!(pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 2));
         assert!(!pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 4));
-    }
-
-    #[test]
-    fn texture_digest_aliases_only_identical_source_bytes() {
-        let dds = b"DDS \x01\x02\x03";
-        let alias = b"DDS \x01\x02\x03";
-        let distinct = b"DDS \x01\x02\x04";
-        let digest = |bytes: &[u8]| -> [u8; 32] { sha2::Sha256::digest(bytes).into() };
-        assert_eq!(digest(dds), digest(alias));
-        assert_ne!(digest(dds), digest(distinct));
     }
 
     #[test]
