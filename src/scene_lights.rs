@@ -176,6 +176,7 @@ impl StaticGrid {
         }
         // A replacement scene corpus invalidates cached indices even if the
         // camera did not move. Stable client data retains the retail threshold.
+        self.revision = self.revision.wrapping_add(1);
         self.static_records.clone_from(&lights.lights);
         self.center = center;
         self.initialized = true;
