@@ -2860,6 +2860,9 @@ struct Renderer {
     lod: LodState,
     /// Resident terrain blocks (`0x77e250`) and the runs submitted last frame.
     spans: Vec<crate::terrain_residency::Span>,
+    /// Last main-view matrix, restored after minimap/reflection views overwrite
+    /// the shared indirect command buffer.
+    main_view_matrix: Mat4,
     terrain_runs: Vec<(u32, u32)>,
     /// Every resident near block, used by the full-world minimap view.
     full_terrain_runs: Vec<(u32, u32)>,
@@ -3951,6 +3954,7 @@ impl Renderer {
             center: m.center,
             lod: m.lod,
             spans,
+            main_view_matrix: Mat4::IDENTITY,
             terrain_runs: Vec::new(),
             full_terrain_runs: Vec::new(),
             far_terrain_runs: Vec::new(),
@@ -5069,7 +5073,7 @@ impl Renderer {
         // frame that also drew the minimap re-uploaded the main view's records
         // on the next frame for no reason.
         if !full_world {
-            self.queue_main_runs();
+            self.queue_main_runs(self.main_view_matrix);
         }
         if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             self.frame_budget.note(STAGE_MINIMAP, started);
@@ -5080,12 +5084,18 @@ impl Renderer {
     /// Every pass drawn through the main matrix (`Main`, `Fog` and both
     /// refraction passes) submits with these; the water reflection overwrites
     /// the buffer with its mirrored view, so each plane puts them back first.
-    fn queue_main_runs(&mut self) {
+    fn queue_main_runs(&mut self, matrix: Mat4) {
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
             Some(&self.terrain_runs),
             Some(&self.far_terrain_runs),
+        );
+        self.terrain_gpu.prepare_gpu_culled_near(
+            &self.device,
+            &self.queue,
+            &self.spans,
+            matrix,
         );
     }
     /// Queue every resident near block for the full-world minimap. Arena slots
@@ -5119,6 +5129,12 @@ impl Renderer {
             &self.queue,
             Some(&self.map_terrain_runs),
             Some(&self.map_far_runs),
+        );
+        self.terrain_gpu.prepare_gpu_culled_near(
+            &self.device,
+            &self.queue,
+            &self.spans,
+            matrix,
         );
     }
     /// Queue only the terrain blocks the water surface can sample. This
@@ -5175,6 +5191,12 @@ impl Renderer {
             &self.queue,
             Some(&self.reflected_terrain_runs),
             Some(&self.reflected_far_runs),
+        );
+        self.terrain_gpu.prepare_gpu_culled_near(
+            &self.device,
+            &self.queue,
+            &self.spans,
+            matrix,
         );
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
@@ -6771,7 +6793,8 @@ impl Renderer {
         let span_count = spans.len();
         // One indirect record per run, so the terrain itself is one call per mesh
         // instead of one call per run.
-        self.queue_main_runs();
+        self.main_view_matrix = matrix;
+        self.queue_main_runs(matrix);
         lap(STAGE_VISIBILITY, &mut stage_ms, &mut lap_at);
         // Raywatcher's decision is already on `self.raywatcher_overrides`: it was
         // made before this call, because the world pass must know which effects
