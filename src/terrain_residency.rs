@@ -722,6 +722,28 @@ mod tests {
     }
 
     #[test]
+    fn block_local_index_runs_do_not_merge_across_vertex_slots() {
+        let span = |start, vertex_start| Span {
+            block: (start as usize, 0),
+            start,
+            count: 3,
+            vertex_start,
+            vertex_count: 3,
+            bounds: [-0.5, -0.5, 0.0, 0.5, 0.5, 0.5],
+        };
+        let spans = [span(0, 0), span(3, 4096)];
+        let mut local_runs = Vec::new();
+        visible_block_runs_into(&spans, Mat4::IDENTITY, &mut local_runs);
+        assert_eq!(local_runs, [(0, 3), (3, 3)]);
+
+        // The far mesh has one shared vertex buffer and retains the cheaper
+        // adjacent-index merge.
+        let mut shared_runs = Vec::new();
+        visible_runs_into(&spans, Mat4::IDENTITY, &mut shared_runs);
+        assert_eq!(shared_runs, [(0, 6)]);
+    }
+
+    #[test]
     fn append_exposes_each_blocks_source_vertex_range() {
         let mut residency = Residency::default();
         let win = window(0, 0, 2, 1);
