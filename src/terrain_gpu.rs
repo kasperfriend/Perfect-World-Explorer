@@ -205,8 +205,9 @@ pub type FarMesh = (
 
 /// Fixed-size per-block geometry slots. A camera-window crossing keeps every
 /// unchanged block in its existing slot; only entering/remeshed blocks upload.
-/// Indices are rebased once into their slot, so each block remains an independent
-/// indexed draw range without rebuilding a contiguous world mesh on the GPU.
+/// Indices stay block-local. Each indirect command supplies the slot's base
+/// vertex, so unchanged blocks retain their exact geometry without rewriting
+/// indices to world-arena addresses.
 const TERRAIN_BLOCK_VERTEX_CAPACITY: usize =
     (crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1);
 const TERRAIN_BLOCK_INDEX_CAPACITY: usize =
@@ -324,7 +325,6 @@ impl TerrainBlockArena {
         let mut kept = 0usize;
         let mut uploaded = 0usize;
         let mut spans = Vec::with_capacity(blocks.len());
-        let mut rebased = Vec::new();
 
         for block in blocks {
             let vertex_count = block.vertices.len();
@@ -374,18 +374,13 @@ impl TerrainBlockArena {
                         bytemuck::cast_slice(block.vertices.as_ref()),
                     );
                 }
-                rebased.clear();
-                rebased.extend(
-                    block
-                        .indices
-                        .iter()
-                        .map(|&index| (vertex_slot + index as usize) as u32),
-                );
-                if !rebased.is_empty() {
+                if !block.indices.is_empty() {
+                    // Preserve the block's local index values. The draw command
+                    // adds vertex_slot through DrawIndexedIndirectArgs::base_vertex.
                     queue.write_buffer(
                         &self.index,
                         (index_slot * std::mem::size_of::<u32>()) as u64,
-                        bytemuck::cast_slice(&rebased),
+                        bytemuck::cast_slice(block.indices.as_ref()),
                     );
                 }
                 self.resident.insert(
@@ -402,7 +397,7 @@ impl TerrainBlockArena {
                 block: block.block,
                 start: (slot * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
                 count: index_count as u32,
-                vertex_start: 0,
+                vertex_start: (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
                 vertex_count: vertex_count as u32,
                 bounds: block.bounds,
             });
@@ -1461,6 +1456,7 @@ impl TerrainGpu {
                     &mut self.scratch_records,
                     "terrain near run args",
                     runs,
+                    Some(TERRAIN_BLOCK_VERTEX_CAPACITY),
                 );
             }
         } else {
@@ -1479,6 +1475,7 @@ impl TerrainGpu {
                     &mut self.scratch_records,
                     "terrain far run args",
                     far_runs,
+                    None,
                 );
             }
         } else {
@@ -1494,6 +1491,7 @@ impl TerrainGpu {
         scratch: &mut Vec<crate::indirect_args::DrawIndexedArgs>,
         label: &str,
         runs: &[(u32, u32)],
+        base_vertex_stride: Option<usize>,
     ) -> u32 {
         if runs.is_empty() {
             return 0;
@@ -1512,10 +1510,15 @@ impl TerrainGpu {
             );
         }
         scratch.clear();
-        scratch.extend(
-            runs.iter()
-                .map(|&(start, count)| crate::indirect_args::record(start..start + count, 0..1)),
-        );
+        scratch.extend(runs.iter().map(|&(start, count)| {
+            let mut command =
+                crate::indirect_args::record(start..start + count, 0..1);
+            if let Some(stride) = base_vertex_stride {
+                let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+                command.base_vertex = (slot * stride) as i32;
+            }
+            command
+        }));
         queue.write_buffer(buffer, 0, bytemuck::cast_slice(scratch));
         records
     }
@@ -1562,7 +1565,10 @@ impl TerrainGpu {
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else {
                         for &(start, count) in runs {
-                            p.draw_indexed(start..start + count, 0, 0..1);
+                            let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+                            let base_vertex =
+                                (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32;
+                            p.draw_indexed(start..start + count, base_vertex, 0..1);
                         }
                     }
                 }
