@@ -46,9 +46,19 @@ struct MaskEncoding {
     row_stride: usize,
 }
 
+/// Immutable device-lifetime terrain layouts and pipelines. The material textures,
+/// per-map buffers, and bind groups stay in each TerrainGpu instance.
+pub struct TerrainGpuShared {
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+}
+
 pub struct TerrainGpu {
-    pipeline: wgpu::RenderPipeline,
-    far_pipeline: wgpu::RenderPipeline,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    shared: std::sync::Arc<TerrainGpuShared>,
     bind: wgpu::BindGroup,
     reflect_bind: wgpu::BindGroup,
     far: Option<FarGpu>,
@@ -56,7 +66,7 @@ pub struct TerrainGpu {
     resources: MaterialBindings,
     tex_map: Vec<u32>,
     mask_bytes: usize,
-    pub grass_light_layout: wgpu::BindGroupLayout,
+    pub grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
     pub grass_light_bind: wgpu::BindGroup,
     /// One indirect record per visible run, for the near and the far mesh. The
     /// runs change every view, so they are rewritten in `prepare_runs` and then
@@ -333,7 +343,7 @@ impl FarGpu {
 // Only immutable shared textures/settings survive a mask-window transition.
 // Old bind groups are replaced, so they cannot pin the old whole-world atlas.
 struct MaterialBindings {
-    layout: wgpu::BindGroupLayout,
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
     settings: crate::mem_stats::TrackedGpuBuffer,
     _textures: Vec<crate::mem_stats::TrackedGpuTexture>,
     tv: wgpu::TextureView,
@@ -577,6 +587,11 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
 }
 "#;
 impl TerrainGpu {
+    /// Clone the map-independent layouts/pipelines for the next map renderer.
+    pub fn shared_pipelines(&self) -> std::sync::Arc<TerrainGpuShared> {
+        std::sync::Arc::clone(&self.shared)
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -586,6 +601,7 @@ impl TerrainGpu {
         normal: &wgpu::Buffer,
         reflection: &wgpu::Buffer,
         stager_shared: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
+        shared_pipelines: Option<std::sync::Arc<TerrainGpuShared>>,
     ) -> Result<Self, String> {
         let m = &upload.materials;
         let mut stager = stager_shared
@@ -943,7 +959,11 @@ impl TerrainGpu {
         // Share the exact terrain day/night lightmap texture with grass.  The
         // client's grassrender.txt modulates grass by these two maps, not a
         // separate procedural directional light.
-        let grass_light_layout =
+        let grass_light_layout = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.grass_light_layout))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("grass terrain lightmap layout"),
                 entries: &[
@@ -960,6 +980,8 @@ impl TerrainGpu {
                         wgpu::BufferBindingType::Storage { read_only: true },
                     ),
                 ],
+            });
+                )
             });
         let availability = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -979,7 +1001,12 @@ impl TerrainGpu {
                 entry(3, availability.as_entire_binding()),
             ],
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let layout = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.layout))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain material layout"),
             entries: &[
                 buf(
@@ -1026,7 +1053,9 @@ impl TerrainGpu {
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
             ],
-        });
+            )
+                )
+            });
         let mut tracked_textures = native_textures;
         tracked_textures.push(small_tex);
         tracked_textures.push(tex);
@@ -1046,103 +1075,116 @@ impl TerrainGpu {
         };
         let normal_bind = resources.bind(device, normal, &masks);
         let reflect_bind = resources.bind(device, reflection, &masks);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("layered terrain GPU shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain pipeline"),
-            bind_group_layouts: &[&resources.layout],
-            push_constant_ranges: &[],
-        });
-        // Variant selection and pass state come from the recovered native
-        // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
-        // here. `Caps::default()` is the stock 1.4.2 state: a device with a pixel
-        // pipeline and neither terrain-env mode flag set, i.e. `Variant::Batch3Layer`.
-        let variant = crate::terrain_shading::select(crate::terrain_shading::Caps::default())
-            .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
-        debug_assert_eq!(variant, crate::terrain_shading::Variant::Batch3Layer);
-        let state = crate::terrain_shading::pass_state(variant);
-        // 0x7cd789 pushes D3DCULL_NONE (1); the state type keeps the restored
-        // value explicit so the mapping cannot drift silently.
-        debug_assert!(matches!(state.cull, crate::terrain_shading::Cull::None));
-        // Both the near and the far pipeline are built from this one state
-        // record, so the far path cannot drift back to a restated guess. The
-        // match is exhaustive over `Cull` on purpose: adding a second native
-        // cull mode has to fail to compile here instead of silently keeping no
-        // culling.
-        let cull_mode = match state.cull {
-            crate::terrain_shading::Cull::None => None,
+        let shared = if let Some(shared) = shared_pipelines {
+            shared
+        } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("layered terrain GPU shader"),
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain pipeline"),
+                bind_group_layouts: &[&resources.layout],
+                push_constant_ranges: &[],
+            });
+            // Variant selection and pass state come from the recovered native
+            // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
+            // here. `Caps::default()` is the stock 1.4.2 state: a device with a pixel
+            // pipeline and neither terrain-env mode flag set, i.e. `Variant::Batch3Layer`.
+            let variant = crate::terrain_shading::select(crate::terrain_shading::Caps::default())
+                .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
+            debug_assert_eq!(variant, crate::terrain_shading::Variant::Batch3Layer);
+            let state = crate::terrain_shading::pass_state(variant);
+            // 0x7cd789 pushes D3DCULL_NONE (1); the state type keeps the restored
+            // value explicit so the mapping cannot drift silently.
+            debug_assert!(matches!(state.cull, crate::terrain_shading::Cull::None));
+            // Both the near and the far pipeline are built from this one state
+            // record, so the far path cannot drift back to a restated guess. The
+            // match is exhaustive over `Cull` on purpose: adding a second native
+            // cull mode has to fail to compile here instead of silently keeping no
+            // culling.
+            let cull_mode = match state.cull {
+                crate::terrain_shading::Cull::None => None,
+            };
+            let primitive_state = || wgpu::PrimitiveState {
+                cull_mode,
+                ..Default::default()
+            };
+            let colour_targets = || {
+                [Some(wgpu::ColorTargetState {
+                    format,
+                    // ALPHABLENDENABLE is never called for terrain (0x77a290 has no
+                    // caller in 0x7c1400-0x7d3fff), so terrain is opaque.
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })]
+            };
+            let depth_state = || wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: state.z_write,
+                depth_compare: wgpu::CompareFunction::Greater,
+                stencil: Default::default(),
+                bias: Default::default(),
+            };
+            let targets = colour_targets();
+            const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("layered terrain"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &targets,
+                }),
+                primitive: primitive_state(),
+                depth_stencil: Some(depth_state()),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            const FAR_ATTR: [wgpu::VertexAttribute; 2] =
+                wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
+            let far_targets = colour_targets();
+            let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("layered terrain"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_far",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<FarVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &FAR_ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &far_targets,
+                }),
+                primitive: primitive_state(),
+                depth_stencil: Some(depth_state()),
+                multisample: Default::default(),
+                multiview: None,
+            });
+    
+            std::sync::Arc::new(TerrainGpuShared {
+                layout: std::sync::Arc::clone(&resources.layout),
+                grass_light_layout: std::sync::Arc::clone(&grass_light_layout),
+                pipeline: std::sync::Arc::new(pipeline),
+                far_pipeline: std::sync::Arc::new(far_pipeline),
+            })
         };
-        let primitive_state = || wgpu::PrimitiveState {
-            cull_mode,
-            ..Default::default()
-        };
-        let colour_targets = || {
-            [Some(wgpu::ColorTargetState {
-                format,
-                // ALPHABLENDENABLE is never called for terrain (0x77a290 has no
-                // caller in 0x7c1400-0x7d3fff), so terrain is opaque.
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })]
-        };
-        let depth_state = || wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: state.z_write,
-            depth_compare: wgpu::CompareFunction::Greater,
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let targets = colour_targets();
-        const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("layered terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &targets,
-            }),
-            primitive: primitive_state(),
-            depth_stencil: Some(depth_state()),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        const FAR_ATTR: [wgpu::VertexAttribute; 2] =
-            wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
-        let far_targets = colour_targets();
-        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("layered terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_far",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<FarVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &FAR_ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &far_targets,
-            }),
-            primitive: primitive_state(),
-            depth_stencil: Some(depth_state()),
-            multisample: Default::default(),
-            multiview: None,
-        });
+        let pipeline = std::sync::Arc::clone(&shared.pipeline);
+        let far_pipeline = std::sync::Arc::clone(&shared.far_pipeline);
         let far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         eprintln!(
             "Terrain residency: {} masks, {:.2} mask GPU MiB (packed pixels + descriptors + palettes), {} far indices",
@@ -1165,6 +1207,7 @@ impl TerrainGpu {
         Ok(Self {
             pipeline,
             far_pipeline,
+            shared,
             bind: normal_bind,
             reflect_bind,
             far,
