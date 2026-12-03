@@ -1660,9 +1660,32 @@ impl World {
         candidate_slots.clear();
         for cell in model_cells.iter() {
             if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
+                // Preserve the old per-instance residency/failure side effects
+                // even when the conservative cell test rejects the whole group.
+                let mut culled = 0usize;
+                for &slot_index in &cell.slots {
+                    let instance = &assets.instances[slot_index];
+                    let slot = &mut slots[slot_index];
+                    if !cutoff_residency::contains(bounds, instance.placement.position) {
+                        slot.visible = false;
+                        if !keep_unbounded {
+                            slot.draw = None;
+                            slot.posed = None;
+                        }
+                        counters
+                            .draw_outside_bounds_skips
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else if slot.failed {
+                        slot.visible = false;
+                        counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        slot.visible = false;
+                        culled += 1;
+                    }
+                }
                 counters
                     .draw_frustum_cell_culls
-                    .fetch_add(cell.slots.len(), Ordering::Relaxed);
+                    .fetch_add(culled, Ordering::Relaxed);
                 continue;
             }
             candidate_slots.extend_from_slice(&cell.slots);
