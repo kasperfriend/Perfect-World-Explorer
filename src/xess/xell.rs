@@ -92,9 +92,9 @@ pub(crate) fn xell_result_name(rc: i32) -> &'static str {
     }
 }
 
-/// Owned XeLL context. Low-latency mode is always on while the context
-/// exists; the per-frame `sleep`/`marker` calls are cheap no-ops when the
-/// library decides nothing is needed.
+/// Owned XeLL context. Latency reduction is enabled on creation and explicitly
+/// disabled after the first runtime sleep/marker failure. XeSS-FG still keeps
+/// the context alive for its required latency-reduction context handle.
 pub(crate) struct Xell {
     handle: winapi::shared::minwindef::HMODULE,
     context: *mut c_void,
@@ -105,8 +105,7 @@ pub(crate) struct Xell {
     destroy_context: PfnXellDestroyContext,
     /// Version reported by `xellGetVersion`, formatted once at creation.
     version: String,
-    /// A broken XeLL context would otherwise write a diagnostic every frame;
-    /// the first failure is reported, the rest are counted.
+    /// After the first API failure we report it once and skip further calls.
     failure_logged: bool,
 }
 

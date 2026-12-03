@@ -1281,7 +1281,7 @@ impl FrameGeneration {
                 .bind_group(device, depth, object_mv, object_coverage);
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} prepare WGPU bind group created",
+                "[FSR FG] frame {} prepare WGPU bind group ready",
                 self.frame_index
             ));
         }

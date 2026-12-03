@@ -192,9 +192,8 @@ pub(crate) struct FsrMotionVectorPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: crate::mem_stats::TrackedGpuBuffer,
-    /// Input resources are stable for the lifetime of the FSR FG swapchain.
-    /// Its owner recreates that swapchain when render targets resize.
-    cached_texture_key: Option<(usize, usize, usize)>,
+    /// The group is scoped to this FSR FG context. The owner recreates the
+    /// context whenever its depth/object-motion input targets are resized.
     cached_bind_group: Option<wgpu::BindGroup>,
 }
 
@@ -211,21 +210,17 @@ impl FsrMotionVectorPass {
         &self.params
     }
 
-    /// Return the cached motion-vector inputs group, rebuilding only when the
-    /// depth texture or either object-motion view changes.
+    /// Return an owned handle to the cached group. The cached object is retained
+    /// by the pass; cloning the wgpu handle avoids holding a mutable borrow of
+    /// the pass while the render pass also reads its pipeline.
     pub(crate) fn bind_group(
         &mut self,
         device: &wgpu::Device,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
         object_coverage: &wgpu::TextureView,
-    ) -> &wgpu::BindGroup {
-        let key = (
-            depth as *const wgpu::Texture as usize,
-            object_mv as *const wgpu::TextureView as usize,
-            object_coverage as *const wgpu::TextureView as usize,
-        );
-        if self.cached_texture_key != Some(key) {
+    ) -> wgpu::BindGroup {
+        if self.cached_bind_group.is_none() {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::All,
                 ..Default::default()
@@ -253,11 +248,11 @@ impl FsrMotionVectorPass {
                 ],
             });
             self.cached_bind_group = Some(bind_group);
-            self.cached_texture_key = Some(key);
         }
         self.cached_bind_group
             .as_ref()
-            .expect("bind group is created when its texture key is cached")
+            .expect("bind group is created when the FSR FG context is first prepared")
+            .clone()
     }
 }
 
@@ -359,7 +354,6 @@ impl FsrMotionVectorPass {
             pipeline,
             layout,
             params,
-            cached_texture_key: None,
             cached_bind_group: None,
         }
     }

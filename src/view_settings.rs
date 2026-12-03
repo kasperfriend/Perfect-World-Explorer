@@ -1436,12 +1436,12 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(ViewSettings::decode(&both.encode()), both);
     }
 
-    /// The Graphics -> Latency key: round-trips, defaults to Auto, and falls
-    /// back to Auto on anything it does not recognise (a viewer that loses
-    /// its latency setting must not lose its safe present path).
+    /// The Graphics -> Latency key: round-trips, defaults to VSync, and falls
+    /// back to VSync on anything it does not recognise (a viewer that loses
+    /// its latency setting must retain the previous safe present path).
     #[test]
     fn latency_settings_round_trip() {
-        assert_eq!(ViewSettings::default().latency, LatencyMode::Auto);
+        assert_eq!(ViewSettings::default().latency, LatencyMode::Vsync);
         for mode in LatencyMode::ALL {
             let text = format!("latency={}\n", mode.token());
             let decoded = ViewSettings::decode(&text);
