@@ -2288,7 +2288,11 @@ mod tests {
             [0.0, 0.0, -1.0, 10.0],
         ];
         assert!(aabb_in_frustum(&planes, [1.0; 3], [2.0; 3]));
-        assert!(!aabb_in_frustum(&planes, [-4.0, 1.0, 1.0], [-2.0, 2.0, 2.0]));
+        assert!(!aabb_in_frustum(
+            &planes,
+            [-4.0, 1.0, 1.0],
+            [-2.0, 2.0, 2.0]
+        ));
         // Touching a plane remains visible, matching the sphere test's >= boundary.
         assert!(aabb_in_frustum(&planes, [0.0, 1.0, 1.0], [1.0, 2.0, 2.0]));
     }
