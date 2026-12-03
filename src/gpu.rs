@@ -11142,6 +11142,12 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         all_to_vram,
                                                         settings.detail,
                                                         vegetation_authored_mips,
+                                                        std::sync::Arc::clone(&renderer.device),
+                                                        std::sync::Arc::clone(&renderer.queue),
+                                                        format,
+                                                        config.width,
+                                                        config.height,
+                                                        std::sync::Arc::clone(&renderer.shared),
                                                     ) {
                                                         Ok(rx) => {
                                                             settings.selected_world = selected_world_ui.to_ascii_lowercase();
