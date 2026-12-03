@@ -213,6 +213,9 @@ pub struct Draw {
     /// Immutable opaque commands recorded once; mutable GPU buffer contents are
     /// still updated in place for animation and per-view constants.
     opaque_bundle: Option<wgpu::RenderBundle>,
+    /// Dynamic instance count; the shared storage buffer is retained by every
+    /// mesh binding in this draw and starts with one identity transform.
+    instance_count: std::cell::Cell<u32>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
@@ -452,6 +455,20 @@ impl Draw {
             None => None,
         };
         let mut meshes = Vec::with_capacity(prepared.len());
+        let initial_instances = vec![
+            raster::InstanceData::identity();
+            raster::InstanceData::CAPACITY
+        ];
+        let instance_buffer = std::sync::Arc::new(
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("retained model instance transforms"),
+                    contents: bytemuck::cast_slice(&initial_instances),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                }),
+                crate::mem_stats::Category::Other,
+            ),
+        );
         let mut alpha_meshes = Vec::new();
         for index in 0..prepared.len() {
             let m = &prepared[index];
@@ -471,7 +488,7 @@ impl Draw {
             let alpha = state.queue == model_queue::Queue::Alpha;
             let binding = match &alpha_receiver {
                 Some(receiver) if alpha => {
-                    receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index])
+                    receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index], &instance_buffer)
                 }
                 _ => receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index]),
             }?;
@@ -515,6 +532,7 @@ impl Draw {
             pose_of,
             alpha_meshes,
             opaque_bundle,
+            instance_count: std::cell::Cell::new(1),
             constant_scratch: std::cell::RefCell::new(Vec::new()),
             scratch_vertices: std::cell::RefCell::new(Vec::new()),
             textures,
@@ -880,11 +898,49 @@ impl Draw {
     }
     /// Non-alpha queue only. `World` submits the alpha list afterwards so the
     /// retail insertion order spans models, not just one model's meshes.
+    pub fn supports_instancing(&self) -> bool {
+        !self.blend_enabled
+            && self.alpha_meshes.is_empty()
+            && self.meshes.iter().any(Option::is_some)
+    }
+    pub fn set_instances_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        instances: &[raster::InstanceData],
+    ) -> Result<(), String> {
+        if !self.supports_instancing() {
+            return Err("model draw is not eligible for opaque instancing".into());
+        }
+        if instances.len() < 2 || instances.len() > raster::InstanceData::CAPACITY {
+            return Err("opaque model instance batch size is outside the supported range".into());
+        }
+        let binding = self.meshes.iter().flatten()
+            .next().ok_or("instanced model has no retained mesh")?;
+        binding.binding.update_instances_staged(upload, instances)?;
+        self.instance_count.set(instances.len() as u32);
+        Ok(())
+    }
+    pub fn instance_count(&self) -> u32 {
+        self.instance_count.get()
+    }
     pub fn opaque_receiver_key(&self) -> usize {
         std::sync::Arc::as_ptr(&self.receiver) as usize
     }
     pub fn draw_opaque<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.draw_opaque_with_pipeline(pass, true);
+    }
+    pub fn draw_opaque_instanced<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        let count = self.instance_count.get();
+        if count <= 1 {
+            self.draw_opaque(pass);
+            return;
+        }
+        self.receiver.set_pipeline(pass);
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else { continue };
+            if self.alpha_meshes.binary_search(&index).is_ok() { continue; }
+            self.receiver.draw_bound_instanced(pass, &mesh.mesh, &mesh.binding, count);
+        }
     }
     pub fn draw_opaque_with_pipeline<'a>(
         &'a self,
