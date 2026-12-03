@@ -482,8 +482,16 @@ impl Draw {
                 textures[highlights[index].unwrap_or(texture)].create_view(&Default::default());
             let gloss =
                 textures[glosses[index].unwrap_or(texture)].create_view(&Default::default());
-            let vertices = vertices(m, frame.vertex_fog);
             let alpha = state.queue == model_queue::Queue::Alpha;
+            let retained_mesh = if let Some(gpu_skin) = m.gpu_skin.as_ref() {
+                let source = asset.skins.get(m.skin)
+                    .and_then(|skin| skin.data.meshes.get(m.mesh))
+                    .ok_or("GPU-skinned draw lost its source SKI mesh")?;
+                receiver.new_skinned_mesh(device, source, m.indices.as_ref(), gpu_skin)?
+            } else {
+                let vertices = vertices(m, frame.vertex_fog);
+                raster::Mesh::new(device, &vertices, m.indices.as_ref())?
+            };
             let binding = match &alpha_receiver {
                 Some(receiver) if alpha => receiver.binding(
                     device,
@@ -511,12 +519,12 @@ impl Draw {
                 key: (m.skin, m.mesh),
                 paths: m.texture_paths.clone(),
                 indices: m.indices.to_vec(),
-                vertices: vertices.len(),
+                vertices: m.vertices.len(),
                 alpha_texture,
                 diffuse_alpha_only: asset.diffuse_alpha_meshes.contains(&(m.skin, m.mesh)),
                 face_shader: m.face_shader.cloned(),
                 bounds,
-                mesh: raster::Mesh::new(device, &vertices, m.indices.as_ref())?,
+                mesh: retained_mesh,
                 binding,
             }));
         }
@@ -804,21 +812,25 @@ impl Draw {
                 continue;
             };
             let pose = &poses[self.pose_of[index]];
-            let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
-            scratch.clear();
-            scratch.extend(
-                source
-                    .vertices
-                    .iter()
-                    .zip(&pose.vertices)
-                    .map(|(source, posed)| raster::Vertex {
-                        position: posed.position,
-                        normal: posed.normal,
-                        uv: source.uv,
-                        fog: frame.vertex_fog,
-                    }),
-            );
-            gpu.mesh.update_staged(upload, scratch)?;
+            if let Some(gpu_skin) = &pose.gpu_skin {
+                self.receiver.update_skin_staged(upload, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
+            } else {
+                let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
+                scratch.clear();
+                scratch.extend(
+                    source
+                        .vertices
+                        .iter()
+                        .zip(&pose.vertices)
+                        .map(|(source, posed)| raster::Vertex {
+                            position: posed.position,
+                            normal: posed.normal,
+                            uv: source.uv,
+                            fog: frame.vertex_fog,
+                        }),
+                );
+                gpu.mesh.update_staged(upload, scratch)?;
+            }
             let params = constants
                 .get(params_index)
                 .ok_or("missing validated model constants")?;

@@ -1,7 +1,7 @@
 //! Validated retained-asset -> ordinary drawing contract. Animation time and
 //! action selection are caller inputs, never inferred from the first SMD action.
 use crate::{
-    model_asset::{FaceShader, ModelAsset, PosedMesh},
+    model_asset::{FaceShader, GpuSkinPose, ModelAsset, PosedMesh},
     skin,
 };
 use std::borrow::Cow;
@@ -22,6 +22,7 @@ pub struct PreparedMesh<'a> {
     pub texture_paths: [String; 2],
     pub diffuse_alpha_only: bool,
     pub face_shader: Option<&'a FaceShader>,
+    pub gpu_skin: Option<GpuSkinPose>,
 }
 /// Validate the complete set before any GPU uploads. Missing/duplicate poses,
 /// changed topology and unsupported render overrides are errors, not permission
@@ -149,6 +150,7 @@ pub fn prepare<'a>(
             texture_paths,
             diffuse_alpha_only: asset.diffuse_alpha_meshes.contains(&(pose.skin, pose.mesh)),
             face_shader,
+            gpu_skin: pose.gpu_skin.clone(),
         });
     }
     Ok(result)

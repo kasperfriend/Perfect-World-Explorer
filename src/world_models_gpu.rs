@@ -90,8 +90,9 @@ struct HookBinding {
     local: glam::Mat4,
 }
 
-/// This frame's pose and deformed meshes for one slot. Secondary views reuse
-/// it so reflection/refraction never advance playback or re-sample a hook.
+/// This frame's evaluated skeleton pose and GPU pose records for one slot.
+/// Secondary views reuse the same palette so reflection/refraction never
+/// advance playback, re-sample a hook or repeat vertex skinning.
 struct SlotPose {
     sample: Option<(usize, f32)>,
     pose: crate::skeleton_pose::Pose,
@@ -736,9 +737,11 @@ fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
             Some((action, time)) => asset.action_pose(action, time, transform)?,
             None => asset.bind_pose(transform)?,
         };
-        let meshes = asset.meshes_from_pose(&pose)?;
+        let meshes = asset.gpu_meshes_from_pose(&pose)?;
+        // Compute conservative bind-pose bounds from the source AABBs and posed
+        // matrices; no deformed vertex data is read back from the GPU.
         let world_bounds = if sample.is_none() {
-            posed_mesh_bounds(&meshes)
+            gpu_pose_bounds(asset, &pose)
         } else {
             None
         };
@@ -2732,24 +2735,59 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
     true
 }
 
-fn posed_mesh_bounds(meshes: &[crate::model_asset::PosedMesh]) -> Option<([f32; 3], [f32; 3])> {
-    let mut min = glam::Vec3::splat(f32::INFINITY);
-    let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+fn gpu_pose_bounds(
+    asset: &crate::model_asset::ModelAsset,
+    pose: &crate::skeleton_pose::Pose,
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut world_min = glam::Vec3::splat(f32::INFINITY);
+    let mut world_max = glam::Vec3::splat(f32::NEG_INFINITY);
     let mut found = false;
-    for mesh in meshes {
-        for vertex in &mesh.vertices {
-            let position = glam::Vec3::from_array(vertex.position);
-            if !position.is_finite() {
-                return None;
+    for skin in &asset.skins {
+        let palette = crate::skeleton_pose::palette(&skin.data, &asset.skeleton, pose).ok()?;
+        for mesh in &skin.data.meshes {
+            let rigid = mesh.rigid_bone
+                .map(|bone| crate::skeleton_pose::rigid_matrix(pose, bone))
+                .transpose().ok()?;
+            let mut min = glam::Vec3::splat(f32::INFINITY);
+            let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+            for vertex in &mesh.vertices {
+                if crate::model_asset::has_nonfinite_weights(vertex) { continue; }
+                if rigid.is_none() {
+                    let implicit = 1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
+                    // The union of per-bone transformed AABBs contains all
+                    // weighted points when the four native weights are convex.
+                    if !implicit.is_finite() || implicit < 0.0
+                        || vertex.weights[..3].iter().any(|w| *w < 0.0 || *w > 1.0) {
+                        return None;
+                    }
+                }
+                let p = glam::Vec3::from_array(vertex.position);
+                if !p.is_finite() { return None; }
+                min = min.min(p);
+                max = max.max(p);
             }
-            found = true;
-            min = min.min(position);
-            max = max.max(position);
+            if !min.is_finite() || !max.is_finite() { continue; }
+            if let Some(matrix) = rigid {
+                if !matrix.is_finite() { return None; }
+                for x in [min.x, max.x] { for y in [min.y, max.y] { for z in [min.z, max.z] {
+                    let p = matrix.transform_point3(glam::Vec3::new(x, y, z));
+                    if !p.is_finite() { return None; }
+                    world_min = world_min.min(p); world_max = world_max.max(p); found = true;
+                }}}}
+            } else {
+                for matrix in &palette {
+                    if !matrix.is_finite() { return None; }
+                    for x in [min.x, max.x] { for y in [min.y, max.y] { for z in [min.z, max.z] {
+                        let p = matrix.transform_point3(glam::Vec3::new(x, y, z));
+                        if !p.is_finite() { return None; }
+                        world_min = world_min.min(p); world_max = world_max.max(p); found = true;
+                    }}}}
+                }
+            }
         }
     }
-    found.then_some((min.to_array(), max.to_array()))
+    found.then_some((world_min.to_array(), world_max.to_array()))
 }
-
 fn world_bounds_disjoint(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
     (0..3).any(|axis| a.1[axis] + 1.0e-3 < b.0[axis] || b.1[axis] + 1.0e-3 < a.0[axis])
 }
@@ -2844,7 +2882,7 @@ fn draw_one(
         }
         return Ok(());
     }
-    let created = Draw::with_textures(
+    let mut created = Draw::with_textures(
         device,
         queue,
         format,
@@ -2881,6 +2919,7 @@ fn draw_one(
             Ok((texture, alpha))
         },
     )?;
+    created.update_posed_staged(upload, asset, &posed.meshes, f)?;
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
