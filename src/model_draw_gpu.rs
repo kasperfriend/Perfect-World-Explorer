@@ -688,13 +688,30 @@ impl Draw {
         pass: &mut wgpu::RenderPass<'a>,
         mut visible: impl FnMut((usize, usize)) -> bool,
     ) {
-        self.draw_opaque_filtered(pass, &mut visible);
-        for &index in &self.alpha_meshes {
-            let visible = self.meshes[index]
-                .as_ref()
-                .is_some_and(|mesh| visible(mesh.key));
-            if visible {
-                self.draw_alpha_mesh(pass, index);
+        self.receiver.set_pipeline(pass);
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            if self.alpha_meshes.binary_search(&index).is_ok() || !visible(mesh.key) {
+                continue;
+            }
+            self.receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+        }
+        if let Some(receiver) = &self.alpha_receiver {
+            let mut pipeline_set = false;
+            for &index in &self.alpha_meshes {
+                let Some(Some(mesh)) = self.meshes.get(index) else {
+                    continue;
+                };
+                if !visible(mesh.key) {
+                    continue;
+                }
+                if !pipeline_set {
+                    receiver.set_pipeline(pass);
+                    pipeline_set = true;
+                }
+                receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
             }
         }
     }
@@ -722,25 +739,6 @@ impl Draw {
                 continue;
             }
             self.receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
-        }
-    }
-    fn draw_opaque_filtered<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        visible: &mut impl FnMut((usize, usize)) -> bool,
-    ) {
-        for (index, mesh) in self.meshes.iter().enumerate() {
-            let Some(mesh) = mesh else {
-                continue;
-            };
-            // Alpha-list meshes were bound against the blended receiver, whose
-            // pipeline owns a different implicit bind-group layout. Submitting
-            // them here would be a layout mismatch, so `draw_alpha_mesh` owns
-            // them instead.
-            if self.alpha_meshes.binary_search(&index).is_ok() || !visible(mesh.key) {
-                continue;
-            }
-            self.receiver.draw(pass, &mesh.mesh, &mesh.binding);
         }
     }
     pub fn alpha_receiver_key(&self) -> Option<usize> {
