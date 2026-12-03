@@ -4976,6 +4976,7 @@ mod tests {
                 position: [0., y, 0.],
                 normal: [0., 1., 0.],
             }],
+            gpu_skin: None,
         }]
     }
 

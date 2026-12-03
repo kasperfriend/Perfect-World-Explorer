@@ -192,9 +192,6 @@ pub(crate) struct FsrMotionVectorPass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: crate::mem_stats::TrackedGpuBuffer,
-    /// The group is scoped to this FSR FG context. The owner recreates the
-    /// context whenever its depth/object-motion input targets are resized.
-    cached_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl FsrMotionVectorPass {
@@ -208,53 +205,6 @@ impl FsrMotionVectorPass {
 
     pub(crate) fn params_buffer(&self) -> &wgpu::Buffer {
         &self.params
-    }
-
-    /// Create the group once for the input targets owned by this FSR FG
-    /// context. The owner recreates the context when the input textures resize.
-    pub(crate) fn ensure_bind_group(
-        &mut self,
-        device: &wgpu::Device,
-        depth: &wgpu::Texture,
-        object_mv: &wgpu::TextureView,
-        object_coverage: &wgpu::TextureView,
-    ) {
-        if self.cached_bind_group.is_none() {
-            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
-                aspect: wgpu::TextureAspect::All,
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fsr frame generation motion vector bind group"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(object_mv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(object_coverage),
-                    },
-                ],
-            });
-            self.cached_bind_group = Some(bind_group);
-        }
-    }
-
-    /// Borrow the retained group after ensure_bind_group has populated it.
-    pub(crate) fn cached_bind_group(&self) -> &wgpu::BindGroup {
-        self.cached_bind_group
-            .as_ref()
-            .expect("bind group is created when the FSR FG context is first prepared")
     }
 }
 
@@ -356,7 +306,6 @@ impl FsrMotionVectorPass {
             pipeline,
             layout,
             params,
-            cached_bind_group: None,
         }
     }
 }

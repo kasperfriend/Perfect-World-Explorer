@@ -469,6 +469,8 @@ pub struct XessFrameGeneration {
     depth: NativeTexture2D,
     mv: NativeTexture2D,
     mv_pass: FsrMotionVectorPass,
+    /// Bound once per FG lifetime; the renderer recreates FG when render targets resize.
+    mv_bind_group: Option<wgpu::BindGroup>,
     prev_view_proj: Option<Mat4>,
     /// Incremental frame id (starts at 1; the SDK warns about 0).
     frame_id: u64,
@@ -946,6 +948,7 @@ impl XessFrameGeneration {
             depth,
             mv,
             mv_pass,
+            mv_bind_group: None,
             prev_view_proj: None,
             frame_id: 1,
             frames: 0,
@@ -1107,10 +1110,6 @@ impl XessFrameGeneration {
             pad: 0,
         };
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
-            aspect: wgpu::TextureAspect::All,
-            ..Default::default()
-        });
         let mv_view = self
             .mv
             .texture
@@ -1119,28 +1118,42 @@ impl XessFrameGeneration {
             .depth
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("xess frame generation motion vector bind group"),
-            layout: self.mv_pass.layout(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.mv_pass.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(object_mv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(object_coverage),
-                },
-            ],
-        });
+        // The input depth/object-motion views are renderer-owned targets. Their
+        // lifetime is bounded by the FG instance: gpu.rs drops/recreates FG
+        // whenever the render extent (and therefore these targets) changes.
+        // Keep the bind group instead of rebuilding it on every prepare call.
+        if self.mv_bind_group.is_none() {
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::All,
+                ..Default::default()
+            });
+            self.mv_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("xess frame generation motion vector bind group"),
+                layout: self.mv_pass.layout(),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.mv_pass.params_buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(object_mv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(object_coverage),
+                    },
+                ],
+            }));
+        }
+        let bind_group = self
+            .mv_bind_group
+            .as_ref()
+            .expect("frame-generation motion-vector bind group initialized");
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1168,7 +1181,7 @@ impl XessFrameGeneration {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if self.ui_surface_prefilled() {
