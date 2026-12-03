@@ -453,8 +453,8 @@ pub struct Objects {
     resolver: TextureResolver,
     /// Scenery archives are optional: an instance map can still show terrain,
     /// water, trees and the models it does have when one package is absent.
-    litfile: Option<SceneryArchive>,
-    texfile: Option<SceneryArchive>,
+    litfile: Option<Arc<SceneryArchive>>,
+    texfile: Option<Arc<SceneryArchive>>,
     lit_archive_error: Option<String>,
     tex_archive_error: Option<String>,
     lit_archive_entries: usize,
@@ -551,6 +551,38 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
     }
 }
 
+/// Process-wide weak pool of open scenery packages. Map swaps commonly reopen
+/// the same client-wide PCKs; retaining a weak reference avoids repeating the
+/// directory walk and split-file handle setup while the previous map is alive.
+static SCENERY_ARCHIVE_POOL: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, std::sync::Weak<SceneryArchive>>>,
+> = std::sync::OnceLock::new();
+
+fn open_cached_scenery_package(path: &Path) -> Result<Arc<SceneryArchive>, String> {
+    let Some(key) = model_cache_namespace(path) else {
+        return open_scenery_package(path).map(Arc::new);
+    };
+    let pool = SCENERY_ARCHIVE_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let mut pool = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(archive) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(archive);
+        }
+        pool.retain(|_, archive| archive.strong_count() > 0);
+    }
+    let opened = Arc::new(open_scenery_package(path)?);
+    let mut pool = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(archive) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(archive);
+    }
+    pool.insert(key, Arc::downgrade(&opened));
+    Ok(opened)
+}
+
 /// A scenery archive, in whichever container the client shipped it.
 ///
 /// Only the *directory* differs between the two: entries carry absolute file
@@ -598,14 +630,14 @@ impl SceneryArchive {
 fn open_optional_archive(
     path: &Path,
 ) -> (
-    Option<SceneryArchive>,
+    Option<Arc<SceneryArchive>>,
     HashMap<String, pck::Entry>,
     Option<String>,
 ) {
     // A package cut at `MAX_FILE_PACKAGE` keeps the rest of itself in the `.pkx`
     // of the same stem; opening only the `.pck` rejected `litmodels.pck` outright
     // in the 1.5.2 client and left every scenery model unavailable.
-    let archive = match open_scenery_package(path) {
+    let archive = match open_cached_scenery_package(path) {
         Ok(archive) => archive,
         Err(reason) => {
             eprintln!("Optional scenery archive unavailable: {reason}");
