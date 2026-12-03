@@ -4466,9 +4466,10 @@ impl Renderer {
             // full pose evaluation whenever either secondary view is active.
             models.set_pose_culling(!camera.water_reflections && camera.underwater_depth <= 0.);
             models.set_keep_unbounded(crate::objects::unbounded_textures());
-            models.update_pass(
+            models.update_pass_with_encoder(
                 &self.device,
                 &self.queue,
+                encoder,
                 frame,
                 camera.pos.to_array(),
                 &self.model_lights,
