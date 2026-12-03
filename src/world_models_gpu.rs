@@ -496,6 +496,11 @@ impl World {
         })
         .expect("an empty world model set cannot be invalid")
     }
+    /// Recycle staging allocations after the renderer has submitted every
+    /// command buffer that references them.
+    pub fn recall_uploads(&mut self) {
+        self.upload_belt.recall();
+    }
     pub fn set_keep_unbounded(&mut self, keep: bool) {
         self.keep_unbounded = keep;
     }
