@@ -264,6 +264,49 @@ fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
+/// Weak GPU texture residency shared by renderers on the same retained device.
+/// A replacement World is constructed before the previous one is dropped, so
+/// identical source bytes can upgrade their old allocations and avoid a second
+/// upload. Weak entries never keep an unused texture alive.
+#[derive(Default)]
+pub struct TexturePool {
+    entries: std::sync::Mutex<
+        HashMap<
+            [u8; 32],
+            (
+                std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
+                bool,
+            ),
+        >,
+    >,
+}
+
+impl TexturePool {
+    fn get(
+        &self,
+        digest: &[u8; 32],
+    ) -> Option<(std::sync::Arc<crate::model_texture_gpu::TrackedTexture>, bool)> {
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (texture, alpha) = entries.get(digest)?;
+        Some((texture.upgrade()?, *alpha))
+    }
+
+    fn insert(
+        &self,
+        digest: [u8; 32],
+        texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+        alpha: bool,
+    ) {
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.insert(digest, (std::sync::Arc::downgrade(texture), alpha));
+    }
+
+    fn prune(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|_, (texture, _)| texture.strong_count() > 0);
+    }
+}
+
 pub struct World {
     assets: Assets,
     keep_unbounded: bool,
@@ -278,13 +321,7 @@ pub struct World {
     >,
     /// Weak content index lets different archive paths share an identical GPU
     /// texture without extending its residency beyond the owning draws/cache.
-    content_textures: HashMap<
-        [u8; 32],
-        (
-            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
-            bool,
-        ),
-    >,
+    content_textures: std::sync::Arc<TexturePool>,
     receivers: crate::model_draw_gpu::ReceiverCache,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
@@ -348,24 +385,63 @@ impl World {
         assets: Assets,
         element: &Path,
     ) -> Result<Self, String> {
+        Self::new_with_texture_pool(
+            device,
+            format,
+            assets,
+            element,
+            std::sync::Arc::new(TexturePool::default()),
+        )
+    }
+
+    pub fn new_with_texture_pool(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        element: &Path,
+        content_textures: std::sync::Arc<TexturePool>,
+    ) -> Result<Self, String> {
         let mut pack = crate::pck::Package::open(&element.join("models.pck"))?;
         let entries: HashMap<String, crate::pck::Entry> = pack
             .directory()?
             .into_iter()
             .map(|e| (crate::ecmodel::normalize(&e.name), e))
             .collect();
-        Self::with_reader(device, format, assets, move |path| {
-            let entry = entries
-                .get(path)
-                .ok_or_else(|| format!("missing model texture: {path}"))?;
-            pack.read(entry)
-        })
+        Self::with_reader_and_texture_pool(
+            device,
+            format,
+            assets,
+            move |path| {
+                let entry = entries
+                    .get(path)
+                    .ok_or_else(|| format!("missing model texture: {path}"))?;
+                pack.read(entry)
+            },
+            content_textures,
+        )
     }
+
     pub fn with_reader(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+    ) -> Result<Self, String> {
+        Self::with_reader_and_texture_pool(
+            device,
+            format,
+            assets,
+            read,
+            std::sync::Arc::new(TexturePool::default()),
+        )
+    }
+
+    fn with_reader_and_texture_pool(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         mut assets: Assets,
         read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+        content_textures: std::sync::Arc<TexturePool>,
     ) -> Result<Self, String> {
         if assets
             .instances
@@ -416,7 +492,7 @@ impl World {
             slots,
             read: Box::new(read),
             textures: HashMap::new(),
-            content_textures: HashMap::new(),
+            content_textures,
             receivers: Default::default(),
             sampler,
             format: format.remove_srgb_suffix(),
@@ -819,8 +895,7 @@ impl World {
             // texture and pipeline ever visited after its last draw is evicted.
             self.textures
                 .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
-            self.content_textures
-                .retain(|_, (texture, _)| texture.strong_count() > 0);
+            self.content_textures.prune();
             self.receivers.trim_unreferenced();
         }
     }
@@ -1640,7 +1715,7 @@ impl World {
                 *format,
                 read,
                 textures,
-                content_textures,
+                content_textures.as_ref(),
                 receivers,
             );
             if let Err(e) = outcome {
@@ -1965,13 +2040,7 @@ fn draw_one(
             bool,
         ),
     >,
-    content_textures: &mut HashMap<
-        [u8; 32],
-        (
-            std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
-            bool,
-        ),
-    >,
+    content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
@@ -2031,11 +2100,9 @@ fn draw_one(
             // paths rather than uploading an identical texture a second time.
             // The weak index does not pin memory when the last draw goes away.
             let digest: [u8; 32] = sha2::Sha256::digest(&data).into();
-            if let Some((cached, alpha)) = content_textures.get(&digest) {
-                if let Some(texture) = cached.upgrade() {
-                    textures.insert(path.into(), (texture.clone(), *alpha));
-                    return Ok((texture, *alpha));
-                }
+            if let Some((texture, alpha)) = content_textures.get(&digest) {
+                textures.insert(path.into(), (texture.clone(), alpha));
+                return Ok((texture, alpha));
             }
             let (texture, alpha) = crate::model_texture_gpu::upload_with_alpha(
                 device,
@@ -2044,7 +2111,7 @@ fn draw_one(
                 crate::model_texture_gpu::UploadMode::Auto,
             )?;
             let texture = std::sync::Arc::new(texture);
-            content_textures.insert(digest, (std::sync::Arc::downgrade(&texture), alpha));
+            content_textures.insert(digest, &texture, alpha);
             textures.insert(path.into(), (texture.clone(), alpha));
             Ok((texture, alpha))
         },
