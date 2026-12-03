@@ -4,10 +4,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 9 |
+| named | 10 |
 | unreachable | 0 |
 | probe | 45 |
-| fix | 0 |
+| fix | 2 |
 | ? | 0 |
 
 ## Sites
@@ -34,8 +34,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 1961 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 2007 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 6329 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7303 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 3809 | `let-underscore` | **named** | `let _ = sender.send(world);` |
+| `src/gpu.rs` | 6358 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7332 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -64,7 +65,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
+| `src/water_gpu.rs` | 512 | `unwrap_or_default` | **fix** | `.unwrap_or_default();` |
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
+| `src/world_models.rs` | 103 | `unwrap_or_default` | **fix** | `.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
