@@ -248,17 +248,20 @@ static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>>
 
 fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
     let cache = GLOBAL_TEXTURE_CACHE.get()?;
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
     cache.touch(key);
     cache.get_shared(key)
 }
 
 fn global_texture_insert(key: String, texture: Arc<Texture>) {
-    let cache = GLOBAL_TEXTURE_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET))
-    });
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = GLOBAL_TEXTURE_CACHE
+        .get_or_init(|| std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET)));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
     cache.store_shared(key, texture);
 }
@@ -292,21 +295,35 @@ fn model_cache_namespace(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
     let mut paths = vec![canonical.clone()];
     // Include every split continuation; changes to a .pkx part invalidate keys.
-    if canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pck")) {
+    if canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pck"))
+    {
         let stem = canonical.file_stem()?.to_os_string();
         let parent = canonical.parent()?;
         for index in 0.. {
             let mut name = stem.clone();
-            name.push(if index == 0 { ".pkx".to_string() } else { format!(".pkx{index}") });
+            name.push(if index == 0 {
+                ".pkx".to_string()
+            } else {
+                format!(".pkx{index}")
+            });
             let part = parent.join(name);
-            if !part.exists() { break; }
+            if !part.exists() {
+                break;
+            }
             paths.push(part);
         }
     }
     let mut stamp = String::new();
     for part in paths {
         let metadata = std::fs::metadata(&part).ok()?;
-        let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
         use std::fmt::Write as _;
         write!(
             &mut stamp,
@@ -316,33 +333,55 @@ fn model_cache_namespace(path: &Path) -> Option<String> {
             modified.as_secs(),
             modified.subsec_nanos(),
             metadata.is_file() as u8
-        ).expect("writing a cache namespace to String cannot fail");
+        )
+        .expect("writing a cache namespace to String cannot fail");
     }
     Some(stamp)
 }
 
 fn parsed_model_size(model: &bmd::Model) -> usize {
     let mut bytes = std::mem::size_of::<bmd::Model>();
-    bytes = bytes.saturating_add(model.lossy_gbk_diagnostics.iter().map(String::capacity).sum::<usize>());
+    bytes = bytes.saturating_add(
+        model
+            .lossy_gbk_diagnostics
+            .iter()
+            .map(String::capacity)
+            .sum::<usize>(),
+    );
     for mesh in &model.meshes {
         bytes = bytes
             .saturating_add(std::mem::size_of::<bmd::Mesh>())
             .saturating_add(mesh.name.capacity())
             .saturating_add(mesh.texture.capacity())
-            .saturating_add(mesh.vertices.capacity().saturating_mul(std::mem::size_of::<bmd::Vertex>()))
-            .saturating_add(mesh.indices.capacity().saturating_mul(std::mem::size_of::<u32>()));
+            .saturating_add(
+                mesh.vertices
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<bmd::Vertex>()),
+            )
+            .saturating_add(
+                mesh.indices
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
     }
     for brush in &model.collision {
         bytes = bytes
             .saturating_add(std::mem::size_of::<bmd::CollisionBrush>())
-            .saturating_add(brush.sides.capacity().saturating_mul(std::mem::size_of::<bmd::BrushSide>()));
+            .saturating_add(
+                brush
+                    .sides
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<bmd::BrushSide>()),
+            );
     }
     bytes
 }
 
 fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
     let cache = PARSED_MODEL_CACHE.get()?;
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
     let clock = cache.clock;
     let entry = cache.entries.get_mut(key)?;
@@ -355,15 +394,28 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     if bytes == 0 || bytes > PARSED_MODEL_CACHE_BUDGET {
         return;
     }
-    let cache = PARSED_MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(ParsedModelCache {
-        entries: HashMap::new(),
-        bytes: 0,
-        clock: 0,
-    }));
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.entries.contains_key(&key) { return; }
+    let cache = PARSED_MODEL_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ParsedModelCache {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+        })
+    });
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
     while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
-        let Some(oldest) = cache.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) else { break; };
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
         if let Some(entry) = cache.entries.remove(&oldest) {
             cache.bytes = cache.bytes.saturating_sub(entry.bytes);
         }
@@ -371,7 +423,14 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     cache.clock = cache.clock.wrapping_add(1);
     let last_used = cache.clock;
     cache.bytes = cache.bytes.saturating_add(bytes);
-    cache.entries.insert(key, ParsedModelEntry { model, bytes, last_used });
+    cache.entries.insert(
+        key,
+        ParsedModelEntry {
+            model,
+            bytes,
+            last_used,
+        },
+    );
 }
 
 pub struct Objects {
@@ -451,8 +510,12 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
     match package.directory() {
         Ok(entries) => {
             let parts = package.part_list();
-            return Ok(SceneryArchive::Retail { package, entries, parts });
-        },
+            return Ok(SceneryArchive::Retail {
+                package,
+                entries,
+                parts,
+            });
+        }
         Err(retail) => {
             // `angelica_pck::directory` positions the file itself, but state the
             // precondition rather than inherit the cursor the failed retail read
