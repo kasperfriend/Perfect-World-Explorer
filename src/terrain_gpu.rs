@@ -2865,6 +2865,240 @@ mod tests {
     }
 
     #[test]
+    fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("headless adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("terrain culling parity test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        ))
+        .unwrap();
+
+        let spans = [
+            crate::terrain_residency::Span {
+                block: (0, 0),
+                start: 0,
+                count: 6,
+                vertex_start: 0,
+                vertex_count: 4,
+                bounds: [-0.5, -0.5, 0.0, 0.5, 0.5, 0.5],
+            },
+            crate::terrain_residency::Span {
+                block: (1, 0),
+                start: TERRAIN_BLOCK_INDEX_CAPACITY as u32,
+                count: 6,
+                vertex_start: TERRAIN_BLOCK_VERTEX_CAPACITY as u32,
+                vertex_count: 4,
+                bounds: [2.0, -0.5, 0.0, 3.0, 0.5, 0.5],
+            },
+            crate::terrain_residency::Span {
+                block: (2, 0),
+                start: (2 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: 3,
+                vertex_start: (2 * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
+                vertex_count: 3,
+                bounds: [-0.2, -0.2, 0.2, 0.2, 0.2, 0.6],
+            },
+            crate::terrain_residency::Span {
+                block: (3, 0),
+                start: (3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: 6,
+                vertex_start: (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
+                vertex_count: 4,
+                bounds: [0.0, 0.0, 2.0, 1.0, 1.0, 3.0],
+            },
+        ];
+        let matrix = glam::Mat4::IDENTITY;
+        let mut cpu_runs = Vec::new();
+        crate::terrain_residency::visible_block_runs_into(
+            &spans,
+            matrix,
+            &mut cpu_runs,
+        );
+        assert_eq!(cpu_runs.len(), 2);
+
+        let gpu_spans: Vec<_> = spans
+            .iter()
+            .map(|span| TerrainCullSpan {
+                min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
+                max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
+                draw: [span.count, span.start, span.vertex_start, 0],
+            })
+            .collect();
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("culling parity spans"),
+            contents: bytemuck::cast_slice(&gpu_spans),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let uniform_data = TerrainCullUniform {
+            matrix: matrix.to_cols_array_2d(),
+            params: [spans.len() as u32, 0, 0, 0],
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("culling parity matrix"),
+            contents: bytemuck::bytes_of(&uniform_data),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let args_size = spans.len() as u64 * crate::indirect_args::DRAW_ARGS;
+        let args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("culling parity output"),
+            size: args_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let counter = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("culling parity counter"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain culling parity shader"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_CULL_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain culling parity layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain culling parity pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let clear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("terrain culling parity clear"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "clear",
+        });
+        let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("terrain culling parity compact"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "cull",
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain culling parity resources"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: input.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: counter.as_entire_binding() },
+            ],
+        });
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain culling parity readback"),
+            size: args_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("terrain culling parity encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear culling parity commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&clear);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact culling parity commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cull);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, args_size);
+        queue.submit(Some(encoder.finish()));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let bytes = readback.slice(..).get_mapped_range().to_vec();
+        readback.unmap();
+        let gpu_records: &[crate::indirect_args::DrawIndexedArgs] =
+            bytemuck::cast_slice(&bytes);
+        let mut actual: Vec<_> = gpu_records
+            .iter()
+            .filter(|record| record.index_count != 0)
+            .map(|record| (record.first_index, record.index_count, record.base_vertex))
+            .collect();
+        let mut expected: Vec<_> = cpu_runs
+            .iter()
+            .map(|&(start, count)| {
+                let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+                (
+                    start,
+                    count,
+                    (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32,
+                )
+            })
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn run_records_draw_what_the_per_run_loop_draws() {
         // The block walk hands over contiguous index ranges; each record has to
         // reproduce one `draw_indexed(start..start + count, 0, 0..1)`.
