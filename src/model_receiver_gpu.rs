@@ -13,6 +13,34 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub fog: f32,
 }
+/// Per-instance transform pair. Model-space positions are transformed into
+/// world space before lighting, clipping, fog absorption and projection.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct InstanceData {
+    pub model: [[f32; 4]; 4],
+    pub normal: [[f32; 4]; 4],
+}
+impl InstanceData {
+    pub const CAPACITY: usize = 16;
+    pub fn from_model(model: glam::Mat4) -> Result<Self, String> {
+        let determinant = model.determinant();
+        if !model.is_finite() || !determinant.is_finite() || determinant.abs() < 1.0e-8 {
+            return Err("non-invertible model instance transform".into());
+        }
+        let normal = model.inverse().transpose();
+        if !normal.is_finite() {
+            return Err("non-finite model instance normal transform".into());
+        }
+        Ok(Self {
+            model: model.to_cols_array_2d(),
+            normal: normal.to_cols_array_2d(),
+        })
+    }
+    pub fn identity() -> Self {
+        Self::from_model(glam::Mat4::IDENTITY).expect("identity transform is finite")
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Params {
@@ -154,6 +182,7 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
 }
 pub struct Binding {
     uniform: crate::mem_stats::TrackedGpuBuffer,
+    instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
     last_params: Cell<Option<Params>>,
 }
@@ -170,6 +199,21 @@ impl Binding {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
         self.last_params.set(Some(*params));
         Ok(())
+    }
+    pub fn update_instances_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        instances: &[InstanceData],
+    ) -> Result<(), String> {
+        if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
+            return Err("model instance batch exceeds the retained GPU buffer capacity".into());
+        }
+        if instances.iter().flat_map(|i| i.model.iter().chain(i.normal.iter()))
+            .flatten().any(|v| !v.is_finite())
+        {
+            return Err("non-finite model instance transform".into());
+        }
+        upload.write(&self.instances, bytemuck::cast_slice(instances))
     }
     pub fn update_staged(
         &self,
@@ -348,6 +392,7 @@ impl Receiver {
         gloss: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         params: &Params,
+        instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     ) -> Result<Binding, String> {
         validate_params(params)?;
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
@@ -382,10 +427,15 @@ impl Receiver {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(gloss),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: instances.as_entire_binding(),
+                },
             ],
         });
         Ok(Binding {
             uniform,
+            instances: instances.clone(),
             bind,
             last_params: Cell::new(Some(*params)),
         })
@@ -399,10 +449,19 @@ impl Receiver {
         mesh: &'a Mesh,
         binding: &'a Binding,
     ) {
+        self.draw_bound_instanced(pass, mesh, binding, 1);
+    }
+    pub fn draw_bound_instanced<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        instances: u32,
+    ) {
         pass.set_bind_group(0, &binding.bind, &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..mesh.count, 0, 0..1);
+        pass.draw_indexed(0..mesh.count, 0, 0..instances);
     }
     /// Record an immutable opaque command stream once for this retained draw.
     ///
@@ -464,15 +523,20 @@ struct Params {
 @group(0) @binding(2) var image_sampler:sampler;
 @group(0) @binding(3) var highlight_image:texture_2d<f32>;
 @group(0) @binding(4) var gloss_image:texture_2d<f32>;
-struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32};
+struct InstanceData { model:mat4x4<f32>, normal:mat4x4<f32> };
+@group(0) @binding(5) var<storage,read> instances:array<InstanceData>;
+struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32,@builtin(instance_index) instance:u32};
 struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) diffuse:vec4<f32>,@location(2) specular:vec3<f32>,@location(3) fog:f32,@location(4) world:vec3<f32>};
 @vertex fn vs(v:Input)->Output {
- var o:Output;o.position=p.matrix*vec4<f32>(v.position,1.);o.world=v.position;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
+ let instance=instances[v.instance];
+ let world=(instance.model*vec4<f32>(v.position,1.)).xyz;
+ let normal=normalize((instance.normal*vec4<f32>(v.normal,0.)).xyz);
+ var o:Output;o.position=p.matrix*vec4<f32>(world,1.);o.world=world;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
  if p.lighting.z>0.5 {
-  o.diffuse=model_specular_variant_diffuse(v.position,v.normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
-  o.specular=model_directional_specular(v.normal,p.direction.xyz,p.eye_direction.xyz,p.lighting.x,p.specular.rgb);
+  o.diffuse=model_specular_variant_diffuse(world,normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
+  o.specular=model_directional_specular(normal,p.direction.xyz,p.eye_direction.xyz,p.lighting.x,p.specular.rgb);
  } else {
-  o.diffuse=model_vertex_light_rgba(v.position,v.normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
+  o.diffuse=model_vertex_light_rgba(world,normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
  }
  return o;
 }
