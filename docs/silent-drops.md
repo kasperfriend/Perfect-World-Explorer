@@ -56,11 +56,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/sky_gpu.rs` | 1550 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
-| `src/terrain_store.rs` | 916 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
-| `src/terrain_store.rs` | 928 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 935 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 970 | `ok-question` | **probe** | `.ok()?` |
-| `src/terrain_store.rs` | 992 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 966 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
+| `src/terrain_store.rs` | 978 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 985 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1020 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 1042 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
