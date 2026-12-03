@@ -1,3 +1,4 @@
+# Optional asset-cache identity failures only disable cache reuse; archive loading remains authoritative.
 # Explicit justifications for sites the static audit cannot prove safe.
 #
 # Keep this list small. Runtime I/O and message delivery errors must be
