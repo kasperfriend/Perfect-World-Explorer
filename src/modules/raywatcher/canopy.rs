@@ -2166,15 +2166,16 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }
-    // A broad phase lobe keeps beams visible from side views, not only when
-    // looking almost directly toward the light source.
+    // A forward-peaked phase lobe makes the directional layer read as distinct
+    // sunlight/moonlight beams instead of a uniformly tinted volume. The fog
+    // layer remains isotropic and independent of this angular response.
     var sun_phase = 0.0;
     if sun_on {
-        sun_phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.25) * 12.5663706;
+        sun_phase = phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.6) * 12.5663706;
     }
     var moon_phase = 0.0;
     if moon_on {
-        moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15) * 12.5663706;
+        moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
     for (var step = 0u; step < steps; step = step + 1u) {
         let u = (f32(step) + jitter) / f32(steps);
@@ -2569,14 +2570,10 @@ mod tests {
         assert!((isotropic - 1.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-6);
         assert!(phase_hg(1.0, 0.6) > phase_hg(-1.0, 0.6));
         assert!(phase_hg(1.0, 0.3) > phase_hg(-1.0, 0.3));
-        assert!(
-            phase_hg(0.0, 0.25) > phase_hg(0.0, 0.6),
-            "the wider Sun phase keeps side-view shafts visible"
-        );
-        assert!(
-            phase_hg(0.0, 0.15) > phase_hg(0.0, 0.3),
-            "the wider Moon phase keeps side-view shafts visible"
-        );
+        let sun_forward_to_side = phase_hg(1.0, 0.6) / phase_hg(0.0, 0.6);
+        let moon_forward_to_side = phase_hg(1.0, 0.3) / phase_hg(0.0, 0.3);
+        assert!(sun_forward_to_side > 20.0, "Sun scattering should form a focused beam: {sun_forward_to_side}");
+        assert!(moon_forward_to_side > 3.0, "Moon scattering should remain directional: {moon_forward_to_side}");
     }
 
     #[test]
@@ -2860,8 +2857,8 @@ mod tests {
             !loop_body.contains("phase_hg("),
             "phase is constant per view ray"
         );
-        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.25)"));
-        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.15)"));
+        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.6)"));
+        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3)"));
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
         assert!(before_loop.contains("let shafts_enabled = fog.celestial.w != 0u;"));
         assert!(loop_body.contains(
