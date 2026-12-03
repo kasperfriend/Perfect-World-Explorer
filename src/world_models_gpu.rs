@@ -1655,7 +1655,7 @@ impl World {
         let Self {
             effects,
             effect_quads,
-            read,
+            texture_loader,
             format,
             reported,
             counters,
@@ -1724,7 +1724,7 @@ impl World {
             frame.clip_plane,
             [view.position.x, view.position.y, view.position.z, 0.],
             Some(light),
-            &mut **read,
+            &mut |path| texture_loader.read_bytes(path),
         ) {
             counters
                 .effect_runtime_errors
@@ -1958,10 +1958,12 @@ impl World {
             model_cells,
             candidate_slots,
             visibility_cache,
-            read,
+            texture_loader,
             textures,
             receivers,
             model_creations_this_frame,
+            model_texture_uploads_this_frame,
+            model_texture_upload_bytes_this_frame,
             upload_belt,
             sampler,
             format,
@@ -2086,8 +2088,10 @@ impl World {
                 &mut upload,
                 sampler,
                 *format,
-                read,
+                texture_loader,
                 textures,
+                model_texture_uploads_this_frame,
+                model_texture_upload_bytes_this_frame,
                 receivers,
             );
             if let Err(e) = outcome {
@@ -2669,7 +2673,7 @@ fn draw_one(
     upload: &mut crate::model_receiver_gpu::UploadContext<'_>,
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
-    read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
+    texture_loader: &mut TextureLoader,
     textures: &mut HashMap<
         String,
         (
@@ -2677,6 +2681,8 @@ fn draw_one(
             bool,
         ),
     >,
+    texture_upload_count: &mut usize,
+    texture_upload_bytes: &mut u64,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
@@ -2741,18 +2747,20 @@ fn draw_one(
             if let Some(texture) = textures.get(path) {
                 return Ok(texture.clone());
             }
-            let data = read(path).map_err(|error| {
-                if error.starts_with("missing model texture:") { error }
-                else { format!("retryable texture read: {error}") }
-            })?;
-            // The normalized archive path is the stable per-world key. Avoid
-            // hashing all first-use texture payloads on the render thread.
-            let (texture, alpha) = crate::model_texture_gpu::upload_with_alpha(
-                device,
-                queue,
-                &data,
-                crate::model_texture_gpu::UploadMode::Auto,
-            )?;
+            let decoded = texture_loader.read_decoded(path)?;
+            let bytes = decoded.gpu_bytes();
+            if *texture_upload_count >= MAX_MODEL_TEXTURE_UPLOADS_PER_FRAME
+                || (*texture_upload_count > 0
+                    && texture_upload_bytes.saturating_add(bytes)
+                        > MAX_MODEL_TEXTURE_UPLOAD_BYTES_PER_FRAME)
+            {
+                texture_loader.put_back(path, decoded);
+                return Err("retryable texture read: GPU upload budget reached".into());
+            }
+            let (texture, alpha) =
+                crate::model_texture_gpu::upload_decoded(device, queue, decoded)?;
+            *texture_upload_count += 1;
+            *texture_upload_bytes = texture_upload_bytes.saturating_add(bytes);
             let texture = std::sync::Arc::new(texture);
             textures.insert(path.into(), (texture.clone(), alpha));
             Ok((texture, alpha))
