@@ -9134,6 +9134,7 @@ pub fn run(
     let mut world_loading_overlay: Option<WorldLoadingOverlay> = None;
     let mut world_loading_sampler = ThroughputSampler::new();
     let mut handoff_rx: Option<std::sync::mpsc::Receiver<crate::world_handoff::Message>> = None;
+    let mut world_swap_rx: Option<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>> = None;
     let mut handoff_ready_signaled = false;
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
@@ -11103,44 +11104,39 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                 if selected_world_ui.eq_ignore_ascii_case(&current_map.id) {
                                                     world_change_error = Some(format!("{} is already the active world.", current_map.display_name));
                                                 } else {
-                                                    match spawn_world_handoff(&client_root, &selected_world_ui, window_focused) {
-                                                        Ok((files, rx)) => {
+                                                    match spawn_world_swap(
+                                                        client_root.clone(),
+                                                        selected_world_ui.clone(),
+                                                        all_to_vram,
+                                                        camera.pos,
+                                                        settings.detail,
+                                                        vegetation_authored_mips,
+                                                    ) {
+                                                        Ok(rx) => {
                                                             settings.selected_world = selected_world_ui.to_ascii_lowercase();
                                                             if let Err(error) = settings.save() {
-                                                                eprintln!("Settings save before world handoff: {error}");
+                                                                eprintln!("Settings save before in-process world swap: {error}");
                                                             } else {
                                                                 saved_settings = settings.clone();
                                                             }
-                                                            handoff_files = Some(files);
-                                                            handoff_rx = Some(rx);
+                                                            world_swap_rx = Some(rx);
                                                             world_loading_active = true;
                                                             world_change_error = None;
                                                             world_change_notice = None;
-                                                            // Match the loading picture to the
-                                                            // destination the user picked, before
-                                                            // the replacement process has loaded
-                                                            // anything of its own.
                                                             world_loading_sampler = ThroughputSampler::new();
                                                             let destination = catalog
                                                                 .maps
                                                                 .iter()
-                                                                .find(|map| {
-                                                                    map.id.eq_ignore_ascii_case(
-                                                                        &selected_world_ui,
-                                                                    )
-                                                                });
+                                                                .find(|map| map.id.eq_ignore_ascii_case(&selected_world_ui));
                                                             match destination {
                                                                 Some(destination) => {
-                                                                    let element = destination
-                                                                        .element
-                                                                        .clone();
                                                                     let size = (
                                                                         window.inner_size().width,
                                                                         window.inner_size().height,
                                                                     );
                                                                     let (overlay, status) = build_world_loading_overlay(
                                                                         &egui_ctx,
-                                                                        &element,
+                                                                        &destination.element,
                                                                         destination,
                                                                         size,
                                                                     );
@@ -11149,10 +11145,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                                 }
                                                                 None => {
                                                                     world_loading_overlay = None;
-                                                                    world_loading_status = format!(
-                                                                        "Starting {}...",
-                                                                        selected_world_ui
-                                                                    );
+                                                                    world_loading_status = format!("Loading {}...", selected_world_ui);
                                                                 }
                                                             }
                                                             menu_page = MenuPage::Closed;
@@ -11168,7 +11161,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         Err(error) => {
                                                             settings.selected_world = current_map.id.clone();
                                                             if let Err(save_error) = settings.save() {
-                                                                eprintln!("Settings save after world handoff launch failure: {save_error}");
+                                                                eprintln!("Settings save after world swap launch failure: {save_error}");
                                                             } else {
                                                                 saved_settings = settings.clone();
                                                             }
