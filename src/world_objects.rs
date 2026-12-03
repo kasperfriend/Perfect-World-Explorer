@@ -784,9 +784,10 @@ fn allocate_slot_impl(
     // A texture can fit the 4096-wide atlas but still push a mostly-filled page
     // into a very tall texture upload. Turn the page before crossing the normal
     // height budget; a single texture taller than the budget is still legal.
-    if slot.as_ref().is_some_and(|candidate| {
-        candidate.y + candidate.h > MAX_PAGE_ATLAS_HEIGHT
-    }) && !page.indices.is_empty()
+    if slot
+        .as_ref()
+        .is_some_and(|candidate| candidate.y + candidate.h > MAX_PAGE_ATLAS_HEIGHT)
+        && !page.indices.is_empty()
         && tex.height <= MAX_PAGE_ATLAS_HEIGHT
     {
         turned = Some(std::mem::replace(page, Builder::new()));
@@ -844,7 +845,11 @@ fn prepare_page_rt(
             .expect("shared RT atlas source must be prepared before its geometry")
     } else {
         let (width, height, pixels) = if let Some(mip2) = page.mips.get(1) {
-            ((SIDE / 4).max(1), (page.used_height / 4).max(1), mip2.clone())
+            (
+                (SIDE / 4).max(1),
+                (page.used_height / 4).max(1),
+                mip2.clone(),
+            )
         } else {
             (SIDE, page.used_height, page.atlas.clone())
         };
@@ -1249,7 +1254,7 @@ fn run(
                             &mut atlas_fallback_bytes,
                             &mut atlas_bc1_pages,
                             &mut atlas_bc3_pages,
-                        &mut atlas_sources,
+                            &mut atlas_sources,
                             ready.page(id),
                         ) {
                             return Ok(());
@@ -1272,7 +1277,7 @@ fn run(
                             &mut atlas_fallback_bytes,
                             &mut atlas_bc1_pages,
                             &mut atlas_bc3_pages,
-                        &mut atlas_sources,
+                            &mut atlas_sources,
                             finished.page(id),
                         ) {
                             return Ok(());
@@ -1340,7 +1345,7 @@ fn run(
                     &mut atlas_fallback_bytes,
                     &mut atlas_bc1_pages,
                     &mut atlas_bc3_pages,
-                        &mut atlas_sources,
+                    &mut atlas_sources,
                     builder.page(end),
                 ) {
                     return Ok(());
@@ -1360,7 +1365,7 @@ fn run(
             &mut atlas_fallback_bytes,
             &mut atlas_bc1_pages,
             &mut atlas_bc3_pages,
-                        &mut atlas_sources,
+            &mut atlas_sources,
             page.page(limit),
         ) {
             return Ok(());
@@ -2595,107 +2600,110 @@ impl PendingWorldPageUpload {
             0
         };
 
-        let (normal, reflected, atlas_thumb, atlas_format, atlas_allocation, atlas_texture, use_compressed_atlas) =
-            if let Some(source_index) = page.shared_atlas {
-                let source = existing
-                    .get(source_index)
-                    .expect("shared atlas must precede its geometry");
-                page.rt_atlas_thumb.take();
-                (
-                    Arc::clone(&source.normal),
-                    Arc::clone(&source.reflected),
-                    Arc::clone(&source.atlas_thumb),
-                    source.atlas_format,
-                    Arc::clone(&source.atlas_allocation),
-                    None,
-                    false,
-                )
-            } else {
-                let compressed = page.compressed_atlas.as_ref().filter(|_| {
-                    device
-                        .features()
-                        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                });
-                let atlas_format = match compressed.map(|atlas| atlas.format) {
-                    Some(crate::scenery_bc::AtlasFormat::Bc1) => {
-                        wgpu::TextureFormat::Bc1RgbaUnorm
-                    }
-                    Some(crate::scenery_bc::AtlasFormat::Bc3) => {
-                        wgpu::TextureFormat::Bc3RgbaUnorm
-                    }
-                    None => wgpu::TextureFormat::Rgba8Unorm,
-                };
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(if compressed.is_some() {
-                        "whole-world object atlas (time-sliced BC)"
-                    } else {
-                        "whole-world object atlas (time-sliced RGBA)"
-                    }),
-                    size: wgpu::Extent3d {
-                        width: SIDE as u32,
-                        height: page.used_height as u32,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 8,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: atlas_format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&Default::default());
-                let make = |buffer: &wgpu::Buffer| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("whole-world object material"),
-                        layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                        ],
-                    })
-                };
-                let normal = Arc::new(make(normal));
-                let reflected = Arc::new(make(reflected));
-                let atlas_thumb = if let Some(prepared) = page.rt_atlas_thumb.take() {
-                    prepared
-                } else if let Some(mip2) = page.mips.get(1) {
-                    Arc::new((
-                        (SIDE / 4).max(1),
-                        (page.used_height / 4).max(1),
-                        mip2.clone(),
-                    ))
-                } else {
-                    Arc::new((SIDE, page.used_height, Vec::new()))
-                };
-                let atlas_bytes = compressed
-                    .map(|atlas| atlas.total_bytes)
-                    .unwrap_or_else(|| {
-                        page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>()
-                    });
-                let allocation = Arc::new(crate::mem_stats::Allocation::new(
-                    crate::mem_stats::Category::ScenerAtlas,
-                    atlas_bytes as u64,
-                ));
-                (
-                    normal,
-                    reflected,
-                    atlas_thumb,
-                    atlas_format,
-                    allocation,
-                    Some(texture),
-                    compressed.is_some(),
-                )
+        let (
+            normal,
+            reflected,
+            atlas_thumb,
+            atlas_format,
+            atlas_allocation,
+            atlas_texture,
+            use_compressed_atlas,
+        ) = if let Some(source_index) = page.shared_atlas {
+            let source = existing
+                .get(source_index)
+                .expect("shared atlas must precede its geometry");
+            page.rt_atlas_thumb.take();
+            (
+                Arc::clone(&source.normal),
+                Arc::clone(&source.reflected),
+                Arc::clone(&source.atlas_thumb),
+                source.atlas_format,
+                Arc::clone(&source.atlas_allocation),
+                None,
+                false,
+            )
+        } else {
+            let compressed = page.compressed_atlas.as_ref().filter(|_| {
+                device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            });
+            let atlas_format = match compressed.map(|atlas| atlas.format) {
+                Some(crate::scenery_bc::AtlasFormat::Bc1) => wgpu::TextureFormat::Bc1RgbaUnorm,
+                Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
+                None => wgpu::TextureFormat::Rgba8Unorm,
             };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(if compressed.is_some() {
+                    "whole-world object atlas (time-sliced BC)"
+                } else {
+                    "whole-world object atlas (time-sliced RGBA)"
+                }),
+                size: wgpu::Extent3d {
+                    width: SIDE as u32,
+                    height: page.used_height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 8,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: atlas_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let make = |buffer: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("whole-world object material"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                })
+            };
+            let normal = Arc::new(make(normal));
+            let reflected = Arc::new(make(reflected));
+            let atlas_thumb = if let Some(prepared) = page.rt_atlas_thumb.take() {
+                prepared
+            } else if let Some(mip2) = page.mips.get(1) {
+                Arc::new((
+                    (SIDE / 4).max(1),
+                    (page.used_height / 4).max(1),
+                    mip2.clone(),
+                ))
+            } else {
+                Arc::new((SIDE, page.used_height, Vec::new()))
+            };
+            let atlas_bytes = compressed
+                .map(|atlas| atlas.total_bytes)
+                .unwrap_or_else(|| {
+                    page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>()
+                });
+            let allocation = Arc::new(crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::ScenerAtlas,
+                atlas_bytes as u64,
+            ));
+            (
+                normal,
+                reflected,
+                atlas_thumb,
+                atlas_format,
+                allocation,
+                Some(texture),
+                compressed.is_some(),
+            )
+        };
 
         Self {
             page: Some(page),
@@ -2764,8 +2772,7 @@ impl PendingWorldPageUpload {
                 match self.index_format {
                     wgpu::IndexFormat::Uint16 => {
                         // Buffer offsets and write sizes are four-byte aligned.
-                        let max_indices =
-                            ((remaining.min(Self::MAX_WRITE_BYTES) / 4).max(1)) * 2;
+                        let max_indices = ((remaining.min(Self::MAX_WRITE_BYTES) / 4).max(1)) * 2;
                         let end = (self.index_cursor + max_indices).min(page.indices.len());
                         let mut narrow: Vec<u16> = page.indices[self.index_cursor..end]
                             .iter()
@@ -2884,7 +2891,10 @@ impl PendingWorldPageUpload {
     }
 
     pub fn finish(self) -> GpuPage {
-        assert!(self.is_complete(), "page upload must finish before publication");
+        assert!(
+            self.is_complete(),
+            "page upload must finish before publication"
+        );
         let mut page = self.page.expect("pending page owns its source page");
         let (rt_triangles, rt_diag) = if let Some(prepared) = page.rt_triangles.take() {
             (prepared, page.rt_diag)
@@ -3048,7 +3058,10 @@ mod page_tests {
         assert_eq!(parse_page_vertex_limit(Some("131072")), 131_072);
         assert_eq!(parse_page_vertex_limit(Some("1")), MIN_PAGE_VERTICES);
         assert_eq!(parse_page_vertex_limit(Some("99999999")), MAX_PAGE_VERTICES);
-        assert_eq!(parse_page_vertex_limit(Some("not-a-number")), DEFAULT_MAX_VERTICES);
+        assert_eq!(
+            parse_page_vertex_limit(Some("not-a-number")),
+            DEFAULT_MAX_VERTICES
+        );
     }
 
     #[test]
@@ -3059,13 +3072,9 @@ mod page_tests {
             // Stand in for earlier geometry so a full page can be emitted.
             page.indices.push(0);
             let texture = solid(index as u8, 512);
-            let (_, turned) = allocate_slot_impl(
-                &mut page,
-                TextureKey::Content(index + 1),
-                &texture,
-                None,
-            )
-            .unwrap();
+            let (_, turned) =
+                allocate_slot_impl(&mut page, TextureKey::Content(index + 1), &texture, None)
+                    .unwrap();
             if let Some(completed) = turned {
                 assert!(
                     completed.used_height <= MAX_PAGE_ATLAS_HEIGHT,
@@ -3074,7 +3083,10 @@ mod page_tests {
                 turns += 1;
             }
         }
-        assert!(turns > 0, "the 17th aligned 512px tile should turn the page");
+        assert!(
+            turns > 0,
+            "the 17th aligned 512px tile should turn the page"
+        );
     }
 
     #[test]
