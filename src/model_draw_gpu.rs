@@ -618,6 +618,7 @@ impl Draw {
                     || m.face_shader != gpu.face_shader.as_ref()
                     || m.indices.as_ref() != gpu.indices.as_slice()
                     || m.vertex_count != gpu.vertices
+                    || m.gpu_skin.is_some() != gpu.mesh.is_gpu_skinned()
                 {
                     return Err("model draw topology/texture assignment changed".into());
                 }
@@ -677,7 +678,7 @@ impl Draw {
                 .get(index)
                 .and_then(|&pose| poses.get(pose))
                 .ok_or("model pose does not cover every retained mesh")?;
-            if pose.gpu_skin.is_some() {
+            if pose.gpu_skin.is_some() || gpu.mesh.is_gpu_skinned() {
                 return Err("GPU-skinned model updates require the staged command-encoder path".into());
             }
             if (pose.skin, pose.mesh) != gpu.key || pose.vertices.len() != gpu.vertices {
