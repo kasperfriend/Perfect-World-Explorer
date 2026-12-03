@@ -11782,7 +11782,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     eprintln!("[WorldSwap] now displaying {} ({}) in the existing window and GPU device", current_map.display_name, current_map.id);
                                 }
                             }
-                        }
                         Ok(Err(error)) => {
                             settings.selected_world = current_map.id.clone();
                             if let Err(save_error) = settings.save() {
