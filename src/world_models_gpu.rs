@@ -12,7 +12,7 @@ use crate::{
 };
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
@@ -264,21 +264,29 @@ fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
-/// Weak GPU texture residency shared by renderers on the same retained device.
-/// A replacement World is constructed before the previous one is dropped, so
-/// identical source bytes can upgrade their old allocations and avoid a second
-/// upload. Weak entries never keep an unused texture alive.
+/// Device-scoped, bounded GPU texture residency. Strong references keep a
+/// recently used texture available after the old World is dropped, so the next
+/// map can reuse it instead of uploading identical model texture bytes again.
+const MODEL_TEXTURE_POOL_BUDGET: u64 = 256 * 1024 * 1024;
+
+struct TexturePoolEntry {
+    texture: std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+    alpha: bool,
+    bytes: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct TexturePoolState {
+    entries: HashMap<[u8; 32], TexturePoolEntry>,
+    lru: BTreeSet<(u64, [u8; 32])>,
+    bytes: u64,
+    clock: u64,
+}
+
 #[derive(Default)]
 pub struct TexturePool {
-    entries: std::sync::Mutex<
-        HashMap<
-            [u8; 32],
-            (
-                std::sync::Weak<crate::model_texture_gpu::TrackedTexture>,
-                bool,
-            ),
-        >,
-    >,
+    state: std::sync::Mutex<TexturePoolState>,
 }
 
 impl TexturePool {
@@ -286,9 +294,19 @@ impl TexturePool {
         &self,
         digest: &[u8; 32],
     ) -> Option<(std::sync::Arc<crate::model_texture_gpu::TrackedTexture>, bool)> {
-        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (texture, alpha) = entries.get(digest)?;
-        Some((texture.upgrade()?, *alpha))
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        let (previous, texture, alpha) = {
+            let entry = state.entries.get(digest)?;
+            (entry.last_used, std::sync::Arc::clone(&entry.texture), entry.alpha)
+        };
+        state.lru.remove(&(previous, *digest));
+        if let Some(entry) = state.entries.get_mut(digest) {
+            entry.last_used = clock;
+        }
+        state.lru.insert((clock, *digest));
+        Some((texture, alpha))
     }
 
     fn insert(
@@ -297,13 +315,47 @@ impl TexturePool {
         texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
         alpha: bool,
     ) {
-        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.insert(digest, (std::sync::Arc::downgrade(texture), alpha));
-    }
-
-    fn prune(&self) {
-        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.retain(|_, (texture, _)| texture.strong_count() > 0);
+        let size = texture.size();
+        let bytes = (size.width as u64)
+            .saturating_mul(size.height as u64)
+            .saturating_mul(size.depth_or_array_layers as u64)
+            .saturating_mul(4);
+        if bytes == 0 || bytes > MODEL_TEXTURE_POOL_BUDGET {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = state.entries.get(&digest).map(|entry| entry.last_used) {
+            state.lru.remove(&(previous, digest));
+            state.clock = state.clock.wrapping_add(1);
+            let clock = state.clock;
+            if let Some(entry) = state.entries.get_mut(&digest) {
+                entry.last_used = clock;
+            }
+            state.lru.insert((clock, digest));
+            return;
+        }
+        while state.bytes.saturating_add(bytes) > MODEL_TEXTURE_POOL_BUDGET {
+            let Some((last_used, oldest)) = state.lru.iter().next().copied() else {
+                break;
+            };
+            state.lru.remove(&(last_used, oldest));
+            if let Some(entry) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(entry.bytes);
+            }
+        }
+        state.clock = state.clock.wrapping_add(1);
+        let last_used = state.clock;
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.lru.insert((last_used, digest));
+        state.entries.insert(
+            digest,
+            TexturePoolEntry {
+                texture: std::sync::Arc::clone(texture),
+                alpha,
+                bytes,
+                last_used,
+            },
+        );
     }
 }
 
@@ -895,7 +947,6 @@ impl World {
             // texture and pipeline ever visited after its last draw is evicted.
             self.textures
                 .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
-            self.content_textures.prune();
             self.receivers.trim_unreferenced();
         }
     }
