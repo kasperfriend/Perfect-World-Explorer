@@ -725,13 +725,10 @@ impl ModelAsset {
                 meshes.push(PosedMesh {
                     skin: skin_index,
                     mesh: mesh_index,
-                    vertices: vec![
-                        skin_pose::PosedVertex {
-                            position: [0.0; 3],
-                            normal: [0.0; 3],
-                        };
-                        data.vertices.len()
-                    ],
+                    // GPU consumers need only the source SKI stream and palette;
+                    // allocating one dummy CPU vertex per source vertex would
+                    // reintroduce per-frame geometry memory traffic.
+                    vertices: Vec::new(),
                     gpu_skin: Some(GpuSkinPose {
                         palette: palette.clone(),
                         rigid,

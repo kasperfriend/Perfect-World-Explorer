@@ -314,6 +314,9 @@ impl Mesh {
             }),
         })
     }
+    pub fn is_gpu_skinned(&self) -> bool {
+        self.skin.is_some()
+    }
     pub fn update(&self, queue: &wgpu::Queue, vertices: &[Vertex]) -> Result<(), String> {
         if vertices.len() != self.vertices { return Err("model receiver update changes vertex count".into()); }
         validate_vertices(vertices)?;

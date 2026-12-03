@@ -539,7 +539,7 @@ impl Draw {
                 key: (m.skin, m.mesh),
                 paths: m.texture_paths.clone(),
                 indices: m.indices.to_vec(),
-                vertices: m.vertices.len(),
+                vertices: m.vertex_count,
                 alpha_texture,
                 diffuse_alpha_only: asset.diffuse_alpha_meshes.contains(&(m.skin, m.mesh)),
                 face_shader: m.face_shader.cloned(),
@@ -597,6 +597,9 @@ impl Draw {
         if prepared.len() != self.meshes.len() {
             return Err("model draw mesh count changed".into());
         }
+        if prepared.iter().any(|mesh| mesh.gpu_skin.is_some()) {
+            return Err("GPU-skinned model updates require the staged command-encoder path".into());
+        }
         // Validate every mesh and material before the first queue write.
         // Keep only the compact uniform payloads; vertex conversion below uses
         // one retained scratch allocation instead of one Vec per submesh.
@@ -614,7 +617,7 @@ impl Draw {
                     || m.texture_paths != gpu.paths
                     || m.face_shader != gpu.face_shader.as_ref()
                     || m.indices.as_ref() != gpu.indices.as_slice()
-                    || m.vertices.len() != gpu.vertices
+                    || m.vertex_count != gpu.vertices
                 {
                     return Err("model draw topology/texture assignment changed".into());
                 }
@@ -674,6 +677,9 @@ impl Draw {
                 .get(index)
                 .and_then(|&pose| poses.get(pose))
                 .ok_or("model pose does not cover every retained mesh")?;
+            if pose.gpu_skin.is_some() {
+                return Err("GPU-skinned model updates require the staged command-encoder path".into());
+            }
             if (pose.skin, pose.mesh) != gpu.key || pose.vertices.len() != gpu.vertices {
                 return Err("model pose no longer matches the retained draw".into());
             }
@@ -806,7 +812,10 @@ impl Draw {
                 .get(index)
                 .and_then(|&pose| poses.get(pose))
                 .ok_or("model pose does not cover every retained mesh")?;
-            if (pose.skin, pose.mesh) != gpu.key || pose.vertices.len() != gpu.vertices {
+            if (pose.skin, pose.mesh) != gpu.key
+                || pose.gpu_skin.is_some() != gpu.mesh.is_gpu_skinned()
+                || pose.gpu_skin.is_none() && pose.vertices.len() != gpu.vertices
+            {
                 return Err("model pose no longer matches the retained draw".into());
             }
             let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
