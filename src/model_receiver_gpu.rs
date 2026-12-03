@@ -140,6 +140,8 @@ fn validate_params(params: &Params) -> Result<(), String> {
 pub struct Receiver {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
 }
 impl Receiver {
     /// Ordinary MODULATE + SRCALPHA/INVSRCALPHA only. Other texture/shader/
@@ -270,7 +272,12 @@ impl Receiver {
             multiview: None,
         });
         let layout = pipeline.get_bind_group_layout(0);
-        Ok(Self { pipeline, layout })
+        Ok(Self {
+            pipeline,
+            layout,
+            format,
+            depth_format: depth.map(|(format, _)| format),
+        })
     }
     pub fn binding(
         &self,
@@ -335,6 +342,44 @@ impl Receiver {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
+    /// Record an immutable opaque command stream once for this retained draw.
+    ///
+    /// The bundle captures only stable pipeline/bind-group/geometry references.
+    /// Per-frame vertex and uniform contents remain in their existing GPU buffers,
+    /// so queue writes update animation and per-view constants without rebuilding
+    /// the command stream. Callers keep alpha meshes out of this bundle because
+    /// their insertion order is global across model placements.
+    pub fn opaque_bundle(
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(self.format)];
+        let depth_stencil = self.depth_format.map(|format| wgpu::RenderBundleDepthStencil {
+            format,
+            depth_read_only: false,
+            stencil_read_only: false,
+        });
+        let mut encoder = device.create_render_bundle_encoder(
+            &wgpu::RenderBundleEncoderDescriptor {
+                label: Some("retained opaque model commands"),
+                color_formats: &color_formats,
+                depth_stencil,
+                sample_count: 1,
+                multiview: None,
+            },
+        );
+        encoder.set_pipeline(&self.pipeline);
+        for (mesh, binding) in meshes {
+            encoder.set_bind_group(0, &binding.bind, &[]);
+            encoder.set_vertex_buffer(0, mesh.vertex.slice(..));
+            encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+            encoder.draw_indexed(0..mesh.count, 0, 0..1);
+        }
+        encoder.finish(&wgpu::RenderBundleDescriptor {
+            label: Some("retained opaque model commands"),
+        })
     }
     pub fn draw<'a>(
         &'a self,
