@@ -980,8 +980,7 @@ impl TerrainGpu {
                         wgpu::BufferBindingType::Storage { read_only: true },
                     ),
                 ],
-            });
-                )
+            }))
             });
         let availability = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1052,9 +1051,8 @@ impl TerrainGpu {
                     wgpu::ShaderStages::FRAGMENT,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
-            ],
-            )
-                )
+            ]
+            }))
             });
         let mut tracked_textures = native_textures;
         tracked_textures.push(small_tex);
