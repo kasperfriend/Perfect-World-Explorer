@@ -233,6 +233,7 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
 pub struct WaterGpu {
     layout: wgpu::BindGroupLayout,
     uniform: crate::mem_stats::TrackedGpuBuffer,
+    last_uniform: std::cell::Cell<Option<WaterUniform>>,
     normal: crate::mem_stats::TrackedGpuTexture,
     screen_sampler: wgpu::Sampler,
     tile_sampler: wgpu::Sampler,
@@ -240,6 +241,7 @@ pub struct WaterGpu {
     water_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     edge_uniform: crate::mem_stats::TrackedGpuBuffer,
+    last_edge_uniform: std::cell::Cell<Option<EdgeUniform>>,
     edge_bind: wgpu::BindGroup,
     edge_near: wgpu::RenderPipeline,
     edge_far: wgpu::RenderPipeline,
@@ -662,6 +664,7 @@ impl WaterGpu {
         Self {
             layout,
             uniform,
+            last_uniform: std::cell::Cell::new(None),
             normal,
             screen_sampler,
             tile_sampler,
@@ -669,6 +672,7 @@ impl WaterGpu {
             water_pipeline,
             blit_pipeline,
             edge_uniform,
+            last_edge_uniform: std::cell::Cell::new(None),
             edge_bind,
             edge_near,
             edge_far,
@@ -967,7 +971,15 @@ impl WaterGpu {
     pub fn update(&self, queue: &wgpu::Queue, u: &WaterUniform) {
         let mut value = *u;
         value.animation[2] = if self.format.is_srgb() { 1. } else { 0. };
+        if self
+            .last_uniform
+            .get()
+            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(&value))
+        {
+            return;
+        }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&value));
+        self.last_uniform.set(Some(value));
     }
     pub fn copy_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
         e.copy_texture_to_texture(
@@ -1057,7 +1069,14 @@ impl WaterGpu {
             bounds,
             params: [plane, 1. / 0.66, 0., 0.],
         };
-        queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
+        if !self
+            .last_edge_uniform
+            .get()
+            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(&params))
+        {
+            queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
+            self.last_edge_uniform.set(Some(params));
+        }
         let target = self.refraction();
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
