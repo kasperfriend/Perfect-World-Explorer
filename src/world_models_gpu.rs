@@ -310,6 +310,8 @@ pub struct World {
         ),
     >,
     receivers: crate::model_draw_gpu::ReceiverCache,
+    /// Reused staging allocations for retained vertex/uniform uploads.
+    upload_belt: wgpu::util::StagingBelt,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
     grid: StaticGrid,
@@ -452,6 +454,7 @@ impl World {
             textures: HashMap::new(),
             content_textures: HashMap::new(),
             receivers: Default::default(),
+            upload_belt: wgpu::util::StagingBelt::new(1024 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
@@ -1636,6 +1639,10 @@ impl World {
         frame: Frame,
         night: f32,
     ) {
+        let mut upload_encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("world model upload batch"),
+            });
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         let keep_unbounded = self.keep_unbounded;
@@ -1649,6 +1656,7 @@ impl World {
             textures,
             content_textures,
             receivers,
+            upload_belt,
             sampler,
             format,
             grid,
@@ -1656,6 +1664,11 @@ impl World {
             counters,
             ..
         } = self;
+        let mut upload = crate::model_receiver_gpu::UploadContext::new(
+            device,
+            &mut upload_encoder,
+            upload_belt,
+        );
         visible_slots.clear();
         candidate_slots.clear();
         for cell in model_cells.iter() {
@@ -1731,6 +1744,7 @@ impl World {
                 asset,
                 slot,
                 grid,
+                &mut upload,
                 sampler,
                 *format,
                 read,
@@ -1748,6 +1762,10 @@ impl World {
                 slot.draw = None;
             }
         }
+        drop(upload);
+        upload_belt.finish();
+        queue.submit(Some(upload_encoder.finish()));
+        upload_belt.recall();
     }
     /// Retail alpha insertion walk over this frame's alpha meshes. Ordering uses
     /// the eight transformed initial-AABB-corner distance; the per-mesh
@@ -2147,6 +2165,7 @@ fn draw_one(
     asset: &crate::model_asset::ModelAsset,
     slot: &mut Slot,
     grid: &StaticGrid,
+    upload: &mut crate::model_receiver_gpu::UploadContext<'_>,
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
@@ -2202,11 +2221,11 @@ fn draw_one(
     }
     if let Some(draw) = &mut slot.draw {
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            draw.update_posed(queue, asset, &posed.meshes, f)?;
+            draw.update_posed_staged(upload, asset, &posed.meshes, f)?;
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else {
-            draw.update_constants(queue, asset, f)?;
+            draw.update_constants_staged(upload, asset, f)?;
         }
         return Ok(());
     }
