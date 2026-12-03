@@ -1065,8 +1065,8 @@ impl Objects {
                 // Clone archive part handles once per asset batch, not once per
                 // 16-texture sub-batch in every worker. PCK payload reads are
                 // positional, so workers can safely share these handles.
-                let lit_parts = self.litfile.as_ref().map(SceneryArchive::parts);
-                let tex_parts = self.texfile.as_ref().map(SceneryArchive::parts);
+                let lit_parts = self.litfile.as_ref().map(|archive| archive.parts());
+                let tex_parts = self.texfile.as_ref().map(|archive| archive.parts());
                 let lit_layout = self.litfile.as_ref().map(|file| file.package().layout());
                 let tex_layout = self.texfile.as_ref().map(|file| file.package().layout());
                 let lit_available = lit_parts.is_some();
