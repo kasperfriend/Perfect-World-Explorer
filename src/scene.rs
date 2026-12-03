@@ -1,6 +1,12 @@
 //! ECWLD v12 scene blocks from the Perfect World client.
 //! Layout informed by https://forum.ragezone.com/threads/map-editor.1252114/
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
 #[derive(Clone, Debug)]
 pub struct TreeType {
     pub tree: String,
@@ -303,10 +309,92 @@ pub fn normalise_tree_name(name: &str) -> String {
     name.replace('\\', "/").to_lowercase()
 }
 
+const SCENE_CACHE_CAPACITY: usize = 8;
+
+struct CachedScene {
+    len: u64,
+    modified: Option<SystemTime>,
+    scene: Arc<Scene>,
+}
+
+#[derive(Default)]
+struct SceneCache {
+    entries: HashMap<PathBuf, CachedScene>,
+    lru: VecDeque<PathBuf>,
+}
+
+static SCENE_CACHE: OnceLock<Mutex<SceneCache>> = OnceLock::new();
+
 impl Scene {
     pub fn load(path: &Path) -> Result<Self, String> {
         let b = fs::read(path).map_err(|e| e.to_string())?;
         Self::parse(&b)
+    }
+
+    /// Parse an ECWLD only once per unchanged source file during this process.
+    /// Map switches often revisit a recently used instance; retaining the
+    /// immutable scene avoids rereading and reparsing thousands of placements.
+    pub fn load_cached(path: &Path) -> Result<Arc<Self>, String> {
+        let canonical = fs::canonicalize(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneCache::default()));
+        for _ in 0..2 {
+            let before = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            let before_len = before.len();
+            let before_modified = before.modified().ok();
+            {
+                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hit = cache.entries.get(&canonical).is_some_and(|entry| {
+                    entry.len == before_len && entry.modified == before_modified
+                });
+                if hit {
+                    let scene = Arc::clone(&cache.entries.get(&canonical).unwrap().scene);
+                    cache.lru.retain(|path| path != &canonical);
+                    cache.lru.push_back(canonical.clone());
+                    return Ok(scene);
+                }
+            }
+
+            let bytes = fs::read(&canonical).map_err(|error| error.to_string())?;
+            let after = fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            let after_len = after.len();
+            let after_modified = after.modified().ok();
+            if before_len != after_len || before_modified != after_modified {
+                continue;
+            }
+            let parsed = Arc::new(Self::parse(&bytes)?);
+            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.entries.get(&canonical) {
+                if entry.len == after_len && entry.modified == after_modified {
+                    let scene = Arc::clone(&entry.scene);
+                    cache.lru.retain(|path| path != &canonical);
+                    cache.lru.push_back(canonical.clone());
+                    return Ok(scene);
+                }
+            }
+            cache.entries.insert(
+                canonical.clone(),
+                CachedScene {
+                    len: after_len,
+                    modified: after_modified,
+                    scene: Arc::clone(&parsed),
+                },
+            );
+            cache.lru.retain(|path| path != &canonical);
+            cache.lru.push_back(canonical.clone());
+            while cache.entries.len() > SCENE_CACHE_CAPACITY {
+                if let Some(oldest) = cache.lru.pop_front() {
+                    cache.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            return Ok(parsed);
+        }
+        Err(format!(
+            "{} changed repeatedly while its ECWLD data was being read",
+            canonical.display()
+        ))
     }
     pub fn parse(b: &[u8]) -> Result<Self, String> {
         let version = match (u32at(b, 0), u32at(b, 4)) {
