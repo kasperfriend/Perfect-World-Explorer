@@ -2742,50 +2742,86 @@ fn gpu_pose_bounds(
     let mut world_min = glam::Vec3::splat(f32::INFINITY);
     let mut world_max = glam::Vec3::splat(f32::NEG_INFINITY);
     let mut found = false;
+
     for skin in &asset.skins {
         let palette = crate::skeleton_pose::palette(&skin.data, &asset.skeleton, pose).ok()?;
         for mesh in &skin.data.meshes {
-            let rigid = mesh.rigid_bone
+            let rigid = mesh
+                .rigid_bone
                 .map(|bone| crate::skeleton_pose::rigid_matrix(pose, bone))
-                .transpose().ok()?;
+                .transpose()
+                .ok()?;
             let mut min = glam::Vec3::splat(f32::INFINITY);
             let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+
             for vertex in &mesh.vertices {
-                if crate::model_asset::has_nonfinite_weights(vertex) { continue; }
+                if crate::model_asset::has_nonfinite_weights(vertex) {
+                    continue;
+                }
                 if rigid.is_none() {
-                    let implicit = 1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
-                    // The union of per-bone transformed AABBs contains all
-                    // weighted points when the four native weights are convex.
-                    if !implicit.is_finite() || implicit < 0.0
-                        || vertex.weights[..3].iter().any(|w| *w < 0.0 || *w > 1.0) {
+                    let implicit =
+                        1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
+                    // The union of per-bone transformed AABBs contains every
+                    // weighted point when the four native weights are convex.
+                    if !implicit.is_finite()
+                        || implicit < 0.0
+                        || vertex.weights[..3].iter().any(|w| *w < 0.0 || *w > 1.0)
+                    {
                         return None;
                     }
                 }
-                let p = glam::Vec3::from_array(vertex.position);
-                if !p.is_finite() { return None; }
-                min = min.min(p);
-                max = max.max(p);
+                let position = glam::Vec3::from_array(vertex.position);
+                if !position.is_finite() {
+                    return None;
+                }
+                min = min.min(position);
+                max = max.max(position);
             }
-            if !min.is_finite() || !max.is_finite() { continue; }
+
+            if !min.is_finite() || !max.is_finite() {
+                continue;
+            }
+
             if let Some(matrix) = rigid {
-                if !matrix.is_finite() { return None; }
-                for x in [min.x, max.x] { for y in [min.y, max.y] { for z in [min.z, max.z] {
-                    let p = matrix.transform_point3(glam::Vec3::new(x, y, z));
-                    if !p.is_finite() { return None; }
-                    world_min = world_min.min(p); world_max = world_max.max(p); found = true;
-                }}}}
+                if !matrix.is_finite() {
+                    return None;
+                }
+                for x in [min.x, max.x] {
+                    for y in [min.y, max.y] {
+                        for z in [min.z, max.z] {
+                            let point = matrix.transform_point3(glam::Vec3::new(x, y, z));
+                            if !point.is_finite() {
+                                return None;
+                            }
+                            world_min = world_min.min(point);
+                            world_max = world_max.max(point);
+                            found = true;
+                        }
+                    }
+                }
             } else {
                 for matrix in &palette {
-                    if !matrix.is_finite() { return None; }
-                    for x in [min.x, max.x] { for y in [min.y, max.y] { for z in [min.z, max.z] {
-                        let p = matrix.transform_point3(glam::Vec3::new(x, y, z));
-                        if !p.is_finite() { return None; }
-                        world_min = world_min.min(p); world_max = world_max.max(p); found = true;
-                    }}}}
+                    if !matrix.is_finite() {
+                        return None;
+                    }
+                    for x in [min.x, max.x] {
+                        for y in [min.y, max.y] {
+                            for z in [min.z, max.z] {
+                                let point = matrix.transform_point3(glam::Vec3::new(x, y, z));
+                                if !point.is_finite() {
+                                    return None;
+                                }
+                                world_min = world_min.min(point);
+                                world_max = world_max.max(point);
+                                found = true;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
     found.then_some((world_min.to_array(), world_max.to_array()))
 }
 fn world_bounds_disjoint(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
