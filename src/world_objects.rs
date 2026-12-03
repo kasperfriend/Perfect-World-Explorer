@@ -1896,7 +1896,7 @@ impl GpuPage {
         sampler: &wgpu::Sampler,
         normal: &wgpu::Buffer,
         reflected: &wgpu::Buffer,
-        page: Page,
+        mut page: Page,
     ) -> Self {
         assert!(
             page.shared_atlas.is_none(),
