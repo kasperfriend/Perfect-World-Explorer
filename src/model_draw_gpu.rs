@@ -6,6 +6,8 @@
 //! alpha meshes use the model's authored D3D8 blend factors and are submitted
 //! through the retail alpha insertion order by `world_models_gpu`. Hidden meshes
 //! are not submitted at all.
+use wgpu::util::DeviceExt;
+
 use crate::{
     model_asset::{ModelAsset, PosedMesh},
     model_draw, model_material, model_queue,
