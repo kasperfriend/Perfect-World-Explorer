@@ -928,6 +928,9 @@ impl Draw {
         self.instance_count.set(instances.len() as u32);
         Ok(())
     }
+    pub fn reset_instance_count(&self) {
+        self.instance_count.set(1);
+    }
     pub fn instance_count(&self) -> u32 {
         self.instance_count.get()
     }
