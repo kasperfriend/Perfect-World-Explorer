@@ -1406,12 +1406,28 @@ impl FrameGeneration {
         let present_started = std::time::Instant::now();
         let hr = unsafe { (*sc).Present(1, 0) };
         let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
-        if present_ms >= 1.0 {
-            crate::diag!(
-                TimingFrame,
-                "[FSR FG] DXGI Present CPU {:.2} ms",
-                present_ms
-            );
+        if present_ms >= 5.0 {
+            // Present can block on every vsynced frame; sample at most once
+            // every 60 frames so the diagnostic cannot become the bottleneck.
+            static LAST_PRESENT_LOG_FRAME: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(u64::MAX);
+            let last = LAST_PRESENT_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            if (last == u64::MAX || self.frame_index.saturating_sub(last) >= 60)
+                && LAST_PRESENT_LOG_FRAME
+                    .compare_exchange(
+                        last,
+                        self.frame_index,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                crate::diag!(
+                    TimingFrame,
+                    "[FSR FG] DXGI Present CPU {:.2} ms",
+                    present_ms
+                );
+            }
         }
         if hr < 0 {
             super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
