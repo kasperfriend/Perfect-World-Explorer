@@ -1392,10 +1392,7 @@ pub fn read_entry(f: &mut File, e: &Entry) -> Result<Vec<u8>, String> {
 /// Read a bounded set of entries from one archive. Large reads are queued
 /// together on DirectStorage when available; ordinary positioned I/O remains
 /// the correctness-preserving fallback for every failed batch.
-fn inflate_entries_parallel(
-    entries: &[&Entry],
-    raw: Vec<Vec<u8>>,
-) -> Result<Vec<Vec<u8>>, String> {
+fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
     if entries.len() != raw.len() {
         return Err("PCK batch entry/data count mismatch".into());
     }
@@ -1478,9 +1475,9 @@ fn read_entry_range(
         let piece = (0..layout.len())
             .rev()
             .find(|&i| {
-                layout.start_of(i).is_some_and(|start| {
-                    cursor >= start && cursor < start + first_and_rest[i].1
-                })
+                layout
+                    .start_of(i)
+                    .is_some_and(|start| cursor >= start && cursor < start + first_and_rest[i].1)
             })
             .ok_or_else(|| {
                 format!(
@@ -1613,7 +1610,8 @@ pub fn read_entries_in(
                         .enumerate()
                     {
                         if !used_direct_storage {
-                            if let Err(error) = read_entry_range(first_and_rest, layout, entry, bytes)
+                            if let Err(error) =
+                                read_entry_range(first_and_rest, layout, entry, bytes)
                             {
                                 read_errors.lock().unwrap()[first_entry + offset] = Some(error);
                             }
@@ -1622,7 +1620,13 @@ pub fn read_entries_in(
                 });
             }
         });
-        if let Some(error) = read_errors.into_inner().unwrap().into_iter().flatten().next() {
+        if let Some(error) = read_errors
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+        {
             return Err(error.into());
         }
     } else {
@@ -1630,9 +1634,8 @@ pub fn read_entries_in(
             entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
         {
             if !used_direct_storage {
-                read_entry_range(first_and_rest, layout, entry, bytes).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::Other, error)
-                })?;
+                read_entry_range(first_and_rest, layout, entry, bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
             }
         }
     }
@@ -1814,8 +1817,8 @@ mod tests {
         let file = File::open(&path).unwrap();
         let parts = vec![(file, archive.len() as u64)];
         let references: Vec<&Entry> = entries.iter().collect();
-        let decoded = read_entries_in(&parts, &Layout::single(archive.len() as u64), &references)
-            .unwrap();
+        let decoded =
+            read_entries_in(&parts, &Layout::single(archive.len() as u64), &references).unwrap();
         assert_eq!(decoded, payloads);
         drop(parts);
         std::fs::remove_file(path).unwrap();
