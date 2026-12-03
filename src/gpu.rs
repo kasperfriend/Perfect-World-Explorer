@@ -3770,7 +3770,6 @@ impl Renderer {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let model_device = std::sync::Arc::clone(&device);
             let model_format = format;
-            let model_assets = std::mem::take(&mut t.models);
             let model_element = t.element.clone();
             let model_scene = std::sync::Arc::clone(&t.scene);
             let texture_pool = std::sync::Arc::clone(&shared.model_texture_pool);
@@ -3778,6 +3777,37 @@ impl Renderer {
             std::thread::Builder::new()
                 .name("world-model-gpu-init".into())
                 .spawn(move || {
+                    // Parse the EC model/skin/skeleton dependencies on this
+                    // same worker as their GPU uploads. They are optional for
+                    // the first terrain frame, so they must not hold up the
+                    // main map-preparation thread either.
+                    let placements: Vec<_> = model_scene
+                        .blocks
+                        .iter()
+                        .flat_map(|block| block.models.iter().cloned())
+                        .collect();
+                    let model_assets = match crate::world_models::Assets::open(
+                        &model_element,
+                        placements.clone(),
+                    ) {
+                        Ok(assets) => assets,
+                        Err(error) => {
+                            eprintln!("World model asset preparation failed: {error}");
+                            crate::world_models::Assets::load_with(
+                                placements,
+                                |_| Err(error.clone()),
+                            )
+                        }
+                    };
+                    eprintln!(
+                        "Prepared {} EC model assets for {} placements; {} unloaded",
+                        model_assets.assets.len(),
+                        model_assets.instances.len(),
+                        model_assets.unloaded.len()
+                    );
+                    for failure in &model_assets.failures {
+                        eprintln!("EC model dependency: {failure}");
+                    }
                     let mut world = match crate::world_models_gpu::World::new_with_resources(
                         &model_device,
                         model_format,
