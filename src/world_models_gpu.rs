@@ -1925,11 +1925,15 @@ impl World {
         // `draw_models` already performed bounds/frustum/failure checks and
         // rebuilt this dense list for the current view. Avoid walking every
         // resident slot again in each colour pass.
+        let mut last_opaque_receiver = None;
         for &slot_index in &self.visible_slots {
             if let Some(draw) = self.slots[slot_index].draw.as_ref() {
-                draw.draw_opaque(pass);
+                let receiver = draw.opaque_receiver_key();
+                draw.draw_opaque_with_pipeline(pass, last_opaque_receiver != Some(receiver));
+                last_opaque_receiver = Some(receiver);
             }
         }
+        let mut last_alpha_receiver = None;
         for candidate in &self.alpha {
             let slot = &self.slots[candidate.slot];
             if !slot.visible {
@@ -1939,7 +1943,14 @@ impl World {
                 continue;
             }
             if let Some(draw) = slot.draw.as_ref() {
-                draw.draw_alpha_mesh(pass, candidate.mesh);
+                if let Some(receiver) = draw.alpha_receiver_key() {
+                    draw.draw_alpha_mesh_with_pipeline(
+                        pass,
+                        candidate.mesh,
+                        last_alpha_receiver != Some(receiver),
+                    );
+                    last_alpha_receiver = Some(receiver);
+                }
             }
         }
         // Blended effect quads last, after the opaque models and the alpha meshes,
