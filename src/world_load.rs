@@ -217,10 +217,10 @@ mod tests {
                 match world_id {
                     // Model decoding, stitching or renderer creation can fail
                     // after the terrain itself has loaded.
-                    "instance-01" => Err::<(&str, Option<String>), _>(
+                    "instance-01" => Err::<(String, Option<String>), _>(
                         "renderer preparation failed".into(),
                     ),
-                    "world" => Ok((world_id, notice)),
+                    "world" => Ok((world_id.to_string(), notice)),
                     _ => Err("unexpected world".into()),
                 }
             },
