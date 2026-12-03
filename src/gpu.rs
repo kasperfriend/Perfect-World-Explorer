@@ -8572,8 +8572,8 @@ pub fn run(
             last_gpu_load_mark = now;
         }};
     }
-    let current_map = t.map.clone();
-    let map_dir = t.map_dir.clone();
+    let mut current_map = t.map.clone();
+    let mut map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
     let startup_notice = t.startup_notice.clone();
     let mut catalog = crate::world_catalog::discover(&t.element);
@@ -8860,8 +8860,8 @@ pub fn run(
         } else {
             None
         };
-    let zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
-    let ui_zones = crate::music::Zones::open(&zones_path).ok();
+    let mut zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
+    let mut ui_zones = crate::music::Zones::open(&zones_path).ok();
     let mut music = crate::music::MusicPlayer::new_for_map(&t.element, &zones_path);
     let mut ambience = crate::music::AmbiencePlayer::new_for_map(&t.element, &zones_path);
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
@@ -8876,8 +8876,8 @@ pub fn run(
         }
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
-    let water_areas = t.water.clone();
-    let environments = t.environments.clone();
+    let mut water_areas = t.water.clone();
+    let mut environments = t.environments.clone();
     let mut fog_transition =
         crate::environment::FogTransition::new(&environments, camera.pos.to_array());
     let mut regional_streaming = environments.streaming();
@@ -8888,14 +8888,14 @@ pub fn run(
             camera.pos.to_array(),
         )
     });
-    let whole_element = t.element.clone();
-    let map_space = crate::navigation::MapSpace {
+    let mut whole_element = t.element.clone();
+    let mut map_space = crate::navigation::MapSpace {
         width: t.width,
         height: t.height,
         spacing: t.grid_spacing,
         heights: t.heights.clone(),
     };
-    let whole_ornaments = t.objects.ornaments.clone();
+    let mut whole_ornaments = t.objects.ornaments.clone();
     renderer.modules = crate::modules::Modules::new(
         whole_element.clone(),
         map_dir.clone(),
@@ -8923,7 +8923,7 @@ pub fn run(
         models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
     }
     let destinations_path = crate::world_catalog::named_file(&map_dir, "world_targets.txt");
-    let destinations: Result<Vec<crate::navigation::Destination>, String> =
+    let mut destinations: Result<Vec<crate::navigation::Destination>, String> =
         match crate::navigation::destinations_for_world(
             &destinations_path,
             &current_map.instance_ids,
@@ -8981,7 +8981,7 @@ pub fn run(
         parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
-    let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
+    let (mut width, mut height, mut spacing) = (t.width, t.height, t.grid_spacing);
     // The request carries the grass-atlas signature the renderer holds. The
     // worker is what decides whether the rebuilt atlas differs, and it can only
     // know that from the renderer: the pixels and their mip tiles are the
@@ -9047,12 +9047,12 @@ pub fn run(
     let terrain_aspect = (width as f32 / height.max(1) as f32).clamp(0.1, 10.);
     let catalog_aspect =
         (current_map.cols.max(1) as f32 / current_map.rows.max(1) as f32).clamp(0.1, 10.);
-    let map_aspect = if catalog_aspect.is_finite() {
+    let mut map_aspect = if catalog_aspect.is_finite() {
         catalog_aspect
     } else {
         terrain_aspect
     };
-    let (full_map_width, full_map_height) = if map_aspect >= 1. {
+    let (mut full_map_width, mut full_map_height) = if map_aspect >= 1. {
         (
             1408u32,
             ((1408f32 / map_aspect).round() as u32).clamp(256, 1408),
@@ -9063,7 +9063,7 @@ pub fn run(
             1408u32,
         )
     };
-    let full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+    let mut full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
         renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("selected-world overhead map"),
             size: wgpu::Extent3d {
@@ -9080,10 +9080,10 @@ pub fn run(
         }),
         crate::mem_stats::Category::RenderTarget,
     );
-    let full_map_view = full_map_texture.create_view(&Default::default());
-    let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-    let full_map_depth = full_depth_tex.create_view(&Default::default());
-    let full_map_id = egui_renderer.register_native_texture(
+    let mut full_map_view = full_map_texture.create_view(&Default::default());
+    let mut full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+    let mut full_map_depth = full_depth_tex.create_view(&Default::default());
+    let mut full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
         &full_map_view,
         wgpu::FilterMode::Linear,
@@ -9126,7 +9126,7 @@ pub fn run(
     let mut world_change_error: Option<String> = None;
     let mut selected_world_ui = current_map.id.clone();
     let mut prefetch_selection = current_map.id.clone();
-    let map_zone = current_map.id.clone();
+    let mut map_zone = current_map.id.clone();
     let mut handoff_files: Option<crate::world_handoff::Files> = None;
     // The picture and DirectStorage readout the in-viewer loading overlay shows
     // while a replacement world starts. Built on the change, then only the bar
