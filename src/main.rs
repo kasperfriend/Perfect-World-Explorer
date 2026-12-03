@@ -1200,34 +1200,29 @@ pub(crate) fn terrain(
     let (world_scene, cloud_surface) = std::thread::scope(|scope| {
         let scene_task = scope.spawn(|| scene::Scene::load_cached(&scene_path));
         let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
-            match fs::read(&cloud_path) {
-                Ok(bytes) => {
-                    let cloud = cloud_surface::parse(&bytes)
-                        .map_err(|e| format!("{}: {e}", cloud_path.display()))?;
-                    let (cell_count, vertex_count, group_count, index_count) =
-                        cloud.cells.iter().flatten().fold(
-                            (0usize, 0usize, 0usize, 0usize),
-                            |(cells, vertices, groups, indices), cell| {
-                                (
-                                    cells + usize::from(!cell.vertices.is_empty()),
-                                    vertices + cell.vertices.len(),
-                                    groups + cell.groups.len(),
-                                    indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
-                                )
-                            },
-                        );
-                    eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
-                    Ok(Some(std::sync::Arc::new(cloud)))
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!(
-                        "{} unavailable; native cloud surface omitted",
-                        cloud_path.display()
+            let cloud = cloud_surface::CloudSurface::load_cached(&cloud_path)
+                .map_err(|error| format!("{}: {error}", cloud_path.display()))?;
+            if let Some(cloud) = cloud.as_ref() {
+                let (cell_count, vertex_count, group_count, index_count) =
+                    cloud.cells.iter().flatten().fold(
+                        (0usize, 0usize, 0usize, 0usize),
+                        |(cells, vertices, groups, indices), cell| {
+                            (
+                                cells + usize::from(!cell.vertices.is_empty()),
+                                vertices + cell.vertices.len(),
+                                groups + cell.groups.len(),
+                                indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
+                            )
+                        },
                     );
-                    Ok(None)
-                }
-                Err(error) => Err(format!("{}: {error}", cloud_path.display())),
+                eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
+            } else {
+                eprintln!(
+                    "{} unavailable; native cloud surface omitted",
+                    cloud_path.display()
+                );
             }
+            Ok(cloud)
         });
         let scene = scene_task
             .join()
