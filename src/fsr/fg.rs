@@ -1204,8 +1204,7 @@ impl FrameGeneration {
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
-        let timing_enabled =
-            crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         let finish_started = timing_enabled.then(std::time::Instant::now);
         // Only the legacy in-composition path registers a UI resource for the
         // swapchain to blend; the default path hands FFX `HUDLessColor` and lets
@@ -1243,8 +1242,8 @@ impl FrameGeneration {
         // list is reusable; measure that separately from SDK dispatch and Present.
         let ring_acquire_started = timing_enabled.then(std::time::Instant::now);
         let slot_index = self.ring.acquire("FSR FG")?;
-        let ring_acquire_ms = ring_acquire_started
-            .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
+        let ring_acquire_ms =
+            ring_acquire_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
         let list = &mut self.ring.slot_mut(slot_index).list;
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(
@@ -1288,8 +1287,8 @@ impl FrameGeneration {
         list.resource_barrier(&restore);
         let ring_retire_started = timing_enabled.then(std::time::Instant::now);
         self.ring.retire(slot_index, &self.queue, "FSR FG")?;
-        let ring_retire_ms = ring_retire_started
-            .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
+        let ring_retire_ms =
+            ring_retire_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
 
         // --- Legacy path only: register the UI so the swapchain blends it.
         let ui_resource = if ui_visible {
