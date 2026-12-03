@@ -36,7 +36,7 @@ static MODEL_ASSET_CACHE: OnceLock<Mutex<AssetCache>> = OnceLock::new();
 
 fn model_asset_size(asset: &ModelAsset) -> usize {
     fn add_string(total: &mut usize, value: &str) {
-        *total = total.saturating_add(value.capacity());
+        *total = total.saturating_add(value.len());
     }
     let mut bytes = std::mem::size_of::<ModelAsset>();
 
