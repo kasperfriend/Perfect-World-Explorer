@@ -28,7 +28,7 @@ const CATALOG_EFFECT_IDENTITY: u64 = 3 << 40;
 /// Maximum first-time receiving-model draws initialized across all views in a frame.
 const MAX_NEW_MODEL_DRAWS_PER_FRAME: usize = 4;
 /// Small batches let workers balance models with different mesh/rig costs.
-const POSE_WORK_CHUNK: usize = 8;
+const POSE_WORK_CHUNK: usize = 4;
 const MAX_MODEL_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
 const MAX_MODEL_TEXTURE_UPLOAD_BYTES_PER_FRAME: u64 = 16 * 1024 * 1024;
 const MAX_READY_MODEL_TEXTURES: usize = 8;
