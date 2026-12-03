@@ -1833,14 +1833,17 @@ impl World {
                 cursor += 1;
                 continue;
             };
-            let Some(base_bounds) = leader_slot
+            let base_bounds = match leader_slot
                 .posed
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
                 .and_then(|posed| posed.world_bounds)
-            else {
-                cursor += 1;
-                continue;
+            {
+                Some(bounds) => bounds,
+                None => {
+                    cursor += 1;
+                    continue;
+                }
             };
             let mut batch_bounds = vec![base_bounds];
             let end_limit = (cursor + crate::model_receiver_gpu::InstanceData::CAPACITY)
