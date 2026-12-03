@@ -210,16 +210,15 @@ impl FsrMotionVectorPass {
         &self.params
     }
 
-    /// Return an owned handle to the cached group. The cached object is retained
-    /// by the pass; cloning the wgpu handle avoids holding a mutable borrow of
-    /// the pass while the render pass also reads its pipeline.
-    pub(crate) fn bind_group(
+    /// Create the group once for the input targets owned by this FSR FG
+    /// context. The owner recreates the context when the input textures resize.
+    pub(crate) fn ensure_bind_group(
         &mut self,
         device: &wgpu::Device,
         depth: &wgpu::Texture,
         object_mv: &wgpu::TextureView,
         object_coverage: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
+    ) {
         if self.cached_bind_group.is_none() {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::All,
@@ -249,10 +248,13 @@ impl FsrMotionVectorPass {
             });
             self.cached_bind_group = Some(bind_group);
         }
+    }
+
+    /// Borrow the retained group after ensure_bind_group has populated it.
+    pub(crate) fn cached_bind_group(&self) -> &wgpu::BindGroup {
         self.cached_bind_group
             .as_ref()
             .expect("bind group is created when the FSR FG context is first prepared")
-            .clone()
     }
 }
 
