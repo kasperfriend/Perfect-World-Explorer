@@ -1,7 +1,12 @@
 //! Retain ECWLD model placements and shared model dependencies. Loading an
 //! asset does not choose an action namespace or invent an animation schedule.
 use crate::{ecmodel, model_asset::ModelAsset, scene::SceneModel};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
 
 pub struct Instance {
     pub placement: SceneModel,
@@ -11,9 +16,151 @@ pub struct Instance {
     pub action: Option<usize>,
     pub playback: Result<crate::model_playback::Playback, String>,
 }
+const MODEL_ASSET_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+
+struct AssetCacheEntry {
+    asset: Arc<ModelAsset>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct AssetCache {
+    entries: HashMap<String, AssetCacheEntry>,
+    lru: BTreeSet<(u64, String)>,
+    bytes: usize,
+    clock: u64,
+}
+
+static MODEL_ASSET_CACHE: OnceLock<Mutex<AssetCache>> = OnceLock::new();
+
+fn model_asset_size(asset: &ModelAsset) -> usize {
+    let mut bytes = std::mem::size_of::<ModelAsset>();
+    for skin in &asset.skins {
+        bytes = bytes.saturating_add(skin.path.capacity());
+        for mesh in &skin.data.meshes {
+            bytes = bytes
+                .saturating_add(mesh.name.capacity())
+                .saturating_add(mesh.vertices.capacity().saturating_mul(
+                    std::mem::size_of::<crate::skin::Vertex>(),
+                ))
+                .saturating_add(mesh.indices.capacity().saturating_mul(
+                    std::mem::size_of::<u16>(),
+                ));
+        }
+    }
+    for bone in &asset.skeleton.bones {
+        bytes = bytes
+            .saturating_add(bone.name.capacity())
+            .saturating_add(bone.children.capacity().saturating_mul(
+                std::mem::size_of::<i32>(),
+            ));
+    }
+    for track_set in asset.tracks.iter().flatten() {
+        bytes = bytes.saturating_add(
+            track_set.tracks.capacity().saturating_mul(
+                std::mem::size_of::<crate::animation::BoneTrack>(),
+            ),
+        );
+        for track in &track_set.tracks {
+            bytes = bytes
+                .saturating_add(track.position.keys.capacity().saturating_mul(
+                    std::mem::size_of::<[f32; 3]>(),
+                ))
+                .saturating_add(track.position.frames.capacity().saturating_mul(
+                    std::mem::size_of::<f32>(),
+                ))
+                .saturating_add(track.rotation.keys.capacity().saturating_mul(
+                    std::mem::size_of::<[f32; 4]>(),
+                ))
+                .saturating_add(track.rotation.frames.capacity().saturating_mul(
+                    std::mem::size_of::<f32>(),
+                ));
+        }
+    }
+    bytes
+}
+
+fn model_archive_namespace(element: &Path) -> Result<String, String> {
+    let archive = std::fs::canonicalize(element.join("models.pck"))
+        .map_err(|error| format!("models.pck: {error}"))?;
+    let mut parts = vec![archive.clone()];
+    let stem = archive.file_stem().ok_or("models.pck has no file stem")?.to_os_string();
+    let parent = archive.parent().ok_or("models.pck has no parent directory")?;
+    for index in 0usize.. {
+        let mut name = stem.clone();
+        name.push(if index == 0 { ".pkx".to_string() } else { format!(".pkx{index}") });
+        let part = parent.join(name);
+        if !part.exists() {
+            break;
+        }
+        parts.push(part);
+    }
+    let mut identity = String::new();
+    for path in parts {
+        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        use std::fmt::Write as _;
+        write!(
+            &mut identity,
+            "{}:{}:{}:{};",
+            path.to_string_lossy(),
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos()
+        )
+        .expect("writing archive identity to String cannot fail");
+    }
+    Ok(identity)
+}
+
+fn asset_cache_get(key: &str) -> Option<Arc<ModelAsset>> {
+    let cache = MODEL_ASSET_CACHE.get()?;
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    let (previous, asset) = {
+        let entry = cache.entries.get(key)?;
+        (entry.last_used, Arc::clone(&entry.asset))
+    };
+    cache.lru.remove(&(previous, key.to_string()));
+    if let Some(entry) = cache.entries.get_mut(key) {
+        entry.last_used = clock;
+    }
+    cache.lru.insert((clock, key.to_string()));
+    Some(asset)
+}
+
+fn asset_cache_insert(key: String, asset: Arc<ModelAsset>) {
+    let bytes = model_asset_size(&asset);
+    if bytes == 0 || bytes > MODEL_ASSET_CACHE_BUDGET {
+        return;
+    }
+    let cache = MODEL_ASSET_CACHE.get_or_init(|| Mutex::new(AssetCache::default()));
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    while cache.bytes.saturating_add(bytes) > MODEL_ASSET_CACHE_BUDGET {
+        let Some((last_used, oldest)) = cache.lru.iter().next().cloned() else {
+            break;
+        };
+        cache.lru.remove(&(last_used, oldest.clone()));
+        if let Some(entry) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+        }
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let last_used = cache.clock;
+    cache.bytes = cache.bytes.saturating_add(bytes);
+    cache.lru.insert((last_used, key.clone()));
+    cache.entries.insert(key, AssetCacheEntry { asset, bytes, last_used });
+}
+
 #[derive(Default)]
 pub struct Assets {
-    pub assets: Vec<ModelAsset>,
+    pub assets: Vec<Arc<ModelAsset>>,
     pub instances: Vec<Instance>,
     pub failures: Vec<String>,
     pub unloaded: Vec<SceneModel>,
@@ -23,7 +170,15 @@ impl Assets {
     /// meshes. A failed shared asset is read once, not retried per placement.
     pub fn load_with(
         placements: Vec<SceneModel>,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Self {
+        Self::load_with_namespace(placements, read, None)
+    }
+
+    fn load_with_namespace(
+        placements: Vec<SceneModel>,
         mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        namespace: Option<&str>,
     ) -> Self {
         let mut result = Self {
             assets: vec![],
@@ -31,26 +186,37 @@ impl Assets {
             failures: vec![],
             unloaded: vec![],
         };
-        let mut cache: HashMap<String, Option<usize>> = HashMap::new();
+        let mut map_assets: HashMap<String, Option<usize>> = HashMap::new();
         let mut tracks = crate::model_asset::TrackCache::default();
         result.instances.reserve(placements.len());
         for placement in placements {
             let path = ecmodel::normalize(&placement.path);
-            let asset = if let Some(index) = cache.get(&path) {
+            let asset = if let Some(index) = map_assets.get(&path) {
                 *index
             } else {
-                let index = match ModelAsset::load_cached(&path, &mut read, &mut tracks) {
+                let key = namespace.map(|namespace| format!("{namespace}{path}"));
+                let loaded = key
+                    .as_deref()
+                    .and_then(asset_cache_get)
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        ModelAsset::load_cached(&path, &mut read, &mut tracks).map(Arc::new)
+                    });
+                let index = match loaded {
                     Ok(asset) => {
+                        if let Some(key) = key {
+                            asset_cache_insert(key, Arc::clone(&asset));
+                        }
                         let index = result.assets.len();
                         result.assets.push(asset);
                         Some(index)
                     }
-                    Err(e) => {
-                        result.failures.push(e);
+                    Err(error) => {
+                        result.failures.push(error);
                         None
                     }
                 };
-                cache.insert(path, index);
+                map_assets.insert(path, index);
                 index
             };
             if let Some(asset) = asset {
@@ -58,22 +224,19 @@ impl Assets {
                     .descriptor
                     .scene_action(&placement.action);
                 let playback = crate::model_playback::Playback::new(&result.assets[asset], action);
-                result.instances.push(Instance {
-                    placement,
-                    asset,
-                    action,
-                    playback,
-                });
+                result.instances.push(Instance { placement, asset, action, playback });
             } else {
                 result.unloaded.push(placement);
             }
         }
         result
     }
+
     pub fn open(element: &Path, placements: Vec<SceneModel>) -> Result<Self, String> {
         if placements.is_empty() {
             return Ok(Self::load_with(placements, |_| unreachable!()));
         }
+        let namespace = model_archive_namespace(element)?;
         let mut package = crate::pck::Package::open(&element.join("models.pck"))
             .map_err(|e| format!("models.pck: {e}"))?;
         let dir = package.directory()?;
@@ -84,12 +247,16 @@ impl Assets {
                 return Err(format!("duplicate normalized models.pck entry: {name}"));
             }
         }
-        Ok(Self::load_with(placements, |path| {
-            let entry = entries
-                .get(path)
-                .ok_or_else(|| format!("missing models.pck entry: {path}"))?;
-            package.read(entry)
-        }))
+        Ok(Self::load_with_namespace(
+            placements,
+            |path| {
+                let entry = entries
+                    .get(path)
+                    .ok_or_else(|| format!("missing models.pck entry: {path}"))?;
+                package.read(entry)
+            },
+            Some(&namespace),
+        ))
     }
 }
 /// 1.4.2 0x6d4304 -> 0x7b0d60 -> 0x788960. Normalize forward/up
