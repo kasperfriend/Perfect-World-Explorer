@@ -269,7 +269,8 @@ pub struct World {
     keep_unbounded: bool,
     slots: Vec<Slot>,
     /// Dense draw list rebuilt with the current view's culling result.
-    /// Secondary passes iterate only visible slots instead of rescanning every resident.
+    /// Secondary passes iterate only visible slots instead of rescanning every
+    /// resident.
     visible_slots: Vec<usize>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: HashMap<
@@ -1627,7 +1628,12 @@ impl World {
             ..
         } = self;
         visible_slots.clear();
-        for (slot_index, (instance, slot)) in assets.instances.iter().zip(slots.iter_mut()).enumerate() {
+        for (slot_index, (instance, slot)) in assets
+            .instances
+            .iter()
+            .zip(slots.iter_mut())
+            .enumerate()
+        {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 slot.visible = false;
                 if !keep_unbounded {
@@ -1857,7 +1863,11 @@ impl World {
         // rebuilt this dense list for the current view. Avoid walking every
         // resident slot again in each colour pass.
         for &slot_index in &self.visible_slots {
-            if let Some(draw) = self.slots.get(slot_index).and_then(|slot| slot.draw.as_ref()) {
+            if let Some(draw) = self
+                .slots
+                .get(slot_index)
+                .and_then(|slot| slot.draw.as_ref())
+            {
                 draw.draw_opaque(pass);
             }
         }
