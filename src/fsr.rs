@@ -220,6 +220,10 @@ mod fg_stub {
             false
         }
 
+        /// The non-Windows stub never creates an FSR context, so there is no
+        /// active session to stop or log.
+        pub(crate) fn log_stop_reason(&mut self, _reason: &str) {}
+
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             _device: &wgpu::Device,
