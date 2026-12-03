@@ -479,10 +479,24 @@ impl RegionResidency {
             let max_radius = block.max_radius[q];
             // If no entry in this cell is resident and even its closest point
             // is beyond every class's load radius, skip all per-entry work.
-            if block.resident_count == 0
-                && min_distance_sq > max_radius * max_radius
-            {
+            if block.resident_count == 0 && min_distance_sq > max_radius * max_radius {
                 self.distance_culls += block.entries.len();
+                continue;
+            }
+            // A cell wholly beyond the widest eviction radius cannot retain
+            // any entry. Remove its resident IDs in one block pass without
+            // calculating an exact distance for every placement.
+            if block.resident_count != 0
+                && min_distance_sq > (max_radius + margin) * (max_radius + margin)
+            {
+                for &(index, _, _) in &block.entries {
+                    if self.resident.remove(&index) {
+                        self.evictions += 1;
+                    } else {
+                        self.distance_culls += 1;
+                    }
+                }
+                block.resident_count = 0;
                 continue;
             }
             for &(index, class, center) in &block.entries {
