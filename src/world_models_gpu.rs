@@ -412,9 +412,9 @@ impl Default for PoseWorkerPool {
 
 impl Drop for PoseWorkerPool {
     fn drop(&mut self) {
-        for worker in &self.workers { let _ = worker.sender.send(None); }
+        for worker in &self.workers { drop(worker.sender.send(None)); }
         for worker in &mut self.workers {
-            if let Some(handle) = worker.handle.take() { let _ = handle.join(); }
+            if let Some(handle) = worker.handle.take() { drop(handle.join()); }
         }
     }
 }
