@@ -776,7 +776,7 @@ impl World {
     /// Attach an arbitrary root reader (diagnostics and GPU regressions).
     pub fn attach_gfx_reader(
         &mut self,
-        read: impl FnMut(&str) -> Result<String, String> + 'static,
+        read: impl FnMut(&str) -> Result<String, String> + Send + 'static,
     ) {
         self.owners.set_reader(read);
     }
