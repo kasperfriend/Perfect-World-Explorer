@@ -1344,6 +1344,9 @@ struct MeshData {
     /// Layout signature of each streamed scenery page, in page order. An
     /// unchanged page is a page whose atlas and geometry the renderer can keep.
     local_page_keys: Vec<u64>,
+    /// Pre-pack signatures paired with local_page_keys. The next window update
+    /// uses these to avoid rebuilding atlas pixels and meshes for unchanged pages.
+    local_page_source_keys: Vec<u64>,
     /// Stable pre-pack key for the current visible local scenery content.
     local_scenery_key: u64,
     /// True when the key matches the resident GPU pages and packing was skipped.
@@ -1630,6 +1633,84 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
 /// process-local key needs placement transforms, model/mesh identifiers and
 /// source texture identities. Avoid walking every mesh vertex and index during
 /// each terrain-window update merely to confirm that the GPU page is unchanged.
+fn local_page_source_key(
+    t: &Terrain,
+    ornament_ids: &[usize],
+    texture_slots: &HashMap<String, (usize, crate::texture_atlas::Slot)>,
+    page_index: usize,
+) -> u64 {
+    let mut key = crate::texture_atlas::LayoutKey::new();
+    let mut page_textures: Vec<_> = texture_slots
+        .iter()
+        .filter(|(_, (index, _))| *index == page_index)
+        .map(|(name, (_, slot))| (name.clone(), *slot))
+        .collect();
+    page_textures.sort_by(|a, b| a.0.cmp(&b.0));
+    key.usize(page_textures.len());
+    for (name, slot) in page_textures {
+        key.slot(&name, slot);
+        if let Some(content) = t.objects.texture_key(&name) {
+            key.byte(1);
+            key.bytes(&content.to_le_bytes());
+        } else {
+            key.byte(0);
+        }
+        if let Some(image) = t.objects.texture(&name) {
+            key.usize(image.width);
+            key.usize(image.height);
+        }
+    }
+
+    for &id in ornament_ids {
+        let Some(ornament) = t.objects.ornaments.get(id) else {
+            continue;
+        };
+        let Some(model) = t.objects.get(id) else {
+            continue;
+        };
+        let page_meshes: Vec<_> = model.meshes.iter().filter(|mesh| {
+            texture_slots
+                .get(&mesh.texture.to_lowercase())
+                .is_some_and(|(index, _)| *index == page_index)
+        }).collect();
+        if page_meshes.is_empty() {
+            continue;
+        }
+        key.usize(id);
+        key.usize(ornament.export_id as usize);
+        key.usize(ornament.offset as usize);
+        key.usize(ornament.extra as usize);
+        key.bytes(ornament.path.as_bytes());
+        key.byte(0xfe);
+        key.bytes(ornament.map_id.as_bytes());
+        for value in ornament.position.into_iter()
+            .chain(ornament.direction)
+            .chain(ornament.up)
+            .chain(model.position)
+            .chain(model.direction)
+            .chain(model.up)
+            .chain(model.scale)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+        key.usize(page_meshes.len());
+        for mesh in page_meshes {
+            key.bytes(mesh.name.as_bytes());
+            key.byte(0xfd);
+            key.usize(mesh.version as usize);
+            let texture = mesh.texture.to_lowercase();
+            key.bytes(texture.as_bytes());
+            key.byte(0xfc);
+            key.byte(u8::from(
+                mesh.material.as_ref().is_some_and(|material| material.two_sided),
+            ));
+            key.usize(mesh.vertices.len());
+            key.usize(mesh.indices.len());
+        }
+    }
+    key.value().max(1)
+}
+
 fn local_scenery_source_key(
     t: &Terrain,
     ornament_ids: &[usize],
@@ -1730,6 +1811,7 @@ fn build(
     // tens of megabytes of unused atlas.
     skip_local_scenery: bool,
     local_scenery_hint: u64,
+    local_page_cache_hint: &[(u64, u64)],
 ) -> Result<MeshData, String> {
     if vegetation_authored_mips {
         static WARN: std::sync::Once = std::sync::Once::new();
@@ -2897,6 +2979,8 @@ struct Renderer {
     /// Layout signature of each element of `local_pages`, so an update can keep
     /// the pages whose content did not change instead of re-uploading them.
     local_page_keys: Vec<u64>,
+    /// Per-page signatures calculated before packing the source textures/meshes.
+    local_page_source_keys: Vec<u64>,
     /// Pre-pack key for the current local scenery GPU pages (zero when whole-world
     /// pages own the scenery or no local pages are resident).
     local_scenery_key: u64,
