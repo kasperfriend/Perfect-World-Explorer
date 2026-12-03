@@ -2773,6 +2773,7 @@ fn build(
         grass_atlas_key,
         grass_atlas_changed,
         local_page_keys,
+        local_page_source_keys,
         local_scenery_key,
         local_scenery_unchanged,
         center: (bx, by),
@@ -3818,6 +3819,7 @@ impl Renderer {
             object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
+        let local_page_source_keys = m.local_page_source_keys;
         let local_atlas_pool = std::sync::Arc::clone(&shared.local_atlas_pool);
         let mut atlas_pool = local_atlas_pool
             .lock()
@@ -3995,6 +3997,7 @@ impl Renderer {
             local_pages,
             local_atlas_pool,
             local_page_keys,
+            local_page_source_keys,
             local_scenery_key: m.local_scenery_key,
             world_pages: Vec::new(),
             world_draw_cmds: std::array::from_fn(|_| {
@@ -4608,6 +4611,7 @@ impl Renderer {
                 .map(|page| page.expect("every local scenery page was kept or uploaded"))
                 .collect();
             self.local_page_keys = keys;
+            self.local_page_source_keys = std::mem::take(&mut m.local_page_source_keys);
         }
         self.local_scenery_key = if m.local_scenery_skipped {
             0
@@ -8446,7 +8450,7 @@ impl ThroughputSampler {
 /// Worker channels for rebuilding the current map's resident terrain window.
 /// foreground owner and keeps its own files/focus state; the child only
 /// publishes progress, its HWND, and readiness after a usable frame.
-type StreamRequest = (f32, f32, DetailSettings, u64, bool, u64);
+type StreamRequest = (f32, f32, DetailSettings, u64, bool, u64, Vec<(u64, u64)>);
 
 fn start_world_streamer(
     mut terrain: crate::Terrain,
@@ -8464,8 +8468,15 @@ fn start_world_streamer(
         .name("world-streaming".into())
         .spawn(move || {
             let mut residency = crate::terrain_residency::Residency::default();
-            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery, local_scenery_hint)) =
-                request_rx.recv()
+            while let Ok((
+                x,
+                z,
+                detail,
+                grass_atlas_key,
+                skip_local_scenery,
+                local_scenery_hint,
+                local_page_cache_hint,
+            )) = request_rx.recv()
             {
                 let started = Instant::now();
                 let result = build(
@@ -8478,6 +8489,7 @@ fn start_world_streamer(
                     grass_atlas_key,
                     skip_local_scenery,
                     local_scenery_hint,
+                    &local_page_cache_hint,
                 );
                 crate::diag!(
                     TimingLoad,
@@ -8541,6 +8553,7 @@ fn spawn_world_swap(
                         0,
                         false,
                         0,
+                        &[],
                     )?;
                     // Renderer resource creation and GPU uploads are part of this
                     // attempt too; an error here retries the main world just like
@@ -8937,6 +8950,7 @@ pub fn run(
         0,
         false,
         0,
+        &[],
     )?;
     gpu_load_mark!("initial terrain mesh build");
     let device = std::sync::Arc::new(device);
@@ -10168,6 +10182,11 @@ pub fn run(
                             renderer.grass_atlas_key,
                             skip_local_scenery,
                             renderer.local_scenery_key,
+                            renderer.local_page_source_keys
+                                .iter()
+                                .copied()
+                                .zip(renderer.local_page_keys.iter().copied())
+                                .collect(),
                         );
                         if request_tx.send(request).is_err() {
                             eprintln!("World streaming worker exited");
@@ -12309,6 +12328,7 @@ pub fn preview(
         // whole-world preload, so the scenery half stays in the mesh.
         false,
         0,
+        &[],
     )?;
     let (width, height) = (960u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
