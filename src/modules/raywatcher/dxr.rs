@@ -331,20 +331,22 @@ mod imp {
             );
             return;
         }
-        let temp = path.with_file_name(format!("pipeline-library-{key:016x}.{}.tmp", std::process::id()));
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let temp = path.with_file_name(format!(
+            "dxr-pso-{key:016x}-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&temp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
             file.write_all(&encoded)?;
             file.sync_all()?;
             drop(file);
-            match std::fs::rename(&temp, &path) {
-                Ok(()) => Ok(()),
-                Err(_err) if path.is_file() => {
-                    remove_cache_file(&temp, "removing temporary DXR PSO cache");
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
+            atomic_replace_file(&temp, &path)
         })();
         if let Err(err) = write_result {
             remove_cache_file(&temp, "removing temporary DXR PSO cache");
