@@ -8236,6 +8236,114 @@ impl ThroughputSampler {
 /// Launch a replacement process for another map./// Launch a replacement process for another map. The old process remains the
 /// foreground owner and keeps its own files/focus state; the child only
 /// publishes progress, its HWND, and readiness after a usable frame.
+type StreamRequest = (f32, f32, DetailSettings, u64, bool, u64);
+
+fn start_world_streamer(
+    mut terrain: crate::Terrain,
+    vegetation_authored_mips: bool,
+) -> Result<
+    (
+        std::sync::mpsc::Sender<StreamRequest>,
+        std::sync::mpsc::Receiver<Result<MeshData, String>>,
+    ),
+    String,
+> {
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<StreamRequest>();
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
+    std::thread::Builder::new()
+        .name("world-streaming".into())
+        .spawn(move || {
+            let mut residency = crate::terrain_residency::Residency::default();
+            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery, local_scenery_hint)) =
+                request_rx.recv()
+            {
+                let started = Instant::now();
+                let result = build(
+                    &mut terrain,
+                    x,
+                    z,
+                    detail,
+                    &mut residency,
+                    vegetation_authored_mips,
+                    grass_atlas_key,
+                    skip_local_scenery,
+                    local_scenery_hint,
+                );
+                crate::diag!(
+                    TimingLoad,
+                    "Background terrain build at ({x:.1},{z:.1}) took {:.2}s",
+                    started.elapsed().as_secs_f32()
+                );
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start world streaming thread: {error}"))?;
+    Ok((request_tx, result_rx))
+}
+
+struct PreparedWorldSwap {
+    terrain: crate::Terrain,
+    mesh: MeshData,
+}
+
+fn spawn_world_swap(
+    client_root: std::path::PathBuf,
+    map_id: String,
+    all_to_vram: bool,
+    camera: Vec3,
+    detail: DetailSettings,
+    vegetation_authored_mips: bool,
+) -> Result<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>, String> {
+    crate::world_catalog::validate_selection(&map_id)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(format!("world-load-{map_id}"))
+        .spawn(move || {
+            let result = (|| {
+                let mut terrain = match crate::terrain(
+                    &client_root,
+                    all_to_vram,
+                    Some(&map_id),
+                    None,
+                ) {
+                    Ok(terrain) => terrain,
+                    Err(error) if !map_id.eq_ignore_ascii_case("world") => {
+                        let notice = format!(
+                            "Map {map_id} failed to load. Returning to the main world.\\n\\n{error}"
+                        );
+                        crate::terrain(
+                            &client_root,
+                            all_to_vram,
+                            Some("world"),
+                            Some(notice),
+                        )?
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut residency = crate::terrain_residency::Residency::default();
+                let mesh = build(
+                    &mut terrain,
+                    camera.x,
+                    camera.z,
+                    detail,
+                    &mut residency,
+                    vegetation_authored_mips,
+                    0,
+                    false,
+                    0,
+                )?;
+                Ok(PreparedWorldSwap { terrain, mesh })
+            })();
+            if tx.send(result).is_err() {
+                eprintln!("[WorldSwap] receiver closed before the replacement world finished loading");
+            }
+        })
+        .map_err(|error| format!("cannot start in-process world loader: {error}"))?;
+    Ok(rx)
+}
+
 fn spawn_world_handoff(
     client_root: &std::path::Path,
     map_id: &str,
