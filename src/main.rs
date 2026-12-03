@@ -909,7 +909,7 @@ fn timed_load_task<T>(label: &'static str, load: impl FnOnce() -> T) -> T {
     result
 }
 
-fn terrain(
+pub(crate) fn terrain(
     root: &Path,
     all_to_vram: bool,
     preferred: Option<&str>,
@@ -4845,9 +4845,9 @@ fn main() {
         let mut t = t;
         match args.len() {
             #[cfg(windows)]
-            2 => gpu::run(t, loading),
+            2 => gpu::run(t, all_to_vram, loading),
             #[cfg(not(windows))]
-            2 => gpu::run(t),
+            2 => gpu::run(t, all_to_vram),
             3 => export_png(&t, Path::new(&args[2])),
             4 if args[2] == "--preview-3d" => viewer::preview(&mut t, Path::new(&args[3])),
             4 if args[2] == "--gpu-preview" => gpu::preview(t, Path::new(&args[3]), None),
