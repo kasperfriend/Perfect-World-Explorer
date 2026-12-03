@@ -840,4 +840,73 @@ mod tests {
         assert!(!allows_with_context(Pass::Reflection, visible, level2));
         assert!(!allows_with_context(Pass::Refraction, visible, level2));
     }
+    #[test]
+    fn block_rejection_matches_the_per_placement_reference() {
+        fn reference(
+            resident: &mut HashSet<usize>,
+            placements: &[Placement],
+            eye: [f32; 2],
+            quality: u8,
+            margin: f32,
+        ) -> (Vec<usize>, usize, usize) {
+            let mut selected = Vec::new();
+            let mut culled = 0;
+            let mut evicted = 0;
+            for p in placements {
+                let threshold = PRESETS[(quality as usize).min(5)][p.class.index()];
+                let dx = eye[0] - p.center[0];
+                let dz = eye[1] - p.center[1];
+                let d_sq = dx * dx + dz * dz;
+                let was = resident.contains(&p.index);
+                if !was && d_sq <= threshold * threshold {
+                    resident.insert(p.index);
+                } else if was && d_sq > (threshold + margin) * (threshold + margin) {
+                    resident.remove(&p.index);
+                    evicted += 1;
+                } else if !was {
+                    culled += 1;
+                }
+                if resident.contains(&p.index) {
+                    selected.push(p.index);
+                }
+            }
+            selected.sort_unstable();
+            (selected, culled, evicted)
+        }
+
+        let hidden = Visibility { reflect: false, refract: false };
+        let mut placements = Vec::new();
+        for block in 0..48 {
+            let center = [(block % 8) as f32 * 64.0, (block / 8) as f32 * 64.0];
+            for (class_index, class) in Class::ALL.into_iter().enumerate() {
+                for duplicate in 0..(1 + block % 3) {
+                    placements.push(Placement {
+                        index: placements.len(),
+                        center,
+                        visibility: hidden,
+                        class,
+                    });
+                }
+                assert!(class_index < Class::ALL.len());
+            }
+        }
+
+        let mut optimized = RegionResidency::default();
+        let mut reference_resident = HashSet::new();
+        for (eye, quality) in [
+            ([0.0, 0.0], 2),
+            ([128.0, 64.0], 4),
+            ([512.0, 192.0], 1),
+            ([64.0, 64.0], 5),
+            ([900.0, 900.0], 0),
+        ] {
+            let expected = reference(&mut reference_resident, &placements, eye, quality, 32.0);
+            let actual = optimized.select(&placements, eye, quality, 32.0);
+            assert_eq!(actual, expected.0);
+            assert_eq!(optimized.distance_culls, expected.1);
+            assert_eq!(optimized.evictions, expected.2);
+            assert_eq!(optimized.resident_len(), reference_resident.len());
+        }
+    }
+
 }
