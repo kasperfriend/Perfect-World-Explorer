@@ -844,8 +844,11 @@ impl FrameGeneration {
             }
         };
 
+        let ui_in_composition = std::env::var("PW_FSRFG_UI_COMPOSITION")
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false);
         super::diag(&format!(
-            "[FSR FG] context initialization complete; async workloads supported; HUD-less input double-buffered; swapchain dispatch callback enabled; waitable object active={}",
+            "[FSR FG] context initialization complete; async workloads supported; HUD-less input double-buffered; swapchain dispatch callback enabled; waitable object active={}; ui_in_composition={ui_in_composition}",
             frame_latency_waitable.is_some()
         ));
         let dispatch_callback_context = Box::new(FfxFrameGenerationDispatchCallbackContext {
@@ -884,9 +887,7 @@ impl FrameGeneration {
             present_cpu_ms: 0.0,
             present_calls: 0,
             max_present_cpu_ms: 0.0,
-            ui_in_composition: std::env::var("PW_FSRFG_UI_COMPOSITION")
-                .map(|value| value.trim() == "1")
-                .unwrap_or(false),
+            ui_in_composition,
             selected_version: created_override,
         })
     }
@@ -1314,12 +1315,23 @@ impl FrameGeneration {
                 "[FSR FG] frame {} prepare WGPU motion pass encoded",
                 self.frame_index
             ));
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare UI-copy branch begin (ui_in_composition={})",
+                self.frame_index, self.ui_in_composition
+            ));
         }
         if !self.ui_in_composition {
             // The presented frame is the composition with the UI on top: start
             // it as an exact copy, then the caller draws the UI into
             // `ui_view()` (`Load`, not `Clear`). FFX gets both images and
             // extracts the UI from the difference.
+            if self.frame_index < 3 {
+                super::diag(&format!(
+                    "[FSR FG] frame {} prepare UI texture copy encoding begin (compose slot {})",
+                    self.frame_index,
+                    self.compose_slot()
+                ));
+            }
             encoder.copy_texture_to_texture(
                 self.compose[self.compose_slot()].texture.as_image_copy(),
                 self.ui.texture.as_image_copy(),
@@ -1329,17 +1341,39 @@ impl FrameGeneration {
                     depth_or_array_layers: 1,
                 },
             );
-        }
-        if self.frame_index < 3 {
+            if self.frame_index < 3 {
+                super::diag(&format!(
+                    "[FSR FG] frame {} prepare UI texture copy encoding completed",
+                    self.frame_index
+                ));
+            }
+        } else if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} prepare WGPU submission begin",
+                "[FSR FG] frame {} prepare UI texture copy skipped (UI is drawn into composition)",
                 self.frame_index
             ));
         }
-        queue.submit(Some(encoder.finish()));
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} prepare WGPU submission completed",
+                "[FSR FG] frame {} prepare command encoder finish begin",
+                self.frame_index
+            ));
+        }
+        let command_buffer = encoder.finish();
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare command encoder finish completed",
+                self.frame_index
+            ));
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU queue submit begin",
+                self.frame_index
+            ));
+        }
+        queue.submit(Some(command_buffer));
+        if self.frame_index < 3 {
+            super::diag(&format!(
+                "[FSR FG] frame {} prepare WGPU queue submit completed",
                 self.frame_index
             ));
         }
