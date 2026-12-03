@@ -246,8 +246,8 @@ fn model_archive_namespace(element: &Path) -> Option<String> {
     // package reader report any real archive/open/decode error.
     let archive = std::fs::canonicalize(element.join("models.pck")).ok()?;
     let mut parts = vec![archive.clone()];
-    let stem = archive.file_stem().ok_or("models.pck has no file stem")?.to_os_string();
-    let parent = archive.parent().ok_or("models.pck has no parent directory")?;
+    let stem = archive.file_stem()?.to_os_string();
+    let parent = archive.parent()?;
     for index in 0usize.. {
         let mut name = stem.clone();
         name.push(if index == 0 { ".pkx".to_string() } else { format!(".pkx{index}") });
