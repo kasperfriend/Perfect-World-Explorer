@@ -7964,13 +7964,11 @@ fn close_old_window_after_handoff_ready<T: 'static>(
     }
 }
 
-/// The loading UI the old window shows while a replacement world starts.
+/// The loading UI shown while a replacement world is prepared in-process.
 ///
-/// Changing worlds cannot reuse the standalone loading window: the replacement
-/// is a separate process and this window is still presenting the old world, so
-/// the picture has to be uploaded and drawn by the running viewer. Building the
-/// frame once per world change keeps the 25 fps animation cheap — only the bar
-/// and the status text change, and those are drawn over a retained texture.
+/// The current world stays visible behind this retained overlay while CPU-side
+/// map data and the initial terrain mesh are prepared on a worker. The overlay
+/// is built once per change; only its bar and status text animate per frame.
 struct WorldLoadingOverlay {
     /// The client's picture with the darkened strip already blended in.
     picture: Option<egui::TextureHandle>,
@@ -8089,7 +8087,7 @@ fn draw_world_loading_text(
 ) {
     let height = screen.height();
     let strip_top = screen.top() + (height - crate::loading_overlay::STRIP_HEIGHT as f32).max(0.0);
-    egui::Area::new(egui::Id::new("world-handoff-loading-text"))
+    egui::Area::new(egui::Id::new("world-swap-loading-text"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
         .interactable(false)
@@ -8233,7 +8231,7 @@ impl ThroughputSampler {
     }
 }
 
-/// Launch a replacement process for another map./// Launch a replacement process for another map. The old process remains the
+/// Worker channels for rebuilding the current map's resident terrain window.
 /// foreground owner and keeps its own files/focus state; the child only
 /// publishes progress, its HWND, and readiness after a usable frame.
 type StreamRequest = (f32, f32, DetailSettings, u64, bool, u64);
