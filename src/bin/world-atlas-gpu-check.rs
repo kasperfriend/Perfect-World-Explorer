@@ -105,7 +105,7 @@ fn upload_page(
     reflected: &wgpu::Buffer,
     existing: &[GpuPage],
     page: Page,
-) -> GpuPage {
+) -> GpuPage where GpuPage: Sized {
     // Use the current production API: fresh atlas pages upload once, while
     // pages with a shared_atlas reference reuse the existing GPU texture and
     // upload geometry only.
