@@ -490,7 +490,15 @@ impl Draw {
                 Some(receiver) if alpha => {
                     receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index], &instance_buffer)
                 }
-                _ => receiver.binding(device, &view, &highlight, &gloss, sampler, &params[index]),
+                _ => receiver.binding(
+                    device,
+                    &view,
+                    &highlight,
+                    &gloss,
+                    sampler,
+                    &params[index],
+                    &instance_buffer,
+                ),
             }?;
             if alpha {
                 alpha_meshes.push(index);
