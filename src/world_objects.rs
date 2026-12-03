@@ -3155,13 +3155,13 @@ mod page_tests {
         // Repeating those contents must not turn the page; a 17th unique tile
         // must turn it exactly once.
         let textures: Vec<_> = (0..16).map(|i| solid(i as u8 + 1, 512)).collect();
-        // Content-keyed: the 128 references are 64 contents twice, so every
-        // second reference reuses a slot and ONE page suffices.
+        // Content-keyed: every reference is one of 16 contents repeated twice,
+        // so the second reference reuses its slot and one page suffices.
         let mut page = Builder::new();
         page.indices.push(0);
         let mut dedup_turns = 0;
         for i in 0..32 {
-            let tex = &textures[i % 64];
+            let tex = &textures[i % 16];
             let (_slot, turned) =
                 allocate_slot(&mut page, TextureKey::Content((i % 16) as u64), tex).unwrap();
             if turned.is_some() {
@@ -3170,9 +3170,8 @@ mod page_tests {
         }
         assert_eq!(dedup_turns, 0);
         assert_eq!(page.slots.len(), 16);
-        // Name-keyed with 65 distinct contents: the 65th overflows the page
-        // and forces a turn — exactly what content dedup avoids when the
-        // extra references are aliases.
+        // Name-keyed with 17 distinct contents: the 17th overflows the page
+        // and forces a turn — exactly what content dedup avoids for aliases.
         let mut page = Builder::new();
         page.indices.push(0);
         let mut unique_turns = 0;
