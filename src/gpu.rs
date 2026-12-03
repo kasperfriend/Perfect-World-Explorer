@@ -330,6 +330,18 @@ fn water_view_is_empty(
     right <= 0. || left >= wf || bottom <= 0. || top >= hf
 }
 
+/// Convert a full-resolution water scissor to the ceil-half-sized offscreen
+/// target. Round the far edge outward so the reduced-resolution pass never
+/// drops a pixel that can contribute to the full-resolution surface.
+fn half_resolution_scissor(scissor: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    let [x, y, width, height] = scissor?;
+    let x0 = x / 2;
+    let y0 = y / 2;
+    let x1 = x.saturating_add(width).div_ceil(2);
+    let y1 = y.saturating_add(height).div_ceil(2);
+    Some([x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)])
+}
+
 /// A compact prediction of fragment fog factors across the resident terrain window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FogDepthProbe {
@@ -7012,7 +7024,7 @@ impl Renderer {
                         a: 1.,
                     }),
                     &frustum,
-                    refraction_scissor,
+                    half_resolution_scissor(refraction_scissor),
                 );
                 let model_view = self.water.refraction_raw();
                 self.draw_addons(
@@ -7036,7 +7048,7 @@ impl Renderer {
                     &reflect_depth,
                     self.terrain_gpu.edge_mesh(),
                     (&self.vertex, &self.index, self.terrain_end),
-                    refraction_scissor,
+                    half_resolution_scissor(refraction_scissor),
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
@@ -7068,7 +7080,7 @@ impl Renderer {
                     None,
                     None,
                     &frustum,
-                    refraction_scissor,
+                    half_resolution_scissor(refraction_scissor),
                 );
                 if let Some(cloud) = &self.cloud {
                     cloud.draw(
@@ -7223,7 +7235,9 @@ impl Renderer {
                 &reflected_frustum,
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
-                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
+                half_resolution_scissor(water_view_scissor(
+                    matrix * flip, w, h, batch.bounds, plane, water_margin
+                )),
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
@@ -12310,6 +12324,14 @@ mod water_scissor_tests {
                 (0.5 - ndc[1] * 0.5) * H as f32,
             ]
         })
+    }
+
+    #[test]
+    fn half_resolution_scissor_rounds_outward_and_handles_odd_extents() {
+        assert_eq!(half_resolution_scissor(Some([3, 5, 6, 8])), Some([1, 2, 4, 5]));
+        assert_eq!(half_resolution_scissor(Some([0, 0, 1, 1])), Some([0, 0, 1, 1]));
+        assert_eq!(half_resolution_scissor(Some([3440, 1368, 0, 0])), Some([1720, 684, 1, 1]));
+        assert_eq!(half_resolution_scissor(None), None);
     }
 
     /// A pond ahead of and below the eye is scissored to its own rectangle, and
