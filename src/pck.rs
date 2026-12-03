@@ -1630,8 +1630,9 @@ pub fn read_entries_in(
             entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
         {
             if !used_direct_storage {
-                read_entry_range(first_and_rest, layout, entry, bytes)
-                    .map_err(Into::into)?;
+                read_entry_range(first_and_rest, layout, entry, bytes).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error)
+                })?;
             }
         }
     }
