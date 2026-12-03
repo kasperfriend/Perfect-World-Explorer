@@ -1097,9 +1097,11 @@ pub(crate) fn terrain(
         }
         std::thread::scope(|scope| -> Result<(), String> {
             let (read_tx, read_rx) = std::sync::mpsc::sync_channel(1);
-            let reader = scope.spawn(|| {
-                for (si, name) in names.iter().enumerate() {
-                    let read = fs::read(dir.join(format!("{name}.t2bk")));
+            let read_names = &names;
+            let read_dir = &dir;
+            let reader = scope.spawn(move || {
+                for (si, name) in read_names.iter().enumerate() {
+                    let read = fs::read(read_dir.join(format!("{name}.t2bk")));
                     if read_tx.send((si, name.clone(), read)).is_err() {
                         break;
                     }
