@@ -399,6 +399,23 @@ mod tests {
         assert!(grid.query([0.; 3], 1.).is_none());
     }
     #[test]
+    fn grid_revision_tracks_static_and_dynamic_rebuilds() {
+        let lights = SceneLights {
+            lights: vec![fixture([0.; 3], 10.)],
+        };
+        let mut grid = StaticGrid::default();
+        let initial = grid.revision();
+        grid.update(&lights, [0.; 3]);
+        let static_revision = grid.revision();
+        assert_ne!(static_revision, initial);
+        // An unchanged static corpus and stationary camera retain the revision.
+        grid.update(&lights, [0.; 3]);
+        assert_eq!(grid.revision(), static_revision);
+        grid.update_dynamic(&[]);
+        assert_ne!(grid.revision(), static_revision);
+    }
+
+    #[test]
     fn publications_overwrite_in_first_order_and_clear_after_consumption() {
         let light = |x| DynamicLight {
             position: [x, 0., 0.],
