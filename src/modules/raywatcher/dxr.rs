@@ -14,16 +14,22 @@
 //!   `albedo`).
 
 // Versioned envelope for the opaque D3D12 driver PSO cache blob.
-const DXR_PSO_CACHE_MAGIC: &[u8; 8] = b"PWEDXRP1";
-const DXR_PSO_CACHE_VERSION: u32 = 1;
+const DXR_PSO_CACHE_MAGIC: &[u8; 8] = b"PWEDXRP2";
+const DXR_PSO_CACHE_VERSION: u32 = 2;
 const DXR_PSO_CACHE_HEADER_BYTES: usize = 28;
 const DXR_PSO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-fn dxr_pso_cache_key(shader_bytecode: &[u8], root_signature: &[u8], adapter_luid: [u8; 8]) -> u64 {
+fn dxr_pso_cache_key(
+    shader_bytecode: &[u8],
+    root_signature: &[u8],
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in b"pwe-dxr-pso-cache-v1"
+    for byte in b"pwe-dxr-pso-cache-v2"
         .iter()
         .chain(adapter_luid.iter())
+        .chain(driver_version.to_le_bytes().iter())
         .chain(root_signature.iter())
         .chain(shader_bytecode.iter())
     {
@@ -190,7 +196,7 @@ mod imp {
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
         crate::app_paths::cache_root()
             .join("raywatcher")
-            .join(format!("dxr-pso-v1-{key:016x}.bin"))
+            .join(format!("dxr-pso-v2-{key:016x}.bin"))
     }
 
     fn remove_cache_file(path: &std::path::Path, operation: &str) {
@@ -263,7 +269,7 @@ mod imp {
             );
             return;
         }
-        let temp = path.with_file_name(format!("dxr-pso-v1-{key:016x}.{}.tmp", std::process::id()));
+        let temp = path.with_file_name(format!("dxr-pso-v2-{key:016x}.{}.tmp", std::process::id()));
         let write_result = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&temp)?;
             file.write_all(&encoded)?;
@@ -285,6 +291,60 @@ mod imp {
                 path.display()
             );
         }
+    }
+
+    const IID_ID3D12_DEVICE_FOR_DRIVER_VERSION: GUID = GUID {
+        Data1: 0x189819f1,
+        Data2: 0x1db6,
+        Data3: 0x4b57,
+        Data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    };
+
+    /// Return DXGI's driver-version integer for the adapter backing this D3D12
+    /// device. A missing version disables persistent blob reuse rather than
+    /// allowing one driver build to consume another build's opaque PSO.
+    unsafe fn dxgi_driver_version(
+        target: winapi::shared::ntdef::LUID,
+    ) -> Option<u64> {
+        use winapi::um::dxgi::{CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory};
+
+        let mut factory: *mut IDXGIFactory = null_mut();
+        let hr = CreateDXGIFactory(
+            &IID_IDXGIFactory,
+            &mut factory as *mut *mut IDXGIFactory as *mut *mut c_void,
+        );
+        if hr < 0 || factory.is_null() {
+            return None;
+        }
+
+        let mut found = None;
+        for index in 0..64u32 {
+            let mut adapter: *mut IDXGIAdapter = null_mut();
+            let hr = (*factory).EnumAdapters(index, &mut adapter);
+            if hr < 0 || adapter.is_null() {
+                break;
+            }
+            let mut desc: winapi::shared::dxgitype::DXGI_ADAPTER_DESC = zeroed();
+            let desc_hr = (*adapter).GetDesc(&mut desc);
+            if desc_hr >= 0
+                && desc.AdapterLuid.LowPart == target.LowPart
+                && desc.AdapterLuid.HighPart == target.HighPart
+            {
+                let mut version = 0i64;
+                let version_hr = (*adapter).CheckInterfaceSupport(
+                    &IID_ID3D12_DEVICE_FOR_DRIVER_VERSION,
+                    &mut version as *mut i64 as *mut _,
+                );
+                if version_hr >= 0 && version > 0 {
+                    found = Some(version as u64);
+                }
+                com_release(adapter as *mut c_void);
+                break;
+            }
+            com_release(adapter as *mut c_void);
+        }
+        com_release(factory as *mut c_void);
+        found
     }
 
     const D3D12_FEATURE_D3D12_OPTIONS5: u32 = 27;
@@ -1243,8 +1303,23 @@ mod imp {
                 (*blob).GetBufferPointer() as *const u8,
                 (*blob).GetBufferSize(),
             );
-            let cache_key =
-                super::dxr_pso_cache_key(DXR_TRACE_DXIL, root_signature_bytes, adapter_luid_bytes);
+            let driver_version = dxgi_driver_version(adapter_luid);
+            let cache_key = super::dxr_pso_cache_key(
+                DXR_TRACE_DXIL,
+                root_signature_bytes,
+                adapter_luid_bytes,
+                driver_version.unwrap_or(0),
+            );
+            if let Some(version) = driver_version {
+                eprintln!(
+                    "[Raywatcher] DXR PSO cache identity: adapter {:02x?}, driver {version:016x}, key {cache_key:016x}",
+                    adapter_luid_bytes
+                );
+            } else {
+                eprintln!(
+                    "[Raywatcher] DXGI driver version unavailable; persistent DXR PSO cache disabled for this adapter"
+                );
+            }
             let mut root_sig: *mut d12::ID3D12RootSignature = null_mut();
             let hr = (*dev_ptr).CreateRootSignature(
                 0,
@@ -1258,7 +1333,7 @@ mod imp {
                 return Err(format!("DXR CreateRootSignature failed (0x{hr:08x})"));
             }
 
-            let cached_pso = load_pso_cache(cache_key);
+            let cached_pso = driver_version.and_then(|_| load_pso_cache(cache_key));
             let mut cache_rejected = false;
             if cached_pso.is_some() {
                 eprintln!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
@@ -1318,7 +1393,7 @@ mod imp {
             // A stale driver blob was removed above; save the freshly
             // compiled replacement now instead of forcing another cold compile
             // on the next launch.
-            if cached_pso.is_none() || cache_rejected {
+            if driver_version.is_some() && (cached_pso.is_none() || cache_rejected) {
                 let mut cached_blob: *mut ID3DBlob = null_mut();
                 let cache_hr = (*pso).GetCachedBlob(&mut cached_blob);
                 if cache_hr >= 0 && !cached_blob.is_null() {
@@ -2759,7 +2834,12 @@ mod dxr_pso_cache_tests {
 
     #[test]
     fn cached_pso_round_trips_and_is_bound_to_its_key() {
-        let key = dxr_pso_cache_key(b"shader", b"root-signature", [1, 2, 3, 4, 5, 6, 7, 8]);
+        let key = dxr_pso_cache_key(
+            b"shader",
+            b"root-signature",
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            0x1234_5678,
+        );
         let encoded = encode_dxr_pso_cache(key, b"driver-pso").unwrap();
         assert_eq!(
             decode_dxr_pso_cache(key, &encoded),
@@ -2781,9 +2861,10 @@ mod dxr_pso_cache_tests {
 
     #[test]
     fn cached_pso_key_changes_with_shader_root_signature_or_adapter() {
-        let base = dxr_pso_cache_key(b"shader", b"root", [0; 8]);
-        assert_ne!(base, dxr_pso_cache_key(b"shader2", b"root", [0; 8]));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root2", [0; 8]));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [1; 8]));
+        let base = dxr_pso_cache_key(b"shader", b"root", [0; 8], 1);
+        assert_ne!(base, dxr_pso_cache_key(b"shader2", b"root", [0; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root2", [0; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [1; 8], 1));
+        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [0; 8], 2));
     }
 }
