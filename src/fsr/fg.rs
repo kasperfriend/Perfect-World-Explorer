@@ -671,8 +671,10 @@ impl FrameGeneration {
             });
             let mut fg_desc = FfxCreateContextDescFrameGeneration {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION),
-                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
-                    | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT,
+                // Start with interpolation on the graphics queue. AMD's
+                // integration guide recommends validating the integration with
+                // async workloads disabled before enabling cross-frame overlap.
+                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED,
                 display_size: FfxApiDimensions2D { width, height },
                 max_render_size: FfxApiDimensions2D {
                     width: render_extent.0,
@@ -848,7 +850,7 @@ impl FrameGeneration {
             .map(|value| value.trim() == "1")
             .unwrap_or(false);
         super::diag(&format!(
-            "[FSR FG] context initialization complete; async workloads supported; HUD-less input double-buffered; swapchain dispatch callback enabled; waitable object active={}; ui_in_composition={ui_in_composition}",
+            "[FSR FG] context initialization complete; async compute disabled for stability; HUD-less input double-buffered; swapchain dispatch callback enabled; waitable object active={}; ui_in_composition={ui_in_composition}",
             frame_latency_waitable.is_some()
         ));
         let dispatch_callback_context = Box::new(FfxFrameGenerationDispatchCallbackContext {
@@ -1144,9 +1146,10 @@ impl FrameGeneration {
                 std::ptr::null_mut()
             },
             frame_generation_enabled: enabled,
-            // Enable FFX asynchronous workloads automatically with frame generation.
-            // The SDK owns its scheduling; no environment switch is exposed.
-            allow_async_workloads: enabled,
+            // Keep interpolation on the graphics queue until the FSR path has
+            // passed multi-frame stability testing. The SDK still owns its
+            // asynchronous UI-composition/presentation queue.
+            allow_async_workloads: false,
             // The scene without the UI. FFX extracts the UI as the difference
             // between it and `presentColor` (the presented frame, which does
             // contain it) and composites that extraction onto generated
@@ -1514,10 +1517,9 @@ impl FrameGeneration {
         }
         if self.frame_index < 3 {
             super::diag(&format!(
-                "[FSR FG] frame {} finish begin (VRR active={}, frame generation enabled={}, async workloads enabled={}, HUD-less buffer {})",
+                "[FSR FG] frame {} finish begin (VRR active={}, frame generation enabled={}, async compute enabled=false, SDK async presentation retained, HUD-less buffer {})",
                 self.frame_index,
                 self.allow_tearing,
-                self.frame_generation_enabled_for_frame,
                 self.frame_generation_enabled_for_frame,
                 self.compose_slot()
             ));
