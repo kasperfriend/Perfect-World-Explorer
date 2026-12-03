@@ -232,9 +232,9 @@ pub fn upload_decoded(
     queue: &wgpu::Queue,
     decoded: DecodedTexture,
 ) -> Result<(TrackedTexture, bool), String> {
-    let Some(first) = decoded.mips.first() else {
+    if decoded.mips.is_empty() {
         return Err("decoded model texture has no mip levels".into());
-    };
+    }
     if decoded.width.max(decoded.height) > device.limits().max_texture_dimension_2d {
         return Err("decoded model texture exceeds device texture dimensions".into());
     }
@@ -282,7 +282,6 @@ pub fn upload_decoded(
             write_rgba_mip(queue, &texture, level as u32, mip.width, mip.height, &mip.bytes);
         }
     }
-    let _ = first;
     Ok((
         TrackedTexture {
             texture,
