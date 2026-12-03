@@ -11507,6 +11507,288 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                     crate::mem_stats::report_dynamic_reallocations();
                     last_mem_report = Instant::now();
                 }
+                // A selected map is prepared off-thread, then its map-specific
+                // renderer state is swapped into the existing window/device.
+                // The old world remains drawable until the replacement mesh and
+                // all required CPU assets are ready; a failed rebuild leaves it
+                // untouched and reports the error in the current UI.
+                if let Some(rx) = world_swap_rx.take() {
+                    match rx.try_recv() {
+                        Ok(Ok(prepared)) => {
+                            let mut replacement = prepared.terrain;
+                            let replacement_map = replacement.map.clone();
+                            let replacement_dir = replacement.map_dir.clone();
+                            let replacement_element = replacement.element.clone();
+                            let replacement_startup_notice = replacement.startup_notice.clone();
+                            match renderer.rebuild_for_world(
+                                format,
+                                config.width,
+                                config.height,
+                                prepared.mesh,
+                                &mut replacement,
+                                vegetation_authored_mips,
+                            ) {
+                                Ok(()) => {
+                                    // Stop any whole-world object preload tied to
+                                    // the old map before replacing its scene.
+                                    if let Some(cancel) = world_cancel.take() {
+                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    world_rx = None;
+                                    world_enabled = false;
+                                    world_started_at = None;
+                                    world_status = String::from("Off");
+                                    world_last_logged_pages = 0;
+                                    world_last_log_at = Instant::now();
+
+                                    current_map = replacement_map;
+                                    map_dir = replacement_dir;
+                                    catalog = crate::world_catalog::discover(&replacement_element);
+                                    catalog.maps.retain(|map| crate::world_catalog::valid_world_id(&map.id));
+                                    if crate::world_catalog::valid_world_id(&current_map.id)
+                                        && !catalog.maps.iter().any(|map| map.id.eq_ignore_ascii_case(&current_map.id))
+                                    {
+                                        catalog.maps.push(current_map.clone());
+                                    }
+                                    width = replacement.width;
+                                    height = replacement.height;
+                                    spacing = replacement.grid_spacing;
+                                    element_dir = replacement_element.clone();
+                                    whole_element = replacement_element.clone();
+                                    water_areas = replacement.water.clone();
+                                    environments = replacement.environments.clone();
+                                    map_space = crate::navigation::MapSpace {
+                                        width,
+                                        height,
+                                        spacing,
+                                        heights: replacement.heights.clone(),
+                                    };
+                                    whole_ornaments = replacement.objects.ornaments.clone();
+                                    camera = Camera::new(&replacement);
+                                    camera.underwater_fog = environments.underwater(
+                                        camera.pos.to_array(),
+                                        camera.time_of_day,
+                                    );
+                                    camera.air_fog = environments.atmosphere(
+                                        camera.pos.to_array(),
+                                        camera.time_of_day,
+                                    );
+                                    camera_cut_tracker = CameraCutTracker::new(
+                                        camera.pos,
+                                        camera.direction(),
+                                    );
+                                    fog_transition = crate::environment::FogTransition::new(
+                                        &environments,
+                                        camera.pos.to_array(),
+                                    );
+                                    regional_streaming = environments.streaming();
+                                    streamed_transition = regional_streaming.as_mut().map(|active| {
+                                        crate::environment::FogTransition::new_streamed(
+                                            &environments,
+                                            active,
+                                            camera.pos.to_array(),
+                                        )
+                                    });
+
+                                    zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
+                                    ui_zones = crate::music::Zones::open(&zones_path).ok();
+                                    music = crate::music::MusicPlayer::new_for_map(&whole_element, &zones_path);
+                                    ambience = crate::music::AmbiencePlayer::new_for_map(&whole_element, &zones_path);
+                                    world_audio = crate::world_audio::WorldAudio::new(
+                                        &whole_element,
+                                        &replacement.scene,
+                                    );
+                                    renderer.modules = crate::modules::Modules::new(
+                                        whole_element.clone(),
+                                        map_dir.clone(),
+                                        map_space.clone(),
+                                        water_areas.clone(),
+                                        &replacement.scene,
+                                        whole_ornaments.to_vec(),
+                                    );
+                                    renderer.modules.raywatcher_mut().sync_sdk_dir(&settings.upscale_sdk_dir);
+                                    if let Some(models) = &mut renderer.models {
+                                        renderer.modules.set_effect_catalog(models.effect_catalog().clone());
+                                        let heights = map_space.clone();
+                                        models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
+                                    }
+
+                                    let destinations_path = crate::world_catalog::named_file(&map_dir, "world_targets.txt");
+                                    destinations = match crate::navigation::destinations_for_world(
+                                        &destinations_path,
+                                        &current_map.instance_ids,
+                                    ) {
+                                        Ok(mut list) => {
+                                            if list.is_empty() {
+                                                if let Some(zones) = &ui_zones {
+                                                    let mut fallback_id = 90_000u32;
+                                                    for zone in &zones.zones {
+                                                        let name = zone.name.trim();
+                                                        let Some(position) = zone.fallback_position() else {
+                                                            continue;
+                                                        };
+                                                        if name.is_empty() {
+                                                            continue;
+                                                        }
+                                                        list.push(crate::navigation::Destination {
+                                                            id: fallback_id,
+                                                            name: crate::world_place_names::english(name).to_string(),
+                                                            position,
+                                                        });
+                                                        fallback_id += 1;
+                                                    }
+                                                }
+                                            }
+                                            if list.is_empty() {
+                                                list.push(crate::navigation::Destination {
+                                                    id: 0,
+                                                    name: format!("{} centre", current_map.display_name),
+                                                    position: [0., map_space.ground(0., 0.) + 3., 0.],
+                                                });
+                                            }
+                                            Ok(list)
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+
+                                    let catalog_aspect = (current_map.cols.max(1) as f32
+                                        / current_map.rows.max(1) as f32).clamp(0.1, 10.);
+                                    let terrain_aspect = (width as f32 / height.max(1) as f32).clamp(0.1, 10.);
+                                    map_aspect = if catalog_aspect.is_finite() { catalog_aspect } else { terrain_aspect };
+                                    let (new_map_width, new_map_height) = if map_aspect >= 1. {
+                                        (1408u32, ((1408f32 / map_aspect).round() as u32).clamp(256, 1408))
+                                    } else {
+                                        (((1408f32 * map_aspect).round() as u32).clamp(256, 1408), 1408u32)
+                                    };
+                                    if full_map_id != egui::TextureId::Managed(0) {
+                                        egui_renderer.free_texture(&full_map_id);
+                                    }
+                                    full_map_width = new_map_width;
+                                    full_map_height = new_map_height;
+                                    full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+                                        renderer.device.create_texture(&wgpu::TextureDescriptor {
+                                            label: Some("selected-world overhead map"),
+                                            size: wgpu::Extent3d {
+                                                width: full_map_width,
+                                                height: full_map_height,
+                                                depth_or_array_layers: 1,
+                                            },
+                                            mip_level_count: 1,
+                                            sample_count: 1,
+                                            dimension: wgpu::TextureDimension::D2,
+                                            format,
+                                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                                            view_formats: &[],
+                                        }),
+                                        crate::mem_stats::Category::RenderTarget,
+                                    );
+                                    full_map_view = full_map_texture.create_view(&Default::default());
+                                    full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+                                    full_map_depth = full_depth_tex.create_view(&Default::default());
+                                    full_map_id = egui_renderer.register_native_texture(
+                                        &renderer.device,
+                                        &full_map_view,
+                                        wgpu::FilterMode::Linear,
+                                    );
+
+                                    original_map_id = None;
+                                    original_map_error = None;
+                                    original_map_rx = None;
+                                    original_map_requested = false;
+                                    original_minimap_id = None;
+                                    original_minimap_error = None;
+                                    original_minimap_rx = None;
+                                    original_minimap_requested = false;
+                                    map_refresh = Instant::now() - std::time::Duration::from_secs(10);
+                                    last_minimap_key = None;
+                                    map_zone = current_map.id.clone();
+                                    last_zone = None;
+                                    zone_initialized = false;
+                                    zone_check = Instant::now() - std::time::Duration::from_secs(1);
+                                    zone_banner = None;
+                                    teleport_query.clear();
+                                    selected_world_ui = current_map.id.clone();
+                                    prefetch_selection = current_map.id.clone();
+                                    world_change_notice = replacement_startup_notice;
+                                    world_change_error = None;
+                                    settings.selected_world = current_map.id.to_ascii_lowercase();
+                                    if let Err(error) = settings.save() {
+                                        eprintln!("Settings save after in-process world swap: {error}");
+                                    } else {
+                                        saved_settings = settings.clone();
+                                    }
+                                    let (new_request_tx, new_result_rx) =
+                                        start_world_streamer(replacement, vegetation_authored_mips)
+                                            .map_err(|error| {
+                                                world_change_error = Some(error.clone());
+                                                error
+                                            })
+                                            .unwrap_or_else(|error| {
+                                                eprintln!("[WorldSwap] {error}");
+                                                // The previous sender/receiver have already
+                                                // been dropped; an inert channel keeps the
+                                                // frame loop alive while the error is shown.
+                                                let (tx, _rx) = std::sync::mpsc::channel::<StreamRequest>();
+                                                let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
+                                                (tx, rx)
+                                            });
+                                    request_tx = new_request_tx;
+                                    result_rx = new_result_rx;
+                                    region_tick_ms = renderer.started.elapsed().as_millis() as u64;
+                                    world_loading_active = false;
+                                    world_loading_overlay = None;
+                                    world_loading_status = format!("Loaded {}.", current_map.display_name);
+                                    menu_page = MenuPage::Main;
+                                    keys.clear();
+                                    eprintln!("[WorldSwap] now displaying {} ({}) in the existing window and GPU device", current_map.display_name, current_map.id);
+                                }
+                                Err(error) => {
+                                    settings.selected_world = current_map.id.clone();
+                                    if let Err(save_error) = settings.save() {
+                                        eprintln!("Settings save after renderer rebuild failure: {save_error}");
+                                    } else {
+                                        saved_settings = settings.clone();
+                                    }
+                                    selected_world_ui = current_map.id.clone();
+                                    world_change_error = Some(format!("Could not switch worlds: {error}"));
+                                    world_loading_active = false;
+                                    world_loading_overlay = None;
+                                    menu_page = MenuPage::Main;
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            settings.selected_world = current_map.id.clone();
+                            if let Err(save_error) = settings.save() {
+                                eprintln!("Settings save after world load failure: {save_error}");
+                            } else {
+                                saved_settings = settings.clone();
+                            }
+                            selected_world_ui = current_map.id.clone();
+                            world_change_error = Some(error);
+                            world_loading_active = false;
+                            world_loading_overlay = None;
+                            menu_page = MenuPage::Main;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            world_swap_rx = Some(rx);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            settings.selected_world = current_map.id.clone();
+                            if let Err(save_error) = settings.save() {
+                                eprintln!("Settings save after world loader disconnect: {save_error}");
+                            } else {
+                                saved_settings = settings.clone();
+                            }
+                            selected_world_ui = current_map.id.clone();
+                            world_change_error = Some("The in-process world loader stopped without returning a result.".into());
+                            world_loading_active = false;
+                            world_loading_overlay = None;
+                            menu_page = MenuPage::Main;
+                        }
+                    }
+                }
+
                 // Handoff/recovery messages are polled outside egui, so the
                 // non-interactive loading overlay cannot swallow them.
                 if let Some(rx) = handoff_rx.take() {
