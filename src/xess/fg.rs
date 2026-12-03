@@ -221,8 +221,8 @@ extern "C" fn xefg_log_callback(
     }
     let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
     let lower = text.to_ascii_lowercase();
-    let expected_first_present_warmup = (lower.contains("too few") || lower.contains("not enough"))
-        && lower.contains("frame");
+    let expected_first_present_warmup =
+        (lower.contains("too few") || lower.contains("not enough")) && lower.contains("frame");
     if expected_first_present_warmup && !user_data.is_null() {
         // The XeSS-FG runtime can report that it has not accumulated enough
         // temporal history on its first Present. That first-frame diagnostic
@@ -611,8 +611,7 @@ impl XessFrameGeneration {
         }
         loader.context = context;
         let suppress_initial_frame_warning = Box::new(AtomicBool::new(true));
-        let log_user_data =
-            (&*suppress_initial_frame_warning as *const AtomicBool) as *mut c_void;
+        let log_user_data = (&*suppress_initial_frame_warning as *const AtomicBool) as *mut c_void;
         let logging_rc = unsafe {
             (loader.set_logging)(
                 context,
@@ -1476,7 +1475,8 @@ impl XessFrameGeneration {
             ));
         }
         drop(backbuffer);
-        self.suppress_initial_frame_warning.store(false, Ordering::Relaxed);
+        self.suppress_initial_frame_warning
+            .store(false, Ordering::Relaxed);
 
         // --- Present status (frame pacing feedback; log anomalies only).
         let mut status = XefgPresentStatus {
