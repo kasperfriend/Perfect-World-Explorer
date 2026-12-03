@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 8 |
 | unreachable | 0 |
 | probe | 40 |
-| fix | 0 |
+| fix | 1 |
 | ? | 0 |
 
 ## Sites
@@ -61,4 +61,5 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
+| `src/world_models_gpu.rs` | 1841 | `else-continue` | **fix** | `else {` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
