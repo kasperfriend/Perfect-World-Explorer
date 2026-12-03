@@ -11,10 +11,10 @@ use crate::{
     world_models::Assets,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::Path,
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Barrier},
+    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Barrier, Mutex},
     thread::JoinHandle,
 };
 #[path = "terrain_cutoff.rs"]
@@ -29,6 +29,9 @@ const CATALOG_EFFECT_IDENTITY: u64 = 3 << 40;
 const MAX_NEW_MODEL_DRAWS_PER_FRAME: usize = 4;
 /// Small batches let workers balance models with different mesh/rig costs.
 const POSE_WORK_CHUNK: usize = 8;
+const MAX_MODEL_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
+const MAX_MODEL_TEXTURE_UPLOAD_BYTES_PER_FRAME: u64 = 16 * 1024 * 1024;
+const MAX_READY_MODEL_TEXTURES: usize = 8;
 
 /// One light-producing owner installed from the scene or from a model event.
 struct Producer {
@@ -304,6 +307,169 @@ struct AtomicWorldCounters {
     alpha_unready_skips: AtomicUsize,
     alpha_missing_bounds_skips: AtomicUsize,
     alpha_errors: AtomicUsize,
+}
+
+type TextureReadFn = Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>;
+
+#[derive(Default)]
+struct TextureReaders {
+    readers: Vec<TextureReadFn>,
+}
+
+impl TextureReaders {
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let mut missing = None;
+        for reader in &mut self.readers {
+            match reader(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if error.starts_with("missing model texture:") => missing = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(missing.unwrap_or_else(|| format!("missing model texture: {path}")))
+    }
+}
+
+struct AsyncTextureReader {
+    requests: Option<mpsc::SyncSender<String>>,
+    results: Option<mpsc::Receiver<(String, Result<crate::model_texture_gpu::DecodedTexture, String>)>>,
+    pending: HashSet<String>,
+    ready: HashMap<String, Result<crate::model_texture_gpu::DecodedTexture, String>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Owns archive texture readers and a persistent CPU decoder. Synthetic readers
+/// remain synchronous for deterministic offscreen GPU tests.
+struct TextureLoader {
+    readers: Arc<Mutex<TextureReaders>>,
+    async_reader: Option<AsyncTextureReader>,
+    supports_bc: bool,
+    max_texture_dimension: u32,
+}
+
+impl TextureLoader {
+    fn new(
+        device: &wgpu::Device,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
+        asynchronous: bool,
+    ) -> Self {
+        let readers = Arc::new(Mutex::new(TextureReaders { readers: vec![Box::new(read)] }));
+        let supports_bc = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let max_texture_dimension = device.limits().max_texture_dimension_2d;
+        let async_reader = if asynchronous {
+            let (request_tx, request_rx) = mpsc::sync_channel::<String>(4);
+            let (result_tx, result_rx) = mpsc::sync_channel::<(
+                String,
+                Result<crate::model_texture_gpu::DecodedTexture, String>,
+            )>(2);
+            let worker_readers = readers.clone();
+            let handle = std::thread::Builder::new()
+                .name("pw-model-texture-loader".into())
+                .spawn(move || {
+                    while let Ok(path) = request_rx.recv() {
+                        let bytes = match worker_readers.lock() {
+                            Ok(mut readers) => readers.read(&path),
+                            Err(_) => Err("model texture reader lock was poisoned".into()),
+                        };
+                        let decoded = match bytes {
+                            Ok(bytes) => crate::model_texture_gpu::decode_for_gpu(
+                                &bytes,
+                                crate::model_texture_gpu::UploadMode::Auto,
+                                supports_bc,
+                                max_texture_dimension,
+                            ).map_err(|error| format!("model texture decode: {error}")),
+                            Err(error) if error.starts_with("missing model texture:") => Err(error),
+                            Err(error) => Err(format!("retryable texture read: {error}")),
+                        };
+                        if result_tx.send((path, decoded)).is_err() { break; }
+                    }
+                })
+                .expect("could not start model texture decode worker");
+            Some(AsyncTextureReader {
+                requests: Some(request_tx),
+                results: Some(result_rx),
+                pending: HashSet::new(),
+                ready: HashMap::new(),
+                handle: Some(handle),
+            })
+        } else { None };
+        Self { readers, async_reader, supports_bc, max_texture_dimension }
+    }
+
+    fn prepend_reader(&mut self, reader: TextureReadFn) -> Result<(), String> {
+        self.readers.lock()
+            .map_err(|_| "model texture reader lock was poisoned".to_string())?
+            .readers.insert(0, reader);
+        Ok(())
+    }
+
+    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.readers.lock()
+            .map_err(|_| "model texture reader lock was poisoned".to_string())?
+            .read(path)
+    }
+
+    fn poll(&mut self) {
+        let Some(async_reader) = self.async_reader.as_mut() else { return; };
+        let Some(results) = async_reader.results.as_ref() else { return; };
+        while async_reader.ready.len() < MAX_READY_MODEL_TEXTURES {
+            match results.try_recv() {
+                Ok((path, result)) => {
+                    async_reader.pending.remove(&path);
+                    async_reader.ready.insert(path, result);
+                }
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn read_decoded(&mut self, path: &str) -> Result<crate::model_texture_gpu::DecodedTexture, String> {
+        self.poll();
+        if let Some(async_reader) = self.async_reader.as_mut() {
+            if let Some(result) = async_reader.ready.remove(path) { return result; }
+            if !async_reader.pending.contains(path) {
+                let Some(requests) = async_reader.requests.as_ref() else {
+                    return Err("model texture worker is unavailable".into());
+                };
+                match requests.try_send(path.to_owned()) {
+                    Ok(()) => { async_reader.pending.insert(path.to_owned()); }
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        return Err("retryable texture read: decoder queue is full".into());
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return Err("model texture decoder stopped unexpectedly".into());
+                    }
+                }
+            }
+            return Err("retryable texture read: decode pending".into());
+        }
+        let bytes = self.read_bytes(path).map_err(|error| {
+            if error.starts_with("missing model texture:") { error }
+            else { format!("retryable texture read: {error}") }
+        })?;
+        crate::model_texture_gpu::decode_for_gpu(
+            &bytes,
+            crate::model_texture_gpu::UploadMode::Auto,
+            self.supports_bc,
+            self.max_texture_dimension,
+        ).map_err(|error| format!("model texture decode: {error}"))
+    }
+
+    fn put_back(&mut self, path: &str, decoded: crate::model_texture_gpu::DecodedTexture) {
+        if let Some(async_reader) = self.async_reader.as_mut() {
+            async_reader.ready.insert(path.to_owned(), Ok(decoded));
+        }
+    }
+}
+
+impl Drop for TextureLoader {
+    fn drop(&mut self) {
+        if let Some(async_reader) = self.async_reader.as_mut() {
+            drop(async_reader.results.take());
+            drop(async_reader.requests.take());
+            if let Some(handle) = async_reader.handle.take() { drop(handle.join()); }
+        }
+    }
 }
 
 /// Borrowed per-frame pose inputs. Mutable arrays are addressed only at disjoint
