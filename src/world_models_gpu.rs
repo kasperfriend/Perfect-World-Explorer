@@ -1931,7 +1931,14 @@ impl World {
             }
         }
         for candidate in &self.alpha {
-            if let Some(draw) = self.slots[candidate.slot].draw.as_ref() {
+            let slot = &self.slots[candidate.slot];
+            if !slot.visible {
+                self.counters
+                    .alpha_invisible_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Some(draw) = slot.draw.as_ref() {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
         }
