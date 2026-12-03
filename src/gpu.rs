@@ -2776,6 +2776,8 @@ struct RendererShared {
     model_texture_pool: std::sync::Arc<crate::world_models_gpu::TexturePool>,
     /// Open models.pck directory and handles retained for the client session.
     model_archive_pool: std::sync::Arc<crate::world_models_gpu::ModelArchivePool>,
+    /// Bounded local scenery atlas free-list shared across map renderers.
+    local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
 }
 
 struct Renderer {
@@ -2882,7 +2884,7 @@ struct Renderer {
     object_start: u32,
     local_pages: Vec<crate::world_objects::GpuPage>,
     /// Bounded pool of detached local-scene atlas textures for later page uploads.
-    local_atlas_pool: crate::world_objects::AtlasPagePool,
+    local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
     /// Layout signature of each element of `local_pages`, so an update can keep
     /// the pages whose content did not change instead of re-uploading them.
     local_page_keys: Vec<u64>,
@@ -3631,6 +3633,7 @@ impl Renderer {
                 terrain_stager: std::sync::Arc::clone(&terrain_stager),
                 model_texture_pool: std::sync::Arc::new(crate::world_models_gpu::TexturePool::default()),
                 model_archive_pool: std::sync::Arc::new(crate::world_models_gpu::ModelArchivePool::default()),
+                local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(crate::world_objects::AtlasPagePool::default())),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
@@ -3687,11 +3690,15 @@ impl Renderer {
             object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
+        let local_atlas_pool = std::sync::Arc::clone(&shared.local_atlas_pool);
+        let mut atlas_pool = local_atlas_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let local_pages = m
             .local_pages
             .into_iter()
             .map(|page| {
-                let mut uploaded = crate::world_objects::GpuPage::upload(
+                let mut uploaded = crate::world_objects::GpuPage::upload_reusing(
                     &device,
                     &queue,
                     &layout,
@@ -3699,11 +3706,13 @@ impl Renderer {
                     &uniform,
                     &reflected_uniform,
                     page,
+                    &mut atlas_pool,
                 );
                 uploaded.release_cpu_sources();
                 uploaded
             })
             .collect();
+        drop(atlas_pool);
         // The verified ordinary world queue is enabled by default. Unsupported
         // material/effect paths remain explicit instance failures, not stand-ins.
         // The world's effects must not depend on the map placing an EC model.
@@ -3819,7 +3828,7 @@ impl Renderer {
             shore,
             object_start: m.object_start,
             local_pages,
-            local_atlas_pool: crate::world_objects::AtlasPagePool::default(),
+            local_atlas_pool,
             local_page_keys,
             local_scenery_key: m.local_scenery_key,
             world_pages: Vec::new(),
@@ -4407,9 +4416,13 @@ impl Renderer {
                     None => pending_uploads.push((index, page)),
                 }
             }
-            // Return old unmatched atlas textures before uploading replacements.
+            // The free-list is shared with the old/new renderer during an in-process
+            // swap. Hold it only for this bounded page replacement batch.
+            let mut atlas_pool = self.local_atlas_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for page in reused.into_values().flatten() {
-                self.local_atlas_pool.recycle(page);
+                atlas_pool.recycle(page);
             }
             for (index, page) in pending_uploads {
                 uploaded_pages += 1;
@@ -4421,7 +4434,7 @@ impl Renderer {
                     &self.uniform,
                     &self.reflected_uniform,
                     page,
-                    &mut self.local_atlas_pool,
+                    &mut atlas_pool,
                 ));
             }
             self.local_pages = local_pages
