@@ -46,8 +46,113 @@ struct MaskEncoding {
     row_stride: usize,
 }
 
-/// Immutable device-lifetime terrain layouts and pipelines. The material textures,
-/// per-map buffers, and bind groups stay in each TerrainGpu instance.
+/// Device-lifetime cache of terrain texture arrays. Reuse is exact on
+/// format, dimensions, layer count and mip count; an entry is handed out only
+/// after the previous renderer has released its final strong reference.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct TerrainTextureArrayKey {
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mip_levels: u32,
+}
+
+struct TerrainTextureArrayEntry {
+    key: TerrainTextureArrayKey,
+    texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct TerrainTextureArrayPoolState {
+    entries: std::collections::VecDeque<TerrainTextureArrayEntry>,
+    bytes: u64,
+}
+
+/// Bounded free-list shared by every map renderer on one wgpu device.
+#[derive(Default)]
+pub struct TerrainTextureArrayPool {
+    state: std::sync::Mutex<TerrainTextureArrayPoolState>,
+}
+
+impl TerrainTextureArrayPool {
+    const MAX_BYTES: u64 = 384 * 1024 * 1024;
+
+    fn take(
+        &self,
+        key: TerrainTextureArrayKey,
+    ) -> Option<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = state.entries.iter().position(|entry| {
+            entry.key == key && std::sync::Arc::strong_count(&entry.texture) == 1
+        })?;
+        let entry = state.entries.remove(index)?;
+        state.bytes = state.bytes.saturating_sub(entry.bytes);
+        Some(entry.texture)
+    }
+
+    fn recycle(
+        &self,
+        key: TerrainTextureArrayKey,
+        texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    ) {
+        let bytes = crate::mem_stats::texture_allocation_bytes(
+            key.format, key.width, key.height, key.layers, key.mip_levels, 1,
+        );
+        if bytes == 0 || bytes > Self::MAX_BYTES {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.bytes.saturating_add(bytes) > Self::MAX_BYTES {
+            let Some(index) = state.entries.iter().position(|entry| {
+                std::sync::Arc::strong_count(&entry.texture) == 1
+            }) else {
+                return;
+            };
+            if let Some(oldest) = state.entries.remove(index) {
+                state.bytes = state.bytes.saturating_sub(oldest.bytes);
+            }
+        }
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.entries.push_back(TerrainTextureArrayEntry { key, texture, bytes });
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> u64 {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes
+    }
+}
+
+fn terrain_texture_array(
+    device: &wgpu::Device,
+    pool: &TerrainTextureArrayPool,
+    label: &'static str,
+    key: TerrainTextureArrayKey,
+) -> std::sync::Arc<crate::mem_stats::TrackedGpuTexture> {
+    if let Some(texture) = pool.take(key) {
+        return texture;
+    }
+    std::sync::Arc::new(crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: key.width,
+                height: key.height,
+                depth_or_array_layers: key.layers,
+            },
+            mip_level_count: key.mip_levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: key.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::Other,
+    ))
+}
+
+/// Immutable device-lifetime terrain layouts, pipelines and texture-array pool.
 pub struct TerrainGpuShared {
     layout: std::sync::Arc<wgpu::BindGroupLayout>,
     grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
@@ -55,6 +160,7 @@ pub struct TerrainGpuShared {
     far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     sampler: std::sync::Arc<wgpu::Sampler>,
     mask_sampler: std::sync::Arc<wgpu::Sampler>,
+    texture_array_pool: std::sync::Arc<TerrainTextureArrayPool>,
 }
 
 pub struct TerrainGpu {
@@ -347,7 +453,7 @@ impl FarGpu {
 struct MaterialBindings {
     layout: std::sync::Arc<wgpu::BindGroupLayout>,
     settings: crate::mem_stats::TrackedGpuBuffer,
-    _textures: Vec<crate::mem_stats::TrackedGpuTexture>,
+    _textures: Vec<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>>,
     tv: wgpu::TextureView,
     small_view: wgpu::TextureView,
     full_view: wgpu::TextureView,
@@ -605,6 +711,10 @@ impl TerrainGpu {
         stager_shared: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
         shared_pipelines: Option<std::sync::Arc<TerrainGpuShared>>,
     ) -> Result<Self, String> {
+        let texture_array_pool = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.texture_array_pool))
+            .unwrap_or_default();
         let m = &upload.materials;
         let mut stager = stager_shared
             .lock()
@@ -671,33 +781,29 @@ impl TerrainGpu {
                 } else {
                     256u32 << (group % 3)
                 };
-                crate::mem_stats::TrackedGpuTexture::estimated(
-                    device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("authored compressed terrain"),
-                        size: wgpu::Extent3d {
-                            width: side,
-                            height: side,
-                            depth_or_array_layers: native_counts[group].max(1) as u32,
-                        },
-                        mip_level_count: side.ilog2() + 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: if device
-                            .features()
-                            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                        {
-                            if group < 3 {
-                                wgpu::TextureFormat::Bc1RgbaUnorm
-                            } else {
-                                wgpu::TextureFormat::Bc2RgbaUnorm
-                            }
-                        } else {
-                            wgpu::TextureFormat::Rgba8Unorm
-                        },
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    }),
-                    crate::mem_stats::Category::Other,
+                let format = if device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                {
+                    if group < 3 {
+                        wgpu::TextureFormat::Bc1RgbaUnorm
+                    } else {
+                        wgpu::TextureFormat::Bc2RgbaUnorm
+                    }
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
+                terrain_texture_array(
+                    device,
+                    &texture_array_pool,
+                    "authored compressed terrain",
+                    TerrainTextureArrayKey {
+                        format,
+                        width: side,
+                        height: side,
+                        layers: native_counts[group].max(1) as u32,
+                        mip_levels: side.ilog2() + 1,
+                    },
                 )
             })
             .collect();
@@ -770,23 +876,17 @@ impl TerrainGpu {
         }
         let create_array = |side: usize, count: usize| {
             let side = if count == 0 { 4 } else { side };
-            crate::mem_stats::TrackedGpuTexture::estimated(
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("original terrain texture array"),
-                    size: wgpu::Extent3d {
-                        width: side as u32,
-                        height: side as u32,
-                        depth_or_array_layers: count.max(1) as u32,
-                    },
-                    mip_level_count: side.ilog2() + 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    // D3D8 filters texture bytes in their authored encoded space.
+            terrain_texture_array(
+                device,
+                &texture_array_pool,
+                "original terrain texture array",
+                TerrainTextureArrayKey {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                }),
-                crate::mem_stats::Category::Other,
+                    width: side as u32,
+                    height: side as u32,
+                    layers: count.max(1) as u32,
+                    mip_levels: side.ilog2() + 1,
+                },
             )
         };
         let small_tex = create_array(256, count_small);
@@ -1062,6 +1162,7 @@ impl TerrainGpu {
             ]
             }))
             });
+        let lighttex = std::sync::Arc::new(lighttex);
         let mut tracked_textures = native_textures;
         tracked_textures.push(small_tex);
         tracked_textures.push(tex);
@@ -1189,6 +1290,7 @@ impl TerrainGpu {
                 far_pipeline: std::sync::Arc::new(far_pipeline),
                 sampler: std::sync::Arc::clone(&sampler),
                 mask_sampler: std::sync::Arc::clone(&mask_sampler),
+                texture_array_pool: std::sync::Arc::clone(&texture_array_pool),
             })
         };
         let pipeline = std::sync::Arc::clone(&shared.pipeline);
@@ -1467,6 +1569,22 @@ impl TerrainGpu {
                 // Arena-backed draws always provide explicit per-block runs.
                 None => {},
             }
+        }
+    }
+}
+
+impl Drop for TerrainGpu {
+    fn drop(&mut self) {
+        for texture in self.resources._textures.drain(..) {
+            let size = texture.size();
+            let key = TerrainTextureArrayKey {
+                format: texture.format(),
+                width: size.width,
+                height: size.height,
+                layers: size.depth_or_array_layers,
+                mip_levels: texture.mip_level_count(),
+            };
+            self.shared.texture_array_pool.recycle(key, texture);
         }
     }
 }
