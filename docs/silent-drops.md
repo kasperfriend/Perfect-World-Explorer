@@ -6,8 +6,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 |---|---|
 | named | 10 |
 | unreachable | 0 |
-| probe | 45 |
-| fix | 2 |
+| probe | 48 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -32,20 +32,23 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 1961 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2007 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 3809 | `let-underscore` | **named** | `let _ = sender.send(world);` |
-| `src/gpu.rs` | 6358 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7332 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 2057 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 2103 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 3993 | `let-underscore` | **named** | `let _ = sender.send(world);` |
+| `src/gpu.rs` | 6563 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7538 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 82 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 83 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
-| `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
-| `src/modules/raywatcher/dxr.rs` | 53 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
-| `src/modules/raywatcher/dxr.rs` | 57 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION` |
+| `src/modules/raywatcher/dxr.rs` | 54 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version` |
+| `src/modules/raywatcher/dxr.rs` | 58 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/dxr.rs` | 107 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
+| `src/modules/raywatcher/dxr.rs` | 108 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
+| `src/modules/raywatcher/dxr.rs` | 112 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
 | `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
@@ -65,9 +68,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
-| `src/water_gpu.rs` | 512 | `unwrap_or_default` | **fix** | `.unwrap_or_default();` |
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
-| `src/world_models.rs` | 103 | `unwrap_or_default` | **fix** | `.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
