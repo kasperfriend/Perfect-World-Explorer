@@ -1863,11 +1863,7 @@ impl World {
         // rebuilt this dense list for the current view. Avoid walking every
         // resident slot again in each colour pass.
         for &slot_index in &self.visible_slots {
-            if let Some(draw) = self
-                .slots
-                .get(slot_index)
-                .and_then(|slot| slot.draw.as_ref())
-            {
+            if let Some(draw) = self.slots[slot_index].draw.as_ref() {
                 draw.draw_opaque(pass);
             }
         }
