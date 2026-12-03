@@ -1663,6 +1663,7 @@ impl TerrainGpu {
     ) {
         if let Some(runs) = runs {
             self.gpu_culled_near = false;
+            self.near_records = runs.len() as u32;
             if self.last_near_runs.as_slice() != runs {
                 self.last_near_runs.clear();
                 self.last_near_runs.extend_from_slice(runs);
