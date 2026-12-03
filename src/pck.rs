@@ -1793,6 +1793,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn positioned_batch_reads_keep_payloads_in_entry_order() {
+        let payloads: Vec<Vec<u8>> = (0..9)
+            .map(|index| vec![index as u8; 1024 + index * 13])
+            .collect();
+        let mut archive = Vec::new();
+        let mut entries = Vec::new();
+        for (index, payload) in payloads.iter().enumerate() {
+            let offset = archive.len() as u64;
+            archive.extend_from_slice(payload);
+            entries.push(Entry {
+                name: format!("fixture/{index}.bin"),
+                offset,
+                size: payload.len() as u32,
+                compressed: payload.len() as u32,
+            });
+        }
+        let path = write_temp(&archive, "parallel-positioned-batch");
+        let file = File::open(&path).unwrap();
+        let parts = vec![(file, archive.len() as u64)];
+        let references: Vec<&Entry> = entries.iter().collect();
+        let decoded = read_entries_in(&parts, &Layout::single(archive.len() as u64), &references)
+            .unwrap();
+        assert_eq!(decoded, payloads);
+        drop(parts);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn batch_inflation_uses_bounded_workers_and_preserves_entry_order() {
         use flate2::{write::ZlibEncoder, Compression};
         use std::io::Write as _;
