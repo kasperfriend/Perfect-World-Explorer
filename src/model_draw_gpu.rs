@@ -6,6 +6,7 @@
 //! alpha meshes use the model's authored D3D8 blend factors and are submitted
 //! through the retail alpha insertion order by `world_models_gpu`. Hidden meshes
 //! are not submitted at all.
+use std::sync::atomic::{AtomicU32, Ordering};
 use wgpu::util::DeviceExt;
 
 use crate::{
@@ -41,7 +42,25 @@ pub struct Frame {
     /// `crate::render_scale::mip_bias`); `0` samples the sharpest mip.
     pub lod_bias: f32,
 }
+fn uniform_slot_for_matrix(matrix: [[f32; 4]; 4]) -> usize {
+    let mut hash = 0x811c9dc5u32;
+    for column in matrix {
+        for value in column {
+            hash ^= value.to_bits();
+            hash = hash.wrapping_mul(0x01000193);
+        }
+    }
+    hash as usize % crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS
+}
+
 impl Frame {
+    /// A view-projection key selects one aligned ring region and its matching
+    /// immutable bundle. Identical views reuse their region; distinct views
+    /// record their own dynamic offsets. View updates and submissions remain
+    /// ordered in one command encoder, so a modulo collision is safe too.
+    fn uniform_slot(self) -> usize {
+        uniform_slot_for_matrix(self.matrix)
+    }
     fn params(
         self,
         material: &crate::skin::Material,
@@ -214,7 +233,8 @@ pub struct Draw {
     alpha_meshes: Vec<usize>,
     /// Immutable opaque commands recorded once; mutable GPU buffer contents are
     /// still updated in place for animation and per-view constants.
-    opaque_bundle: Option<wgpu::RenderBundle>,
+    opaque_bundles: Vec<wgpu::RenderBundle>,
+    active_uniform_slot: AtomicU32,
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
     instance_count: std::cell::Cell<u32>,
@@ -539,10 +559,10 @@ impl Draw {
                 }
             })
             .collect();
-        let opaque_bundle = if opaque_meshes.is_empty() {
-            None
+        let opaque_bundles = if opaque_meshes.is_empty() {
+            Vec::new()
         } else {
-            Some(receiver.opaque_bundle(device, &opaque_meshes))
+            receiver.opaque_bundles_parallel(device, &opaque_meshes)?
         };
         Ok(Self {
             blend_enabled: frame.blend_enabled,
@@ -551,7 +571,8 @@ impl Draw {
             meshes,
             pose_of,
             alpha_meshes,
-            opaque_bundle,
+            opaque_bundles,
+            active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
             instance_count: std::cell::Cell::new(1),
             constant_scratch: std::cell::RefCell::new(Vec::new()),
             scratch_vertices: std::cell::RefCell::new(Vec::new()),
@@ -570,6 +591,8 @@ impl Draw {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
         let prepared = model_draw::prepare(asset, poses)?;
         if prepared.len() != self.meshes.len() {
             return Err("model draw mesh count changed".into());
@@ -609,7 +632,7 @@ impl Draw {
                     fog: frame.vertex_fog,
                 }));
                 gpu.mesh.update(queue, &scratch)?;
-                gpu.binding.update(queue, &constants[index])?;
+                gpu.binding.update_slot(queue, &constants[index], slot)?;
             }
         }
         Ok(())
@@ -634,6 +657,8 @@ impl Draw {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
 
         // Validate every retained pose and cache all material parameters before
@@ -702,7 +727,7 @@ impl Draw {
             let params = constants
                 .get(params_index)
                 .ok_or("missing validated model constants")?;
-            gpu.binding.update(queue, params)?;
+            gpu.binding.update_slot(queue, params, slot)?;
             params_index += 1;
         }
         Ok(())
@@ -718,6 +743,8 @@ impl Draw {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -747,7 +774,7 @@ impl Draw {
             )?);
         }
         for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update(queue, params)?;
+            mesh.binding.update_slot(queue, params, slot)?;
         }
         Ok(())
     }
@@ -762,6 +789,8 @@ impl Draw {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
 
         // Validate every retained pose and cache all material parameters before
@@ -834,7 +863,7 @@ impl Draw {
             let params = constants
                 .get(params_index)
                 .ok_or("missing validated model constants")?;
-            gpu.binding.update_staged(upload, params)?;
+            gpu.binding.update_staged_slot(upload, params, slot)?;
             params_index += 1;
         }
         Ok(())
@@ -848,6 +877,8 @@ impl Draw {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot.store(slot as u32, Ordering::Relaxed);
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -877,7 +908,7 @@ impl Draw {
             )?);
         }
         for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update_staged(upload, params)?;
+            mesh.binding.update_staged_slot(upload, params, slot)?;
         }
         Ok(())
     }
@@ -893,6 +924,7 @@ impl Draw {
         pass: &mut wgpu::RenderPass<'a>,
         mut visible: impl FnMut((usize, usize)) -> bool,
     ) {
+        let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else {
@@ -901,7 +933,7 @@ impl Draw {
             if self.alpha_meshes.binary_search(&index).is_ok() || !visible(mesh.key) {
                 continue;
             }
-            self.receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+            self.receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
         }
         if let Some(receiver) = &self.alpha_receiver {
             let mut pipeline_set = false;
@@ -916,7 +948,7 @@ impl Draw {
                     receiver.set_pipeline(pass);
                     pipeline_set = true;
                 }
-                receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+                receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
             }
         }
     }
@@ -966,6 +998,7 @@ impl Draw {
             self.draw_opaque(pass);
             return;
         }
+        let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else { continue };
@@ -973,7 +1006,7 @@ impl Draw {
                 continue;
             }
             self.receiver
-                .draw_bound_instanced(pass, &mesh.mesh, &mesh.binding, count);
+                .draw_bound_instanced_slot(pass, &mesh.mesh, &mesh.binding, count, slot);
         }
     }
     pub fn draw_opaque_with_pipeline<'a>(
@@ -984,7 +1017,8 @@ impl Draw {
         // The bundle includes its own pipeline and retains the same mesh order
         // as the old loop. set_pipeline is relevant only to the fallback path
         // for empty draws; opaque bundles are self-contained.
-        if let Some(bundle) = &self.opaque_bundle {
+        let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
+        if let Some(bundle) = self.opaque_bundles.get(slot) {
             pass.execute_bundles(std::iter::once(bundle));
             return;
         }
@@ -998,7 +1032,7 @@ impl Draw {
             if self.alpha_meshes.binary_search(&index).is_ok() {
                 continue;
             }
-            self.receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+            self.receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
         }
     }
     pub fn alpha_receiver_key(&self) -> Option<usize> {
@@ -1019,10 +1053,11 @@ impl Draw {
         else {
             return;
         };
+        let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
         if set_pipeline {
             receiver.set_pipeline(pass);
         }
-        receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+        receiver.draw_bound_slot(pass, &mesh.mesh, &mesh.binding, slot);
     }
     pub fn alpha_meshes(&self) -> &[usize] {
         &self.alpha_meshes
@@ -1083,4 +1118,25 @@ fn vertices(m: &model_draw::PreparedMesh<'_>, fog: f32) -> Vec<raster::Vertex> {
             fog,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod view_uniform_tests {
+    use super::*;
+
+    #[test]
+    fn view_matrix_selects_a_stable_in_range_ring_slot() {
+        let matrix = glam::Mat4::from_translation(glam::Vec3::new(13.0, -2.0, 5.0))
+            .to_cols_array_2d();
+        let slot = uniform_slot_for_matrix(matrix);
+        assert!(slot < crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS);
+        assert_eq!(slot, uniform_slot_for_matrix(matrix));
+    }
+
+    #[test]
+    fn view_uniform_slot_is_bounded_for_zero_and_identity_matrices() {
+        for matrix in [glam::Mat4::ZERO.to_cols_array_2d(), glam::Mat4::IDENTITY.to_cols_array_2d()] {
+            assert!(uniform_slot_for_matrix(matrix) < crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS);
+        }
+    }
 }

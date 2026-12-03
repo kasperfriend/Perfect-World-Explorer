@@ -3,8 +3,18 @@
 //! fog, clipping and sampler inputs; this does not schedule ECM actions/effects.
 //! Uses an encoded UNORM attachment so SRCALPHA blending happens in the client's
 //! encoded space. An sRGB scene must expose a compatible non-sRGB attachment view.
-use std::cell::Cell;
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
+
+/// Main, reflection and refraction can each retain their own material constants.
+/// Slots may be reused by later water views because their uploads and draws are
+/// still ordered in the same command encoder.
+pub const VIEW_UNIFORM_SLOTS: usize = 4;
+
+fn aligned_uniform_stride(size: u64, alignment: u64) -> u64 {
+    let alignment = alignment.max(1);
+    size.div_ceil(alignment) * alignment
+}
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -98,14 +108,15 @@ impl<'a> UploadContext<'a> {
         }
     }
     pub fn write(&mut self, target: &wgpu::Buffer, bytes: &[u8]) -> Result<(), String> {
-        if bytes.is_empty() || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0 {
-            return Err("GPU staging upload size must be nonzero and four-byte aligned".into());
+        self.write_at(target, 0, bytes)
+    }
+    pub fn write_at(&mut self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0
+            || offset % wgpu::COPY_BUFFER_ALIGNMENT != 0 {
+            return Err("GPU staging upload size and offset must be nonzero/four-byte aligned".into());
         }
-        let size =
-            std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
-        let mut mapped = self
-            .belt
-            .write_buffer(self.encoder, target, 0, size, self.device);
+        let size = std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
+        let mut mapped = self.belt.write_buffer(self.encoder, target, offset, size, self.device);
         mapped.copy_from_slice(bytes);
         Ok(())
     }
@@ -332,55 +343,54 @@ pub struct Binding {
     uniform: crate::mem_stats::TrackedGpuBuffer,
     instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
-    last_params: Cell<Option<Params>>,
+    uniform_stride: u32,
+    last_params: Mutex<[Option<Params>; VIEW_UNIFORM_SLOTS]>,
 }
 impl Binding {
+    fn dynamic_offset(&self, slot: usize) -> u32 {
+        self.uniform_stride * (slot % VIEW_UNIFORM_SLOTS) as u32
+    }
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
-        if self
-            .last_params
-            .get()
-            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(params))
-        {
+        self.update_slot(queue, params, 0)
+    }
+    pub fn update_slot(&self, queue: &wgpu::Queue, params: &Params, slot: usize) -> Result<(), String> {
+        let slot = slot % VIEW_UNIFORM_SLOTS;
+        let mut previous = self.last_params.lock().map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot].is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params)) {
             return Ok(());
         }
         validate_params(params)?;
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
-        self.last_params.set(Some(*params));
+        queue.write_buffer(&self.uniform, self.dynamic_offset(slot) as u64, bytemuck::bytes_of(params));
+        previous[slot] = Some(*params);
         Ok(())
     }
     pub fn update_instances_staged(
-        &self,
-        upload: &mut UploadContext<'_>,
-        instances: &[InstanceData],
+        &self, upload: &mut UploadContext<'_>, instances: &[InstanceData],
     ) -> Result<(), String> {
         if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
             return Err("model instance batch exceeds the retained GPU buffer capacity".into());
         }
-        if instances
-            .iter()
-            .flat_map(|i| i.model.iter().chain(i.normal.iter()))
-            .flatten()
-            .any(|v| !v.is_finite())
-        {
+        if instances.iter().flat_map(|i| i.model.iter().chain(i.normal.iter())).flatten().any(|v| !v.is_finite()) {
             return Err("non-finite model instance transform".into());
         }
         upload.write(&self.instances, bytemuck::cast_slice(instances))
     }
     pub fn update_staged(
-        &self,
-        upload: &mut UploadContext<'_>,
-        params: &Params,
+        &self, upload: &mut UploadContext<'_>, params: &Params,
     ) -> Result<(), String> {
-        if self
-            .last_params
-            .get()
-            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(params))
-        {
+        self.update_staged_slot(upload, params, 0)
+    }
+    pub fn update_staged_slot(
+        &self, upload: &mut UploadContext<'_>, params: &Params, slot: usize,
+    ) -> Result<(), String> {
+        let slot = slot % VIEW_UNIFORM_SLOTS;
+        let mut previous = self.last_params.lock().map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot].is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params)) {
             return Ok(());
         }
         validate_params(params)?;
-        upload.write(&self.uniform, bytemuck::bytes_of(params))?;
-        self.last_params.set(Some(*params));
+        upload.write_at(&self.uniform, self.dynamic_offset(slot) as u64, bytemuck::bytes_of(params))?;
+        previous[slot] = Some(*params);
         Ok(())
     }
 }
@@ -476,6 +486,23 @@ impl Receiver {
                 "model receiver requires encoded UNORM attachment, not sRGB/linear blending".into(),
             );
         }
+        let params_size = std::num::NonZeroU64::new(std::mem::size_of::<Params>() as u64).unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("retained model material/view binding layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: Some(params_size) }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("retained model material/view pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
         let source = format!("{}\n{}", crate::model_light::WGSL, WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ordinary model receiving shader"),
@@ -514,7 +541,7 @@ impl Receiver {
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("encoded ordinary model receiver"),
-            layout: None,
+            layout: Some(&render_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: "vs",
@@ -533,7 +560,6 @@ impl Receiver {
             multisample: Default::default(),
             multiview: None,
         });
-        let layout = pipeline.get_bind_group_layout(0);
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),
             entries: &[
@@ -578,10 +604,19 @@ impl Receiver {
         instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     ) -> Result<Binding, String> {
         validate_params(params)?;
+        let params_size = std::mem::size_of::<Params>() as u64;
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let stride = aligned_uniform_stride(params_size, alignment);
+        let mut ring_bytes = vec![0u8; stride as usize * VIEW_UNIFORM_SLOTS];
+        let initial = bytemuck::bytes_of(params);
+        for slot in 0..VIEW_UNIFORM_SLOTS {
+            let start = slot * stride as usize;
+            ring_bytes[start..start + initial.len()].copy_from_slice(initial);
+        }
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("model receiving material/light constants"),
-                contents: bytemuck::bytes_of(params),
+                label: Some("per-view model material/light uniform ring"),
+                contents: &ring_bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
@@ -592,7 +627,7 @@ impl Receiver {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: std::num::NonZeroU64::new(params_size) }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -620,7 +655,8 @@ impl Receiver {
             uniform,
             instances: instances.clone(),
             bind,
-            last_params: Cell::new(Some(*params)),
+            uniform_stride: stride as u32,
+            last_params: Mutex::new([Some(*params); VIEW_UNIFORM_SLOTS]),
         })
     }
     pub fn new_skinned_mesh(
@@ -666,6 +702,23 @@ impl Receiver {
     pub fn set_pipeline<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.pipeline);
     }
+    pub fn draw_bound_slot<'a>(
+        &'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &'a Mesh, binding: &'a Binding, slot: usize,
+    ) {
+        pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
+    pub fn draw_bound_instanced_slot<'a>(
+        &'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &'a Mesh, binding: &'a Binding,
+        instances: u32, slot: usize,
+    ) {
+        pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..mesh.count, 0, 0..instances);
+    }
     pub fn draw_bound<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -694,35 +747,49 @@ impl Receiver {
     /// the command stream. Callers keep alpha meshes out of this bundle because
     /// their insertion order is global across model placements.
     pub fn opaque_bundle(
-        &self,
-        device: &wgpu::Device,
-        meshes: &[(&Mesh, &Binding)],
+        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)],
+    ) -> wgpu::RenderBundle {
+        self.opaque_bundle_for_slot(device, meshes, 0)
+    }
+    fn opaque_bundle_for_slot(
+        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)], slot: usize,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(self.format)];
-        let depth_stencil = self
-            .depth_format
-            .map(|format| wgpu::RenderBundleDepthStencil {
-                format,
-                depth_read_only: false,
-                stencil_read_only: false,
-            });
-        let mut encoder =
-            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                label: Some("retained opaque model commands"),
-                color_formats: &color_formats,
-                depth_stencil,
-                sample_count: 1,
-                multiview: None,
-            });
+        let depth_stencil = self.depth_format.map(|format| wgpu::RenderBundleDepthStencil {
+            format, depth_read_only: false, stencil_read_only: false,
+        });
+        let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+            label: Some("retained opaque model commands for view slot"),
+            color_formats: &color_formats, depth_stencil, sample_count: 1, multiview: None,
+        });
         encoder.set_pipeline(&self.pipeline);
         for (mesh, binding) in meshes {
-            encoder.set_bind_group(0, &binding.bind, &[]);
+            encoder.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
             encoder.set_vertex_buffer(0, mesh.vertex.slice(..));
             encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
             encoder.draw_indexed(0..mesh.count, 0, 0..1);
         }
-        encoder.finish(&wgpu::RenderBundleDescriptor {
-            label: Some("retained opaque model commands"),
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("retained opaque model commands for view slot") })
+    }
+    pub fn opaque_bundles_parallel(
+        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)],
+    ) -> Result<Vec<wgpu::RenderBundle>, String> {
+        // Avoid creating worker threads for a tiny command list; the common
+        // multi-mesh character/world-model path benefits from parallel copies.
+        if meshes.len() < 4 {
+            return Ok((0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot))
+                .collect());
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot)))
+                .collect();
+            let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
+            for handle in handles {
+                bundles.push(handle.join().map_err(|_| "parallel model render-bundle recording panicked")?);
+            }
+            Ok(bundles)
         })
     }
     pub fn draw<'a>(
@@ -940,5 +1007,37 @@ mod instance_data_tests {
     fn instance_data_rejects_singular_transforms() {
         let singular = glam::Mat4::from_scale(glam::Vec3::new(1.0, 0.0, 1.0));
         assert!(InstanceData::from_model(singular).is_err());
+    }
+}
+
+#[cfg(test)]
+mod uniform_ring_tests {
+    use super::*;
+
+    #[test]
+    fn uniform_regions_respect_device_alignment() {
+        assert_eq!(aligned_uniform_stride(384, 256), 512);
+        assert_eq!(aligned_uniform_stride(256, 256), 256);
+        assert_eq!(aligned_uniform_stride(272, 16), 272);
+        assert_eq!(aligned_uniform_stride(272, 0), 272);
+        let stride = aligned_uniform_stride(std::mem::size_of::<Params>() as u64, 256);
+        for slot in 0..VIEW_UNIFORM_SLOTS as u64 {
+            assert_eq!((stride * slot) % 256, 0);
+        }
+    }
+
+    #[test]
+    fn production_skin_compute_shader_validates() {
+        let module = naga::front::wgsl::parse_str(SKIN_WGSL)
+            .expect("production model skinning WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("production model skinning WGSL validates");
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 48);
+        assert_eq!(std::mem::size_of::<SkinSourceVertex>(), 80);
+        assert_eq!(std::mem::size_of::<SkinParams>(), 80);
     }
 }
