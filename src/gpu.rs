@@ -2771,6 +2771,9 @@ struct RendererShared {
     sdr_blend_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     /// Device-owned upload buffer reused by every map-specific TerrainGpu.
     terrain_stager: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
+    /// Weak content-addressed model textures reused while the previous map
+    /// renderer is still alive during a replacement build.
+    model_texture_pool: std::sync::Arc<crate::world_models_gpu::TexturePool>,
 }
 
 struct Renderer {
@@ -3624,6 +3627,7 @@ impl Renderer {
                 scenery_pipeline: std::sync::Arc::clone(&scenery_pipeline),
                 sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
                 terrain_stager: std::sync::Arc::clone(&terrain_stager),
+                model_texture_pool: std::sync::Arc::new(crate::world_models_gpu::TexturePool::default()),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
@@ -3712,7 +3716,13 @@ impl Renderer {
             // effects, so a missing model archive costs the model queue and
             // never the waterfalls.
             let mut world =
-                match crate::world_models_gpu::World::new(&device, format, assets, &t.element) {
+                match crate::world_models_gpu::World::new_with_texture_pool(
+                    &device,
+                    format,
+                    assets,
+                    &t.element,
+                    std::sync::Arc::clone(&shared.model_texture_pool),
+                ) {
                     Ok(world) => world,
                     Err(error) => {
                         eprintln!("World models unavailable ({error}); world effects continue");
