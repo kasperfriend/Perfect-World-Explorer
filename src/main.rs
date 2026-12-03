@@ -866,6 +866,23 @@ fn duplicate_terrain_prefetch(
     previous == Some(next)
 }
 
+/// Update the selected prefetch identity. Returns false when the same map is
+/// already selected so callers do not advance the generation or enqueue work.
+fn select_terrain_prefetch(
+    previous: &mut Option<TerrainPrefetchKey>,
+    next: TerrainPrefetchKey,
+) -> bool {
+    if duplicate_terrain_prefetch(previous.as_ref(), &next) {
+        return false;
+    }
+    *previous = Some(next);
+    true
+}
+
+fn clear_terrain_prefetch_selection(previous: &mut Option<TerrainPrefetchKey>) {
+    *previous = None;
+}
+
 fn last_terrain_prefetch_key() -> &'static std::sync::Mutex<Option<TerrainPrefetchKey>> {
     static LAST: std::sync::OnceLock<
         std::sync::Mutex<Option<TerrainPrefetchKey>>,
@@ -889,9 +906,10 @@ static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
 /// another request (for example, when the picker moves back to the active map).
 fn cancel_terrain_prefetch() {
     TERRAIN_PREFETCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    *last_terrain_prefetch_key()
+    let mut last = last_terrain_prefetch_key()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_terrain_prefetch_selection(&mut last);
 }
 
 /// Queue only the latest highlighted map. The single long-lived worker drains
@@ -937,10 +955,9 @@ fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String>
     let mut last = last_terrain_prefetch_key()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if duplicate_terrain_prefetch(last.as_ref(), &key) {
+    if !select_terrain_prefetch(&mut last, key.clone()) {
         return Ok(());
     }
-    *last = Some(key.clone());
     let generation = TERRAIN_PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     if let Err(error) = sender.send(TerrainPrefetchRequest {
         root,
@@ -5074,17 +5091,25 @@ mod terrain_prefetch_tests {
         let first = TerrainPrefetchKey::new(Path::new("."), "A01");
         let duplicate = TerrainPrefetchKey::new(Path::new("./"), "a01");
         assert_eq!(first, duplicate);
-        assert!(duplicate_terrain_prefetch(Some(&first), &duplicate));
-        let other_map = TerrainPrefetchKey::new(Path::new("."), "A02");
-        assert!(!duplicate_terrain_prefetch(Some(&first), &other_map));
+
+        let mut selected = None;
+        let mut generation_updates = 0usize;
+        if select_terrain_prefetch(&mut selected, first.clone()) {
+            generation_updates += 1;
+        }
+        if select_terrain_prefetch(&mut selected, duplicate) {
+            generation_updates += 1;
+        }
+        assert_eq!(generation_updates, 1);
+        assert_eq!(selected, Some(first));
     }
 
     #[test]
     fn cancelling_a_prefetch_allows_the_same_map_to_be_queued_again() {
         let key = TerrainPrefetchKey::new(Path::new("."), "A01");
-        let mut last = Some(key.clone());
-        assert!(duplicate_terrain_prefetch(last.as_ref(), &key));
-        last = None;
-        assert!(!duplicate_terrain_prefetch(last.as_ref(), &key));
+        let mut selected = Some(key.clone());
+        clear_terrain_prefetch_selection(&mut selected);
+        assert!(select_terrain_prefetch(&mut selected, key.clone()));
+        assert_eq!(selected, Some(key));
     }
 }
