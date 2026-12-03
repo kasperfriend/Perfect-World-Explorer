@@ -84,6 +84,7 @@ pub fn fixture() -> (ModelAsset, Vec<PosedMesh>) {
                 normal: [0., 0., 1.],
             })
             .collect(),
+        gpu_skin: None,
     };
     (asset, vec![pose])
 }

@@ -48,7 +48,7 @@ mod gpu {
 }
 
 use wgpu::util::DeviceExt;
-use world_objects::{GpuPage, Page};
+use world_objects::{GpuPage, Page, PendingWorldPageUpload};
 const SIDE: usize = 4096;
 fn page(right: bool, shared: bool) -> Page {
     // Coincident triangles deliberately make submission order observable.
@@ -83,6 +83,9 @@ fn page(right: bool, shared: bool) -> Page {
         page_min: [f32::INFINITY; 3],
         page_max: [f32::NEG_INFINITY; 3],
         page_has_sdr: false,
+        rt_triangles: None,
+        rt_diag: world_objects::RtPageDiag::default(),
+        rt_atlas_thumb: None,
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,
@@ -96,6 +99,30 @@ fn page(right: bool, shared: bool) -> Page {
     }
     .finish()
 }
+fn upload_incrementally(
+    d: &wgpu::Device,
+    q: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    normal: &wgpu::Buffer,
+    reflected: &wgpu::Buffer,
+    existing: &[GpuPage],
+    page: Page,
+) -> (GpuPage, usize) {
+    const BUDGET: usize = 64 * 1024;
+    let mut pending =
+        PendingWorldPageUpload::begin(d, layout, sampler, normal, reflected, existing, page);
+    let mut steps = 0usize;
+    while !pending.is_complete() {
+        let written = pending.upload_step(q, BUDGET);
+        assert!(written <= BUDGET, "an upload step exceeded its byte budget");
+        assert!(written > 0, "an incomplete page must make upload progress");
+        steps += 1;
+        assert!(steps < 10_000, "page upload failed to converge");
+    }
+    (pending.finish(), steps)
+}
+
 fn fractional_alpha_page() -> Page {
     let mut page = page(false, false);
     // Exercise the production BC3 path for translucent scenery texels and
@@ -255,16 +282,22 @@ fn main() {
     });
     let mut shared_source = page(false, false);
     shared_source.prepare_compressed_atlas().unwrap();
-    let mut shared = vec![GpuPage::upload(
+    let (source_gpu, source_steps) = upload_incrementally(
         &d,
         &q,
         &layout,
         &sampler,
         &normal,
         &reflected,
+        &[],
         shared_source,
-    )];
-    let second = GpuPage::upload_world(
+    );
+    assert!(
+        source_steps > 1,
+        "the base atlas must span multiple upload steps"
+    );
+    let mut shared = vec![source_gpu];
+    let (second, second_steps) = upload_incrementally(
         &d,
         &q,
         &layout,
@@ -274,6 +307,7 @@ fn main() {
         &shared,
         page(true, true),
     );
+    assert_eq!(second_steps, 1, "shared atlas pages upload geometry only");
     assert!(second.shares_atlas_with(&shared[0]));
     assert_eq!(
         shared[0].atlas_format(),
@@ -287,15 +321,17 @@ fn main() {
     shared.push(second);
     let mut fractional_page = fractional_alpha_page();
     fractional_page.prepare_compressed_atlas().unwrap();
-    let fractional_gpu = GpuPage::upload(
+    let (fractional_gpu, fractional_steps) = upload_incrementally(
         &d,
         &q,
         &layout,
         &sampler,
         &normal,
         &reflected,
+        &[],
         fractional_page,
     );
+    assert!(fractional_steps > 1);
     assert_eq!(
         fractional_gpu.atlas_format(),
         if bc_features.is_empty() {
@@ -310,26 +346,27 @@ fn main() {
     reference_first.prepare_compressed_atlas().unwrap();
     let mut reference_second = page(false, false);
     reference_second.prepare_compressed_atlas().unwrap();
-    let reference = vec![
-        GpuPage::upload(
-            &d,
-            &q,
-            &layout,
-            &sampler,
-            &normal,
-            &reflected,
-            reference_first,
-        ),
-        GpuPage::upload(
-            &d,
-            &q,
-            &layout,
-            &sampler,
-            &normal,
-            &reflected,
-            reference_second,
-        ),
-    ];
+    let (first_reference, _) = upload_incrementally(
+        &d,
+        &q,
+        &layout,
+        &sampler,
+        &normal,
+        &reflected,
+        &[],
+        reference_first,
+    );
+    let (second_reference, _) = upload_incrementally(
+        &d,
+        &q,
+        &layout,
+        &sampler,
+        &normal,
+        &reflected,
+        &[],
+        reference_second,
+    );
+    let reference = vec![first_reference, second_reference];
     assert!(!reference[0].shares_atlas_with(&reference[1]));
     assert_eq!(GpuPage::draw_order(&reference), vec![(1, 0), (0, 0)]);
     assert_eq!(GpuPage::draw_order(&shared), vec![(0, 0), (1, 0)]);
