@@ -2757,7 +2757,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("@binding(27) var out_history_shafts"));
         assert!(source.contains("shaft_flags: [u32; 4]"));
         assert!(gpu::CANOPY_SHADER.contains("temporal.shaft_flags.x"));
-        assert!(gpu::CANOPY_SHADER.contains("if temporal.flags.x != 0u {"));
+        assert!(gpu::CANOPY_SHADER.contains("if fog_history_enabled {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("shaft_scatter += shaft_value.rgb * weight"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fog_value.rgb + shaft_value.rgb"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
