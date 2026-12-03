@@ -616,3 +616,31 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  return vec4<f32>(mix(p.fog_color.rgb,encoded,fog),alpha);
 }
 "#;
+
+#[cfg(test)]
+mod instance_data_tests {
+    use super::*;
+
+    #[test]
+    fn instance_data_preserves_world_transform_and_inverse_transpose_normals() {
+        let model = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(2.0, 3.0, 4.0),
+            glam::Quat::from_rotation_y(0.7),
+            glam::Vec3::new(17.0, -2.0, 9.0),
+        );
+        let instance = InstanceData::from_model(model).unwrap();
+        let restored_model = glam::Mat4::from_cols_array_2d(&instance.model);
+        let restored_normal = glam::Mat4::from_cols_array_2d(&instance.normal);
+        let point = glam::Vec3::new(1.0, 2.0, -3.0);
+        let normal = glam::Vec3::new(0.0, 1.0, 0.0);
+        assert!((restored_model.transform_point3(point) - model.transform_point3(point)).length() < 1.0e-5);
+        let expected_normal = model.inverse().transpose().transform_vector3(normal);
+        assert!((restored_normal.transform_vector3(normal) - expected_normal).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn instance_data_rejects_singular_transforms() {
+        let singular = glam::Mat4::from_scale(glam::Vec3::new(1.0, 0.0, 1.0));
+        assert!(InstanceData::from_model(singular).is_err());
+    }
+}
