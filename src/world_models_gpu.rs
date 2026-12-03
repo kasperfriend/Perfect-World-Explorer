@@ -2756,7 +2756,10 @@ fn gpu_pose_bounds(
                 Some(bone) => match crate::skeleton_pose::rigid_matrix(pose, bone) {
                     Ok(matrix) => Some(matrix),
                     Err(error) => {
-                        eprintln!("GPU rigid pose bounds unavailable for {} mesh {}: {error}", skin.path, mesh.name);
+                        eprintln!(
+                            "GPU rigid pose bounds unavailable for {} mesh {}: {error}",
+                            skin.path, mesh.name
+                        );
                         return None;
                     }
                 },
@@ -2770,8 +2773,7 @@ fn gpu_pose_bounds(
                     continue;
                 }
                 if rigid.is_none() {
-                    let implicit =
-                        1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
+                    let implicit = 1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
                     // The union of per-bone transformed AABBs contains every
                     // weighted point when the four native weights are convex.
                     if !implicit.is_finite()

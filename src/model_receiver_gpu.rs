@@ -661,10 +661,26 @@ impl Receiver {
             operation: wgpu::BlendOperation::Add,
         };
         const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 16, shader_location: 1 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 32, shader_location: 2 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 40, shader_location: 3 },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 40,
+                shader_location: 3,
+            },
         ];
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -710,10 +726,46 @@ impl Receiver {
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -774,7 +826,11 @@ impl Receiver {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: std::num::NonZeroU64::new(params_size) }),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(params_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -807,24 +863,37 @@ impl Receiver {
         })
     }
     pub fn new_skinned_mesh(
-        &self, device: &wgpu::Device, source: &crate::skin::Mesh, indices: &[u16],
+        &self,
+        device: &wgpu::Device,
+        source: &crate::skin::Mesh,
+        indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Mesh, String> {
         Mesh::new_skinned(device, &self.skin_layout, source, indices, pose)
     }
     pub fn update_skin_staged(
-        &self, upload: &mut UploadContext<'_>, mesh: &Mesh,
-        pose: &crate::model_asset::GpuSkinPose, fog: f32,
+        &self,
+        upload: &mut UploadContext<'_>,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
     ) -> Result<(), String> {
-        let skin = mesh.skin.as_ref().ok_or("GPU skin update used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin update used with a CPU mesh")?;
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
         let matrices: Vec<glam::Mat4> = if let Some(rigid) = pose.rigid {
             vec![rigid]
-        } else { pose.palette.as_ref().clone() };
+        } else {
+            pose.palette.as_ref().clone()
+        };
         if matrices.len() != skin.palette_count || matrices.iter().any(|m| !m.is_finite()) {
-            return Err("GPU model skin palette changed size or contains a nonfinite matrix".into());
+            return Err(
+                "GPU model skin palette changed size or contains a nonfinite matrix".into(),
+            );
         }
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
@@ -836,14 +905,18 @@ impl Receiver {
                 .unwrap_or(glam::Mat4::IDENTITY)
                 .to_cols_array_2d(),
         };
-        let matrix_arrays: Vec<[[f32; 4]; 4]> =
-            matrices.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+        let matrix_arrays: Vec<[[f32; 4]; 4]> = matrices
+            .iter()
+            .map(|matrix| matrix.to_cols_array_2d())
+            .collect();
         upload.write(&skin.palette, bytemuck::cast_slice(&matrix_arrays))?;
         upload.write(&skin.params, bytemuck::bytes_of(&params))?;
-        let mut pass = upload.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("production model skinning dispatch"),
-            timestamp_writes: None,
-        });
+        let mut pass = upload
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("production model skinning dispatch"),
+                timestamp_writes: None,
+            });
         pass.set_pipeline(&self.skin_pipeline);
         pass.set_bind_group(0, &skin.bind, &[]);
         pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
@@ -853,7 +926,11 @@ impl Receiver {
         pass.set_pipeline(&self.pipeline);
     }
     pub fn draw_bound_slot<'a>(
-        &'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &'a Mesh, binding: &'a Binding, slot: usize,
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        slot: usize,
     ) {
         pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
@@ -861,8 +938,12 @@ impl Receiver {
         pass.draw_indexed(0..mesh.count, 0, 0..1);
     }
     pub fn draw_bound_instanced_slot<'a>(
-        &'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &'a Mesh, binding: &'a Binding,
-        instances: u32, slot: usize,
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        instances: u32,
+        slot: usize,
     ) {
         pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
@@ -897,21 +978,34 @@ impl Receiver {
     /// the command stream. Callers keep alpha meshes out of this bundle because
     /// their insertion order is global across model placements.
     pub fn opaque_bundle(
-        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)],
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
     ) -> wgpu::RenderBundle {
         self.opaque_bundle_for_slot(device, meshes, 0)
     }
     fn opaque_bundle_for_slot(
-        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)], slot: usize,
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+        slot: usize,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(self.format)];
-        let depth_stencil = self.depth_format.map(|format| wgpu::RenderBundleDepthStencil {
-            format, depth_read_only: false, stencil_read_only: false,
-        });
-        let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-            label: Some("retained opaque model commands for view slot"),
-            color_formats: &color_formats, depth_stencil, sample_count: 1, multiview: None,
-        });
+        let depth_stencil = self
+            .depth_format
+            .map(|format| wgpu::RenderBundleDepthStencil {
+                format,
+                depth_read_only: false,
+                stencil_read_only: false,
+            });
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some("retained opaque model commands for view slot"),
+                color_formats: &color_formats,
+                depth_stencil,
+                sample_count: 1,
+                multiview: None,
+            });
         encoder.set_pipeline(&self.pipeline);
         for (mesh, binding) in meshes {
             encoder.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
@@ -919,10 +1013,14 @@ impl Receiver {
             encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
             encoder.draw_indexed(0..mesh.count, 0, 0..1);
         }
-        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("retained opaque model commands for view slot") })
+        encoder.finish(&wgpu::RenderBundleDescriptor {
+            label: Some("retained opaque model commands for view slot"),
+        })
     }
     pub fn opaque_bundles_parallel(
-        &self, device: &wgpu::Device, meshes: &[(&Mesh, &Binding)],
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
     ) -> Result<Vec<wgpu::RenderBundle>, String> {
         // Avoid creating worker threads for a tiny command list; the common
         // multi-mesh character/world-model path benefits from parallel copies.
@@ -937,7 +1035,11 @@ impl Receiver {
                 .collect();
             let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
             for handle in handles {
-                bundles.push(handle.join().map_err(|_| "parallel model render-bundle recording panicked")?);
+                bundles.push(
+                    handle
+                        .join()
+                        .map_err(|_| "parallel model render-bundle recording panicked")?,
+                );
             }
             Ok(bundles)
         })
@@ -1186,8 +1288,8 @@ mod uniform_ring_tests {
 
     #[test]
     fn production_skin_compute_shader_validates() {
-        let module = naga::front::wgsl::parse_str(SKIN_WGSL)
-            .expect("production model skinning WGSL parses");
+        let module =
+            naga::front::wgsl::parse_str(SKIN_WGSL).expect("production model skinning WGSL parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),

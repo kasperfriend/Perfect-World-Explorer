@@ -347,7 +347,9 @@ fn main() {
     // CPU preview pose path and compares the rendered result against it.
     let gpu_skeleton_pose = asset.bind_pose(glam::Mat4::IDENTITY).unwrap();
     let gpu_poses = asset.gpu_meshes_from_pose(&gpu_skeleton_pose).unwrap();
-    assert!(gpu_poses.iter().all(|pose| pose.vertices.is_empty() && pose.gpu_skin.is_some()));
+    assert!(gpu_poses
+        .iter()
+        .all(|pose| pose.vertices.is_empty() && pose.gpu_skin.is_some()));
     let mut gpu_receivers = model_draw_gpu::ReceiverCache::default();
     let mut gpu_draw = model_draw_gpu::Draw::with_textures(
         &device,
@@ -376,11 +378,8 @@ fn main() {
     });
     let mut skin_belt = wgpu::util::StagingBelt::new(64 * 1024);
     {
-        let mut upload = model_receiver_gpu::UploadContext::new(
-            &device,
-            &mut skin_encoder,
-            &mut skin_belt,
-        );
+        let mut upload =
+            model_receiver_gpu::UploadContext::new(&device, &mut skin_encoder, &mut skin_belt);
         gpu_draw
             .update_posed_staged(&mut upload, &asset, &gpu_poses, frame)
             .unwrap();
