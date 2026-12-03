@@ -314,7 +314,11 @@ impl Receiver {
                 },
             ],
         });
-        Ok(Binding {\n            uniform,\n            bind,\n            last_params: Cell::new(None),\n        })
+        Ok(Binding {
+            uniform,
+            bind,
+            last_params: Cell::new(Some(*params)),
+        })
     }
     pub fn draw<'a>(
         &'a self,
