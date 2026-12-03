@@ -688,7 +688,7 @@ pub struct World {
     /// Immutable per-frustum culling results retained for this frame only.
     /// The active draw list remains separate and is rebuilt for each pass.
     visibility_cache: HashMap<ModelVisibilityKey, std::sync::Arc<Vec<usize>>>,
-    read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
+    texture_loader: TextureLoader,
     textures: HashMap<
         String,
         (
@@ -755,6 +755,8 @@ pub struct World {
     pose_pool: PoseWorkerPool,
     /// Count first-time draw constructions shared by the frame's main/water views.
     model_creations_this_frame: usize,
+    model_texture_uploads_this_frame: usize,
+    model_texture_upload_bytes_this_frame: u64,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -772,7 +774,7 @@ impl World {
             .into_iter()
             .map(|e| (crate::ecmodel::normalize(&e.name), e))
             .collect();
-        Self::with_reader(device, format, assets, move |path| {
+        Self::with_async_reader(device, format, assets, move |path| {
             let entry = entries
                 .get(path)
                 .ok_or_else(|| format!("missing model texture: {path}"))?;
@@ -782,8 +784,27 @@ impl World {
     pub fn with_reader(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        assets: Assets,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::with_reader_mode(device, format, assets, read, false)
+    }
+
+    fn with_async_reader(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::with_reader_mode(device, format, assets, read, true)
+    }
+
+    fn with_reader_mode(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
         mut assets: Assets,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
+        asynchronous: bool,
     ) -> Result<Self, String> {
         if assets
             .instances
@@ -848,7 +869,7 @@ impl World {
             model_cells,
             candidate_slots: Vec::new(),
             visibility_cache: HashMap::new(),
-            read: Box::new(read),
+            texture_loader: TextureLoader::new(device, read, asynchronous),
             textures: HashMap::new(),
             receivers: Default::default(),
             upload_belt: wgpu::util::StagingBelt::new(1024 * 1024),
@@ -877,6 +898,8 @@ impl World {
             pose_frame_index: 0,
             pose_pool,
             model_creations_this_frame: 0,
+            model_texture_uploads_this_frame: 0,
+            model_texture_upload_bytes_this_frame: 0,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -967,14 +990,12 @@ impl World {
         // still resolves.
         let gfx_entries = entries.clone();
         let mut gfx_pack = pack;
-        let mut previous = std::mem::replace(
-            &mut self.read,
-            Box::new(move |path: &str| Err(format!("unset reader: {path}"))),
-        );
-        self.read = Box::new(move |path: &str| match gfx_entries.get(path) {
-            Some(entry) => crate::pck::read_entry(&mut gfx_pack, entry),
-            None => previous(path),
-        });
+        self.texture_loader.prepend_reader(Box::new(move |path: &str| {
+            match gfx_entries.get(path) {
+                Some(entry) => crate::pck::read_entry(&mut gfx_pack, entry),
+                None => Err(format!("missing model texture: {path}")),
+            }
+        }))?;
         // Root text is a separate handle so a root load and a texture load can
         // never interleave their file positions.
         let root_entries = entries.clone();
@@ -1489,6 +1510,8 @@ impl World {
     ) {
         if advance {
             self.model_creations_this_frame = 0;
+            self.model_texture_uploads_this_frame = 0;
+            self.model_texture_upload_bytes_this_frame = 0;
             // Visibility outputs are valid for one scene frame only. Keep them
             // across that frame's reflection/refraction passes, then discard them
             // before poses, residency and scene-light publications advance.
