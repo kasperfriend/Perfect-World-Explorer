@@ -950,14 +950,17 @@ impl Receiver {
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, 0..instances);
     }
+    /// Compatibility entry point for direct callers that use the first
+    /// (main-view) region of the per-view uniform ring.
     pub fn draw_bound<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         mesh: &'a Mesh,
         binding: &'a Binding,
     ) {
-        self.draw_bound_instanced(pass, mesh, binding, 1);
+        self.draw_bound_slot(pass, mesh, binding, 0);
     }
+    /// Compatibility entry point for instanced draws using main-view constants.
     pub fn draw_bound_instanced<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -965,10 +968,7 @@ impl Receiver {
         binding: &'a Binding,
         instances: u32,
     ) {
-        pass.set_bind_group(0, &binding.bind, &[]);
-        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..mesh.count, 0, 0..instances);
+        self.draw_bound_instanced_slot(pass, mesh, binding, instances, 0);
     }
     /// Record an immutable opaque command stream once for this retained draw.
     ///
