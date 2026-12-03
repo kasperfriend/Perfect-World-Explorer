@@ -2289,6 +2289,9 @@ fn build(
                     page_min: [f32::INFINITY; 3],
                     page_max: [f32::NEG_INFINITY; 3],
                     page_has_sdr: false,
+                    rt_triangles: None,
+                    rt_diag: crate::world_objects::RtPageDiag::default(),
+                    rt_atlas_thumb: None,
                 },
             ));
             (i, slot)
@@ -9706,10 +9709,10 @@ pub fn run(
                 let world_upload_started = timing_enabled.then(Instant::now);
                 if let Some(rx) = &world_rx {
                     // Favor completing the explicitly requested whole-world
-                    // preload, but keep the default upload slice to 4 ms so
-                    // streaming cannot consume multiple display intervals.
-                    // The first page is always allowed to make progress; raise
-                    // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
+                    // preload, but keep each redraw's upload slice bounded by
+                    // both elapsed time and bytes. Large pages resume next frame;
+                    // there is no first-page exception. Raise the time/byte
+                    // settings on machines prioritizing preload speed.
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(world_upload_budget_ms);
                     let mut upload_bytes_remaining = world_upload_budget_bytes;
