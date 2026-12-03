@@ -637,8 +637,8 @@ impl Draw {
             )?);
         }
 
-        // Queue writes copy their bytes before returning, so one vertex staging
-        // Vec can serve every mesh without allocating a Vec per submesh.
+        // The reusable staging belt copies each converted mesh into the
+        // view encoder; one vertex scratch Vec serves every submesh.
         let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
