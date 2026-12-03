@@ -1723,7 +1723,9 @@ impl TerrainGpu {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: *capacity as u64 * crate::indirect_args::DRAW_ARGS,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 }),
                 crate::mem_stats::Category::Other,
