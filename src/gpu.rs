@@ -8555,6 +8555,7 @@ async fn adapter(
 }
 pub fn run(
     mut t: Terrain,
+    all_to_vram: bool,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
 ) -> Result<(), String> {
     let gpu_load_started = Instant::now();
@@ -8990,38 +8991,8 @@ pub fn run(
     // the worker can leave the local half of the mesh out (see `build`).
     // Taken before `t` is moved into the streaming thread below, so the UI can
     // still find the client's fonts.
-    let element_dir = t.element.clone();
-    let (request_tx, request_rx) =
-        std::sync::mpsc::channel::<(f32, f32, DetailSettings, u64, bool, u64)>();
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
-    std::thread::Builder::new()
-        .name("world-streaming".into())
-        .spawn(move || {
-            let mut residency = crate::terrain_residency::Residency::default();
-            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery, local_scenery_hint)) = request_rx.recv() {
-                let started = Instant::now();
-                let result = build(
-                    &mut t,
-                    x,
-                    z,
-                    detail,
-                    &mut residency,
-                    vegetation_authored_mips,
-                    grass_atlas_key,
-                    skip_local_scenery,
-                    local_scenery_hint,
-                );
-                crate::diag!(
-                    TimingLoad,
-                    "Background terrain build at ({x:.1},{z:.1}) took {:.2}s",
-                    started.elapsed().as_secs_f32()
-                );
-                if result_tx.send(result).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| format!("cannot start world streaming thread: {e}"))?;
+    let mut element_dir = t.element.clone();
+    let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
