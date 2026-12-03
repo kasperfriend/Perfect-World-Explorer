@@ -32,10 +32,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 1920 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 1966 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 6078 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7061 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 1929 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 1975 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 6087 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7070 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
