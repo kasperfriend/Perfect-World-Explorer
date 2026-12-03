@@ -182,7 +182,15 @@ fn main() {
                     let mesh = Mesh::new(&device, &vertices, &[0, 1, 2, 2, 1, 3]).unwrap();
                     assert!(mesh.update(&queue, &vertices[..3]).is_err());
                     let binding = receiver
-                        .binding(&device, &view, &view, &view, &sampler, &params, &instance_buffer)
+                        .binding(
+                            &device,
+                            &view,
+                            &view,
+                            &view,
+                            &sampler,
+                            &params,
+                            &instance_buffer,
+                        )
                         .unwrap();
                     // Exercise every rejection mode for ordinary meshes and one
                     // additional native equipment-alpha case for each light.
