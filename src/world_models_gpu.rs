@@ -384,13 +384,21 @@ impl TextureLoader {
                         if result_tx.send((path, decoded)).is_err() { break; }
                     }
                 });
-            handle.ok().map(|handle| AsyncTextureReader {
-                requests: Some(request_tx),
-                results: Some(result_rx),
-                pending: HashSet::new(),
-                ready: HashMap::new(),
-                handle: Some(handle),
-            })
+            match handle {
+                Ok(handle) => Some(AsyncTextureReader {
+                    requests: Some(request_tx),
+                    results: Some(result_rx),
+                    pending: HashSet::new(),
+                    ready: HashMap::new(),
+                    handle: Some(handle),
+                }),
+                Err(error) => {
+                    eprintln!(
+                        "could not start model texture decoder; using synchronous loads: {error}"
+                    );
+                    None
+                }
+            }
         } else { None };
         Self { readers, async_reader, supports_bc, max_texture_dimension }
     }
@@ -531,7 +539,16 @@ impl PoseWorkerPool {
                         job.done.wait();
                     }
                 });
-            let Ok(handle) = handle else { break; };
+            let handle = match handle {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!(
+                        "could not start world-model pose worker; using {} workers: {error}",
+                        workers.len()
+                    );
+                    break;
+                }
+            };
             workers.push(PoseWorker { sender, handle: Some(handle) });
         }
         Self { workers }
