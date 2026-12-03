@@ -1812,6 +1812,74 @@ mod tests {
     }
 
     #[test]
+    fn serial_and_parallel_synthetic_grid_builds_write_byte_identical_cache_files() {
+        fn build(root: &Path, parallel: bool) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut blocks = Vec::new();
+            for by in 0..2 {
+                for bx in 0..2 {
+                    let mut heights = Vec::with_capacity(16);
+                    let mut normals = Vec::with_capacity(16);
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            heights.push(height(bx * 4 + x, by * 4 + y));
+                            normals.push(normal(bx * 4 + x, by * 4 + y));
+                        }
+                    }
+                    blocks.push((bx, by, heights, normals));
+                }
+            }
+
+            let mut builder = Builder::new(root, 8, 8, 4)
+                .unwrap()
+                .with_identity("serial-parallel-parity");
+            if parallel {
+                // Encode independent blocks concurrently, then commit them in
+                // row-major order so the on-disk page stream is deterministic.
+                let encoded = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = blocks
+                        .iter()
+                        .map(|(bx, by, heights, normals)| {
+                            let (bx, by) = (*bx, *by);
+                            (bx, by, scope.spawn(move || encode_block(heights, normals, 4)))
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .map(|(bx, by, job)| {
+                            let encoded = job.join().expect("terrain encoder worker panicked")?;
+                            Ok((bx, by, encoded))
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .unwrap();
+                for (bx, by, encoded) in encoded {
+                    builder.write_encoded_block(bx, by, encoded).unwrap();
+                }
+            } else {
+                for (bx, by, heights, normals) in &blocks {
+                    builder.block(*bx, *by, heights, normals).unwrap();
+                }
+            }
+
+            let (heights, normals) = builder.finish(1024).unwrap();
+            drop(heights);
+            drop(normals);
+            let mut files: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.file_name().unwrap().to_os_string(), fs::read(path).unwrap())
+                })
+                .collect();
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+            files
+        }
+
+        let serial = Temp::new();
+        let parallel = Temp::new();
+        assert_eq!(build(&serial.0, false), build(&parallel.0, true));
+    }
+
+    #[test]
     fn incomplete_duplicate_and_out_of_bounds_builds_fail_cleanly() {
         let dir = Temp::new();
         let mut b = Builder::new(&dir.0, 8, 8, 4).unwrap();

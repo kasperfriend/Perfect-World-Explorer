@@ -234,7 +234,7 @@ mod imp {
     use winapi::um::d3d12 as d12;
     use winapi::um::d3dcommon::ID3DBlob;
 
-    use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
+    use crate::fsr::{NativeCommandRing, NativeTexture2D};
     use crate::mem_stats::{dynamic_reallocated, Allocation, Category, DynamicBufferKind};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
@@ -245,6 +245,14 @@ mod imp {
     /// This cache is deliberately opt-in. D3D12 driver blobs are opaque and
     /// can be large; by default the renderer compiles normally and creates no
     /// persistent pipeline state.
+    macro_rules! pipeline_cache_diag {
+        ($($arg:tt)*) => {{
+            let message = format!($($arg)*);
+            eprintln!("{message}");
+            crate::diagnostics::session(&message);
+        }};
+    }
+
     fn pipeline_library_enabled() -> bool {
         std::env::var_os("PWE_PIPELINE_LIBRARY").is_some_and(|value| value == "1")
     }
@@ -265,7 +273,7 @@ mod imp {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
+            Err(error) => pipeline_cache_diag!(
                 "[Raywatcher] {operation} {} failed: {error}",
                 path.display()
             ),
@@ -278,7 +286,7 @@ mod imp {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading DXR PSO cache metadata {} failed: {error}",
                     path.display()
                 );
@@ -295,7 +303,7 @@ mod imp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading DXR PSO cache {} failed: {error}",
                     path.display()
                 );
@@ -325,7 +333,7 @@ mod imp {
             return;
         };
         if let Err(err) = std::fs::create_dir_all(parent) {
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] Could not create DXR PSO cache folder ({}): {err}",
                 parent.display()
             );
@@ -350,7 +358,7 @@ mod imp {
         })();
         if let Err(err) = write_result {
             remove_cache_file(&temp, "removing temporary DXR PSO cache");
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] Could not write DXR PSO cache ({}): {err}",
                 path.display()
             );
@@ -366,7 +374,7 @@ mod imp {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading D3D12 pipeline library metadata {} failed: {error}",
                     path.display()
                 );
@@ -383,7 +391,7 @@ mod imp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading D3D12 pipeline library {} failed: {error}",
                     path.display()
                 );
@@ -394,7 +402,7 @@ mod imp {
         match super::decode_pipeline_library(adapter_luid, driver_version, &bytes) {
             Some(payload) => Some(payload.to_vec()),
             None => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] D3D12 pipeline library identity/version mismatch; rebuilding empty library"
                 );
                 remove_cache_file(&path, "removing incompatible D3D12 pipeline library");
@@ -1296,7 +1304,17 @@ mod imp {
             if !ok {
                 return Err(reason.unwrap_or_else(|| "DXR 1.1 unavailable".into()));
             }
-            let (raw_device, raw_queue) = raw_dx12(device)?;
+            // Acquire the exact D3D12 device/queue wgpu created for this device.
+            // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
+            let (raw_device, raw_queue) = unsafe {
+                device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
+                    hal_device.map(|hal_device| {
+                        (hal_device.raw_device().clone(), hal_device.raw_queue().clone())
+                    })
+                })
+            }
+            .flatten()
+            .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
             let dev_ptr = raw_device.as_mut_ptr();
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
@@ -1509,12 +1527,12 @@ mod imp {
             );
             let pipeline_library_enabled = pipeline_library_enabled();
             if let Some(version) = driver_version {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] DXR PSO cache identity: adapter {:02x?}, driver {version:016x}, key {cache_key:016x}",
                     adapter_luid_bytes
                 );
             } else {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] DXGI driver version unavailable; persistent DXR PSO cache disabled for this adapter"
                 );
             }
@@ -1532,7 +1550,7 @@ mod imp {
             }
 
             if !pipeline_library_enabled {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] D3D12 pipeline library disabled; set PWE_PIPELINE_LIBRARY=1 to reuse pipeline_library.bin"
                 );
             }
@@ -1543,7 +1561,7 @@ mod imp {
             };
             let mut cache_rejected = false;
             if cached_pso.is_some() {
-                eprintln!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
+                pipeline_cache_diag!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
             }
             let mut pso_desc = d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: root_sig,
@@ -1590,7 +1608,7 @@ mod imp {
                             if (library_hr < 0 || library.is_null())
                                 && cached_library.is_some()
                             {
-                                eprintln!(
+                                pipeline_cache_diag!(
                                     "[Raywatcher] D3D12 rejected pipeline_library.bin (0x{library_hr:08x}); starting with an empty library"
                                 );
                                 remove_cache_file(
@@ -1611,19 +1629,19 @@ mod imp {
                                     );
                             }
                             if library_hr >= 0 && !library.is_null() {
-                                eprintln!(
+                                pipeline_cache_diag!(
                                     "[Raywatcher] D3D12 pipeline library {}",
                                     if cached_library.is_some() { "loaded" } else { "created" }
                                 );
                                 pipeline_library_guard =
                                     Some(ComGuard(library as *mut c_void));
                             } else {
-                                eprintln!(
+                                pipeline_cache_diag!(
                                     "[Raywatcher] D3D12 pipeline library unavailable (0x{library_hr:08x}); falling back to CachedPSO/cold creation"
                                 );
                             }
                         }
-                        Err(hr) => eprintln!(
+                        Err(hr) => pipeline_cache_diag!(
                             "[Raywatcher] ID3D12Device1 unavailable (0x{hr:08x}); pipeline library disabled for this device"
                         ),
                     }
@@ -1652,11 +1670,11 @@ mod imp {
                 if library_hr >= 0 && !loaded.is_null() {
                     pso = loaded as *mut d12::ID3D12PipelineState;
                     pso_from_library = true;
-                    eprintln!(
+                    pipeline_cache_diag!(
                         "[Raywatcher] D3D12 pipeline library hit ({cache_key:016x})"
                     );
                 } else {
-                    eprintln!(
+                    pipeline_cache_diag!(
                         "[Raywatcher] D3D12 pipeline library miss/reject (0x{library_hr:08x}); trying CachedPSO"
                     );
                 }
@@ -1676,7 +1694,7 @@ mod imp {
                         com_release(pso as *mut c_void);
                         pso = null_mut();
                     }
-                    eprintln!(
+                    pipeline_cache_diag!(
                         "[Raywatcher] DXR CachedPSO blob rejected by driver; recompiling without cache"
                     );
                     cache_rejected = true;
@@ -1726,22 +1744,22 @@ mod imp {
                                     version,
                                     &serialized,
                                 );
-                                eprintln!(
+                                pipeline_cache_diag!(
                                     "[Raywatcher] D3D12 pipeline library stored ({cache_key:016x}, {} bytes)",
                                     serialized.len()
                                 );
                             } else {
-                                eprintln!(
+                                pipeline_cache_diag!(
                                     "[Raywatcher] serializing D3D12 pipeline library failed (0x{serialize_hr:08x}); current process keeps the compiled pipeline"
                                 );
                             }
                         } else {
-                            eprintln!(
+                            pipeline_cache_diag!(
                                 "[Raywatcher] D3D12 pipeline library size {serialized_size} is outside the persistent cache limit"
                             );
                         }
                     } else {
-                        eprintln!(
+                        pipeline_cache_diag!(
                             "[Raywatcher] storing DXR compute pipeline in library failed (0x{store_hr:08x})"
                         );
                     }
