@@ -1400,7 +1400,19 @@ impl FrameGeneration {
         }
 
         // --- Present through the proxy (frame pacing + interpolation).
+        // Separate DXGI Present blocking from the SDK dispatch and native-ring
+        // fence waits above; this makes a long present attributable instead of
+        // folding it into the frame's undifferentiated present phase.
+        let present_started = std::time::Instant::now();
         let hr = unsafe { (*sc).Present(1, 0) };
+        let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+        if present_ms >= 1.0 {
+            crate::diag!(
+                TimingFrame,
+                "[FSR FG] DXGI Present CPU {:.2} ms",
+                present_ms
+            );
+        }
         if hr < 0 {
             super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
         }
