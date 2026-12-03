@@ -427,8 +427,7 @@ impl RegionResidency {
             let block = &mut blocks[block_index];
             block.entries.push((p.index, p.class, p.center));
             for (quality, radii) in PRESETS.iter().enumerate() {
-                block.max_radius[quality] =
-                    block.max_radius[quality].max(radii[p.class.index()]);
+                block.max_radius[quality] = block.max_radius[quality].max(radii[p.class.index()]);
             }
         }
         self.blocks = blocks;
@@ -959,5 +958,4 @@ mod tests {
             assert_eq!(optimized.resident_len(), reference_resident.len());
         }
     }
-
 }
