@@ -1694,13 +1694,10 @@ impl World {
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
-        for (slot, entry) in self.slots.iter().enumerate() {
-            if !entry.visible {
-                self.counters
-                    .alpha_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+        // Reuse the dense list produced by draw_models; alpha ordering
+        // needs only visible models and no longer scans every resident slot.
+        for &slot in &self.visible_slots {
+            let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
                 self.counters
                     .alpha_unready_skips
