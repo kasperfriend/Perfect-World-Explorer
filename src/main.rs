@@ -226,7 +226,6 @@ struct Terrain {
     /// (`0x424020`). Owned here because `Terrain` lives on the streaming worker.
     scenery_residency: scenery_visibility::RegionResidency,
     terrain_material_window: Option<Option<[usize; 4]>>,
-    models: world_models::Assets,
     water_normals: Vec<Vec<image::RgbaImage>>,
     water_simple_frames: Vec<Vec<image::RgbaImage>>,
     trees: trees::Trees,
@@ -1251,13 +1250,8 @@ pub(crate) fn terrain(
     windows_setup::loading_progress("Loading terrain materials and masks...".into());
     // Shared PCK archives stay rooted at the owning `element` folder, while
     // terrain, scene and object data come from the selected map directory.
-    let placements: Vec<_> = world_scene
-        .blocks
-        .iter()
-        .flat_map(|b| b.models.iter().cloned())
-        .collect();
     let tree_cache_override = std::env::var_os("PW_TREE_CACHE").map(PathBuf::from);
-    let (water, materials, (water_normals, water_simple_frames), objects, models, grass, trees) =
+    let (water, materials, (water_normals, water_simple_frames), objects, grass, trees) =
         if all_to_vram {
             std::thread::scope(|s| {
                 let water_task = s.spawn(|| {
@@ -1284,16 +1278,6 @@ pub(crate) fn terrain(
                         objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
                     })
                 });
-                let models_task = s.spawn(|| {
-                    timed_load_task("EC world model assets", || {
-                        match world_models::Assets::open(element, placements.clone()) {
-                            Ok(models) => models,
-                            Err(e) => {
-                                world_models::Assets::load_with(placements, |_| Err(e.clone()))
-                            }
-                        }
-                    })
-                });
                 let grass_task = s.spawn(|| {
                     timed_load_task("grass records and textures", || {
                         grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
@@ -1315,7 +1299,6 @@ pub(crate) fn terrain(
                     materials_task.join().unwrap()?,
                     water_frames_task.join().unwrap()?,
                     objects_task.join().unwrap()?,
-                    models_task.join().unwrap(),
                     grass_task.join().unwrap()?,
                     trees_task.join().unwrap()?,
                 ))
@@ -1355,7 +1338,7 @@ pub(crate) fn terrain(
                         objects_task.join().unwrap()?,
                     ))
                 })?;
-            let (models, grass, trees) = std::thread::scope(|s| {
+            let (grass, trees) = std::thread::scope(|s| {
                 let models_task = s.spawn(|| {
                     timed_load_task("EC world model assets", || {
                         match world_models::Assets::open(element, placements.clone()) {
@@ -1393,25 +1376,16 @@ pub(crate) fn terrain(
                 materials,
                 (water_normals, water_simple_frames),
                 objects,
-                models,
                 grass,
                 trees,
             )
         };
-    load_mark!("parallel water, materials, objects, models, grass, and trees");
+    load_mark!("parallel water, materials, objects, grass, and trees");
     eprintln!(
         "Loaded {} water areas from client BSData grids",
         water.len()
     );
-    eprintln!(
-        "Retained {} EC model assets for {} placements; {} unloaded placements (ordinary animated submission enabled unless PW_DISABLE_WORLD_MODELS is set)",
-        models.assets.len(),
-        models.instances.len(),
-        models.unloaded.len()
-    );
-    for failure in &models.failures {
-        eprintln!("EC model dependency: {failure}");
-    }
+    eprintln!("EC model parsing and GPU upload are deferred off the first-frame path");
     // Environment and static scene-light files are independent. Read and parse
     // them concurrently after the scene/material data is available.
     let (environments, scene_lights) = std::thread::scope(|scope| {
@@ -1453,7 +1427,6 @@ pub(crate) fn terrain(
         load_started.elapsed().as_secs_f64()
     );
     Ok(Terrain {
-        models,
         environments,
         scene_lights: std::sync::Arc::new(scene_lights),
         scene: world_scene,
