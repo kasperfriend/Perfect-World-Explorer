@@ -3,7 +3,18 @@
 //! fog, clipping and sampler inputs; this does not schedule ECM actions/effects.
 //! Uses an encoded UNORM attachment so SRCALPHA blending happens in the client's
 //! encoded space. An sRGB scene must expose a compatible non-sRGB attachment view.
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
+
+/// Main, reflection and refraction can each retain their own material constants.
+/// Slots may be reused by later water views because their uploads and draws are
+/// still ordered in the same command encoder.
+pub const VIEW_UNIFORM_SLOTS: usize = 4;
+
+fn aligned_uniform_stride(size: u64, alignment: u64) -> u64 {
+    let alignment = alignment.max(1);
+    size.div_ceil(alignment) * alignment
+}
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -11,6 +22,34 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub fog: f32,
+}
+/// Per-instance transform pair. Model-space positions are transformed into
+/// world space before lighting, clipping, fog absorption and projection.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct InstanceData {
+    pub model: [[f32; 4]; 4],
+    pub normal: [[f32; 4]; 4],
+}
+impl InstanceData {
+    pub const CAPACITY: usize = 16;
+    pub fn from_model(model: glam::Mat4) -> Result<Self, String> {
+        let determinant = model.determinant();
+        if !model.is_finite() || !determinant.is_finite() || determinant.abs() < 1.0e-8 {
+            return Err("non-invertible model instance transform".into());
+        }
+        let normal = model.inverse().transpose();
+        if !normal.is_finite() {
+            return Err("non-finite model instance normal transform".into());
+        }
+        Ok(Self {
+            model: model.to_cols_array_2d(),
+            normal: normal.to_cols_array_2d(),
+        })
+    }
+    pub fn identity() -> Self {
+        Self::from_model(glam::Mat4::IDENTITY).expect("identity transform is finite")
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -48,11 +87,104 @@ pub struct Params {
     /// Water plane Y, absorption density, enabled for clipped refraction, reserved.
     pub water_fog: [f32; 4],
 }
+/// Per-view reusable upload context. Staging copies are appended to the
+/// caller's command encoder, preserving update-before-draw order without a
+/// separate queue submission for every main/reflection/refraction model pass.
+pub struct UploadContext<'a> {
+    device: &'a wgpu::Device,
+    encoder: &'a mut wgpu::CommandEncoder,
+    belt: &'a mut wgpu::util::StagingBelt,
+}
+impl<'a> UploadContext<'a> {
+    pub fn new(
+        device: &'a wgpu::Device,
+        encoder: &'a mut wgpu::CommandEncoder,
+        belt: &'a mut wgpu::util::StagingBelt,
+    ) -> Self {
+        Self {
+            device,
+            encoder,
+            belt,
+        }
+    }
+    pub fn write(&mut self, target: &wgpu::Buffer, bytes: &[u8]) -> Result<(), String> {
+        self.write_at(target, 0, bytes)
+    }
+    pub fn write_at(
+        &mut self,
+        target: &wgpu::Buffer,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if bytes.is_empty()
+            || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0
+            || offset % wgpu::COPY_BUFFER_ALIGNMENT != 0
+        {
+            return Err(
+                "GPU staging upload size and offset must be nonzero/four-byte aligned".into(),
+            );
+        }
+        let size =
+            std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
+        let mut mapped = self
+            .belt
+            .write_buffer(self.encoder, target, offset, size, self.device);
+        mapped.copy_from_slice(bytes);
+        Ok(())
+    }
+}
 pub struct Mesh {
     vertex: crate::mem_stats::TrackedGpuBuffer,
     index: crate::mem_stats::TrackedGpuBuffer,
     count: u32,
     vertices: usize,
+    skin: Option<SkinBuffers>,
+}
+/// The renderer's fixed 48-byte vertex stream. CPU fallback vertices are
+/// expanded into this layout; the compute shader writes the same structure
+/// directly, allowing both paths to share one render pipeline.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuVertex {
+    position: [f32; 4],
+    normal: [f32; 4],
+    uv_fog: [f32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinSourceVertex {
+    position: [f32; 4],
+    normal: [f32; 4],
+    uv: [f32; 4],
+    joints: [u32; 4],
+    weights: [f32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinParams {
+    vertex_count: u32,
+    palette_count: u32,
+    rigid: u32,
+    fog: f32,
+    rigid_matrix: [[f32; 4]; 4],
+}
+struct SkinBuffers {
+    source: crate::mem_stats::TrackedGpuBuffer,
+    palette: crate::mem_stats::TrackedGpuBuffer,
+    params: crate::mem_stats::TrackedGpuBuffer,
+    bind: wgpu::BindGroup,
+    palette_count: usize,
+    rigid: bool,
+}
+fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
+    vertices
+        .iter()
+        .map(|v| GpuVertex {
+            position: [v.position[0], v.position[1], v.position[2], 1.0],
+            normal: [v.normal[0], v.normal[1], v.normal[2], 0.0],
+            uv_fog: [v.uv[0], v.uv[1], v.fog, 0.0],
+        })
+        .collect()
 }
 impl Mesh {
     pub fn new(
@@ -68,11 +200,12 @@ impl Mesh {
             return Err("invalid model receiver triangle data".into());
         }
         validate_vertices(vertices)?;
+        let vertices_gpu = gpu_vertices(vertices);
         Ok(Self {
             vertex: crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("posed model receiver vertices"),
-                    contents: bytemuck::cast_slice(vertices),
+                    contents: bytemuck::cast_slice(&vertices_gpu),
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 }),
                 crate::mem_stats::Category::Other,
@@ -87,15 +220,176 @@ impl Mesh {
             ),
             count: indices.len() as u32,
             vertices: vertices.len(),
+            skin: None,
         })
+    }
+    fn new_skinned(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        source: &crate::skin::Mesh,
+        indices: &[u16],
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<Self, String> {
+        if source.vertices.is_empty()
+            || indices.is_empty()
+            || indices.len() % 3 != 0
+            || indices.iter().any(|&i| i as usize >= source.vertices.len())
+        {
+            return Err("invalid GPU-skinned model triangle data".into());
+        }
+        let rigid = pose.rigid.is_some();
+        let palette: Vec<glam::Mat4> = if let Some(matrix) = pose.rigid {
+            vec![matrix]
+        } else {
+            pose.palette.as_ref().clone()
+        };
+        if palette.is_empty() || palette.iter().any(|m| !m.is_finite()) {
+            return Err("GPU skinning requires a finite, non-empty bone palette".into());
+        }
+        let mut input = Vec::with_capacity(source.vertices.len());
+        for v in &source.vertices {
+            if !v
+                .position
+                .iter()
+                .chain(v.normal.iter())
+                .chain(v.uv.iter())
+                .all(|x| x.is_finite())
+            {
+                return Err("nonfinite GPU skin source vertex".into());
+            }
+            if !rigid
+                && !crate::model_asset::has_nonfinite_weights(v)
+                && v.joints
+                    .iter()
+                    .any(|&joint| joint as usize >= palette.len())
+            {
+                return Err("skin palette index out of bounds".into());
+            }
+            input.push(SkinSourceVertex {
+                position: [v.position[0], v.position[1], v.position[2], 1.0],
+                normal: [v.normal[0], v.normal[1], v.normal[2], 0.0],
+                uv: [v.uv[0], v.uv[1], 0.0, 0.0],
+                joints: v.joints.map(u32::from),
+                // Retail uses only the first three stored weights; the fourth
+                // is computed as 1-w0-w1-w2 in the shader.
+                weights: [v.weights[0], v.weights[1], v.weights[2], 0.0],
+            });
+        }
+        let palette_arrays: Vec<[[f32; 4]; 4]> =
+            palette.iter().map(|m| m.to_cols_array_2d()).collect();
+        let initial_params = SkinParams {
+            vertex_count: source.vertices.len() as u32,
+            palette_count: palette.len() as u32,
+            rigid: u32::from(rigid),
+            fog: 0.0,
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
+        };
+        let source_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("immutable source vertices for GPU model skinning"),
+                contents: bytemuck::cast_slice(&input),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let palette_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("retained GPU model skin palette"),
+                contents: bytemuck::cast_slice(&palette_arrays),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let params_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GPU model skin dispatch constants"),
+                contents: bytemuck::bytes_of(&initial_params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let vertex_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GPU-deformed model vertices"),
+                size: source.vertices.len() as u64 * std::mem::size_of::<GpuVertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let index_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GPU-skinned model triangles"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("retained GPU model skinning resources"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: source_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: palette_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vertex_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        Ok(Self {
+            vertex: vertex_buffer,
+            index: index_buffer,
+            count: indices.len() as u32,
+            vertices: source.vertices.len(),
+            skin: Some(SkinBuffers {
+                source: source_buffer,
+                palette: palette_buffer,
+                params: params_buffer,
+                bind,
+                palette_count: palette.len(),
+                rigid,
+            }),
+        })
+    }
+    pub fn is_gpu_skinned(&self) -> bool {
+        self.skin.is_some()
     }
     pub fn update(&self, queue: &wgpu::Queue, vertices: &[Vertex]) -> Result<(), String> {
         if vertices.len() != self.vertices {
             return Err("model receiver update changes vertex count".into());
         }
         validate_vertices(vertices)?;
-        queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(vertices));
+        let converted = gpu_vertices(vertices);
+        queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(&converted));
         Ok(())
+    }
+    pub fn update_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        vertices: &[Vertex],
+    ) -> Result<(), String> {
+        if vertices.len() != self.vertices {
+            return Err("model receiver update changes vertex count".into());
+        }
+        validate_vertices(vertices)?;
+        let converted = gpu_vertices(vertices);
+        upload.write(&self.vertex, bytemuck::cast_slice(&converted))
     }
 }
 fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
@@ -109,12 +403,91 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
 }
 pub struct Binding {
     uniform: crate::mem_stats::TrackedGpuBuffer,
+    instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
+    uniform_stride: u32,
+    last_params: Mutex<[Option<Params>; VIEW_UNIFORM_SLOTS]>,
 }
 impl Binding {
+    fn dynamic_offset(&self, slot: usize) -> u32 {
+        self.uniform_stride * (slot % VIEW_UNIFORM_SLOTS) as u32
+    }
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
+        self.update_slot(queue, params, 0)
+    }
+    pub fn update_slot(
+        &self,
+        queue: &wgpu::Queue,
+        params: &Params,
+        slot: usize,
+    ) -> Result<(), String> {
+        let slot = slot % VIEW_UNIFORM_SLOTS;
+        let mut previous = self
+            .last_params
+            .lock()
+            .map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot]
+            .is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params))
+        {
+            return Ok(());
+        }
         validate_params(params)?;
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
+        queue.write_buffer(
+            &self.uniform,
+            self.dynamic_offset(slot) as u64,
+            bytemuck::bytes_of(params),
+        );
+        previous[slot] = Some(*params);
+        Ok(())
+    }
+    pub fn update_instances_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        instances: &[InstanceData],
+    ) -> Result<(), String> {
+        if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
+            return Err("model instance batch exceeds the retained GPU buffer capacity".into());
+        }
+        if instances
+            .iter()
+            .flat_map(|i| i.model.iter().chain(i.normal.iter()))
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
+            return Err("non-finite model instance transform".into());
+        }
+        upload.write(&self.instances, bytemuck::cast_slice(instances))
+    }
+    pub fn update_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        params: &Params,
+    ) -> Result<(), String> {
+        self.update_staged_slot(upload, params, 0)
+    }
+    pub fn update_staged_slot(
+        &self,
+        upload: &mut UploadContext<'_>,
+        params: &Params,
+        slot: usize,
+    ) -> Result<(), String> {
+        let slot = slot % VIEW_UNIFORM_SLOTS;
+        let mut previous = self
+            .last_params
+            .lock()
+            .map_err(|_| "model binding cache lock poisoned")?;
+        if previous[slot]
+            .is_some_and(|value| bytemuck::bytes_of(&value) == bytemuck::bytes_of(params))
+        {
+            return Ok(());
+        }
+        validate_params(params)?;
+        upload.write_at(
+            &self.uniform,
+            self.dynamic_offset(slot) as u64,
+            bytemuck::bytes_of(params),
+        )?;
+        previous[slot] = Some(*params);
         Ok(())
     }
 }
@@ -130,6 +503,10 @@ fn validate_params(params: &Params) -> Result<(), String> {
 pub struct Receiver {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    skin_layout: wgpu::BindGroupLayout,
+    skin_pipeline: wgpu::ComputePipeline,
+    format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
 }
 impl Receiver {
     /// Ordinary MODULATE + SRCALPHA/INVSRCALPHA only. Other texture/shader/
@@ -206,6 +583,73 @@ impl Receiver {
                 "model receiver requires encoded UNORM attachment, not sRGB/linear blending".into(),
             );
         }
+        let params_size = std::num::NonZeroU64::new(std::mem::size_of::<Params>() as u64).unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("retained model material/view binding layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(params_size),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("retained model material/view pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
         let source = format!("{}\n{}", crate::model_light::WGSL, WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ordinary model receiving shader"),
@@ -216,12 +660,32 @@ impl Receiver {
             dst_factor,
             operation: wgpu::BlendOperation::Add,
         };
-        let attributes =
-            wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32];
+        const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 40,
+                shader_location: 3,
+            },
+        ];
         let buffers = [wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attributes,
+            attributes: &ATTRIBUTES,
         }];
         let targets = [Some(wgpu::ColorTargetState {
             format,
@@ -240,7 +704,7 @@ impl Receiver {
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("encoded ordinary model receiver"),
-            layout: None,
+            layout: Some(&render_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: "vs",
@@ -259,8 +723,74 @@ impl Receiver {
             multisample: Default::default(),
             multiview: None,
         });
-        let layout = pipeline.get_bind_group_layout(0);
-        Ok(Self { pipeline, layout })
+        let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GPU model skinning bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("production weighted/rigid model skinning"),
+            source: wgpu::ShaderSource::Wgsl(SKIN_WGSL.into()),
+        });
+        let skin_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("production model skinning pipeline layout"),
+            bind_group_layouts: &[&skin_layout],
+            push_constant_ranges: &[],
+        });
+        let skin_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("production model skinning compute pipeline"),
+            layout: Some(&skin_pipeline_layout),
+            module: &skin_shader,
+            entry_point: "skin",
+        });
+        Ok(Self {
+            pipeline,
+            layout,
+            skin_layout,
+            skin_pipeline,
+            format,
+            depth_format: depth.map(|(format, _)| format),
+        })
     }
     pub fn binding(
         &self,
@@ -270,12 +800,22 @@ impl Receiver {
         gloss: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         params: &Params,
+        instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     ) -> Result<Binding, String> {
         validate_params(params)?;
+        let params_size = std::mem::size_of::<Params>() as u64;
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let stride = aligned_uniform_stride(params_size, alignment);
+        let mut ring_bytes = vec![0u8; stride as usize * VIEW_UNIFORM_SLOTS];
+        let initial = bytemuck::bytes_of(params);
+        for slot in 0..VIEW_UNIFORM_SLOTS {
+            let start = slot * stride as usize;
+            ring_bytes[start..start + initial.len()].copy_from_slice(initial);
+        }
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("model receiving material/light constants"),
-                contents: bytemuck::bytes_of(params),
+                label: Some("per-view model material/light uniform ring"),
+                contents: &ring_bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
@@ -286,7 +826,11 @@ impl Receiver {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(params_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -304,9 +848,201 @@ impl Receiver {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(gloss),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: instances.as_entire_binding(),
+                },
             ],
         });
-        Ok(Binding { uniform, bind })
+        Ok(Binding {
+            uniform,
+            instances: instances.clone(),
+            bind,
+            uniform_stride: stride as u32,
+            last_params: Mutex::new([Some(*params); VIEW_UNIFORM_SLOTS]),
+        })
+    }
+    pub fn new_skinned_mesh(
+        &self,
+        device: &wgpu::Device,
+        source: &crate::skin::Mesh,
+        indices: &[u16],
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<Mesh, String> {
+        Mesh::new_skinned(device, &self.skin_layout, source, indices, pose)
+    }
+    pub fn update_skin_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin update used with a CPU mesh")?;
+        if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
+            return Err("GPU model skin pose changed type or has nonfinite fog".into());
+        }
+        let matrices: Vec<glam::Mat4> = if let Some(rigid) = pose.rigid {
+            vec![rigid]
+        } else {
+            pose.palette.as_ref().clone()
+        };
+        if matrices.len() != skin.palette_count || matrices.iter().any(|m| !m.is_finite()) {
+            return Err(
+                "GPU model skin palette changed size or contains a nonfinite matrix".into(),
+            );
+        }
+        let params = SkinParams {
+            vertex_count: mesh.vertices as u32,
+            palette_count: matrices.len() as u32,
+            rigid: u32::from(skin.rigid),
+            fog,
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
+        };
+        let matrix_arrays: Vec<[[f32; 4]; 4]> = matrices
+            .iter()
+            .map(|matrix| matrix.to_cols_array_2d())
+            .collect();
+        upload.write(&skin.palette, bytemuck::cast_slice(&matrix_arrays))?;
+        upload.write(&skin.params, bytemuck::bytes_of(&params))?;
+        let mut pass = upload
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("production model skinning dispatch"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&self.skin_pipeline);
+        pass.set_bind_group(0, &skin.bind, &[]);
+        pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
+        Ok(())
+    }
+    pub fn set_pipeline<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.pipeline);
+    }
+    pub fn draw_bound_slot<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        slot: usize,
+    ) {
+        pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
+    pub fn draw_bound_instanced_slot<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        instances: u32,
+        slot: usize,
+    ) {
+        pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..mesh.count, 0, 0..instances);
+    }
+    /// Compatibility entry point for direct callers that use the first
+    /// (main-view) region of the per-view uniform ring.
+    pub fn draw_bound<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+    ) {
+        self.draw_bound_slot(pass, mesh, binding, 0);
+    }
+    /// Compatibility entry point for instanced draws using main-view constants.
+    pub fn draw_bound_instanced<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        instances: u32,
+    ) {
+        self.draw_bound_instanced_slot(pass, mesh, binding, instances, 0);
+    }
+    /// Record an immutable opaque command stream once for this retained draw.
+    ///
+    /// The bundle captures only stable pipeline/bind-group/geometry references.
+    /// Per-frame vertex and uniform contents remain in their existing GPU buffers,
+    /// so queue writes update animation and per-view constants without rebuilding
+    /// the command stream. Callers keep alpha meshes out of this bundle because
+    /// their insertion order is global across model placements.
+    pub fn opaque_bundle(
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+    ) -> wgpu::RenderBundle {
+        self.opaque_bundle_for_slot(device, meshes, 0)
+    }
+    fn opaque_bundle_for_slot(
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+        slot: usize,
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(self.format)];
+        let depth_stencil = self
+            .depth_format
+            .map(|format| wgpu::RenderBundleDepthStencil {
+                format,
+                depth_read_only: false,
+                stencil_read_only: false,
+            });
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some("retained opaque model commands for view slot"),
+                color_formats: &color_formats,
+                depth_stencil,
+                sample_count: 1,
+                multiview: None,
+            });
+        encoder.set_pipeline(&self.pipeline);
+        for (mesh, binding) in meshes {
+            encoder.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+            encoder.set_vertex_buffer(0, mesh.vertex.slice(..));
+            encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+            encoder.draw_indexed(0..mesh.count, 0, 0..1);
+        }
+        encoder.finish(&wgpu::RenderBundleDescriptor {
+            label: Some("retained opaque model commands for view slot"),
+        })
+    }
+    pub fn opaque_bundles_parallel(
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+    ) -> Result<Vec<wgpu::RenderBundle>, String> {
+        // Avoid creating worker threads for a tiny command list; the common
+        // multi-mesh character/world-model path benefits from parallel copies.
+        if meshes.len() < 4 {
+            return Ok((0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot))
+                .collect());
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot)))
+                .collect();
+            let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
+            for handle in handles {
+                bundles.push(
+                    handle
+                        .join()
+                        .map_err(|_| "parallel model render-bundle recording panicked")?,
+                );
+            }
+            Ok(bundles)
+        })
     }
     pub fn draw<'a>(
         &'a self,
@@ -314,13 +1050,69 @@ impl Receiver {
         mesh: &'a Mesh,
         binding: &'a Binding,
     ) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &binding.bind, &[]);
-        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..mesh.count, 0, 0..1);
+        self.set_pipeline(pass);
+        self.draw_bound(pass, mesh, binding);
     }
 }
+pub const SKIN_WGSL: &str = r#"
+fn finite3(value: vec3<f32>) -> bool {
+    let maximum = vec3<f32>(3.402823e+38);
+    return all(value == value) && all(abs(value) <= maximum);
+}
+fn finite4(value: vec4<f32>) -> bool {
+    let maximum = vec4<f32>(3.402823e+38);
+    return all(value == value) && all(abs(value) <= maximum);
+}
+struct SkinSource { position: vec4<f32>, normal: vec4<f32>, uv: vec4<f32>, joints: vec4<u32>, weights: vec4<f32> };
+struct SkinOutput { position: vec4<f32>, normal: vec4<f32>, uv_fog: vec4<f32> };
+struct SkinParams { vertex_count: u32, palette_count: u32, rigid: u32, fog: f32, rigid_matrix: mat4x4<f32> };
+@group(0) @binding(0) var<storage, read> source: array<SkinSource>;
+@group(0) @binding(1) var<storage, read> palette: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read_write> output: array<SkinOutput>;
+@group(0) @binding(3) var<uniform> params: SkinParams;
+@compute @workgroup_size(64)
+fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    if (index >= params.vertex_count) { return; }
+    let input = source[index];
+    var position = vec3<f32>(0.0);
+    var normal = vec3<f32>(0.0);
+    var valid = true;
+    if (params.rigid != 0u) {
+        position = (params.rigid_matrix * vec4<f32>(input.position.xyz, 1.0)).xyz;
+        normal = (params.rigid_matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz;
+    } else if (!finite3(input.weights.xyz)) {
+        // Non-finite weights are only present on vertices whose triangles
+        // were removed from the retained index stream. Keep a finite tombstone.
+        valid = false;
+    } else {
+        let weights = vec4<f32>(input.weights.xyz, 1.0 - input.weights.x - input.weights.y - input.weights.z);
+        if (!finite4(weights)) {
+            valid = false;
+        } else {
+            for (var joint = 0u; joint < 4u; joint = joint + 1u) {
+                let palette_index = input.joints[joint];
+                if (palette_index >= params.palette_count) {
+                    valid = false;
+                } else {
+                    let matrix = palette[palette_index];
+                    position += (matrix * vec4<f32>(input.position.xyz, 1.0)).xyz * weights[joint];
+                    normal += (matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz * weights[joint];
+                }
+            }
+        }
+    }
+    if (!finite3(position) || !finite3(normal)) { valid = false; }
+    if (!valid) { position = vec3<f32>(0.0); normal = vec3<f32>(0.0); }
+    let normal_length = length(normal);
+    if (normal_length > 0.0 && normal_length == normal_length && normal_length <= 3.402823e+38) { normal = normal / normal_length; }
+    else { normal = vec3<f32>(0.0); }
+    output[index].position = vec4<f32>(position, 1.0);
+    output[index].normal = vec4<f32>(normal, 0.0);
+    output[index].uv_fog = vec4<f32>(input.uv.xy, params.fog, 0.0);
+}
+"#;
+
 pub const WGSL: &str = r#"
 struct Params {
  matrix:mat4x4<f32>,ambient:vec4<f32>,diffuse:vec4<f32>,point_ambient:vec4<f32>,point_diffuse:vec4<f32>,
@@ -333,15 +1125,20 @@ struct Params {
 @group(0) @binding(2) var image_sampler:sampler;
 @group(0) @binding(3) var highlight_image:texture_2d<f32>;
 @group(0) @binding(4) var gloss_image:texture_2d<f32>;
-struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32};
+struct InstanceData { model:mat4x4<f32>, normal:mat4x4<f32> };
+@group(0) @binding(5) var<storage,read> instances:array<InstanceData>;
+struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32,@builtin(instance_index) instance:u32};
 struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) diffuse:vec4<f32>,@location(2) specular:vec3<f32>,@location(3) fog:f32,@location(4) world:vec3<f32>};
 @vertex fn vs(v:Input)->Output {
- var o:Output;o.position=p.matrix*vec4<f32>(v.position,1.);o.world=v.position;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
+ let instance=instances[v.instance];
+ let world=(instance.model*vec4<f32>(v.position,1.)).xyz;
+ let normal=normalize((instance.normal*vec4<f32>(v.normal,0.)).xyz);
+ var o:Output;o.position=p.matrix*vec4<f32>(world,1.);o.world=world;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
  if p.lighting.z>0.5 {
-  o.diffuse=model_specular_variant_diffuse(v.position,v.normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
-  o.specular=model_directional_specular(v.normal,p.direction.xyz,p.eye_direction.xyz,p.lighting.x,p.specular.rgb);
+  o.diffuse=model_specular_variant_diffuse(world,normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
+  o.specular=model_directional_specular(normal,p.direction.xyz,p.eye_direction.xyz,p.lighting.x,p.specular.rgb);
  } else {
-  o.diffuse=model_vertex_light_rgba(v.position,v.normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
+  o.diffuse=model_vertex_light_rgba(world,normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
  }
  return o;
 }
@@ -421,3 +1218,86 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  return vec4<f32>(mix(p.fog_color.rgb,encoded,fog),alpha);
 }
 "#;
+
+#[cfg(test)]
+mod instance_data_tests {
+    use super::*;
+
+    #[test]
+    fn instance_data_preserves_world_transform_and_inverse_transpose_normals() {
+        let model = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(2.0, 3.0, 4.0),
+            glam::Quat::from_rotation_y(0.7),
+            glam::Vec3::new(17.0, -2.0, 9.0),
+        );
+        let instance = InstanceData::from_model(model).unwrap();
+        let restored_model = glam::Mat4::from_cols_array_2d(&instance.model);
+        let restored_normal = glam::Mat4::from_cols_array_2d(&instance.normal);
+        let point = glam::Vec3::new(1.0, 2.0, -3.0);
+        let normal = glam::Vec3::new(0.0, 1.0, 0.0);
+        assert!(
+            (restored_model.transform_point3(point) - model.transform_point3(point)).length()
+                < 1.0e-5
+        );
+        let expected_normal = model.inverse().transpose().transform_vector3(normal);
+        assert!((restored_normal.transform_vector3(normal) - expected_normal).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn relative_instance_transform_reproduces_another_world_placement() {
+        let base = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(1.5, 2.0, 0.75),
+            glam::Quat::from_rotation_y(0.35),
+            glam::Vec3::new(12.0, 0.0, -4.0),
+        );
+        let target = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(1.5, 2.0, 0.75),
+            glam::Quat::from_rotation_y(-0.8),
+            glam::Vec3::new(-31.0, 3.0, 18.0),
+        );
+        let relative = InstanceData::from_model(target * base.inverse()).unwrap();
+        let relative = glam::Mat4::from_cols_array_2d(&relative.model);
+        let local = glam::Vec3::new(2.0, -1.0, 5.0);
+        let base_world = base.transform_point3(local);
+        let instanced_world = relative.transform_point3(base_world);
+        assert!((instanced_world - target.transform_point3(local)).length() < 1.0e-4);
+    }
+
+    #[test]
+    fn instance_data_rejects_singular_transforms() {
+        let singular = glam::Mat4::from_scale(glam::Vec3::new(1.0, 0.0, 1.0));
+        assert!(InstanceData::from_model(singular).is_err());
+    }
+}
+
+#[cfg(test)]
+mod uniform_ring_tests {
+    use super::*;
+
+    #[test]
+    fn uniform_regions_respect_device_alignment() {
+        assert_eq!(aligned_uniform_stride(384, 256), 512);
+        assert_eq!(aligned_uniform_stride(256, 256), 256);
+        assert_eq!(aligned_uniform_stride(272, 16), 272);
+        assert_eq!(aligned_uniform_stride(272, 0), 272);
+        let stride = aligned_uniform_stride(std::mem::size_of::<Params>() as u64, 256);
+        for slot in 0..VIEW_UNIFORM_SLOTS as u64 {
+            assert_eq!((stride * slot) % 256, 0);
+        }
+    }
+
+    #[test]
+    fn production_skin_compute_shader_validates() {
+        let module =
+            naga::front::wgsl::parse_str(SKIN_WGSL).expect("production model skinning WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("production model skinning WGSL validates");
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 48);
+        assert_eq!(std::mem::size_of::<SkinSourceVertex>(), 80);
+        assert_eq!(std::mem::size_of::<SkinParams>(), 80);
+    }
+}

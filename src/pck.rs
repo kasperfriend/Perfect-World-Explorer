@@ -1392,11 +1392,116 @@ pub fn read_entry(f: &mut File, e: &Entry) -> Result<Vec<u8>, String> {
 /// Read a bounded set of entries from one archive. Large reads are queued
 /// together on DirectStorage when available; ordinary positioned I/O remains
 /// the correctness-preserving fallback for every failed batch.
+fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
+    if entries.len() != raw.len() {
+        return Err("PCK batch entry/data count mismatch".into());
+    }
+    let compressed_count = entries
+        .iter()
+        .filter(|entry| entry.compressed < entry.size)
+        .count();
+    if compressed_count < 4 {
+        return entries
+            .iter()
+            .zip(raw)
+            .map(|(entry, bytes)| {
+                if entry.compressed < entry.size {
+                    inflate(&bytes, entry.size as usize)
+                } else {
+                    Ok(bytes)
+                }
+            })
+            .collect();
+    }
+
+    // File I/O remains batched and ordered. Independent zlib streams can be
+    // inflated in parallel without sharing a decoder or changing entry order.
+    // Bound workers: archives can contain thousands of small members.
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(compressed_count)
+        .min(8);
+    let chunk_size = raw.len().div_ceil(workers);
+    let mut decoded: Vec<Option<Result<Vec<u8>, String>>> =
+        raw.into_iter().map(|bytes| Some(Ok(bytes))).collect();
+
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in decoded.chunks_mut(chunk_size).enumerate() {
+            let first_entry = chunk_index * chunk_size;
+            let entry_chunk = &entries[first_entry..first_entry + chunk.len()];
+            scope.spawn(move || {
+                for (slot, entry) in chunk.iter_mut().zip(entry_chunk) {
+                    let Some(Ok(bytes)) = slot.take() else {
+                        *slot = Some(Err("PCK decompression worker lost its input".into()));
+                        continue;
+                    };
+                    *slot = Some(if entry.compressed < entry.size {
+                        inflate(&bytes, entry.size as usize)
+                    } else {
+                        Ok(bytes)
+                    });
+                }
+            });
+        }
+    });
+
+    decoded
+        .into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| "PCK decompression worker produced no result".to_string())?
+        })
+        .collect()
+}
+
 pub fn read_entries_at(
     f: &File,
     entries: &[&Entry],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     read_entries_parts(f, None, &Layout::single(u64::MAX), entries)
+}
+
+fn read_entry_range(
+    first_and_rest: &[(File, u64)],
+    layout: &Layout,
+    entry: &Entry,
+    bytes: &mut [u8],
+) -> Result<(), String> {
+    let mut read = 0usize;
+    // Walk all package pieces in logical order. A member crossing any number
+    // of split files remains one independent positioned read operation.
+    while read < bytes.len() {
+        let cursor = entry.offset as u64 + read as u64;
+        let piece = (0..layout.len())
+            .rev()
+            .find(|&i| {
+                layout
+                    .start_of(i)
+                    .is_some_and(|start| cursor >= start && cursor < start + first_and_rest[i].1)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "PCK entry {} runs past the last piece of the package",
+                    entry.name
+                )
+            })?;
+        let start = layout.start_of(piece).unwrap_or(0);
+        let (file, file_len) = &first_and_rest[piece];
+        let off = cursor - start;
+        let remaining = start + *file_len - cursor;
+        let room = remaining.min((bytes.len() - read) as u64) as usize;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut bytes[read..read + room], off)
+            .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut bytes[read..read + room], off)
+            .map_err(|error| error.to_string())?;
+        if n == 0 {
+            return Err(format!("unexpected EOF in PCK entry {}", entry.name));
+        }
+        read += n;
+    }
+    Ok(())
 }
 
 /// Read a batch of entries out of a package that may be split in two.
@@ -1478,61 +1583,64 @@ pub fn read_entries_in(
         }
     }
 
-    for ((entry, bytes), used_direct_storage) in
-        entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
-    {
-        if used_direct_storage {
-            continue;
-        }
-        let mut read = 0usize;
-        // Walk the pieces in order, so an entry that begins in one and ends in
-        // another is read from each in turn -- with any number of continuations,
-        // not just one.
-        while read < bytes.len() {
-            let cursor = entry.offset as u64 + read as u64;
-            // The piece whose logical range holds this position. Starts come from
-            // the layout, so a file wider than one split needs no special case.
-            let piece = (0..layout.len())
-                .rev()
-                .find(|&i| {
-                    layout.start_of(i).is_some_and(|start| {
-                        cursor >= start && cursor < start + first_and_rest[i].1
-                    })
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "PCK entry {} runs past the last piece of the package",
-                        entry.name
-                    )
-                })?;
-            let start = layout.start_of(piece).unwrap_or(0);
-            let (file, file_len) = &first_and_rest[piece];
-            let off = cursor - start;
-            let remaining = start + *file_len - cursor;
-            let room = remaining.min((bytes.len() - read) as u64) as usize;
-            #[cfg(windows)]
-            let n =
-                std::os::windows::fs::FileExt::seek_read(file, &mut bytes[read..read + room], off)?;
-            #[cfg(unix)]
-            let n = std::os::unix::fs::FileExt::read_at(file, &mut bytes[read..read + room], off)?;
-            if n == 0 {
-                return Err(format!("unexpected EOF in PCK entry {}", entry.name).into());
+    let fallback_count = direct_storage_done.iter().filter(|done| !**done).count();
+    if fallback_count >= 4 {
+        // Positioned reads are independent, including entries which cross a
+        // split boundary. Keep DirectStorage's successful batch members out of
+        // this path, and cap worker creation for large directory tables.
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(fallback_count)
+            .min(8);
+        let chunk_size = raw.len().div_ceil(workers);
+        let read_errors = std::sync::Mutex::new(vec![None; entries.len()]);
+        std::thread::scope(|scope| {
+            for (chunk_index, bytes_chunk) in raw.chunks_mut(chunk_size).enumerate() {
+                let first_entry = chunk_index * chunk_size;
+                let entry_chunk = &entries[first_entry..first_entry + bytes_chunk.len()];
+                let direct_chunk =
+                    &direct_storage_done[first_entry..first_entry + bytes_chunk.len()];
+                let read_errors = &read_errors;
+                scope.spawn(move || {
+                    for (offset, ((entry, bytes), used_direct_storage)) in entry_chunk
+                        .iter()
+                        .zip(bytes_chunk.iter_mut())
+                        .zip(direct_chunk)
+                        .enumerate()
+                    {
+                        if !used_direct_storage {
+                            if let Err(error) =
+                                read_entry_range(first_and_rest, layout, entry, bytes)
+                            {
+                                read_errors.lock().unwrap()[first_entry + offset] = Some(error);
+                            }
+                        }
+                    }
+                });
             }
-            read += n;
+        });
+        if let Some(error) = read_errors
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .next()
+        {
+            return Err(error.into());
+        }
+    } else {
+        for ((entry, bytes), used_direct_storage) in
+            entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
+        {
+            if !used_direct_storage {
+                read_entry_range(first_and_rest, layout, entry, bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+            }
         }
     }
 
-    entries
-        .iter()
-        .zip(raw)
-        .map(|(entry, bytes)| {
-            if entry.compressed < entry.size {
-                inflate(&bytes, entry.size as usize).map_err(Into::into)
-            } else {
-                Ok(bytes)
-            }
-        })
-        .collect()
+    inflate_entries_parallel(entries, raw).map_err(Into::into)
 }
 
 pub fn read_entry_at(f: &File, e: &Entry) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1688,6 +1796,71 @@ pub fn skipped_corpus_tests() -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn positioned_batch_reads_keep_payloads_in_entry_order() {
+        let payloads: Vec<Vec<u8>> = (0..9)
+            .map(|index| vec![index as u8; 1024 + index * 13])
+            .collect();
+        let mut archive = Vec::new();
+        let mut entries = Vec::new();
+        for (index, payload) in payloads.iter().enumerate() {
+            let offset = archive.len() as u64;
+            archive.extend_from_slice(payload);
+            entries.push(Entry {
+                name: format!("fixture/{index}.bin"),
+                offset,
+                size: payload.len() as u32,
+                compressed: payload.len() as u32,
+            });
+        }
+        let path = write_temp(&archive, "parallel-positioned-batch");
+        let file = File::open(&path).unwrap();
+        let parts = vec![(file, archive.len() as u64)];
+        let references: Vec<&Entry> = entries.iter().collect();
+        let decoded =
+            read_entries_in(&parts, &Layout::single(archive.len() as u64), &references).unwrap();
+        assert_eq!(decoded, payloads);
+        drop(parts);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn batch_inflation_uses_bounded_workers_and_preserves_entry_order() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write as _;
+
+        let payloads: Vec<Vec<u8>> = (0..12)
+            .map(|index| vec![index as u8; 4096 + index * 17])
+            .collect();
+        let entries: Vec<Entry> = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(payload).unwrap();
+                let compressed = encoder.finish().unwrap();
+                Entry {
+                    name: format!("fixture/{index}.bin"),
+                    offset: 0,
+                    size: payload.len() as u32,
+                    compressed: compressed.len() as u32,
+                }
+            })
+            .collect();
+        let raw: Vec<Vec<u8>> = payloads
+            .iter()
+            .map(|payload| {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(payload).unwrap();
+                encoder.finish().unwrap()
+            })
+            .collect();
+
+        let entry_refs: Vec<&Entry> = entries.iter().collect();
+        let decoded = inflate_entries_parallel(&entry_refs, raw).unwrap();
+        assert_eq!(decoded, payloads);
+    }
+
     /// An enciphered package must be refused by *name*, not as corruption.
     ///
     /// A census that cannot tell "feature this build lacks" from "archive is
@@ -1722,7 +1895,6 @@ mod tests {
     /// revision, and this asserts it rather than restating it: if a later change
     /// moves the offsets in `REVISIONS`, `angelica_pck` moves with them instead
     /// of silently keeping a second, divergent copy of the layout.
-    #[test]
     /// The word at +8 of a package prefix is not always a tag.
     ///
     /// `AFilePackage::LoadSafeHeader` re-reads the prefix as
