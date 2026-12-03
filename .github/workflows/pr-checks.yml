@@ -533,11 +533,6 @@ jobs:
           if [ -z "$icd" ] || [ ! -f "$icd" ]; then
             icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null || true)"
           fi
-          if [ -z "$icd" ] || [ ! -f "$icd" ]; then
-            icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc \\
-              -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' \\
-              -print -quit 2>/dev/null || true)"
-          fi
           if [ -z "$icd" ]; then
             echo "::error::no lavapipe ICD found for world culling compute regression"
             exit 41
