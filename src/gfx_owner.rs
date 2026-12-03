@@ -567,7 +567,7 @@ impl Manager {
         self.read = Some(Box::new(read));
     }
 
-    pub fn with_reader(read: impl FnMut(&str) -> Result<String, String> + 'static) -> Self {
+    pub fn with_reader(read: impl FnMut(&str) -> Result<String, String> + Send + 'static) -> Self {
         let mut manager = Self::new();
         manager.set_reader(read);
         manager
