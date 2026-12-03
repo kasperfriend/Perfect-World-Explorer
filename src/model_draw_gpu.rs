@@ -700,8 +700,29 @@ impl Draw {
     }
     /// Non-alpha queue only. `World` submits the alpha list afterwards so the
     /// retail insertion order spans models, not just one model's meshes.
+    pub fn opaque_receiver_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.receiver) as usize
+    }
     pub fn draw_opaque<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        self.draw_opaque_filtered(pass, &mut |_| true);
+        self.draw_opaque_with_pipeline(pass, true);
+    }
+    pub fn draw_opaque_with_pipeline<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        set_pipeline: bool,
+    ) {
+        if set_pipeline {
+            self.receiver.set_pipeline(pass);
+        }
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            if self.alpha_meshes.binary_search(&index).is_ok() {
+                continue;
+            }
+            self.receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
+        }
     }
     fn draw_opaque_filtered<'a>(
         &'a self,
@@ -722,12 +743,28 @@ impl Draw {
             self.receiver.draw(pass, &mesh.mesh, &mesh.binding);
         }
     }
+    pub fn alpha_receiver_key(&self) -> Option<usize> {
+        self.alpha_receiver
+            .as_ref()
+            .map(|receiver| std::sync::Arc::as_ptr(receiver) as usize)
+    }
     pub fn draw_alpha_mesh<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: usize) {
+        self.draw_alpha_mesh_with_pipeline(pass, index, true);
+    }
+    pub fn draw_alpha_mesh_with_pipeline<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        index: usize,
+        set_pipeline: bool,
+    ) {
         let (Some(receiver), Some(Some(mesh))) = (&self.alpha_receiver, self.meshes.get(index))
         else {
             return;
         };
-        receiver.draw(pass, &mesh.mesh, &mesh.binding);
+        if set_pipeline {
+            receiver.set_pipeline(pass);
+        }
+        receiver.draw_bound(pass, &mesh.mesh, &mesh.binding);
     }
     pub fn alpha_meshes(&self) -> &[usize] {
         &self.alpha_meshes
