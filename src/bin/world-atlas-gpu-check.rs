@@ -306,9 +306,7 @@ fn main() {
         &reflected,
         &shared,
         page(true, true),
-        None,
-    )
-    .expect("shared-atlas world page upload failed");
+    );
     assert_eq!(second_steps, 1, "shared atlas pages upload geometry only");
     assert!(second.shares_atlas_with(&shared[0]));
     assert_eq!(

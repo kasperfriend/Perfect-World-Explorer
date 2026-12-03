@@ -9930,7 +9930,7 @@ pub fn run(
                     }
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world load state transition completed");
                 let world_upload_started = timing_enabled.then(Instant::now);
-                let mut world_upload_failure = None;
+                let mut world_upload_failure: Option<String> = None;
                 if let Some(rx) = &world_rx {
                     let world_upload_diag_frame = framegen
                         .as_ref()
