@@ -1856,9 +1856,6 @@ impl World {
                 {
                     break;
                 }
-                let Some(member_transform) = member_slot.transform.as_ref().ok().copied() else {
-                    break;
-                };
                 let Some(member_bounds) = member_slot
                     .posed
                     .as_ref()
