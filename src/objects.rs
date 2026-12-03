@@ -285,6 +285,7 @@ struct ParsedModelEntry {
 }
 struct ParsedModelCache {
     entries: HashMap<String, ParsedModelEntry>,
+    lru: BTreeSet<(u64, String)>,
     bytes: usize,
     clock: u64,
 }
@@ -385,7 +386,9 @@ fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
     cache.clock = cache.clock.wrapping_add(1);
     let clock = cache.clock;
     let entry = cache.entries.get_mut(key)?;
+    cache.lru.remove(&(entry.last_used, key.to_string()));
     entry.last_used = clock;
+    cache.lru.insert((entry.last_used, key.to_string()));
     Some(Arc::clone(&entry.model))
 }
 
@@ -397,6 +400,7 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     let cache = PARSED_MODEL_CACHE.get_or_init(|| {
         std::sync::Mutex::new(ParsedModelCache {
             entries: HashMap::new(),
+            lru: BTreeSet::new(),
             bytes: 0,
             clock: 0,
         })
@@ -408,14 +412,10 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
         return;
     }
     while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
-        let Some(oldest) = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        else {
+        let Some((last_used, oldest)) = cache.lru.iter().next().cloned() else {
             break;
         };
+        cache.lru.remove(&(last_used, oldest.clone()));
         if let Some(entry) = cache.entries.remove(&oldest) {
             cache.bytes = cache.bytes.saturating_sub(entry.bytes);
         }
@@ -423,6 +423,7 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     cache.clock = cache.clock.wrapping_add(1);
     let last_used = cache.clock;
     cache.bytes = cache.bytes.saturating_add(bytes);
+    cache.lru.insert((last_used, key.clone()));
     cache.entries.insert(
         key,
         ParsedModelEntry {
