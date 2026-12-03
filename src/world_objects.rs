@@ -1997,7 +1997,7 @@ impl GpuPage {
         sampler: &wgpu::Sampler,
         normal: &wgpu::Buffer,
         reflected: &wgpu::Buffer,
-        page: Page,
+        mut page: Page,
         diagnostic_frame: Option<u64>,
     ) -> Result<Self, String> {
         framegen_world_upload_diag(
@@ -2386,7 +2386,7 @@ impl GpuPage {
                 page.indices.len()
             );
         }
-        Self::from_uploaded_parts(
+        Ok(Self::from_uploaded_parts(
             page,
             normal,
             reflected,
@@ -2399,7 +2399,8 @@ impl GpuPage {
             index,
             index_format,
             index_bytes_saved,
-        )
+            diagnostic_frame,
+        ))
     }
 
     /// Assemble a streamed or synchronous page after its buffers and atlas
@@ -2418,6 +2419,7 @@ impl GpuPage {
         index: wgpu::Buffer,
         index_format: wgpu::IndexFormat,
         index_bytes_saved: u64,
+        diagnostic_frame: Option<u64>,
     ) -> Self {
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
@@ -2457,7 +2459,7 @@ impl GpuPage {
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
-        Ok(Self {
+        Self {
             vertex,
             index,
             index_format,
@@ -2477,7 +2479,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-        })
+        }
     }
 
     pub fn index_bytes_saved(&self) -> u64 {
@@ -3132,6 +3134,7 @@ impl PendingWorldPageUpload {
             self.index,
             self.index_format,
             self.index_bytes_saved,
+            None,
         )
     }
 }
