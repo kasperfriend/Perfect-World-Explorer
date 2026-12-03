@@ -99,6 +99,11 @@ struct Slot {
     /// next visible frame must rebuild its pose even if its sampled time repeats.
     pose_stale: bool,
     vertex_fog: Option<f32>,
+    /// Cache the point-light lookup across this frame's main/reflection/refraction views.
+    light_cache_revision: u64,
+    light_cache_night: u32,
+    light_cache_valid: bool,
+    light_cache: Option<crate::scene_lights::SceneLight>,
     visible: bool,
 }
 
@@ -404,6 +409,10 @@ impl World {
                 geometry_dirty: true,
                 pose_stale: false,
                 vertex_fog: None,
+                light_cache_revision: u64::MAX,
+                light_cache_night: 0,
+                light_cache_valid: false,
+                light_cache: None,
                 visible: true,
             })
             .collect();
@@ -2036,7 +2045,18 @@ fn draw_one(
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let point = grid.query(position, night);
+    let revision = grid.revision();
+    let night_bits = night.to_bits();
+    if !slot.light_cache_valid
+        || slot.light_cache_revision != revision
+        || slot.light_cache_night != night_bits
+    {
+        slot.light_cache = grid.query(position, night);
+        slot.light_cache_revision = revision;
+        slot.light_cache_night = night_bits;
+        slot.light_cache_valid = true;
+    }
+    let point = slot.light_cache.clone();
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
