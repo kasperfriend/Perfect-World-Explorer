@@ -9,7 +9,7 @@ mod model_light;
 mod model_material;
 #[path = "../model_receiver_gpu.rs"]
 mod model_receiver_gpu;
-use model_receiver_gpu::{Mesh, Params, Receiver, Vertex};
+use model_receiver_gpu::{InstanceData, Mesh, Params, Receiver, Vertex};
 fn main() {
     std::panic::set_hook(Box::new(|p| {
         eprintln!("::error::{}", p.to_string().replace('\n', "%0A"))
@@ -25,6 +25,17 @@ fn main() {
         None,
     ))
     .unwrap();
+    let instance_buffer = std::sync::Arc::new(mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model receiver check instance transforms"),
+            size: (std::mem::size_of::<InstanceData>() * InstanceData::CAPACITY) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }),
+        mem_stats::Category::Other,
+    ));
+    let identities = vec![InstanceData::identity(); InstanceData::CAPACITY];
+    queue.write_buffer(&instance_buffer, 0, bytemuck::cast_slice(&identities));
     assert!(Receiver::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, None, false).is_err());
     let receiver = Receiver::new(&device, wgpu::TextureFormat::Rgba8Unorm, None, false).unwrap();
     let image = device.create_texture(&wgpu::TextureDescriptor {
@@ -171,7 +182,7 @@ fn main() {
                     let mesh = Mesh::new(&device, &vertices, &[0, 1, 2, 2, 1, 3]).unwrap();
                     assert!(mesh.update(&queue, &vertices[..3]).is_err());
                     let binding = receiver
-                        .binding(&device, &view, &view, &view, &sampler, &params)
+                        .binding(&device, &view, &view, &view, &sampler, &params, &instance_buffer)
                         .unwrap();
                     // Exercise every rejection mode for ordinary meshes and one
                     // additional native equipment-alpha case for each light.
@@ -379,6 +390,7 @@ fn main() {
             &gloss_view,
             &sampler,
             &params,
+            &instance_buffer,
         )
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
