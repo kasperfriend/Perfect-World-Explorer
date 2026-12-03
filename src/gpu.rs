@@ -9698,12 +9698,25 @@ pub fn run(
                                 );
                                 let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
                                 if upload_ms >= 5.0 {
-                                    crate::diag!(
-                                        TimingFrame,
-                                        "[World] GPU page upload CPU {:.2} ms (page {})",
-                                        upload_ms,
-                                        renderer.world_pages.len() + 1
-                                    );
+                                    // A slow page can arrive every frame during a
+                                    // whole-world preload. Keep the aggregate
+                                    // per-second timing ledger, but sample individual
+                                    // slow-page details to avoid making the log the
+                                    // next source of frame-time spikes.
+                                    static SLOW_PAGE_UPLOAD_LOG_COUNTER:
+                                        std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(0);
+                                    let sample = SLOW_PAGE_UPLOAD_LOG_COUNTER
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if sample % 60 == 0 {
+                                        crate::diag!(
+                                            TimingFrame,
+                                            "[World] GPU page upload CPU {:.2} ms (page {}, slow-upload sample {})",
+                                            upload_ms,
+                                            renderer.world_pages.len() + 1,
+                                            sample + 1
+                                        );
+                                    }
                                 }
                                 renderer.world_pages.push(uploaded);
                                 uploaded_this_frame += 1;
