@@ -292,7 +292,10 @@ fn main() {
         &[],
         shared_source,
     );
-    assert!(source_steps > 1, "the base atlas must span multiple upload steps");
+    assert!(
+        source_steps > 1,
+        "the base atlas must span multiple upload steps"
+    );
     let mut shared = vec![source_gpu];
     let (second, second_steps) = upload_incrementally(
         &d,
