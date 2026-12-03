@@ -1384,7 +1384,7 @@ impl FrameGeneration {
             self.prev_view_proj = Some(*unjittered_vp);
             if self.frame_index < 3 {
                 super::diag(&format!(
-                    "[FSR FG] frame {} PrepareV2 skipped because world GPU uploads disabled frame generation",
+                    "[FSR FG] frame {} PrepareV2 skipped because this frame has frame generation disabled",
                     self.frame_index
                 ));
             }
@@ -1641,9 +1641,9 @@ impl FrameGeneration {
             }
         }
 
-        // FFX was configured before PrepareV2. A world-upload frame has
-        // frame generation disabled and therefore presents only the real frame;
-        // normal frames already have the callback enabled for interpolation.
+        // FFX was configured before PrepareV2. When this frame's configuration
+        // disables generation, the proxy presents only the real frame; otherwise
+        // the callback generates interpolation work during Present.
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} presenting with frame_generation_enabled={}",
