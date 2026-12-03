@@ -1795,6 +1795,20 @@ fn local_scenery_source_key(
 /// moves the camera by one block and almost always leaves the nearby grass
 /// materials identical, yet the atlas is 4096² RGBA with eight levels — the
 /// largest single upload in the streaming path.
+fn match_local_page_cache(
+    page_source_keys: &[u64],
+    cached_pages: &[(u64, u64)],
+) -> Vec<Option<u64>> {
+    let mut cached: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &(source_key, gpu_key) in cached_pages {
+        cached.entry(source_key).or_default().push(gpu_key);
+    }
+    page_source_keys
+        .iter()
+        .map(|source_key| cached.get_mut(source_key).and_then(|keys| keys.pop()))
+        .collect()
+}
+
 fn build(
     t: &mut Terrain,
     cx: f32,
@@ -2440,18 +2454,8 @@ fn build(
                 local_page_source_key(t, &ornament_ids, &texture_slots, page_index)
             })
             .collect();
-        let mut cached_page_keys: HashMap<u64, Vec<u64>> = HashMap::new();
-        for &(source_key, gpu_key) in local_page_cache_hint {
-            cached_page_keys.entry(source_key).or_default().push(gpu_key);
-        }
-        let mut page_reuse_keys = Vec::with_capacity(pages.len());
-        for &source_key in &page_source_keys {
-            page_reuse_keys.push(
-                cached_page_keys
-                    .get_mut(&source_key)
-                    .and_then(|keys| keys.pop()),
-            );
-        }
+        let page_reuse_keys =
+            match_local_page_cache(&page_source_keys, local_page_cache_hint);
 
         // Only materialize pixels for pages whose source/layout signature
         // changed. The old GPU page for a reused key remains the authoritative
@@ -13061,6 +13065,24 @@ mod world_stream_tests {
             page_max: [1.; 3],
             page_has_sdr: false,
         }
+    }
+
+    #[test]
+    fn unchanged_page_sources_skip_packing_on_the_next_window_update() {
+        let first_sources = [0x11u64, 0x22, 0x33];
+        let uploaded_gpu_keys = [(0x11, 0xa1), (0x22, 0xa2), (0x33, 0xa3)];
+        let second_sources = [0x11u64, 0x22, 0x44];
+
+        let matched = match_local_page_cache(&second_sources, &uploaded_gpu_keys);
+        assert_eq!(matched, [Some(0xa1), Some(0xa2), None]);
+        let packer_calls = matched.iter().filter(|entry| entry.is_none()).count();
+        assert_eq!(packer_calls, 1);
+
+        let unchanged = match_local_page_cache(&first_sources, &uploaded_gpu_keys);
+        assert_eq!(unchanged, [Some(0xa1), Some(0xa2), Some(0xa3)]);
+        let second_update_packer_calls =
+            unchanged.iter().filter(|entry| entry.is_none()).count();
+        assert_eq!(second_update_packer_calls, 0);
     }
 
     /// The renderer keeps a streamed scenery page only when its signature is
