@@ -1699,6 +1699,9 @@ impl World {
         );
         for slot in slots.iter_mut() {
             slot.instanced_member = false;
+            if let Some(draw) = &slot.draw {
+                draw.reset_instance_count();
+            }
         }
         visible_slots.clear();
         candidate_slots.clear();
