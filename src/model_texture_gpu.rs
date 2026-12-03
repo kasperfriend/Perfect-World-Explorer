@@ -1328,6 +1328,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_decode_produces_complete_rgba_mip_chain_and_budget_size() {
+        let image = image::RgbaImage::from_pixel(9, 5, image::Rgba([20, 40, 60, 255]));
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let decoded = decode_for_gpu(&encoded, UploadMode::Decoded, false, 8192).unwrap();
+        assert_eq!(decoded.format, DecodedFormat::Rgba8);
+        assert_eq!(
+            decoded.mips.iter().map(|mip| (mip.width, mip.height)).collect::<Vec<_>>(),
+            vec![(9, 5), (4, 2), (2, 1), (1, 1)]
+        );
+        assert_eq!(decoded.cpu_bytes(), 9 * 5 * 4 + 4 * 2 * 4 + 2 * 1 * 4 + 4);
+        assert_eq!(decoded.gpu_bytes(), decoded.cpu_bytes() as u64);
+        assert!(!decoded.alpha_texture);
+    }
+
+    #[test]
     fn tiny_bc1_alpha_mip_keeps_its_authored_transparency() {
         let mut bytes = vec![0; 128];
         bytes[..4].copy_from_slice(b"DDS ");
