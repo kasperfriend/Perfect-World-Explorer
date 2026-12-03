@@ -1662,6 +1662,7 @@ impl TerrainGpu {
         far_runs: Option<&[(u32, u32)]>,
     ) {
         if let Some(runs) = runs {
+            self.gpu_culled_near = false;
             if self.last_near_runs.as_slice() != runs {
                 self.last_near_runs.clear();
                 self.last_near_runs.extend_from_slice(runs);
@@ -1679,6 +1680,7 @@ impl TerrainGpu {
         } else {
             self.last_near_runs.clear();
             self.near_records = 0;
+            self.gpu_culled_near = false;
         }
         if let Some(far_runs) = far_runs {
             if self.last_far_runs.as_slice() != far_runs {
@@ -1907,7 +1909,9 @@ impl TerrainGpu {
             p.set_index_buffer(self.near_arena.index.slice(..), wgpu::IndexFormat::Uint32);
             match runs {
                 Some(runs) => {
-                    if can_multi_draw(self.multi_draw, self.near_records, runs) {
+                    if self.gpu_culled_near && self.multi_draw {
+                        p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
+                    } else if can_multi_draw(self.multi_draw, self.near_records, runs) {
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else {
                         for &(start, count) in runs {
