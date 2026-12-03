@@ -149,6 +149,97 @@ fn parse_payload(index: u32, bytes: &[u8]) -> Result<CloudCell, String> {
     })
 }
 
+const CLOUD_CACHE_CAPACITY: usize = 8;
+
+struct CachedCloud {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    surface: std::sync::Arc<CloudSurface>,
+}
+
+#[derive(Default)]
+struct CloudCache {
+    entries: std::collections::HashMap<std::path::PathBuf, CachedCloud>,
+    lru: std::collections::VecDeque<std::path::PathBuf>,
+}
+
+static CLOUD_CACHE: std::sync::OnceLock<std::sync::Mutex<CloudCache>> =
+    std::sync::OnceLock::new();
+
+impl CloudSurface {
+    /// Load a native cloud surface from disk, retaining a bounded immutable
+    /// parse cache for map switches. Missing optional cloud files are None.
+    pub fn load_cached(path: &std::path::Path) -> Result<Option<std::sync::Arc<Self>>, String> {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let cache = CLOUD_CACHE.get_or_init(|| std::sync::Mutex::new(CloudCache::default()));
+        for _ in 0..2 {
+            let before = match std::fs::metadata(&canonical) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
+            let before_len = before.len();
+            let before_modified = before.modified().ok();
+            {
+                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let hit = cache.entries.get(&canonical).is_some_and(|entry| {
+                    entry.len == before_len && entry.modified == before_modified
+                });
+                if hit {
+                    let surface = std::sync::Arc::clone(&cache.entries.get(&canonical).unwrap().surface);
+                    cache.lru.retain(|path| path != &canonical);
+                    cache.lru.push_back(canonical.clone());
+                    return Ok(Some(surface));
+                }
+            }
+
+            let bytes = std::fs::read(&canonical).map_err(|error| error.to_string())?;
+            let after = std::fs::metadata(&canonical).map_err(|error| error.to_string())?;
+            let after_len = after.len();
+            let after_modified = after.modified().ok();
+            if before_len != after_len || before_modified != after_modified {
+                continue;
+            }
+            let parsed = std::sync::Arc::new(parse(&bytes)?);
+            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.entries.get(&canonical) {
+                if entry.len == after_len && entry.modified == after_modified {
+                    let surface = std::sync::Arc::clone(&entry.surface);
+                    cache.lru.retain(|path| path != &canonical);
+                    cache.lru.push_back(canonical.clone());
+                    return Ok(Some(surface));
+                }
+            }
+            cache.entries.insert(
+                canonical.clone(),
+                CachedCloud {
+                    len: after_len,
+                    modified: after_modified,
+                    surface: std::sync::Arc::clone(&parsed),
+                },
+            );
+            cache.lru.retain(|path| path != &canonical);
+            cache.lru.push_back(canonical.clone());
+            while cache.entries.len() > CLOUD_CACHE_CAPACITY {
+                if let Some(oldest) = cache.lru.pop_front() {
+                    cache.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Some(parsed));
+        }
+        Err(format!(
+            "{} changed repeatedly while its cloud data was being read",
+            canonical.display()
+        ))
+    }
+}
+
 /// Decode the native `MOXB` cell grid with checked lengths, unique cell IDs,
 /// group records, and per-group vertex indices.
 pub fn parse(bytes: &[u8]) -> Result<CloudSurface, String> {
