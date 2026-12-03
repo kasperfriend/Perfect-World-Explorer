@@ -2316,9 +2316,7 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
     true
 }
 
-fn posed_mesh_bounds(
-    meshes: &[crate::model_asset::PosedMesh],
-) -> Option<([f32; 3], [f32; 3])> {
+fn posed_mesh_bounds(meshes: &[crate::model_asset::PosedMesh]) -> Option<([f32; 3], [f32; 3])> {
     let mut min = glam::Vec3::splat(f32::INFINITY);
     let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
     let mut found = false;
@@ -2336,10 +2334,7 @@ fn posed_mesh_bounds(
     found.then_some((min.to_array(), max.to_array()))
 }
 
-fn world_bounds_disjoint(
-    a: ([f32; 3], [f32; 3]),
-    b: ([f32; 3], [f32; 3]),
-) -> bool {
+fn world_bounds_disjoint(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
     (0..3).any(|axis| a.1[axis] + 1.0e-3 < b.0[axis] || b.1[axis] + 1.0e-3 < a.0[axis])
 }
 
