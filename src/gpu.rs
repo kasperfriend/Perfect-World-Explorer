@@ -11657,6 +11657,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             // this is the single atomic renderer hand-off on the
                             // event-loop thread.
                             renderer = prepared.renderer;
+                            // The old renderer's TerrainGpu just returned its
+                            // detached texture arrays to the device-scoped pool.
+                            // Poll without waiting so completed backend references
+                            // can retire before a later map asks to reuse them.
+                            renderer.device.poll(wgpu::Maintain::Poll);
                             {
                                     // Stop any whole-world object preload tied to
                                     // the old map before replacing its scene.
