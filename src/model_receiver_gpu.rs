@@ -49,6 +49,38 @@ pub struct Params {
     /// Water plane Y, absorption density, enabled for clipped refraction, reserved.
     pub water_fog: [f32; 4],
 }
+/// Per-frame reusable upload context. A single staging belt batches many
+/// small model vertex/uniform writes into one command submission.
+pub struct UploadContext<'a> {
+    device: &'a wgpu::Device,
+    encoder: &'a mut wgpu::CommandEncoder,
+    belt: &'a mut wgpu::util::StagingBelt,
+}
+impl<'a> UploadContext<'a> {
+    pub fn new(
+        device: &'a wgpu::Device,
+        encoder: &'a mut wgpu::CommandEncoder,
+        belt: &'a mut wgpu::util::StagingBelt,
+    ) -> Self {
+        Self { device, encoder, belt }
+    }
+    pub fn write(
+        &mut self,
+        target: &wgpu::Buffer,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if bytes.is_empty() || bytes.len() % wgpu::COPY_BUFFER_ALIGNMENT as usize != 0 {
+            return Err("GPU staging upload size must be nonzero and four-byte aligned".into());
+        }
+        let size = std::num::NonZeroU64::new(bytes.len() as u64)
+            .ok_or("empty GPU staging upload")?;
+        let mut mapped = self
+            .belt
+            .write_buffer(self.encoder, target, 0, size, self.device);
+        mapped.copy_from_slice(bytes);
+        Ok(())
+    }
+}
 pub struct Mesh {
     vertex: crate::mem_stats::TrackedGpuBuffer,
     index: crate::mem_stats::TrackedGpuBuffer,
@@ -98,6 +130,17 @@ impl Mesh {
         queue.write_buffer(&self.vertex, 0, bytemuck::cast_slice(vertices));
         Ok(())
     }
+    pub fn update_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        vertices: &[Vertex],
+    ) -> Result<(), String> {
+        if vertices.len() != self.vertices {
+            return Err("model receiver update changes vertex count".into());
+        }
+        validate_vertices(vertices)?;
+        upload.write(&self.vertex, bytemuck::cast_slice(vertices))
+    }
 }
 fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
     if bytemuck::cast_slice::<Vertex, f32>(vertices)
@@ -124,6 +167,23 @@ impl Binding {
         }
         validate_params(params)?;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
+        self.last_params.set(Some(*params));
+        Ok(())
+    }
+    pub fn update_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        params: &Params,
+    ) -> Result<(), String> {
+        if self
+            .last_params
+            .get()
+            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(params))
+        {
+            return Ok(());
+        }
+        validate_params(params)?;
+        upload.write(&self.uniform, bytemuck::bytes_of(params))?;
         self.last_params.set(Some(*params));
         Ok(())
     }
