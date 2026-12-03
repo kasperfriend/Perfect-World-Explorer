@@ -2774,6 +2774,8 @@ struct RendererShared {
     /// Weak content-addressed model textures reused while the previous map
     /// renderer is still alive during a replacement build.
     model_texture_pool: std::sync::Arc<crate::world_models_gpu::TexturePool>,
+    /// Open models.pck directory and handles retained for the client session.
+    model_archive_pool: std::sync::Arc<crate::world_models_gpu::ModelArchivePool>,
 }
 
 struct Renderer {
@@ -3628,6 +3630,7 @@ impl Renderer {
                 sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
                 terrain_stager: std::sync::Arc::clone(&terrain_stager),
                 model_texture_pool: std::sync::Arc::new(crate::world_models_gpu::TexturePool::default()),
+                model_archive_pool: std::sync::Arc::new(crate::world_models_gpu::ModelArchivePool::default()),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
@@ -3716,12 +3719,13 @@ impl Renderer {
             // effects, so a missing model archive costs the model queue and
             // never the waterfalls.
             let mut world =
-                match crate::world_models_gpu::World::new_with_texture_pool(
+                match crate::world_models_gpu::World::new_with_resources(
                     &device,
                     format,
                     assets,
                     &t.element,
                     std::sync::Arc::clone(&shared.model_texture_pool),
+                    std::sync::Arc::clone(&shared.model_archive_pool),
                 ) {
                     Ok(world) => world,
                     Err(error) => {
