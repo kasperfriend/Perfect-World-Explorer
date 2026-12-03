@@ -240,9 +240,11 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
     bytes
 }
 
-fn model_archive_namespace(element: &Path) -> Result<String, String> {
-    let archive = std::fs::canonicalize(element.join("models.pck"))
-        .map_err(|error| format!("models.pck: {error}"))?;
+fn model_archive_namespace(element: &Path) -> Option<String> {
+    // Identity is only an optional parse-cache optimization. If the archive
+    // identity cannot be made reliable, bypass the cache and let the normal
+    // package reader report any real archive/open/decode error.
+    let archive = std::fs::canonicalize(element.join("models.pck")).ok()?;
     let mut parts = vec![archive.clone()];
     let stem = archive.file_stem().ok_or("models.pck has no file stem")?.to_os_string();
     let parent = archive.parent().ok_or("models.pck has no parent directory")?;
@@ -257,9 +259,12 @@ fn model_archive_namespace(element: &Path) -> Result<String, String> {
     }
     let mut identity = String::new();
     for path in parts {
-        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)
-            .duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let metadata = std::fs::metadata(&path).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?;
         use std::fmt::Write as _;
         write!(
             &mut identity,
@@ -271,7 +276,7 @@ fn model_archive_namespace(element: &Path) -> Result<String, String> {
         )
         .expect("writing archive identity to String cannot fail");
     }
-    Ok(identity)
+    Some(identity)
 }
 
 fn asset_cache_get(key: &str) -> Option<Arc<ModelAsset>> {
@@ -395,7 +400,7 @@ impl Assets {
         if placements.is_empty() {
             return Ok(Self::load_with(placements, |_| unreachable!()));
         }
-        let namespace = model_archive_namespace(element)?;
+        let namespace = model_archive_namespace(element);
         // Open and index the archive only on the first cache miss. Revisiting a
         // fully cached map therefore avoids even the PCK directory scan.
         let mut package: Option<crate::pck::Package> = None;
@@ -426,7 +431,7 @@ impl Assets {
                     .expect("package is initialized with its directory")
                     .read(entry)
             },
-            Some(&namespace),
+            namespace.as_deref(),
         ))
     }
 }
