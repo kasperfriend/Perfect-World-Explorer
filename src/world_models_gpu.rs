@@ -1864,9 +1864,10 @@ impl World {
                 else {
                     break;
                 };
-                // Disjoint conservative world AABBs ensure no two instances
-                // can touch the same pixel. This keeps equal-depth behavior
-                // independent of the GPU's scheduling of instances in a draw.
+                // Require disjoint conservative world AABBs before batching.
+                // Together with placement-ordered instance indices this avoids
+                // changing the authored opaque order or merging overlapping
+                // placements that could have equal-depth fragments.
                 if batch_bounds
                     .iter()
                     .any(|bounds| !world_bounds_disjoint(*bounds, member_bounds))
