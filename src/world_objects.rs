@@ -3150,25 +3150,26 @@ mod page_tests {
     }
     #[test]
     fn content_dedup_reduces_page_turns() {
-        // 512x512 textures occupy 16 atlas cells each; a 4096^2 page holds
-        // 1024 cells = 64 of them. Push 128 references through both keying
-        // schemes and count page turns.
-        let textures: Vec<_> = (0..64).map(|i| solid(i as u8 + 1, 512)).collect();
+        // 512x512 textures occupy 16 atlas cells each. The normal atlas upload
+        // budget is 4096x1024 (two rows), so one page holds 16 textures.
+        // Repeating those contents must not turn the page; a 17th unique tile
+        // must turn it exactly once.
+        let textures: Vec<_> = (0..16).map(|i| solid(i as u8 + 1, 512)).collect();
         // Content-keyed: the 128 references are 64 contents twice, so every
         // second reference reuses a slot and ONE page suffices.
         let mut page = Builder::new();
         page.indices.push(0);
         let mut dedup_turns = 0;
-        for i in 0..128 {
+        for i in 0..32 {
             let tex = &textures[i % 64];
             let (_slot, turned) =
-                allocate_slot(&mut page, TextureKey::Content((i % 64) as u64), tex).unwrap();
+                allocate_slot(&mut page, TextureKey::Content((i % 16) as u64), tex).unwrap();
             if turned.is_some() {
                 dedup_turns += 1;
             }
         }
         assert_eq!(dedup_turns, 0);
-        assert_eq!(page.slots.len(), 64);
+        assert_eq!(page.slots.len(), 16);
         // Name-keyed with 65 distinct contents: the 65th overflows the page
         // and forces a turn — exactly what content dedup avoids when the
         // extra references are aliases.
@@ -3176,8 +3177,8 @@ mod page_tests {
         page.indices.push(0);
         let mut unique_turns = 0;
         let extra = solid(200, 512);
-        for i in 0..65 {
-            let tex = if i < 64 { &textures[i] } else { &extra };
+        for i in 0..17 {
+            let tex = if i < 16 { &textures[i] } else { &extra };
             let (_slot, turned) =
                 allocate_slot(&mut page, TextureKey::Content(1000 + i as u64), tex).unwrap();
             if turned.is_some() {
