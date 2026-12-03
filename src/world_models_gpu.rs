@@ -113,6 +113,8 @@ struct Slot {
     light_cache_valid: bool,
     light_cache: Option<crate::scene_lights::SceneLight>,
     visible: bool,
+    /// A later member of an adjacent opaque static-model instance batch.
+    instanced_member: bool,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -432,6 +434,7 @@ impl World {
                 light_cache_valid: false,
                 light_cache: None,
                 visible: true,
+                instanced_member: false,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1694,6 +1697,9 @@ impl World {
             encoder,
             upload_belt,
         );
+        for slot in slots.iter_mut() {
+            slot.instanced_member = false;
+        }
         visible_slots.clear();
         candidate_slots.clear();
         for cell in model_cells.iter() {
@@ -1786,6 +1792,78 @@ impl World {
                 slot.failed = true;
                 slot.draw = None;
             }
+        }
+        // Only combine adjacent placements of the same static asset. This
+        // preserves the authored opaque submission order; animated, lit-by-
+        // point-light, blended and alpha-queue models retain individual draws.
+        let mut cursor = 0usize;
+        while cursor < visible_slots.len() {
+            let leader_index = visible_slots[cursor];
+            let leader_instance = &assets.instances[leader_index];
+            let leader_slot = &slots[leader_index];
+            if !instancing_eligible(leader_instance, leader_slot) {
+                cursor += 1;
+                continue;
+            }
+            let asset_index = leader_instance.asset;
+            let fog = leader_slot.vertex_fog;
+            let end_limit = (cursor + crate::model_receiver_gpu::InstanceData::CAPACITY)
+                .min(visible_slots.len());
+            let mut end = cursor + 1;
+            while end < end_limit {
+                let member_index = visible_slots[end];
+                let member_instance = &assets.instances[member_index];
+                let member_slot = &slots[member_index];
+                if member_instance.asset != asset_index
+                    || member_slot.vertex_fog != fog
+                    || !instancing_eligible(member_instance, member_slot)
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if end - cursor < 2 {
+                cursor += 1;
+                continue;
+            }
+            let Some(base) = slots[leader_index].transform.as_ref().ok().copied() else {
+                cursor += 1;
+                continue;
+            };
+            let inverse = base.inverse();
+            if !inverse.is_finite() {
+                cursor += 1;
+                continue;
+            }
+            let mut instances = Vec::with_capacity(end - cursor);
+            let mut valid = true;
+            for &member_index in &visible_slots[cursor..end] {
+                let Some(model) = slots[member_index].transform.as_ref().ok().copied() else {
+                    valid = false;
+                    break;
+                };
+                match crate::model_receiver_gpu::InstanceData::from_model(model * inverse) {
+                    Ok(instance) => instances.push(instance),
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                let installed = slots[leader_index]
+                    .draw
+                    .as_ref()
+                    .is_some_and(|draw| draw.set_instances_staged(&mut upload, &instances).is_ok());
+                if installed {
+                    for &member_index in &visible_slots[cursor + 1..end] {
+                        slots[member_index].instanced_member = true;
+                    }
+                    cursor = end;
+                    continue;
+                }
+            }
+            cursor += 1;
         }
         drop(upload);
         upload_belt.finish();
@@ -1968,10 +2046,19 @@ impl World {
         // resident slot again in each colour pass.
         let mut last_opaque_receiver = None;
         for &slot_index in &self.visible_slots {
-            if let Some(draw) = self.slots[slot_index].draw.as_ref() {
-                let receiver = draw.opaque_receiver_key();
-                draw.draw_opaque_with_pipeline(pass, last_opaque_receiver != Some(receiver));
-                last_opaque_receiver = Some(receiver);
+            let slot = &self.slots[slot_index];
+            if slot.instanced_member {
+                continue;
+            }
+            if let Some(draw) = slot.draw.as_ref() {
+                if draw.instance_count() > 1 {
+                    draw.draw_opaque_instanced(pass);
+                    last_opaque_receiver = None;
+                } else {
+                    let receiver = draw.opaque_receiver_key();
+                    draw.draw_opaque_with_pipeline(pass, last_opaque_receiver != Some(receiver));
+                    last_opaque_receiver = Some(receiver);
+                }
             }
         }
         let mut last_alpha_receiver = None;
@@ -2173,6 +2260,28 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
         }
     }
     true
+}
+
+fn instancing_eligible(
+    instance: &crate::world_models::Instance,
+    slot: &Slot,
+) -> bool {
+    if instance.action.is_some()
+        || instance.playback.is_err()
+        || !slot.light_cache_valid
+        || slot.light_cache.is_some()
+        || !slot.transform.as_ref().is_ok_and(|matrix| {
+            let determinant = matrix.determinant();
+            matrix.is_finite() && determinant.is_finite() && determinant.abs() > 1.0e-8
+        })
+    {
+        return false;
+    }
+    let Some(Ok(posed)) = &slot.posed else {
+        return false;
+    };
+    posed.sample.is_none()
+        && slot.draw.as_ref().is_some_and(Draw::supports_instancing)
 }
 
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
