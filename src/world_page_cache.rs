@@ -599,9 +599,6 @@ impl Reader {
             page_min,
             page_max,
             page_has_sdr,
-            rt_triangles: None,
-            rt_diag: crate::world_objects::RtPageDiag::default(),
-            rt_atlas_thumb: None,
         };
         self.next_page += 1;
         Ok(page)

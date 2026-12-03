@@ -502,7 +502,7 @@ mod imp {
     unsafe fn dxgi_driver_version(
         target: winapi::shared::ntdef::LUID,
     ) -> Option<u64> {
-        use winapi::um::dxgi::{CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory};
+        use winapi::shared::dxgi::{CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory};
 
         let mut factory: *mut IDXGIFactory = null_mut();
         let hr = CreateDXGIFactory(
@@ -520,7 +520,7 @@ mod imp {
             if hr < 0 || adapter.is_null() {
                 break;
             }
-            let mut desc: winapi::shared::dxgitype::DXGI_ADAPTER_DESC = zeroed();
+            let mut desc: winapi::shared::dxgi::DXGI_ADAPTER_DESC = zeroed();
             let desc_hr = (*adapter).GetDesc(&mut desc);
             if desc_hr >= 0
                 && desc.AdapterLuid.LowPart == target.LowPart
