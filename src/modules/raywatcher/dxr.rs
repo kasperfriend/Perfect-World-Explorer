@@ -1560,33 +1560,129 @@ mod imp {
                 },
                 Flags: d12::D3D12_PIPELINE_STATE_FLAG_NONE,
             };
-            let mut pso: *mut d12::ID3D12PipelineState = null_mut();
-            let mut hr = (*dev_ptr).CreateComputePipelineState(
-                &pso_desc,
-                &IID_ID3D12_PIPELINE_STATE,
-                &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
-            );
-            if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
-                // Cached blobs can become stale after a driver update. Discard
-                // the entry and retry once with a normal cold compilation.
-                if !pso.is_null() {
-                    com_release(pso as *mut c_void);
-                    pso = null_mut();
+            let mut device1_guard: Option<ComGuard> = None;
+            let mut pipeline_library_guard: Option<ComGuard> = None;
+            let mut pipeline_library_name = Vec::<u16>::new();
+            if pipeline_library_enabled {
+                if let Some(version) = driver_version {
+                    pipeline_library_name = format!("pwe-dxr-{cache_key:016x}")
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    match com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE1) {
+                        Ok(device1) => {
+                            device1_guard = Some(ComGuard(device1));
+                            let cached_library =
+                                load_pipeline_library_blob(adapter_luid_bytes, version);
+                            let mut library: *mut d12::ID3D12PipelineLibrary = null_mut();
+                            let blob_ptr = cached_library
+                                .as_ref()
+                                .map_or(null(), |bytes| bytes.as_ptr() as *const c_void);
+                            let blob_len = cached_library.as_ref().map_or(0, |bytes| bytes.len());
+                            let mut library_hr = (*(device1 as *mut d12::ID3D12Device1))
+                                .CreatePipelineLibrary(
+                                    blob_ptr,
+                                    blob_len,
+                                    &IID_ID3D12_PIPELINE_LIBRARY,
+                                    &mut library as *mut *mut d12::ID3D12PipelineLibrary
+                                        as *mut *mut c_void,
+                                );
+                            if (library_hr < 0 || library.is_null())
+                                && cached_library.is_some()
+                            {
+                                eprintln!(
+                                    "[Raywatcher] D3D12 rejected pipeline_library.bin (0x{library_hr:08x}); starting with an empty library"
+                                );
+                                remove_cache_file(
+                                    &pipeline_library_path(),
+                                    "discarding rejected D3D12 pipeline library",
+                                );
+                                if !library.is_null() {
+                                    com_release(library as *mut c_void);
+                                    library = null_mut();
+                                }
+                                library_hr = (*(device1 as *mut d12::ID3D12Device1))
+                                    .CreatePipelineLibrary(
+                                        null(),
+                                        0,
+                                        &IID_ID3D12_PIPELINE_LIBRARY,
+                                        &mut library as *mut *mut d12::ID3D12PipelineLibrary
+                                            as *mut *mut c_void,
+                                    );
+                            }
+                            if library_hr >= 0 && !library.is_null() {
+                                eprintln!(
+                                    "[Raywatcher] D3D12 pipeline library {}",
+                                    if cached_library.is_some() { "loaded" } else { "created" }
+                                );
+                                pipeline_library_guard =
+                                    Some(ComGuard(library as *mut c_void));
+                            } else {
+                                eprintln!(
+                                    "[Raywatcher] D3D12 pipeline library unavailable (0x{library_hr:08x}); falling back to CachedPSO/cold creation"
+                                );
+                            }
+                        }
+                        Err(hr) => eprintln!(
+                            "[Raywatcher] ID3D12Device1 unavailable (0x{hr:08x}); pipeline library disabled for this device"
+                        ),
+                    }
                 }
-                eprintln!(
-                    "[Raywatcher] DXR PSO cache rejected by driver; recompiling without cache"
-                );
-                cache_rejected = true;
-                remove_pso_cache(cache_key);
-                pso_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
-                    pCachedBlob: null(),
-                    CachedBlobSizeInBytes: 0,
-                };
+            }
+
+            let mut pso: *mut d12::ID3D12PipelineState = null_mut();
+            let mut pso_from_library = false;
+            if let Some(library) = pipeline_library_guard.as_ref() {
+                let mut loaded: *mut c_void = null_mut();
+                let library_hr = (*(library.0 as *mut d12::ID3D12PipelineLibrary))
+                    .LoadComputePipeline(
+                        pipeline_library_name.as_ptr(),
+                        &pso_desc,
+                        &IID_ID3D12_PIPELINE_STATE,
+                        &mut loaded,
+                    );
+                if library_hr >= 0 && !loaded.is_null() {
+                    pso = loaded as *mut d12::ID3D12PipelineState;
+                    pso_from_library = true;
+                    eprintln!(
+                        "[Raywatcher] D3D12 pipeline library hit ({cache_key:016x})"
+                    );
+                } else {
+                    eprintln!(
+                        "[Raywatcher] D3D12 pipeline library miss/reject (0x{library_hr:08x}); trying CachedPSO"
+                    );
+                }
+            }
+
+            let mut hr = 0;
+            if pso.is_null() {
                 hr = (*dev_ptr).CreateComputePipelineState(
                     &pso_desc,
                     &IID_ID3D12_PIPELINE_STATE,
                     &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
                 );
+                if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
+                    // Cached blobs can become stale after a driver update. Discard
+                    // the entry and retry once with a normal cold compilation.
+                    if !pso.is_null() {
+                        com_release(pso as *mut c_void);
+                        pso = null_mut();
+                    }
+                    eprintln!(
+                        "[Raywatcher] DXR CachedPSO blob rejected by driver; recompiling without cache"
+                    );
+                    cache_rejected = true;
+                    remove_pso_cache(cache_key);
+                    pso_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
+                        pCachedBlob: null(),
+                        CachedBlobSizeInBytes: 0,
+                    };
+                    hr = (*dev_ptr).CreateComputePipelineState(
+                        &pso_desc,
+                        &IID_ID3D12_PIPELINE_STATE,
+                        &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
+                    );
+                }
             }
             if hr < 0 || pso.is_null() {
                 if !pso.is_null() {
@@ -1600,6 +1696,50 @@ mod imp {
             // A stale driver blob was removed above; save the freshly
             // compiled replacement now instead of forcing another cold compile
             // on the next launch.
+            if !pso_from_library {
+                if let (Some(library), Some(version)) =
+                    (pipeline_library_guard.as_ref(), driver_version)
+                {
+                    let library = library.0 as *mut d12::ID3D12PipelineLibrary;
+                    let store_hr = (*library).StorePipeline(pipeline_library_name.as_ptr(), pso);
+                    if store_hr >= 0 {
+                        let serialized_size = (*library).GetSerializedSize();
+                        if serialized_size > 0
+                            && serialized_size <= super::PIPELINE_LIBRARY_MAX_BYTES
+                        {
+                            let mut serialized = vec![0u8; serialized_size];
+                            let serialize_hr = (*library).Serialize(
+                                serialized.as_mut_ptr() as *mut c_void,
+                                serialized_size,
+                            );
+                            if serialize_hr >= 0 {
+                                store_pipeline_library_blob(
+                                    adapter_luid_bytes,
+                                    version,
+                                    &serialized,
+                                );
+                                eprintln!(
+                                    "[Raywatcher] D3D12 pipeline library stored ({cache_key:016x}, {} bytes)",
+                                    serialized.len()
+                                );
+                            } else {
+                                eprintln!(
+                                    "[Raywatcher] serializing D3D12 pipeline library failed (0x{serialize_hr:08x}); current process keeps the compiled pipeline"
+                                );
+                            }
+                        } else {
+                            eprintln!(
+                                "[Raywatcher] D3D12 pipeline library size {serialized_size} is outside the persistent cache limit"
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            "[Raywatcher] storing DXR compute pipeline in library failed (0x{store_hr:08x})"
+                        );
+                    }
+                }
+            }
+
             if pipeline_library_enabled
                 && driver_version.is_some()
                 && (cached_pso.is_none() || cache_rejected)
