@@ -1393,7 +1393,7 @@ pub fn read_entry(f: &mut File, e: &Entry) -> Result<Vec<u8>, String> {
 /// together on DirectStorage when available; ordinary positioned I/O remains
 /// the correctness-preserving fallback for every failed batch.
 fn inflate_entries_parallel(
-    entries: &[Entry],
+    entries: &[&Entry],
     raw: Vec<Vec<u8>>,
 ) -> Result<Vec<Vec<u8>>, String> {
     if entries.len() != raw.len() {
@@ -1852,7 +1852,8 @@ mod tests {
             })
             .collect();
 
-        let decoded = inflate_entries_parallel(&entries, raw).unwrap();
+        let entry_refs: Vec<&Entry> = entries.iter().collect();
+        let decoded = inflate_entries_parallel(&entry_refs, raw).unwrap();
         assert_eq!(decoded, payloads);
     }
 
@@ -1890,7 +1891,6 @@ mod tests {
     /// revision, and this asserts it rather than restating it: if a later change
     /// moves the offsets in `REVISIONS`, `angelica_pck` moves with them instead
     /// of silently keeping a second, divergent copy of the layout.
-    #[test]
     /// The word at +8 of a package prefix is not always a tag.
     ///
     /// `AFilePackage::LoadSafeHeader` re-reads the prefix as
