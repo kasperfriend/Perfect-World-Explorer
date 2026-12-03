@@ -34,8 +34,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 1961 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 2007 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 6283 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7257 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 6293 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7267 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
