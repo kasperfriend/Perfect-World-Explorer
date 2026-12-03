@@ -806,6 +806,14 @@ impl Receiver {
     }
 }
 pub const SKIN_WGSL: &str = r#"
+fn finite3(value: vec3<f32>) -> bool {
+    let maximum = vec3<f32>(3.402823e+38);
+    return all(value == value) && all(abs(value) <= maximum);
+}
+fn finite4(value: vec4<f32>) -> bool {
+    let maximum = vec4<f32>(3.402823e+38);
+    return all(value == value) && all(abs(value) <= maximum);
+}
 struct SkinSource { position: vec4<f32>, normal: vec4<f32>, uv: vec4<f32>, joints: vec4<u32>, weights: vec4<f32> };
 struct SkinOutput { position: vec4<f32>, normal: vec4<f32>, uv_fog: vec4<f32> };
 struct SkinParams { vertex_count: u32, palette_count: u32, rigid: u32, fog: f32, rigid_matrix: mat4x4<f32> };
@@ -824,13 +832,13 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
     if (params.rigid != 0u) {
         position = (params.rigid_matrix * vec4<f32>(input.position.xyz, 1.0)).xyz;
         normal = (params.rigid_matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz;
-    } else if (!all(isFinite(input.weights.xyz))) {
+    } else if (!finite3(input.weights.xyz)) {
         // Non-finite weights are only present on vertices whose triangles
         // were removed from the retained index stream. Keep a finite tombstone.
         valid = false;
     } else {
         let weights = vec4<f32>(input.weights.xyz, 1.0 - input.weights.x - input.weights.y - input.weights.z);
-        if (!all(isFinite(weights))) {
+        if (!finite4(weights)) {
             valid = false;
         } else {
             for (var joint = 0u; joint < 4u; joint = joint + 1u) {
@@ -845,10 +853,10 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    if (!all(isFinite(position)) || !all(isFinite(normal))) { valid = false; }
+    if (!finite3(position) || !finite3(normal)) { valid = false; }
     if (!valid) { position = vec3<f32>(0.0); normal = vec3<f32>(0.0); }
     let normal_length = length(normal);
-    if (normal_length > 0.0 && isFinite(normal_length)) { normal = normal / normal_length; }
+    if (normal_length > 0.0 && normal_length == normal_length && normal_length <= 3.402823e+38) { normal = normal / normal_length; }
     else { normal = vec3<f32>(0.0); }
     output[index].position = vec4<f32>(position, 1.0);
     output[index].normal = vec4<f32>(normal, 0.0);
