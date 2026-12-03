@@ -506,10 +506,12 @@ impl WaterGpu {
             }),
             crate::mem_stats::Category::Other,
         );
-        let normal_pool = shared
-            .as_ref()
-            .map(|shared| std::sync::Arc::clone(&shared.normal_pool))
-            .unwrap_or_default();
+        // A renderer created before the shared device resources exist gets
+        // its own empty pool. Subsequent maps clone the shared pool explicitly.
+        let normal_pool = match shared.as_ref() {
+            Some(shared) => std::sync::Arc::clone(&shared.normal_pool),
+            None => std::sync::Arc::new(WaterNormalPool::default()),
+        };
         let normal = if has_water {
             normal_pool.get_or_create(device, queue, frames)
         } else {
