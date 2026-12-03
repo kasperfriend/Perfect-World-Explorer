@@ -193,6 +193,11 @@ struct O { @builtin(position) pos:vec4<f32>, @location(0) world:vec3<f32>, @loca
  return vec4<f32>(1.,1.,1.,clamp((e.params.x-i.world.y)*e.params.y,0.,1.));
 }
 "#;
+/// Water views are sampled by normalized UVs from the full-resolution surface.
+pub(crate) fn half_resolution_extent(width: u32, height: u32) -> (u32, u32) {
+    (width.max(1).div_ceil(2), height.max(1).div_ceil(2))
+}
+
 struct Targets {
     reflection: crate::mem_stats::TrackedGpuTexture,
     refraction: crate::mem_stats::TrackedGpuTexture,
@@ -694,12 +699,15 @@ impl WaterGpu {
         screen: &wgpu::Sampler,
         tile: &wgpu::Sampler,
     ) -> Targets {
-        let (rw, rh) = if reflections { (w, h) } else { (1, 1) };
+        let (half_w, half_h) = half_resolution_extent(w, h);
+        let (rw, rh) = if reflections { (half_w, half_h) } else { (1, 1) };
         let reflection = color(device, format, rw, rh);
-        let refraction = color(device, format, w, h);
+        let refraction = color(device, format, half_w, half_h);
         let scene = color(device, format, w, h);
+        // Refraction also uses this depth attachment, even when the optional
+        // reflection texture is 1x1. Keep the shared depth target half-sized.
         let reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
-            super::gpu::depth(device, rw, rh),
+            super::gpu::depth(device, half_w, half_h),
             crate::mem_stats::Category::RenderTarget,
         );
         let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(
@@ -821,12 +829,11 @@ impl WaterGpu {
         if !self.has_water {
             return;
         }
-        let (rw, rh) = if enabled { (w, h) } else { (1, 1) };
+        let (half_w, half_h) = half_resolution_extent(w, h);
+        let (rw, rh) = if enabled { (half_w, half_h) } else { (1, 1) };
         self.targets.reflection = color(device, self.format, rw, rh);
-        self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
-            super::gpu::depth(device, rw, rh),
-            crate::mem_stats::Category::RenderTarget,
-        );
+        // reflect_depth is shared with refraction, so it remains half-sized
+        // when the optional mirror texture is disabled.
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
             ..Default::default()
@@ -934,26 +941,27 @@ impl WaterGpu {
                 ..Default::default()
             })
     }
+    /// Downsample the full-resolution scene into the half-resolution refraction
+    /// target on frames that do not render a separate per-plane refraction pass.
     pub fn copy_scene_to_refraction(&self, e: &mut wgpu::CommandEncoder) {
-        e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self.targets.scene,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::ImageCopyTexture {
-                texture: &self.targets.refraction,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.targets.width,
-                height: self.targets.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let target = self.refraction();
+        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("downsample scene for water refraction"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.blit_pipeline);
+        pass.set_bind_group(0, &self.targets.bind, &[]);
+        pass.draw(0..3, 0..1);
     }
     pub fn reflection(&self) -> wgpu::TextureView {
         self.targets.reflection.create_view(&Default::default())
@@ -1173,6 +1181,14 @@ mod animation_tests {
     /// from this number, so it has to be the decoded-component maximum the shader
     /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
     /// every frame and every mip.
+    #[test]
+    fn water_view_targets_use_ceil_half_resolution() {
+        assert_eq!(super::half_resolution_extent(3440, 1369), (1720, 685));
+        assert_eq!(super::half_resolution_extent(3441, 1368), (1721, 684));
+        assert_eq!(super::half_resolution_extent(1, 1), (1, 1));
+        assert_eq!(super::half_resolution_extent(0, 0), (1, 1));
+    }
+
     #[test]
     fn the_normal_extent_is_the_widest_component_the_shader_can_sample() {
         use image::RgbaImage;
