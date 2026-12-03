@@ -259,12 +259,35 @@ fn model_archive_namespace(element: &Path) -> Option<String> {
     }
     let mut identity = String::new();
     for path in parts {
-        let metadata = std::fs::metadata(&path).ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()?;
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!(
+                    "[WorldModels] cannot read {} metadata; bypassing optional model cache: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let modified = match metadata.modified() {
+            Ok(modified) => match modified.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(duration) => duration,
+                Err(error) => {
+                    eprintln!(
+                        "[WorldModels] {} timestamp predates the Unix epoch; bypassing optional model cache: {error}",
+                        path.display()
+                    );
+                    return None;
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "[WorldModels] cannot read {} modification time; bypassing optional model cache: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
         use std::fmt::Write as _;
         write!(
             &mut identity,
