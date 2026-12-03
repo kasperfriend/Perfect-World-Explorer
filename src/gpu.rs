@@ -2352,6 +2352,7 @@ fn build(
         && local_scenery_hint == local_scenery_key;
     let mut local_pages = Vec::new();
     let mut local_page_keys = Vec::new();
+    let mut local_page_source_keys = Vec::new();
     if !skip_local_scenery && !local_scenery_unchanged {
         // Sort largest rectangles first, then use as many atlas pages as needed.
         // Unlike the legacy 128px atlas, local BMDs keep their source dimensions.
@@ -2427,6 +2428,38 @@ fn build(
             };
             pages[i].1.used_height = pages[i].1.used_height.max(slot.y + slot.h);
             reserve_page_atlas_rows(&mut pages[i].1, slot.y + slot.h);
+            texture_slots.insert(key.clone(), (i, slot));
+        }
+
+        // Compute a stable identity for each atlas page before copying its
+        // texture pixels or expanding any model vertices. Matching pages can
+        // therefore bypass both expensive packing stages, not just the final
+        // GPU upload.
+        let page_source_keys: Vec<u64> = (0..pages.len())
+            .map(|page_index| {
+                local_page_source_key(t, &ornament_ids, &texture_slots, page_index)
+            })
+            .collect();
+        let mut cached_page_keys: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &(source_key, gpu_key) in local_page_cache_hint {
+            cached_page_keys.entry(source_key).or_default().push(gpu_key);
+        }
+        let mut page_reuse_keys = Vec::with_capacity(pages.len());
+        for &source_key in &page_source_keys {
+            page_reuse_keys.push(
+                cached_page_keys
+                    .get_mut(&source_key)
+                    .and_then(|keys| keys.pop()),
+            );
+        }
+
+        // Only materialize pixels for pages whose source/layout signature
+        // changed. The old GPU page for a reused key remains the authoritative
+        // atlas and vertex/index payload.
+        for (key, (page_index, slot)) in &texture_slots {
+            if page_reuse_keys[*page_index].is_some() {
+                continue;
+            }
             let tex = t.objects.texture(key);
             for py in 0..slot.h {
                 for px in 0..slot.w {
@@ -2439,11 +2472,11 @@ fn build(
                         [255, 255, 255, 255]
                     };
                     let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
-                    pages[i].1.atlas[o..o + 4].copy_from_slice(&sample);
+                    pages[*page_index].1.atlas[o..o + 4].copy_from_slice(&sample);
                 }
             }
-            texture_slots.insert(key.clone(), (i, slot));
         }
+
         let (available, unavailable, first_problems) = t.objects.model_census();
         crate::diag!(
             TimingLoad,
@@ -2486,6 +2519,9 @@ fn build(
                 let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
                     continue;
                 };
+                if page_reuse_keys[page_id].is_some() {
+                    continue;
+                }
                 // v5 stores the client's no-cull flag in the material; the draw
                 // state (stage, alpha test, culling, kind) comes from one place.
                 let mut kind = match crate::bmd_baked::classify(
@@ -2558,11 +2594,36 @@ fn build(
             list.sort();
         }
         for (index, (_, page)) in pages.into_iter().enumerate() {
+            if let Some(previous_gpu_key) = page_reuse_keys[index] {
+                // Renderer::update matches this placeholder to the old GPU page
+                // by its saved page key and discards the placeholder without
+                // uploading it. Its empty CPU payload keeps the page ordering
+                // stable while avoiding an atlas/mesh allocation.
+                local_page_keys.push(previous_gpu_key);
+                local_page_source_keys.push(page_source_keys[index]);
+                local_pages.push(crate::world_objects::Page {
+                    shared_atlas: None,
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                    atlas: Vec::new(),
+                    compressed_atlas: None,
+                    processed: 0,
+                    used_height: 0,
+                    mips: Vec::new(),
+                    placements: Vec::new(),
+                    bounds: Vec::new(),
+                    page_min: [f32::INFINITY; 3],
+                    page_max: [f32::NEG_INFINITY; 3],
+                    page_has_sdr: false,
+                });
+                continue;
+            }
             let page = page.finish();
             if page.indices.is_empty() {
                 continue;
             }
             local_page_keys.push(local_page_key(&page, &page_textures[index]));
+            local_page_source_keys.push(page_source_keys[index]);
             local_pages.push(page);
         }
     
