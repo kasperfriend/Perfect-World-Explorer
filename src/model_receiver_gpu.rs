@@ -322,17 +322,28 @@ impl Receiver {
             last_params: Cell::new(Some(*params)),
         })
     }
+    pub fn set_pipeline<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.pipeline);
+    }
+    pub fn draw_bound<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+    ) {
+        pass.set_bind_group(0, &binding.bind, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         mesh: &'a Mesh,
         binding: &'a Binding,
     ) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &binding.bind, &[]);
-        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..mesh.count, 0, 0..1);
+        self.set_pipeline(pass);
+        self.draw_bound(pass, mesh, binding);
     }
 }
 pub const WGSL: &str = r#"
