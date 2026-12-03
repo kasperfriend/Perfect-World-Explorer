@@ -1454,7 +1454,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             assert_eq!(ViewSettings::decode(&encoded).latency, mode);
         }
         // The retired experimental `reflex` token migrates to VSync. Near-miss
-        // values remain invalid and also fall back safely to Auto.
+        // values remain invalid and also fall back safely to VSync.
         assert_eq!(
             ViewSettings::decode("latency=reflex\n").latency,
             LatencyMode::Vsync
@@ -1471,14 +1471,14 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         ] {
             assert_eq!(
                 ViewSettings::decode(junk).latency,
-                LatencyMode::Auto,
+                LatencyMode::Vsync,
                 "{junk:?}"
             );
         }
         // Case and surrounding whitespace are tolerated like every other key.
         assert_eq!(
             ViewSettings::decode("latency=XE LL\n").latency,
-            LatencyMode::Auto
+            LatencyMode::Vsync
         );
         assert_eq!(
             ViewSettings::decode("latency= XeLL \n").latency,
