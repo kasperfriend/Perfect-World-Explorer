@@ -34,12 +34,15 @@ fn log_page_bc_summary(bc1_pages: usize, bc3_pages: usize) {
     );
 }
 
-fn page_vertex_limit() -> usize {
-    std::env::var("PW_WORLD_PAGE_VERTICES")
-        .ok()
+fn parse_page_vertex_limit(value: Option<&str>) -> usize {
+    value
         .and_then(|value| value.parse::<usize>().ok())
         .map(|value| value.clamp(MIN_PAGE_VERTICES, MAX_PAGE_VERTICES))
         .unwrap_or(DEFAULT_MAX_VERTICES)
+}
+
+fn page_vertex_limit() -> usize {
+    parse_page_vertex_limit(std::env::var("PW_WORLD_PAGE_VERTICES").ok().as_deref())
 }
 
 /// Stable-enough, opt-in census signature for exact local mesh vertex/index
@@ -2511,6 +2514,15 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn upload_page_vertex_limit_has_a_smaller_bounded_default_and_override() {
+        assert_eq!(parse_page_vertex_limit(None), 262_144);
+        assert_eq!(parse_page_vertex_limit(Some("131072")), 131_072);
+        assert_eq!(parse_page_vertex_limit(Some("1")), MIN_PAGE_VERTICES);
+        assert_eq!(parse_page_vertex_limit(Some("99999999")), MAX_PAGE_VERTICES);
+        assert_eq!(parse_page_vertex_limit(Some("not-a-number")), DEFAULT_MAX_VERTICES);
+    }
 
     #[test]
     fn index_format_is_selected_per_page_vertex_count() {
