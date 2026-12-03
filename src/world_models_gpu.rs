@@ -159,6 +159,7 @@ pub struct WorldModelStatus {
     pub draw_outside_bounds_skips: usize,
     pub draw_failed_skips: usize,
     pub draw_frustum_culls: usize,
+    pub draw_frustum_cell_culls: usize,
     pub draw_errors: usize,
     pub draw_invisible_skips: usize,
     pub alpha_invisible_skips: usize,
@@ -199,6 +200,7 @@ impl WorldModelStatus {
             + self.draw_outside_bounds_skips
             + self.draw_failed_skips
             + self.draw_frustum_culls
+            + self.draw_frustum_cell_culls
             + self.draw_invisible_skips
             + self.alpha_invisible_skips
             + self.alpha_unready_skips
@@ -247,6 +249,7 @@ struct AtomicWorldCounters {
     draw_outside_bounds_skips: AtomicUsize,
     draw_failed_skips: AtomicUsize,
     draw_frustum_culls: AtomicUsize,
+    draw_frustum_cell_culls: AtomicUsize,
     draw_errors: AtomicUsize,
     draw_invisible_skips: AtomicUsize,
     alpha_invisible_skips: AtomicUsize,
@@ -1658,7 +1661,7 @@ impl World {
         for cell in model_cells.iter() {
             if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
                 counters
-                    .draw_frustum_culls
+                    .draw_frustum_cell_culls
                     .fetch_add(cell.slots.len(), Ordering::Relaxed);
                 continue;
             }
@@ -1870,6 +1873,10 @@ impl World {
                 .load(Ordering::Relaxed),
             draw_failed_skips: self.counters.draw_failed_skips.load(Ordering::Relaxed),
             draw_frustum_culls: self.counters.draw_frustum_culls.load(Ordering::Relaxed),
+            draw_frustum_cell_culls: self
+                .counters
+                .draw_frustum_cell_culls
+                .load(Ordering::Relaxed),
             draw_errors: self.counters.draw_errors.load(Ordering::Relaxed),
             draw_invisible_skips: self.counters.draw_invisible_skips.load(Ordering::Relaxed),
             alpha_invisible_skips: self.counters.alpha_invisible_skips.load(Ordering::Relaxed),
@@ -2228,6 +2235,22 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conservative_model_cell_frustum_rejects_only_outside_boxes() {
+        let planes = [
+            [1.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ];
+        assert!(aabb_in_frustum(&planes, [1.0; 3], [2.0; 3]));
+        assert!(!aabb_in_frustum(&planes, [-4.0, 1.0, 1.0], [-2.0, 2.0, 2.0]));
+        // Touching a plane remains visible, matching the sphere test's >= boundary.
+        assert!(aabb_in_frustum(&planes, [0.0, 1.0, 1.0], [1.0, 2.0, 2.0]));
+    }
 
     #[test]
     fn distant_pose_cadence_keeps_near_models_full_rate() {
