@@ -14,3 +14,4 @@ src/objects.rs probe unavailable archive metadata disables only optional parsed-
 src/objects.rs probe unavailable filesystem timestamp disables only optional parsed-model caching code: let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
 src/objects.rs probe modified timestamp unavailable disables only cache-key generation code: .ok()?
 src/objects.rs probe pre-epoch timestamp disables only cache-key generation code code: .ok()?;
+# Timestamp lookup failures only disable cross-map cache identity; no asset read is skipped.
