@@ -264,6 +264,70 @@ fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
+/// Reuses the open models.pck directory and file handles between maps in the
+/// same client installation. The Package is mutex-protected because its read
+/// API is mutable; the archive remains open until the renderer's shared pool is
+/// dropped or a different client archive identity is requested.
+struct ModelArchive {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    package: std::sync::Mutex<crate::pck::Package>,
+    entries: HashMap<String, crate::pck::Entry>,
+}
+
+impl ModelArchive {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let entry = self
+            .entries
+            .get(path)
+            .ok_or_else(|| format!("missing model texture: {path}"))?;
+        self.package
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read(entry)
+    }
+}
+
+#[derive(Default)]
+pub struct ModelArchivePool {
+    current: std::sync::Mutex<Option<std::sync::Arc<ModelArchive>>>,
+}
+
+impl ModelArchivePool {
+    fn open(&self, element: &Path) -> Result<std::sync::Arc<ModelArchive>, String> {
+        let path = element.join("models.pck");
+        let path = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        let len = metadata.len();
+        let modified = metadata.modified().ok();
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(archive) = current.as_ref() {
+            if archive.path == path && archive.len == len && archive.modified == modified {
+                return Ok(std::sync::Arc::clone(archive));
+            }
+        }
+        let mut package = crate::pck::Package::open(&path)?;
+        let entries = package
+            .directory()?
+            .into_iter()
+            .map(|entry| (crate::ecmodel::normalize(&entry.name), entry))
+            .collect();
+        let archive = std::sync::Arc::new(ModelArchive {
+            path,
+            len,
+            modified,
+            package: std::sync::Mutex::new(package),
+            entries,
+        });
+        *current = Some(std::sync::Arc::clone(&archive));
+        Ok(archive)
+    }
+}
+
 /// Device-scoped, bounded GPU texture residency. Strong references keep a
 /// recently used texture available after the old World is dropped, so the next
 /// map can reuse it instead of uploading identical model texture bytes again.
@@ -437,12 +501,13 @@ impl World {
         assets: Assets,
         element: &Path,
     ) -> Result<Self, String> {
-        Self::new_with_texture_pool(
+        Self::new_with_resources(
             device,
             format,
             assets,
             element,
             std::sync::Arc::new(TexturePool::default()),
+            std::sync::Arc::new(ModelArchivePool::default()),
         )
     }
 
@@ -453,22 +518,30 @@ impl World {
         element: &Path,
         content_textures: std::sync::Arc<TexturePool>,
     ) -> Result<Self, String> {
-        let mut pack = crate::pck::Package::open(&element.join("models.pck"))?;
-        let entries: HashMap<String, crate::pck::Entry> = pack
-            .directory()?
-            .into_iter()
-            .map(|e| (crate::ecmodel::normalize(&e.name), e))
-            .collect();
+        Self::new_with_resources(
+            device,
+            format,
+            assets,
+            element,
+            content_textures,
+            std::sync::Arc::new(ModelArchivePool::default()),
+        )
+    }
+
+    pub fn new_with_resources(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        element: &Path,
+        content_textures: std::sync::Arc<TexturePool>,
+        archive_pool: std::sync::Arc<ModelArchivePool>,
+    ) -> Result<Self, String> {
+        let archive = archive_pool.open(element)?;
         Self::with_reader_and_texture_pool(
             device,
             format,
             assets,
-            move |path| {
-                let entry = entries
-                    .get(path)
-                    .ok_or_else(|| format!("missing model texture: {path}"))?;
-                pack.read(entry)
-            },
+            move |path| archive.read(path),
             content_textures,
         )
     }
