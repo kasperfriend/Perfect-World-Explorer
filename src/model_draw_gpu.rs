@@ -210,6 +210,9 @@ pub struct Draw {
     /// [`Self::update_posed`] convert vertices without re-running it.
     pose_of: Vec<usize>,
     alpha_meshes: Vec<usize>,
+    /// Immutable opaque commands recorded once; mutable GPU buffer contents are
+    /// still updated in place for animation and per-view constants.
+    opaque_bundle: Option<wgpu::RenderBundle>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
@@ -488,6 +491,22 @@ impl Draw {
                 binding,
             }));
         }
+        let opaque_meshes: Vec<_> = meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mesh)| {
+                if alpha_meshes.binary_search(&index).is_ok() {
+                    None
+                } else {
+                    mesh.as_ref().map(|mesh| (&mesh.mesh, &mesh.binding))
+                }
+            })
+            .collect();
+        let opaque_bundle = if opaque_meshes.is_empty() {
+            None
+        } else {
+            Some(receiver.opaque_bundle(device, &opaque_meshes))
+        };
         Ok(Self {
             blend_enabled: frame.blend_enabled,
             receiver,
@@ -495,6 +514,7 @@ impl Draw {
             meshes,
             pose_of,
             alpha_meshes,
+            opaque_bundle,
             constant_scratch: std::cell::RefCell::new(Vec::new()),
             scratch_vertices: std::cell::RefCell::new(Vec::new()),
             textures,
@@ -745,6 +765,13 @@ impl Draw {
         pass: &mut wgpu::RenderPass<'a>,
         set_pipeline: bool,
     ) {
+        // The bundle includes its own pipeline and retains the same mesh order
+        // as the old loop. set_pipeline is relevant only to the fallback path
+        // for empty draws; opaque bundles are self-contained.
+        if let Some(bundle) = &self.opaque_bundle {
+            pass.execute_bundles(std::iter::once(bundle));
+            return;
+        }
         if set_pipeline {
             self.receiver.set_pipeline(pass);
         }
