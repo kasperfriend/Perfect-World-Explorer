@@ -1478,25 +1478,124 @@ pub fn read_entries_in(
         }
     }
 
-    for ((entry, bytes), used_direct_storage) in
-        entries.iter().zip(raw.iter_mut()).zip(direct_storage_done)
-    {
-        if used_direct_storage {
+    // Small assets used to issue one positioned system call apiece. A scenery
+    // batch can contain hundreds of adjacent 4–32 KiB entries, so sort by
+    // package offset and coalesce nearby ranges into bounded reads. Keep the
+    // decompression buffers separate and restore the caller's original order.
+    // Entries crossing a split boundary retain the exact piece-walking fallback.
+    let mut pending: Vec<usize> = (0..entries.len())
+        .filter(|&index| !direct_storage_done[index])
+        .collect();
+    pending.sort_unstable_by_key(|&index| entries[index].offset);
+    let mut cursor = 0usize;
+    while cursor < pending.len() {
+        let first_index = pending[cursor];
+        let first = entries[first_index];
+        let first_len = raw[first_index].len();
+        if first_len == 0 {
+            cursor += 1;
             continue;
         }
+        let first_end = (first.offset as u64)
+            .checked_add(first_len as u64)
+            .ok_or_else(|| format!("PCK entry {} range overflows", first.name))?;
+        let first_piece = (0..layout.len())
+            .rev()
+            .find(|&piece| {
+                layout.start_of(piece).is_some_and(|start| {
+                    first.offset as u64 >= start
+                        && first.offset as u64 < start.saturating_add(first_and_rest[piece].1)
+                })
+            })
+            .ok_or_else(|| format!("PCK entry {} starts past the last package piece", first.name))?;
+        let piece_start = layout.start_of(first_piece).unwrap_or(0);
+        let piece_end = piece_start.saturating_add(first_and_rest[first_piece].1);
+        let first_fits_piece = first_end <= piece_end;
+        let mut group = vec![first_index];
+        let mut group_end = first_end;
+        let mut next = cursor + 1;
+        const COALESCE_GAP: u64 = 8 * 1024;
+        const COALESCE_MAX: u64 = 2 * 1024 * 1024;
+        if first_fits_piece {
+            while next < pending.len() {
+                let index = pending[next];
+                let entry = entries[index];
+                let len = raw[index].len() as u64;
+                if len == 0 {
+                    break;
+                }
+                let start = entry.offset as u64;
+                let Some(end) = start.checked_add(len) else {
+                    break;
+                };
+                let gap = start.saturating_sub(group_end);
+                if start < group_end
+                    || gap > COALESCE_GAP
+                    || end > piece_end
+                    || end.saturating_sub(first.offset as u64) > COALESCE_MAX
+                {
+                    break;
+                }
+                group.push(index);
+                group_end = end;
+                next += 1;
+            }
+        }
+        if group.len() > 1 {
+            let range_start = first.offset as u64;
+            let range_len = usize::try_from(group_end - range_start)
+                .map_err(|_| "coalesced PCK read is too large")?;
+            let mut combined = vec![0u8; range_len];
+            let mut read = 0usize;
+            while read < combined.len() {
+                let n = {
+                    let file = &first_and_rest[first_piece].0;
+                    let offset = range_start - piece_start + read as u64;
+                    #[cfg(windows)]
+                    {
+                        std::os::windows::fs::FileExt::seek_read(
+                            file,
+                            &mut combined[read..],
+                            offset,
+                        )?
+                    }
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::FileExt::read_at(
+                            file,
+                            &mut combined[read..],
+                            offset,
+                        )?
+                    }
+                };
+                if n == 0 {
+                    return Err("unexpected EOF in coalesced PCK read".into());
+                }
+                read += n;
+            }
+            for index in group {
+                let entry = entries[index];
+                let start = (entry.offset as u64 - range_start) as usize;
+                let end = start + raw[index].len();
+                raw[index].copy_from_slice(&combined[start..end]);
+            }
+            cursor = next;
+            continue;
+        }
+
+        // Single-entry fallback. Walk every package piece so entries that cross
+        // a .pck/.pkx boundary remain supported exactly as before.
+        let entry = first;
+        let bytes = &mut raw[first_index];
         let mut read = 0usize;
-        // Walk the pieces in order, so an entry that begins in one and ends in
-        // another is read from each in turn -- with any number of continuations,
-        // not just one.
         while read < bytes.len() {
-            let cursor = entry.offset as u64 + read as u64;
-            // The piece whose logical range holds this position. Starts come from
-            // the layout, so a file wider than one split needs no special case.
+            let position = entry.offset as u64 + read as u64;
             let piece = (0..layout.len())
                 .rev()
-                .find(|&i| {
-                    layout.start_of(i).is_some_and(|start| {
-                        cursor >= start && cursor < start + first_and_rest[i].1
+                .find(|&piece| {
+                    layout.start_of(piece).is_some_and(|start| {
+                        position >= start
+                            && position < start.saturating_add(first_and_rest[piece].1)
                     })
                 })
                 .ok_or_else(|| {
@@ -1507,8 +1606,8 @@ pub fn read_entries_in(
                 })?;
             let start = layout.start_of(piece).unwrap_or(0);
             let (file, file_len) = &first_and_rest[piece];
-            let off = cursor - start;
-            let remaining = start + *file_len - cursor;
+            let off = position - start;
+            let remaining = start + *file_len - position;
             let room = remaining.min((bytes.len() - read) as u64) as usize;
             #[cfg(windows)]
             let n =
@@ -1520,6 +1619,7 @@ pub fn read_entries_in(
             }
             read += n;
         }
+        cursor += 1;
     }
 
     entries
