@@ -8826,6 +8826,7 @@ pub fn run(
     #[cfg(windows)]
     let mut nvapi_vrr_detector = crate::framegen_pacing::NvidiaVrrDetector::new();
     let mut last_auto_vrr_report: Option<(String, Option<bool>)> = None;
+    let mut automatic_cap_log_pending: Option<(f64, u32, u32, bool)> = None;
     event_loop
         .run(move |event, target| match event {
             Event::WindowEvent { event, window_id } if window_id == window.id() => {
@@ -9054,7 +9055,9 @@ pub fn run(
                         && (framegen.is_some()
                             || xess_framegen.is_some()
                             || dlss_framegen.is_some());
-                    let target_base_fps = if frame_generation_running {
+                    let target_base_fps = if frame_generation_running
+                        && settings.latency.automatic_frame_pacing()
+                    {
                         monitor_refresh_millihertz.map(|refresh_millihz| {
                             crate::framegen_pacing::max_base_fps(
                                 f64::from(refresh_millihz) / 1000.0,
@@ -9066,23 +9069,13 @@ pub fn run(
                         None
                     };
                     let pacing_target_changed = frame_pacer.set_target_fps(target_base_fps);
-                    if pacing_target_changed && timing_enabled && frame_generation_running {
-                        if let Some(target_fps) = target_base_fps {
-                            crate::diag!(
-                                TimingFrame,
-                                "Frame-generation automatic {} cap: {:.2} base FPS x{} = {:.2} nominal output FPS at {} Hz",
-                                if frame_generation_uses_vrr { "VRR" } else { "fixed-refresh" },
-                                target_fps,
-                                effective_multiplier.multiplier(),
-                                target_fps * f64::from(effective_multiplier.multiplier()),
-                                monitor_refresh_millihertz.unwrap_or(0) as f64 / 1000.0,
-                            );
-                        } else {
-                            crate::diag!(
-                                TimingFrame,
-                                "Frame-generation automatic base cap unavailable: monitor refresh rate was not reported"
-                            );
-                        }
+                    if pacing_target_changed {
+                        automatic_cap_log_pending = target_base_fps.map(|target_fps| (
+                            target_fps,
+                            effective_multiplier.multiplier(),
+                            monitor_refresh_millihertz.unwrap_or(0),
+                            frame_generation_uses_vrr,
+                        ));
                     }
                     // Auto uses NVIDIA's positive per-display VRR signal;
                     // explicit VRR is the cross-vendor override. FSR/XeSS use
@@ -9090,6 +9083,22 @@ pub fn run(
                     // DLSS remains FIFO under its direct NGX present contract.
                     let pacing_wait_started = timing_enabled.then(Instant::now);
                     let frame_cap_wait_ms = frame_pacer.wait();
+                    if frame_cap_wait_ms > 0.0 && timing_enabled {
+                        if let Some((target_fps, multiplier, refresh_millihz, uses_vrr)) =
+                            automatic_cap_log_pending.take()
+                        {
+                            crate::diag!(
+                                TimingFrame,
+                                "Frame-generation automatic {} cap: {:.2} base FPS x{} = {:.2} nominal output FPS at {} Hz; limiter waited {:.2} ms",
+                                if uses_vrr { "VRR" } else { "fixed-refresh" },
+                                target_fps,
+                                multiplier,
+                                target_fps * f64::from(multiplier),
+                                f64::from(refresh_millihz) / 1000.0,
+                                frame_cap_wait_ms,
+                            );
+                        }
+                    }
                     // FSR Frame Generation exposes DXGI's frame-latency
                     // waitable object. Wait before doing any CPU/GPU work for
                     // this frame so the render thread cannot build an unbounded
@@ -9366,6 +9375,20 @@ pub fn run(
                                 || fg.render_extent() != world_extent
                         });
                     if (!want_fg || fg_extent_changed) && framegen.is_some() {
+                        if let Some(fg) = framegen.as_mut() {
+                            let stop_reason = if settings.frame_generation
+                                != crate::FrameGenMethod::Fsr
+                            {
+                                "the selected frame-generation mode changed away from FSR"
+                            } else if whole_world_preload_pending {
+                                "whole-world preload is still pending; FSR activation is deferred"
+                            } else if !want_fg {
+                                "FSR is no longer eligible under the current GPU, SDK, or session state"
+                            } else {
+                                "render/display extent, frame multiplier, or VRR policy changed; recreating the FSR proxy"
+                            };
+                            fg.log_stop_reason(stop_reason);
+                        }
                         framegen = None; // Destroying drops the FFX contexts and releases the proxy.
                         match recreate_surface(&instance, &window, &adapter, &renderer.device, &config) {
                             Ok(s) => surface = Some(s),
@@ -9876,6 +9899,9 @@ pub fn run(
                                         "FSR could not configure before world-page GPU upload: {error}"
                                     );
                                     fg_fail_reason = Some(reason.clone());
+                                    if let Some(fg) = framegen.as_mut() {
+                                        fg.log_stop_reason(&reason);
+                                    }
                                     framegen = None;
                                     fg_failed = true;
                                     match recreate_surface(
@@ -10665,6 +10691,9 @@ pub fn run(
                                 });
                                 if let Err(error) = prepare_result {
                                     crate::fsr::diag(&format!("FSR frame generation prepare failed, disabling it: {error}"));
+                                    if let Some(fg) = framegen.as_mut() {
+                                        fg.log_stop_reason(&format!("PrepareV2 failed: {error}"));
+                                    }
                                     fg_fail_reason = Some(error);
                                     framegen = None;
                                     fg_failed = true;
@@ -11451,6 +11480,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     Ok(()) => {}
                                     Err(error) => {
                                         crate::fsr::diag(&format!("FSR frame generation failed, restoring the standard present path: {error}"));
+                                        if let Some(fg) = framegen.as_mut() {
+                                            fg.log_stop_reason(&format!("proxy Present failed: {error}"));
+                                        }
                                         fg_fail_reason = Some(error);
                                         framegen = None;
                                         fg_failed = true;

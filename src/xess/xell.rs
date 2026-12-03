@@ -63,6 +63,18 @@ extern "C" fn xell_log_callback(message: *const std::os::raw::c_char, _level: i3
     crate::xess::diag(&format!("[XeLL] {text}"));
 }
 
+fn xell_marker_name(marker: i32) -> &'static str {
+    match marker {
+        XELL_SIMULATION_START => "XELL_SIMULATION_START",
+        XELL_SIMULATION_END => "XELL_SIMULATION_END",
+        XELL_RENDERSUBMIT_START => "XELL_RENDERSUBMIT_START",
+        XELL_RENDERSUBMIT_END => "XELL_RENDERSUBMIT_END",
+        XELL_PRESENT_START => "XELL_PRESENT_START",
+        XELL_PRESENT_END => "XELL_PRESENT_END",
+        _ => "XELL_MARKER_UNKNOWN",
+    }
+}
+
 /// Human-readable XeLL result codes for diagnostics.
 pub(crate) fn xell_result_name(rc: i32) -> &'static str {
     match rc {
@@ -87,7 +99,9 @@ pub(crate) struct Xell {
     handle: winapi::shared::minwindef::HMODULE,
     context: *mut c_void,
     sleep_fn: PfnXellSleep,
+    set_sleep_mode: PfnXellSetSleepMode,
     marker_fn: PfnXellAddMarkerData,
+    latency_enabled: bool,
     destroy_context: PfnXellDestroyContext,
     /// Version reported by `xellGetVersion`, formatted once at creation.
     version: String,
@@ -159,7 +173,9 @@ impl Xell {
             handle,
             context,
             sleep_fn,
+            set_sleep_mode,
             marker_fn,
+            latency_enabled: rc == XELL_RESULT_SUCCESS,
             destroy_context,
             version,
             failure_logged: false,
@@ -176,33 +192,67 @@ impl Xell {
         &self.version
     }
 
-    /// Report a per-frame failure once, so a broken context cannot fill the
-    /// session log at frame rate.
-    fn report(&mut self, what: &str, rc: i32) {
+    /// Report a per-frame failure once, then explicitly turn off XeLL latency
+    /// reduction. XeSS-FG still owns this context and requires its handle, so
+    /// the context itself remains alive until the FG swapchain is destroyed.
+    fn report(&mut self, what: &str, frame_id: u32, marker: Option<i32>, rc: i32) {
         if self.failure_logged {
             return;
         }
         self.failure_logged = true;
+        let phase = marker.map_or_else(
+            || "no marker".to_string(),
+            |value| format!("{} ({value})", xell_marker_name(value)),
+        );
         crate::xess::diag(&format!(
-            "[XeLL] {what} failed ({}); latency pacing is now a no-op for the rest of the session",
+            "[XeLL] {what} failed for frame {frame_id}, phase {phase} ({}); disabling XeLL latency reduction and marker delivery for this session",
             xell_result_name(rc)
         ));
+        self.disable_latency_reduction();
+    }
+
+    fn disable_latency_reduction(&mut self) {
+        if !self.latency_enabled {
+            return;
+        }
+        let params = XellSleepParams {
+            minimum_interval_us: 0,
+            flags: 0,
+        };
+        let rc = unsafe { (self.set_sleep_mode)(self.context, &params) };
+        self.latency_enabled = false;
+        if rc == XELL_RESULT_SUCCESS {
+            crate::xess::diag(
+                "[XeLL] low-latency mode explicitly disabled after an API failure; context retained for XeSS-FG",
+            );
+        } else {
+            crate::xess::diag(&format!(
+                "[XeLL] xellSetSleepMode(disable) also failed ({}); application-side XeLL calls are disabled and the context is retained for XeSS-FG",
+                xell_result_name(rc)
+            ));
+        }
     }
 
     /// Sleep until this frame may start (render-queue reduction). Call once
     /// per frame before any markers for `frame_id`.
     pub(crate) fn sleep(&mut self, frame_id: u32) {
+        if !self.latency_enabled {
+            return;
+        }
         let rc = unsafe { (self.sleep_fn)(self.context, frame_id) };
         if rc != XELL_RESULT_SUCCESS {
-            self.report("xellSleep", rc);
+            self.report("xellSleep", frame_id, None, rc);
         }
     }
 
     /// Deliver one phase marker for `frame_id`.
     pub(crate) fn marker(&mut self, frame_id: u32, marker: i32) {
+        if !self.latency_enabled {
+            return;
+        }
         let rc = unsafe { (self.marker_fn)(self.context, frame_id, marker) };
         if rc != XELL_RESULT_SUCCESS {
-            self.report("xellAddMarkerData", rc);
+            self.report("xellAddMarkerData", frame_id, Some(marker), rc);
         }
     }
 }

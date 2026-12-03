@@ -1,8 +1,23 @@
 # Frame-generation pacing baseline
 
 **Baseline ref:** `main` (repository default branch at inspection time)  
-**Inspection date:** 2026-12-02  
-**Method:** static source inspection only. No Windows display, GPU, or frame-capture hardware is available in this environment.
+**Inspection date:** 2026-12-03  
+**Method:** source inspection and CI only. No Windows display, GPU, or frame-capture hardware is available in this environment; no native or frame-generation runtime log files were supplied to this session.
+
+## Measurement gap and runtime evidence
+
+Displayed FPS and perceived smoothness are **not measured** by this branch or by the session/timing logs. The FSR proxy-Present CPU duration, callback dispatch count, application pacing wait, and SDK queued-frame status are diagnostic signals; none is a monitor-side displayed-frame measurement. No smoothness claim is made.
+
+The native (frame generation off) and frame-generation runtime logs are not attached to this PR because neither run's log files were available in the conversation or Library inputs used for this change, and this environment cannot recreate the user's Windows display/GPU session. Do not treat CI as a substitute for those captures.
+
+For each evidence bundle, attach the session log and timing log together and state:
+- frame-generation/upscaling mode and output multiplier;
+- whether the whole-world preload and/or regional streaming was active during the run;
+- the map/zone and camera location, preferably an F8 pose marker;
+- exact run duration and the interval used for comparison;
+- display refresh and VRR state, resolution, and driver/GPU.
+
+A useful comparison requires one native run and one otherwise identical frame-generation run at the same marked spot, with the same streaming state and duration. The evidence remains outstanding until those actual files and conditions are attached.
 
 ## Code paths inspected
 

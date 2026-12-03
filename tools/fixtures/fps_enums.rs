@@ -87,8 +87,8 @@ impl FrameMultiplier {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LatencyMode {
-    #[default]
     Auto,
+    #[default]
     Vsync,
     Xell,
     Vrr,

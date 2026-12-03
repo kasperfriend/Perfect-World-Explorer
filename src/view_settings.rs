@@ -353,7 +353,7 @@ impl Default for ViewSettings {
             xess_sharpness: 0.35,
             upscale_sdk_dir: String::new(),
             raywatcher: String::new(),
-            latency: LatencyMode::Auto,
+            latency: LatencyMode::Vsync,
             // Both overrides default to the client's own behaviour; the World
             // tab offers them only so the recovered sets and particle
             // constants can be inspected anywhere.
@@ -1315,7 +1315,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(s.upscale_quality, crate::UpscaleQuality::Quality);
         assert_eq!(s.frame_generation, crate::FrameGenMethod::Off);
         assert_eq!(s.upscale_sdk_dir, "");
-        assert_eq!(s.latency, LatencyMode::Auto);
+        assert_eq!(s.latency, LatencyMode::Vsync);
         let re_encoded = s.encode();
         // `bloom_tint` is the one legacy key whose value is re-encoded in a
         // different spelling (hex input, decimal output).
@@ -1341,7 +1341,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(defaults.upscale_quality, crate::UpscaleQuality::Quality);
         assert_eq!(defaults.frame_generation, crate::FrameGenMethod::Off);
         assert_eq!(defaults.upscale_sdk_dir, "");
-        assert_eq!(defaults.latency, LatencyMode::Auto);
+        assert_eq!(defaults.latency, LatencyMode::Vsync);
         let s = ViewSettings::decode(
             "upscaling=dlss\nupscale_quality=performance\nframe_generation=dlss\n\
              upscale_sdk_dir=D:\\vendor-sdks\n",

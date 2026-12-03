@@ -338,6 +338,11 @@ pub struct FrameGeneration {
     /// One-second CPU time summary for the proxy Present that queues the
     /// real/generated frame group. This is not a displayed-frame timestamp.
     last_present_timing_report: std::time::Instant,
+    /// Unconditional one-second status sample written to session.log.
+    last_session_status_report: std::time::Instant,
+    last_session_status_frame_index: u64,
+    last_session_status_dispatches: u64,
+    stop_reason_logged: bool,
     present_cpu_ms: f64,
     present_calls: u64,
     max_present_cpu_ms: f64,
@@ -356,6 +361,9 @@ pub struct FrameGeneration {
 
 impl Drop for FrameGeneration {
     fn drop(&mut self) {
+        self.log_stop_reason(
+            "the FSR frame-generation context was dropped (application/session teardown or no more specific caller reason was available)",
+        );
         // Wait for any in-flight PrepareV2/Present callback pair before
         // flushing and destroying either FFX context or releasing the proxy.
         let _ffx_guard = ffx_frame_generation_context_lock();
@@ -407,6 +415,24 @@ impl Drop for FrameGeneration {
 }
 
 impl FrameGeneration {
+    /// Log exactly one caller-visible reason for stopping this FSR FG session.
+    /// Drop supplies a conservative teardown reason when no caller reason was
+    /// available (for example, event-loop shutdown).
+    pub(crate) fn log_stop_reason(&mut self, reason: &str) {
+        if self.stop_reason_logged {
+            return;
+        }
+        self.stop_reason_logged = true;
+        let dispatches = self
+            .dispatch_callback_context
+            .invocation_count
+            .load(Ordering::Relaxed);
+        super::diag(&format!(
+            "[FSR FG] STOP: {reason}; successful proxy Presents {}; interpolation callback dispatches {}",
+            self.frame_index, dispatches
+        ));
+    }
+
     pub(crate) fn requested_vrr(&self) -> bool {
         self.requested_tearing
     }
@@ -881,6 +907,10 @@ impl FrameGeneration {
             frame_configured: false,
             frame_generation_enabled_for_frame: false,
             last_present_timing_report: std::time::Instant::now(),
+            last_session_status_report: std::time::Instant::now(),
+            last_session_status_frame_index: 0,
+            last_session_status_dispatches: 0,
+            stop_reason_logged: false,
             present_cpu_ms: 0.0,
             present_calls: 0,
             max_present_cpu_ms: 0.0,
@@ -1232,10 +1262,6 @@ impl FrameGeneration {
                 self.frame_index
             ));
         }
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
-            aspect: wgpu::TextureAspect::All,
-            ..Default::default()
-        });
         let mv_view = self
             .mv
             .texture
@@ -1250,28 +1276,9 @@ impl FrameGeneration {
                 self.frame_index
             ));
         }
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("framegen motion vector bind group"),
-            layout: self.mv_pass.layout(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.mv_pass.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(object_mv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(object_coverage),
-                },
-            ],
-        });
+        let bind_group =
+            self.mv_pass
+                .bind_group(device, depth, object_mv, object_coverage);
         if self.frame_index < 3 {
             super::diag(&format!(
                 "[FSR FG] frame {} prepare WGPU bind group created",
@@ -1711,6 +1718,39 @@ impl FrameGeneration {
             ));
         }
         self.frame_index += 1;
+        let now = std::time::Instant::now();
+        let report_interval = self.last_session_status_report.elapsed();
+        if report_interval >= std::time::Duration::from_secs(1) {
+            let dispatches = self
+                .dispatch_callback_context
+                .invocation_count
+                .load(Ordering::Relaxed);
+            let interval_presents =
+                self.frame_index.saturating_sub(self.last_session_status_frame_index);
+            let interval_dispatches =
+                dispatches.saturating_sub(self.last_session_status_dispatches);
+            let seconds = report_interval.as_secs_f64().max(0.001);
+            let generation_status = if !self.frame_generation_enabled_for_frame {
+                "generation disabled by the application for this interval"
+            } else if interval_dispatches == 0 {
+                "no generated frames: FFX did not invoke its interpolation callback in this interval"
+            } else {
+                "interpolation callback active"
+            };
+            super::diag(&format!(
+                "[FSR FG] session status: {:.1}s interval; {} proxy Presents ({:.1}/s); {} interpolation callbacks ({} total); frame generation {}; {generation_status}; tearing active={}",
+                seconds,
+                interval_presents,
+                interval_presents as f64 / seconds,
+                interval_dispatches,
+                dispatches,
+                if self.frame_generation_enabled_for_frame { "enabled" } else { "disabled" },
+                self.allow_tearing,
+            ));
+            self.last_session_status_report = now;
+            self.last_session_status_frame_index = self.frame_index;
+            self.last_session_status_dispatches = dispatches;
+        }
         self.frame_configured = false;
         self.frame_generation_enabled_for_frame = false;
         Ok(())

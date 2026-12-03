@@ -1602,9 +1602,9 @@ impl FrameGenMethod {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LatencyMode {
     /// Probe NVIDIA's active-display VRR state; fall back conservatively.
-    #[default]
     Auto,
-    /// Vsync'd present, no latency library (the previous behaviour).
+    /// Vsync'd present, no latency library (the default behaviour).
+    #[default]
     Vsync,
     /// Intel Xe Low Latency: xellSleep + per-frame markers over a vsync'd
     /// present with sync interval 1.
@@ -1615,6 +1615,14 @@ pub enum LatencyMode {
 }
 
 impl LatencyMode {
+    /// Whether the viewer should add its automatic base-frame pacing layer.
+    /// Auto enables the conservative fixed-refresh cap (and NVIDIA-detected
+    /// VRR when positively reported); explicit VRR enables the same cap for
+    /// the user-selected tearing path. VSync and XeLL never add a second cap.
+    pub fn automatic_frame_pacing(self) -> bool {
+        matches!(self, Self::Auto | Self::Vrr)
+    }
+
     pub const ALL: [Self; 4] = [Self::Auto, Self::Vsync, Self::Xell, Self::Vrr];
 
     pub fn label(self) -> &'static str {
@@ -2898,9 +2906,13 @@ mod tests {
     /// Frame Generation, or does nothing.
     #[test]
     fn latency_mode_tokens_and_xell_ownership() {
-        // Auto detects an active NVIDIA display VRR state when available;
-        // otherwise the renderer keeps fixed-refresh FIFO pacing.
-        assert_eq!(LatencyMode::default(), LatencyMode::Auto);
+        // VSync preserves the previous fresh-settings behaviour. Auto and
+        // explicit VRR remain available as opt-in pacing policies.
+        assert_eq!(LatencyMode::default(), LatencyMode::Vsync);
+        assert!(LatencyMode::Auto.automatic_frame_pacing());
+        assert!(LatencyMode::Vrr.automatic_frame_pacing());
+        assert!(!LatencyMode::Vsync.automatic_frame_pacing());
+        assert!(!LatencyMode::Xell.automatic_frame_pacing());
         for mode in LatencyMode::ALL {
             assert_eq!(LatencyMode::parse(mode.token()), Some(mode));
             assert_eq!(LatencyMode::parse(&mode.token().to_uppercase()), Some(mode));
