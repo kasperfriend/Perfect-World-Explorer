@@ -2461,6 +2461,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("headless adapter");
+        let (device, _queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("terrain texture array pool test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        ))
+        .unwrap();
+
+        let pool = TerrainTextureArrayPool::default();
+        let key = TerrainTextureArrayKey {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            layers: 2,
+            mip_levels: 4,
+        };
+        let texture = terrain_texture_array(
+            &device,
+            &pool,
+            "terrain array pool test",
+            key,
+        );
+        let identity = std::sync::Arc::as_ptr(&texture);
+        let expected_bytes = crate::mem_stats::texture_allocation_bytes(
+            key.format,
+            key.width,
+            key.height,
+            key.layers,
+            key.mip_levels,
+            1,
+        );
+        pool.recycle(key, std::sync::Arc::clone(&texture));
+        assert!(pool.take(key).is_none(), "a live array must not be aliased");
+        assert_eq!(pool.retained_bytes(), expected_bytes);
+        drop(texture);
+
+        let different = TerrainTextureArrayKey { width: 16, ..key };
+        assert!(
+            pool.take(different).is_none(),
+            "array reuse must match every descriptor field"
+        );
+        let reused = pool.take(key).expect("matching released array should be reused");
+        assert_eq!(std::sync::Arc::as_ptr(&reused), identity);
+        assert_eq!(pool.retained_bytes(), 0);
+    }
+
+    #[test]
     fn run_records_draw_what_the_per_run_loop_draws() {
         // The block walk hands over contiguous index ranges; each record has to
         // reproduce one `draw_indexed(start..start + count, 0, 0..1)`.
