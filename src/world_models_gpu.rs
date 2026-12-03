@@ -86,6 +86,8 @@ struct SlotPose {
     sample: Option<(usize, f32)>,
     pose: crate::skeleton_pose::Pose,
     meshes: Vec<crate::model_asset::PosedMesh>,
+    /// Exact posed world-space bounds cached once for static-model batching.
+    world_bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Conservative spatial group for broad-phase model frustum culling.
@@ -1515,10 +1517,16 @@ impl World {
                                     None => asset.bind_pose(transform)?,
                                 };
                                 let meshes = asset.meshes_from_pose(&pose)?;
+                                let world_bounds = if sample.is_none() {
+                                    posed_mesh_bounds(&meshes)
+                                } else {
+                                    None
+                                };
                                 Ok(SlotPose {
                                     sample,
                                     pose,
                                     meshes,
+                                    world_bounds,
                                 })
                             })();
                             slot.geometry_dirty = true;
@@ -1596,10 +1604,16 @@ impl World {
                     None => asset.bind_pose(transform)?,
                 };
                 let meshes = asset.meshes_from_pose(&pose)?;
+                let world_bounds = if sample.is_none() {
+                    posed_mesh_bounds(&meshes)
+                } else {
+                    None
+                };
                 Ok(SlotPose {
                     sample,
                     pose,
                     meshes,
+                    world_bounds,
                 })
             })();
             slot.geometry_dirty = true;
@@ -1820,9 +1834,10 @@ impl World {
                 continue;
             };
             let Some(base_bounds) = leader_slot
-                .draw
+                .posed
                 .as_ref()
-                .and_then(|draw| transformed_model_bounds(draw, base))
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|posed| posed.world_bounds)
             else {
                 cursor += 1;
                 continue;
@@ -1845,9 +1860,10 @@ impl World {
                     break;
                 };
                 let Some(member_bounds) = member_slot
-                    .draw
+                    .posed
                     .as_ref()
-                    .and_then(|draw| transformed_model_bounds(draw, member_transform))
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|posed| posed.world_bounds)
                 else {
                     break;
                 };
@@ -2299,30 +2315,21 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
     true
 }
 
-fn transformed_model_bounds(
-    draw: &Draw,
-    transform: glam::Mat4,
+fn posed_mesh_bounds(
+    meshes: &[crate::model_asset::PosedMesh],
 ) -> Option<([f32; 3], [f32; 3])> {
     let mut min = glam::Vec3::splat(f32::INFINITY);
     let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
     let mut found = false;
-    for mesh in 0..draw.mesh_count() {
-        let Some((mesh_min, mesh_max)) = draw.mesh_bounds(mesh) else {
-            continue;
-        };
-        found = true;
-        for corner in 0..8 {
-            let local = glam::Vec3::new(
-                if corner & 1 == 0 { mesh_min[0] } else { mesh_max[0] },
-                if corner & 2 == 0 { mesh_min[1] } else { mesh_max[1] },
-                if corner & 4 == 0 { mesh_min[2] } else { mesh_max[2] },
-            );
-            let world = transform.transform_point3(local);
-            if !world.is_finite() {
+    for mesh in meshes {
+        for vertex in &mesh.vertices {
+            let position = glam::Vec3::from_array(vertex.position);
+            if !position.is_finite() {
                 return None;
             }
-            min = min.min(world);
-            max = max.max(world);
+            found = true;
+            min = min.min(position);
+            max = max.max(position);
         }
     }
     found.then_some((min.to_array(), max.to_array()))
