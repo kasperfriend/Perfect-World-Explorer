@@ -1903,7 +1903,7 @@ impl World {
             );
             if let Err(e) = outcome {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
-                if !e.starts_with("retryable texture read:") {
+                if !is_retryable_texture_error(&e) {
                     reported.push(format!(
                         "world model {} ({}): {e}",
                         instance.placement.export_id, instance.placement.path
@@ -2382,6 +2382,12 @@ fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
 /// Playback clocks still advance every frame; only expensive skeleton/mesh
 /// evaluation is staggered. Thresholds are intentionally conservative so
 /// nearby and hook-dependent models retain full-rate animation.
+fn is_retryable_texture_error(error: &str) -> bool {
+    // Draw::with_textures includes the attempted archive path before the
+    // loader's error, so the retry marker is not necessarily at byte zero.
+    error.contains("retryable texture read:")
+}
+
 fn pose_worker_count() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
@@ -2587,6 +2593,16 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_prefixed_transient_texture_failures_remain_retryable() {
+        assert!(is_retryable_texture_error(
+            "textures\u{2f}tree.dds: retryable texture read: temporary I/O failure"
+        ));
+        assert!(!is_retryable_texture_error(
+            "textures/tree.dds: missing model texture: textures/tree.dds"
+        ));
+    }
 
     #[test]
     fn model_visibility_cache_key_distinguishes_each_view_input() {
