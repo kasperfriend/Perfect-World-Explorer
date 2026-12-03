@@ -213,7 +213,7 @@ pub struct Draw {
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
-    scratch_vertices: Vec<raster::Vertex>,
+    scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
     // Keep authored textures alive and share repeated per-skin texture slots.
     textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
 }
@@ -496,7 +496,7 @@ impl Draw {
             pose_of,
             alpha_meshes,
             constant_scratch: std::cell::RefCell::new(Vec::new()),
-            scratch_vertices: Vec::new(),
+            scratch_vertices: std::cell::RefCell::new(Vec::new()),
             textures,
         })
     }
@@ -516,9 +516,18 @@ impl Draw {
         if prepared.len() != self.meshes.len() {
             return Err("model draw mesh count changed".into());
         }
-        let mut updates = Vec::with_capacity(prepared.len());
+        // Validate every mesh and material before the first queue write.
+        // Keep only the compact uniform payloads; vertex conversion below uses
+        // one retained scratch allocation instead of one Vec per submesh.
+        let mut constants = self.constant_scratch.borrow_mut();
+        constants.clear();
         for (index, m) in prepared.iter().enumerate() {
-            let params = frame.params(m.material, m.color, m.diffuse_alpha_only, m.face_shader)?;
+            constants.push(frame.params(
+                m.material,
+                m.color,
+                m.diffuse_alpha_only,
+                m.face_shader,
+            )?);
             if let Some(gpu) = &self.meshes[index] {
                 if (m.skin, m.mesh) != gpu.key
                     || m.texture_paths != gpu.paths
@@ -529,12 +538,20 @@ impl Draw {
                     return Err("model draw topology/texture assignment changed".into());
                 }
             }
-            updates.push((index, vertices(m, frame.vertex_fog), params));
         }
-        for (index, vertices, params) in updates {
+
+        let mut scratch = self.scratch_vertices.borrow_mut();
+        for (index, prepared_mesh) in prepared.iter().enumerate() {
             if let Some(gpu) = &self.meshes[index] {
-                gpu.mesh.update(queue, &vertices)?;
-                gpu.binding.update(queue, &params)?;
+                scratch.clear();
+                scratch.extend(prepared_mesh.vertices.iter().map(|vertex| raster::Vertex {
+                    position: vertex.position,
+                    normal: vertex.normal,
+                    uv: vertex.uv,
+                    fog: frame.vertex_fog,
+                }));
+                gpu.mesh.update(queue, &scratch)?;
+                gpu.binding.update(queue, &constants[index])?;
             }
         }
         Ok(())
@@ -603,7 +620,7 @@ impl Draw {
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
         let mut params_index = 0usize;
-        let scratch = &mut self.scratch_vertices;
+        let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
