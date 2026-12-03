@@ -2841,6 +2841,8 @@ struct Renderer {
     raywatcher_overrides: crate::modules::raywatcher::frame::RasterOverrides,
     module_format: wgpu::TextureFormat,
     models: Option<crate::world_models_gpu::World>,
+    /// GPU model/effect setup runs after the terrain renderer has produced its first frame.
+    models_init: Option<std::sync::mpsc::Receiver<crate::world_models_gpu::World>>,
     model_lights: std::sync::Arc<crate::scene_lights::SceneLights>,
     model_scene: std::sync::Arc<crate::scene::Scene>,
     device: std::sync::Arc<wgpu::Device>,
@@ -3176,6 +3178,26 @@ impl Renderer {
             )
         })
     }
+    fn poll_world_models(&mut self) -> bool {
+        let Some(receiver) = self.models_init.take() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(world) => {
+                self.models = Some(world);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.models_init = Some(receiver);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                eprintln!("World model GPU initialization worker disconnected before publishing its result");
+                false
+            }
+        }
+    }
+
     fn new(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
@@ -3740,48 +3762,54 @@ impl Renderer {
         // model assets. Only the opt-out and a genuinely missing archive decide
         // whether the object is built; the model queue inside it is skipped
         // lazily when there are no instances.
-        let models = if std::env::var_os("PW_DISABLE_WORLD_MODELS").is_none() {
-            let assets = std::mem::take(&mut t.models);
-            // `models.pck` holds the model textures; the effect roots come from
-            // `gfx.pck` below. A map that ships no EC model still gets its
-            // effects, so a missing model archive costs the model queue and
-            // never the waterfalls.
-            let mut world =
-                match crate::world_models_gpu::World::new_with_resources(
-                    &device,
-                    format,
-                    assets,
-                    &t.element,
-                    std::sync::Arc::clone(&shared.model_texture_pool),
-                    std::sync::Arc::clone(&shared.model_archive_pool),
-                ) {
-                    Ok(world) => world,
-                    Err(error) => {
-                        eprintln!("World models unavailable ({error}); world effects continue");
-                        crate::world_models_gpu::World::without_models(&device, format)
+        // Model geometry and the authored effect graph are optional for the
+        // first visible terrain frame. Build them on a worker and publish them
+        // into this renderer when ready; the terrain, water, sky and tree passes
+        // can be drawn while potentially large models.pck dependencies upload.
+        let models_init = if std::env::var_os("PW_DISABLE_WORLD_MODELS").is_none() {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let model_device = std::sync::Arc::clone(&device);
+            let model_format = format;
+            let model_assets = std::mem::take(&mut t.models);
+            let model_element = t.element.clone();
+            let model_scene = std::sync::Arc::clone(&t.scene);
+            let texture_pool = std::sync::Arc::clone(&shared.model_texture_pool);
+            let archive_pool = std::sync::Arc::clone(&shared.model_archive_pool);
+            std::thread::Builder::new()
+                .name("world-model-gpu-init".into())
+                .spawn(move || {
+                    let mut world = match crate::world_models_gpu::World::new_with_resources(
+                        &model_device,
+                        model_format,
+                        model_assets,
+                        &model_element,
+                        texture_pool,
+                        archive_pool,
+                    ) {
+                        Ok(world) => world,
+                        Err(error) => {
+                            eprintln!("World models unavailable ({error}); world effects continue");
+                            crate::world_models_gpu::World::without_models(
+                                &model_device,
+                                model_format,
+                            )
+                        }
+                    };
+                    if let Err(error) = world.attach_gfx_archive(&model_element) {
+                        eprintln!("World FX light roots unavailable: {error}");
                     }
-                };
-            // Actual world effect owners: the ECWLD placements and the hook-free
-            // ECM EventType-100 roots publish into the same scene-light grid the
-            // receiving models query, and the same owners now play their animated
-            // roots — the waterfalls, torch fire, mist and glows the map authors —
-            // into the world pass. A missing archive is a reported failure, not a
-            // silent removal of either half.
-            match world.attach_gfx_archive(&t.element) {
-                Ok(()) => {}
-                Err(e) => eprintln!("World FX light roots unavailable: {e}"),
-            }
-            // A placement the reader or the owner queue rejects is a reported
-            // absence on the status line, not a refused world.
-            let effects = world.install_scene_effects(&t.scene);
-            let events = world.install_model_events();
-            eprintln!(
-                "Installed {effects} scene effects and {events} model events (light producers and animated roots)"
-            );
-            for failure in world.gfx_failures() {
-                eprintln!("FX light: {failure}");
-            }
-            Some(world)
+                    let effects = world.install_scene_effects(&model_scene);
+                    let events = world.install_model_events();
+                    eprintln!(
+                        "Installed {effects} scene effects and {events} model events (light producers and animated roots)"
+                    );
+                    for failure in world.gfx_failures() {
+                        eprintln!("FX light: {failure}");
+                    }
+                    let _ = sender.send(world);
+                })
+                .map_err(|error| format!("could not start world model GPU worker: {error}"))?;
+            Some(receiver)
         } else {
             None
         };
@@ -3819,7 +3847,8 @@ impl Renderer {
             raywatcher_hw_probe_init: None,
             raywatcher_overrides: crate::modules::raywatcher::frame::RasterOverrides::NONE,
             module_format: format.remove_srgb_suffix(),
-            models,
+            models: None,
+            models_init,
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
             terrain_gpu,
@@ -11575,6 +11604,17 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                     memory_monitor.log("play");
                     crate::mem_stats::report_dynamic_reallocations();
                     last_mem_report = Instant::now();
+                }
+                // Publish the optional model/effect GPU state as soon as its
+                // worker is ready. The first terrain frame does not wait for it.
+                if renderer.poll_world_models() {
+                    if let Some(models) = &mut renderer.models {
+                        renderer
+                            .modules
+                            .set_effect_catalog(models.effect_catalog().clone());
+                        let heights = map_space.clone();
+                        models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
+                    }
                 }
                 // A selected map is prepared off-thread, then its map-specific
                 // renderer state is swapped into the existing window/device.
