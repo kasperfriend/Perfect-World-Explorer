@@ -93,11 +93,6 @@ pub(crate) const FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUI
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12: u64 =
     0x0003000b;
 pub(crate) const FFX_API_RESOURCE_STATE_PRESENT: u32 = 1 << 7;
-/// Allows the FFX provider to create the asynchronous compute backend used
-/// when configure_desc enables allow_async_workloads. The creation flag and
-/// the per-frame configuration must agree; enabling only the latter can leave
-/// the provider without its async frame-interpolation context.
-const FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING: u32 = 1 << 1;
@@ -319,10 +314,10 @@ pub struct FrameGeneration {
     backbuffer_ffx_format: u32,
     /// FFX surface format describing the UI texture.
     ui_ffx_format: u32,
-    /// Ping-pong composition targets. FFX may still read the previous frame's
-    /// HUD-less color on its async compute queue while the next frame renders;
-    /// AMD requires this input to be double-buffered when async workloads are
-    /// enabled. The selected slot is keyed to `frame_index`.
+    /// Ping-pong composition targets keyed to `frame_index`. The separate
+    /// slots preserve the HUD-less input's frame identity and allow async
+    /// interpolation to be re-enabled later without aliasing adjacent frames.
+    /// Current stability mode runs interpolation on the graphics queue.
     compose: [NativeTexture2D; 2],
     /// The frame that is presented: a copy of the active composition with the
     /// UI drawn on top, handed to FFX as `presentColor` while the matching
