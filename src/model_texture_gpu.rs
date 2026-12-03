@@ -11,6 +11,287 @@ pub enum UploadMode {
     Decoded,
 }
 
+/// CPU-decoded texture payload. It contains no wgpu objects and can be built
+/// on a loader thread, then uploaded by the render thread within its frame budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedFormat {
+    Rgba8,
+    Dxt1,
+    Dxt3,
+    Dxt5,
+}
+
+pub struct DecodedMip {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub format: DecodedFormat,
+    pub mips: Vec<DecodedMip>,
+    pub alpha_texture: bool,
+}
+
+impl DecodedTexture {
+    /// Encoded host memory retained while this result waits for a GPU upload.
+    pub fn cpu_bytes(&self) -> usize {
+        self.mips.iter().map(|mip| mip.bytes.len()).sum()
+    }
+
+    /// Approximate GPU allocation charged against the per-frame upload budget.
+    pub fn gpu_bytes(&self) -> u64 {
+        match self.format {
+            DecodedFormat::Rgba8 => rgba_mip_storage_bytes(self.width, self.height),
+            DecodedFormat::Dxt1 => bc_mip_storage_bytes(self.width, self.height, 8),
+            DecodedFormat::Dxt3 | DecodedFormat::Dxt5 => {
+                bc_mip_storage_bytes(self.width, self.height, 16)
+            }
+        }
+    }
+}
+
+/// Read-independent CPU decode stage. DDS block decode, mip generation and
+/// optional BC re-encoding are performed here, so a streaming loader can run
+/// all expensive texture preparation away from the render thread.
+pub fn decode_for_gpu(
+    bytes: &[u8],
+    mode: UploadMode,
+    supports_bc: bool,
+    max_texture_dimension: u32,
+) -> Result<DecodedTexture, String> {
+    if bytes.starts_with(b"DDS ") {
+        decode_dds_for_gpu(bytes, mode, supports_bc, max_texture_dimension)
+    } else {
+        decode_image_for_gpu(bytes, mode, supports_bc, max_texture_dimension)
+    }
+}
+
+fn decode_dds_for_gpu(
+    bytes: &[u8],
+    mode: UploadMode,
+    supports_bc: bool,
+    max_texture_dimension: u32,
+) -> Result<DecodedTexture, String> {
+    let dds = Dds::parse(bytes)?;
+    let first = dds.mips.first().ok_or("model DDS has no mip levels")?;
+    if first.width.max(first.height) > max_texture_dimension {
+        return Err("model DDS exceeds device texture dimensions".into());
+    }
+    let target_mips = full_mip_count(first.width, first.height) as usize;
+    if dds.mips.len() > target_mips {
+        return Err(format!(
+            "model DDS declares {} mip levels for a {}x{} texture (maximum {})",
+            dds.mips.len(),
+            first.width,
+            first.height,
+            target_mips,
+        ));
+    }
+    let native = matches!(mode, UploadMode::Auto)
+        && !matches!(dds.format, Format::Uncompressed(_))
+        && first.width % 4 == 0
+        && first.height % 4 == 0
+        && supports_bc;
+    let mut mips = Vec::with_capacity(target_mips);
+    let format = if native {
+        let decoded_format = match dds.format {
+            Format::Dxt1 => DecodedFormat::Dxt1,
+            Format::Dxt3 => DecodedFormat::Dxt3,
+            Format::Dxt5 => DecodedFormat::Dxt5,
+            Format::Uncompressed(_) => unreachable!("uncompressed DDS is not native BC"),
+        };
+        for mip in &dds.mips {
+            mips.push(DecodedMip {
+                width: mip.width,
+                height: mip.height,
+                bytes: mip.bytes.to_vec(),
+            });
+        }
+        if dds.mips.len() < target_mips {
+            let last = dds.mips.last().unwrap();
+            let mut current = Vec::new();
+            append_mip(bytes, dds.format, last, &mut current)?;
+            let (mut width, mut height) = (last.width, last.height);
+            for _ in dds.mips.len()..target_mips {
+                let (next_width, next_height, next_rgba) =
+                    rgba_mip_next(width, height, &current);
+                let encoded = encode_dxt_mip(dds.format, next_width, next_height, &next_rgba);
+                mips.push(DecodedMip {
+                    width: next_width,
+                    height: next_height,
+                    bytes: encoded,
+                });
+                current = next_rgba;
+                (width, height) = (next_width, next_height);
+            }
+        }
+        decoded_format
+    } else {
+        let needs_generated_mips = dds.mips.len() < target_mips;
+        let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        for (index, mip) in dds.mips.iter().enumerate() {
+            let mut rgba = Vec::with_capacity(mip.width as usize * mip.height as usize * 4);
+            append_mip(bytes, dds.format, mip, &mut rgba)?;
+            mips.push(DecodedMip {
+                width: mip.width,
+                height: mip.height,
+                bytes: rgba.clone(),
+            });
+            if needs_generated_mips && index + 1 == dds.mips.len() {
+                last_rgba = Some((mip.width, mip.height, rgba));
+            }
+        }
+        if let Some((mut width, mut height, mut current)) = last_rgba {
+            for _ in dds.mips.len()..target_mips {
+                let (next_width, next_height, next) = rgba_mip_next(width, height, &current);
+                mips.push(DecodedMip {
+                    width: next_width,
+                    height: next_height,
+                    bytes: next.clone(),
+                });
+                current = next;
+                (width, height) = (next_width, next_height);
+            }
+        }
+        DecodedFormat::Rgba8
+    };
+    Ok(DecodedTexture {
+        width: first.width,
+        height: first.height,
+        format,
+        mips,
+        alpha_texture: dds.format.alpha_texture(),
+    })
+}
+
+fn decode_image_for_gpu(
+    bytes: &[u8],
+    mode: UploadMode,
+    supports_bc: bool,
+    max_texture_dimension: u32,
+) -> Result<DecodedTexture, String> {
+    let (image, alpha_texture) = decode_rgba(bytes)?;
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err("model image has zero dimensions".into());
+    }
+    if width.max(height) > max_texture_dimension {
+        return Err("model image exceeds device texture dimensions".into());
+    }
+    let native_bc = matches!(mode, UploadMode::Auto)
+        && width % 4 == 0
+        && height % 4 == 0
+        && supports_bc;
+    let mut current = image.into_raw();
+    let (mut mip_width, mut mip_height) = (width, height);
+    let mip_count = full_mip_count(width, height);
+    let bc_format = native_bc.then(|| image_bc_format(&current));
+    let mut mips = Vec::with_capacity(mip_count as usize);
+    for level in 0..mip_count {
+        let next = if level + 1 < mip_count {
+            Some(rgba_mip_next(mip_width, mip_height, &current))
+        } else {
+            None
+        };
+        let data = match bc_format {
+            Some(format) => encode_dxt_mip(format, mip_width, mip_height, &current),
+            None => std::mem::take(&mut current),
+        };
+        mips.push(DecodedMip {
+            width: mip_width,
+            height: mip_height,
+            bytes: data,
+        });
+        if let Some((next_width, next_height, next_rgba)) = next {
+            current = next_rgba;
+            (mip_width, mip_height) = (next_width, next_height);
+        }
+    }
+    Ok(DecodedTexture {
+        width,
+        height,
+        format: match bc_format {
+            Some(Format::Dxt1) => DecodedFormat::Dxt1,
+            Some(Format::Dxt5) => DecodedFormat::Dxt5,
+            Some(Format::Dxt3) => DecodedFormat::Dxt3,
+            Some(Format::Uncompressed(_)) => unreachable!("image BC encoder only selects BC"),
+            None => DecodedFormat::Rgba8,
+        },
+        mips,
+        alpha_texture,
+    })
+}
+
+/// Upload a previously decoded texture. The caller owns the policy for when
+/// this GPU allocation is admitted to a frame.
+pub fn upload_decoded(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    decoded: DecodedTexture,
+) -> Result<(TrackedTexture, bool), String> {
+    let Some(first) = decoded.mips.first() else {
+        return Err("decoded model texture has no mip levels".into());
+    };
+    if decoded.width.max(decoded.height) > device.limits().max_texture_dimension_2d {
+        return Err("decoded model texture exceeds device texture dimensions".into());
+    }
+    let format = match decoded.format {
+        DecodedFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+        DecodedFormat::Dxt1 => wgpu::TextureFormat::Bc1RgbaUnorm,
+        DecodedFormat::Dxt3 => wgpu::TextureFormat::Bc2RgbaUnorm,
+        DecodedFormat::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
+    };
+    if decoded.format != DecodedFormat::Rgba8
+        && !device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return Err("decoded BC texture requires unsupported device compression".into());
+    }
+    let mip_count = decoded.mips.len() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("worker-decoded model texture mip chain"),
+        size: wgpu::Extent3d {
+            width: decoded.width,
+            height: decoded.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let allocation_bytes = decoded.gpu_bytes();
+    let allocation = crate::mem_stats::Allocation::new(
+        crate::mem_stats::Category::ModelTexture,
+        allocation_bytes,
+    );
+    let bc_format = match decoded.format {
+        DecodedFormat::Rgba8 => None,
+        DecodedFormat::Dxt1 => Some(Format::Dxt1),
+        DecodedFormat::Dxt3 => Some(Format::Dxt3),
+        DecodedFormat::Dxt5 => Some(Format::Dxt5),
+    };
+    for (level, mip) in decoded.mips.iter().enumerate() {
+        if let Some(bc_format) = bc_format {
+            write_bc_mip(queue, &texture, level as u32, mip.width, mip.height, bc_format, &mip.bytes);
+        } else {
+            write_rgba_mip(queue, &texture, level as u32, mip.width, mip.height, &mip.bytes);
+        }
+    }
+    let _ = first;
+    Ok((
+        TrackedTexture {
+            texture,
+            _allocation: allocation,
+        },
+        decoded.alpha_texture,
+    ))
+}
+
 fn append_mip(
     bytes: &[u8],
     format: Format,
