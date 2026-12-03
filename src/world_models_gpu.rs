@@ -1066,7 +1066,15 @@ impl World {
             label: Some("world model update and upload"),
         });
         self.update_pass_with_encoder(
-            device, queue, &mut encoder, frame, center, lights, night, delta_ms, advance,
+            device,
+            queue,
+            &mut encoder,
+            frame,
+            center,
+            lights,
+            night,
+            delta_ms,
+            advance,
         );
         queue.submit(Some(encoder.finish()));
         self.upload_belt.recall();
@@ -1692,11 +1700,8 @@ impl World {
             counters,
             ..
         } = self;
-        let mut upload = crate::model_receiver_gpu::UploadContext::new(
-            device,
-            encoder,
-            upload_belt,
-        );
+        let mut upload =
+            crate::model_receiver_gpu::UploadContext::new(device, encoder, upload_belt);
         for slot in slots.iter_mut() {
             slot.instanced_member = false;
             if let Some(draw) = &slot.draw {
@@ -2265,10 +2270,7 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
     true
 }
 
-fn instancing_eligible(
-    instance: &crate::world_models::Instance,
-    slot: &Slot,
-) -> bool {
+fn instancing_eligible(instance: &crate::world_models::Instance, slot: &Slot) -> bool {
     if instance.action.is_some()
         || instance.playback.is_err()
         || !slot.light_cache_valid
@@ -2283,8 +2285,7 @@ fn instancing_eligible(
     let Some(Ok(posed)) = &slot.posed else {
         return false;
     };
-    posed.sample.is_none()
-        && slot.draw.as_ref().is_some_and(Draw::supports_instancing)
+    posed.sample.is_none() && slot.draw.as_ref().is_some_and(Draw::supports_instancing)
 }
 
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
