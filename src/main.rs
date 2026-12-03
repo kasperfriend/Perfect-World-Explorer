@@ -1152,36 +1152,50 @@ pub(crate) fn terrain(
     };
     load_mark!("terrain grid finalize");
     let scene_path = world_catalog::data_file(&dir, "ecwld");
-    let world_scene = scene::Scene::load(&scene_path)?;
     let cloud_path = world_catalog::data_file(&dir, "cld");
-    let cloud_surface = match fs::read(&cloud_path) {
-        Ok(bytes) => {
-            let cloud = cloud_surface::parse(&bytes)
-                .map_err(|e| format!("{}: {e}", cloud_path.display()))?;
-            let (cell_count, vertex_count, group_count, index_count) =
-                cloud.cells.iter().flatten().fold(
-                    (0usize, 0usize, 0usize, 0usize),
-                    |(cells, vertices, groups, indices), cell| {
-                        (
-                            cells + usize::from(!cell.vertices.is_empty()),
-                            vertices + cell.vertices.len(),
-                            groups + cell.groups.len(),
-                            indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
-                        )
-                    },
-                );
-            eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
-            Some(std::sync::Arc::new(cloud))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "{} unavailable; native cloud surface omitted",
-                cloud_path.display()
-            );
-            None
-        }
-        Err(e) => return Err(format!("{}: {e}", cloud_path.display())),
-    };
+    // ECWLD and the optional MOXB cloud grid are independent files. Parse both
+    // concurrently after terrain pages are ready instead of serializing their
+    // filesystem latency and CPU work.
+    let (world_scene, cloud_surface) = std::thread::scope(|scope| {
+        let scene_task = scope.spawn(|| scene::Scene::load(&scene_path));
+        let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
+            match fs::read(&cloud_path) {
+                Ok(bytes) => {
+                    let cloud = cloud_surface::parse(&bytes)
+                        .map_err(|e| format!("{}: {e}", cloud_path.display()))?;
+                    let (cell_count, vertex_count, group_count, index_count) =
+                        cloud.cells.iter().flatten().fold(
+                            (0usize, 0usize, 0usize, 0usize),
+                            |(cells, vertices, groups, indices), cell| {
+                                (
+                                    cells + usize::from(!cell.vertices.is_empty()),
+                                    vertices + cell.vertices.len(),
+                                    groups + cell.groups.len(),
+                                    indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
+                                )
+                            },
+                        );
+                    eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
+                    Ok(Some(std::sync::Arc::new(cloud)))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!(
+                        "{} unavailable; native cloud surface omitted",
+                        cloud_path.display()
+                    );
+                    Ok(None)
+                }
+                Err(error) => Err(format!("{}: {error}", cloud_path.display())),
+            }
+        });
+        let scene = scene_task
+            .join()
+            .map_err(|_| "ECWLD loader panicked".to_string())??;
+        let cloud = cloud_task
+            .join()
+            .map_err(|_| "MOXB cloud loader panicked".to_string())??;
+        Ok::<_, String>((scene, cloud))
+    })?;
     if (world_scene.width - w as f32 * grid_spacing).abs() > 0.1
         || (world_scene.length - h as f32 * grid_spacing).abs() > 0.1
     {
