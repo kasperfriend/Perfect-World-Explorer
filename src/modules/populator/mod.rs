@@ -4216,7 +4216,6 @@ mod tests {
             position: Vec3::new(4., 0., 7.),
             yaw: 0.,
             asset: std::sync::Arc::new(asset),
-            gpu_skin: None,
             action: Some(0),
             playback: None,
             clip: Some(Clip {
@@ -4977,6 +4976,7 @@ mod tests {
                 position: [0., y, 0.],
                 normal: [0., 1., 0.],
             }],
+            gpu_skin: None,
         }]
     }
 
