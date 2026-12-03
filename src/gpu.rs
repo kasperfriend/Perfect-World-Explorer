@@ -9905,6 +9905,31 @@ pub fn run(
                                             framegen.as_ref(),
                                             &format!("GpuPage::upload_world failed: {error}"),
                                         );
+                                        // Capture the adapter budget and native D3D12
+                                        // device-removal status at the failure site. The
+                                        // wgpu 0.19 DX12 backend can otherwise collapse a
+                                        // failed CreateCommittedResource into a generic
+                                        // ResourceCreationFailed message.
+                                        memory_monitor.sample();
+                                        memory_monitor.log("world-page-upload-failure");
+                                        crate::mem_stats::report("world-page-upload-failure");
+                                        #[cfg(windows)]
+                                        match crate::fsr::raw_dx12(&renderer.device) {
+                                            Ok((raw_device, _)) => {
+                                                let removed_reason = unsafe {
+                                                    (*raw_device.as_mut_ptr()).GetDeviceRemovedReason()
+                                                };
+                                                eprintln!(
+                                                    "[D3D12] GetDeviceRemovedReason after world-page upload failure: 0x{:08x}",
+                                                    removed_reason as u32
+                                                );
+                                            }
+                                            Err(raw_error) => {
+                                                eprintln!(
+                                                    "[D3D12] could not query device removal reason: {raw_error}"
+                                                );
+                                            }
+                                        }
                                         world_upload_failure = Some(error);
                                         break;
                                     }
