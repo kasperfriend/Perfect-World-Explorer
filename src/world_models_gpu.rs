@@ -2801,6 +2801,29 @@ mod tests {
         ));
     }
 
+    unsafe fn count_pose_index(context: usize, index: usize) {
+        let counts = unsafe {
+            &*(context as *const Vec<std::sync::atomic::AtomicUsize>)
+        };
+        counts[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn persistent_pose_workers_claim_each_index_once_across_frames() {
+        let counts = (0..129)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect::<Vec<_>>();
+        let pool = PoseWorkerPool::new(3);
+        let context = &counts as *const _ as usize;
+        for _ in 0..3 {
+            for count in &counts {
+                count.store(0, Ordering::Relaxed);
+            }
+            pool.run(context, counts.len(), count_pose_index);
+            assert!(counts.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+        }
+    }
+
     #[test]
     fn model_visibility_cache_key_distinguishes_each_view_input() {
         let planes = [
