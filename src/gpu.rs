@@ -288,6 +288,48 @@ fn water_view_scissor(
     Some([px0 as u32, py0 as u32, rw.max(1), rh.max(1)])
 }
 
+/// Return true only when a finite, front-facing projected water rectangle (with
+/// the same displacement margin as the scissor path) misses the whole target.
+/// A corner behind the eye or a non-finite projection is ambiguous, not empty.
+fn water_view_is_empty(
+    matrix: Mat4,
+    w: u32,
+    h: u32,
+    bounds: [f32; 4],
+    height: f32,
+    margin: f32,
+) -> bool {
+    if w < 32 || h < 32 {
+        return false;
+    }
+    let margin = margin.clamp(0., 0.5);
+    let [x0, x1, z0, z1] = bounds;
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for (x, z) in [(x0, z0), (x0, z1), (x1, z0), (x1, z1)] {
+        let p = matrix * Vec4::new(x, height, z, 1.);
+        if !(p.w > 1e-4) || !p.x.is_finite() || !p.y.is_finite() {
+            return false;
+        }
+        for (axis, value) in [p.x / p.w, p.y / p.w].into_iter().enumerate() {
+            if !value.is_finite() {
+                return false;
+            }
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    // Keep this arithmetic aligned with water_view_scissor: margin is in UV
+    // units, x/y are converted independently to the target's pixel extent.
+    let wf = w as f32;
+    let hf = h as f32;
+    let left = (min[0] * 0.5 + 0.5 - margin) * wf;
+    let right = (max[0] * 0.5 + 0.5 + margin) * wf;
+    let top = (0.5 - max[1] * 0.5 - margin) * hf;
+    let bottom = (0.5 - min[1] * 0.5 + margin) * hf;
+    right <= 0. || left >= wf || bottom <= 0. || top >= hf
+}
+
 /// A compact prediction of fragment fog factors across the resident terrain window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FogDepthProbe {
@@ -6890,6 +6932,12 @@ impl Renderer {
                 self.queue.submit(Some(e.finish()));
             }
             let plane = batch.height;
+            // A water rectangle whose displaced sample footprint is outside the
+            // target cannot contribute a water pixel. Skip its refraction,
+            // reflection and surface draw instead of recording empty views.
+            if water_view_is_empty(matrix, w, h, batch.bounds, plane, water_margin) {
+                continue;
+            }
             // Both refraction branches draw through the main matrix, and the
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
@@ -12305,6 +12353,24 @@ mod water_scissor_tests {
             (y + h) as f32 >= max_y + margin_y - slack || y + h == H,
             "bottom margin short"
         );
+    }
+
+    #[test]
+    fn a_water_plane_outside_the_displaced_screen_footprint_is_empty() {
+        let matrix = camera(Vec3::new(0., 30., 0.), Vec3::new(0., -0.5, -0.866));
+        let visible = [-40., 40., -160., -60.];
+        let offscreen = [9_990., 10_010., -105., -95.];
+        assert!(!water_view_is_empty(matrix, W, H, visible, 0., 0.12));
+        assert!(water_view_is_empty(matrix, W, H, offscreen, 0., 0.12));
+        // A projection crossing the eye plane is uncertain, so it must remain.
+        assert!(!water_view_is_empty(
+            matrix,
+            W,
+            H,
+            [-400., 400., -400., 400.],
+            0.,
+            0.12
+        ));
     }
 
     /// A plane that runs past the camera has a corner behind the eye, where the

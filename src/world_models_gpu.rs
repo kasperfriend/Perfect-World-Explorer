@@ -98,6 +98,44 @@ struct ModelCell {
     slots: Vec<usize>,
 }
 
+/// Exact view inputs for the frame-local visibility cache. Each render view
+/// owns a distinct visible-slot result; an identical refraction frustum may
+/// reuse the immutable result without sharing the mutable active draw list.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct ModelVisibilityKey {
+    planes: [u32; 24],
+    has_frustum: bool,
+    bounds: [u32; 4],
+    has_bounds: bool,
+    keep_unbounded: bool,
+}
+
+fn model_visibility_key(
+    frustum: Option<[[f32; 4]; 6]>,
+    bounds: Option<[f32; 4]>,
+    keep_unbounded: bool,
+) -> ModelVisibilityKey {
+    let mut planes = [0; 24];
+    if let Some(frustum) = frustum {
+        for (destination, source) in planes.iter_mut().zip(frustum.iter().flatten()) {
+            *destination = source.to_bits();
+        }
+    }
+    let mut bounds_bits = [0; 4];
+    if let Some(bounds) = bounds {
+        for (destination, source) in bounds_bits.iter_mut().zip(bounds) {
+            *destination = source.to_bits();
+        }
+    }
+    ModelVisibilityKey {
+        planes,
+        has_frustum: frustum.is_some(),
+        bounds: bounds_bits,
+        has_bounds: bounds.is_some(),
+        keep_unbounded,
+    }
+}
+
 struct Slot {
     draw: Option<Draw>,
     failed: bool,
@@ -296,6 +334,9 @@ pub struct World {
     model_cells: Vec<ModelCell>,
     /// Reused candidate indices; sorted to preserve the source instance order.
     candidate_slots: Vec<usize>,
+    /// Immutable per-frustum culling results retained for this frame only.
+    /// The active draw list remains separate and is rebuilt for each pass.
+    visibility_cache: HashMap<ModelVisibilityKey, std::sync::Arc<Vec<usize>>>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>,
     textures: HashMap<
         String,
@@ -455,6 +496,7 @@ impl World {
             visible_slots: Vec::new(),
             model_cells,
             candidate_slots: Vec::new(),
+            visibility_cache: HashMap::new(),
             read: Box::new(read),
             textures: HashMap::new(),
             content_textures: HashMap::new(),
@@ -1096,6 +1138,10 @@ impl World {
         advance: bool,
     ) {
         if advance {
+            // Visibility outputs are valid for one scene frame only. Keep them
+            // across that frame's reflection/refraction passes, then discard them
+            // before poses, residency and scene-light publications advance.
+            self.visibility_cache.clear();
             // 1. Playback advances once per frame and each model is posed once.
             self.advance_poses(delta_ms, center);
             // 2. Hook-attached producers resolve their parent from those poses
@@ -1696,12 +1742,27 @@ impl World {
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         let keep_unbounded = self.keep_unbounded;
+        let visibility_key = model_visibility_key(frustum, bounds, keep_unbounded);
+        let cached_visibility = self.visibility_cache.get(&visibility_key).cloned();
+
+        // Retire only the previous pass's active list. This avoids clearing and
+        // resetting every resident slot when another water plane reuses a view.
+        for &slot_index in &self.visible_slots {
+            let slot = &mut self.slots[slot_index];
+            slot.visible = false;
+            slot.instanced_member = false;
+            if let Some(draw) = &slot.draw {
+                draw.reset_instance_count();
+            }
+        }
+
         let Self {
             assets,
             slots,
             visible_slots,
             model_cells,
             candidate_slots,
+            visibility_cache,
             read,
             textures,
             content_textures,
@@ -1716,77 +1777,100 @@ impl World {
         } = self;
         let mut upload =
             crate::model_receiver_gpu::UploadContext::new(device, encoder, upload_belt);
-        for slot in slots.iter_mut() {
-            slot.instanced_member = false;
-            if let Some(draw) = &slot.draw {
-                draw.reset_instance_count();
-            }
-        }
         visible_slots.clear();
         candidate_slots.clear();
-        for cell in model_cells.iter() {
-            if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
-                // Preserve the old per-instance residency/failure side effects
-                // even when the conservative cell test rejects the whole group.
-                let mut culled = 0usize;
-                for &slot_index in &cell.slots {
-                    let instance = &assets.instances[slot_index];
-                    let slot = &mut slots[slot_index];
-                    if !cutoff_residency::contains(bounds, instance.placement.position) {
-                        slot.visible = false;
-                        if !keep_unbounded {
-                            slot.draw = None;
-                            slot.posed = None;
+
+        if cached_visibility.is_none() {
+            for cell in model_cells.iter() {
+                if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
+                    // Preserve per-instance residency/failure effects on a cache
+                    // miss even when the conservative cell rejects the group.
+                    let mut culled = 0usize;
+                    for &slot_index in &cell.slots {
+                        let instance = &assets.instances[slot_index];
+                        let slot = &mut slots[slot_index];
+                        if !cutoff_residency::contains(bounds, instance.placement.position) {
+                            slot.visible = false;
+                            if !keep_unbounded {
+                                slot.draw = None;
+                                slot.posed = None;
+                            }
+                            counters
+                                .draw_outside_bounds_skips
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else if slot.failed {
+                            slot.visible = false;
+                            counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            slot.visible = false;
+                            culled += 1;
                         }
-                        counters
-                            .draw_outside_bounds_skips
-                            .fetch_add(1, Ordering::Relaxed);
-                    } else if slot.failed {
-                        slot.visible = false;
-                        counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        slot.visible = false;
-                        culled += 1;
                     }
+                    counters
+                        .draw_frustum_cell_culls
+                        .fetch_add(culled, Ordering::Relaxed);
+                    continue;
                 }
-                counters
-                    .draw_frustum_cell_culls
-                    .fetch_add(culled, Ordering::Relaxed);
-                continue;
+                candidate_slots.extend_from_slice(&cell.slots);
             }
-            candidate_slots.extend_from_slice(&cell.slots);
+            // Cells are spatially ordered; restore original placement order so
+            // texture residency, diagnostics and alpha tie-breaks stay deterministic.
+            candidate_slots.sort_unstable();
         }
-        // Cells are spatially ordered; restore original placement order so
-        // texture residency, diagnostics and alpha tie-breaks stay deterministic.
-        candidate_slots.sort_unstable();
-        for slot_index in candidate_slots.iter().copied() {
+
+        // The broad-phase cell and exact sphere tests run once for each unique
+        // view frustum. A later refraction plane with identical inputs reuses
+        // these survivors, but still performs its own view-dependent draw update.
+        let candidates: &[usize] = match cached_visibility.as_ref() {
+            Some(cached) => cached.as_slice(),
+            None => candidate_slots.as_slice(),
+        };
+        for slot_index in candidates.iter().copied() {
             let instance = &assets.instances[slot_index];
             let slot = &mut slots[slot_index];
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                slot.visible = false;
-                if !keep_unbounded {
-                    slot.draw = None;
-                    slot.posed = None;
+            if cached_visibility.is_none() {
+                if !cutoff_residency::contains(bounds, instance.placement.position) {
+                    slot.visible = false;
+                    if !keep_unbounded {
+                        slot.draw = None;
+                        slot.posed = None;
+                    }
+                    counters
+                        .draw_outside_bounds_skips
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
-                counters
-                    .draw_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if slot.failed {
+                if slot.failed {
+                    slot.visible = false;
+                    counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(planes) = frustum {
+                    if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
+                        slot.visible = false;
+                        counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            } else if slot.failed {
                 slot.visible = false;
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Some(planes) = frustum {
-                if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
-                    slot.visible = false;
-                    counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-            }
             slot.visible = true;
             visible_slots.push(slot_index);
+        }
+
+        if cached_visibility.is_none() {
+            visibility_cache.insert(visibility_key, std::sync::Arc::new(visible_slots.clone()));
+        }
+
+        // Culling is finished before any draw preparation. Keeping this second
+        // walk also means a failed asset is removed from later cached passes
+        // without invalidating the geometric visibility result.
+        for slot_index in visible_slots.iter().copied() {
+            let instance = &assets.instances[slot_index];
+            let slot = &mut slots[slot_index];
             let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
@@ -2499,6 +2583,44 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_visibility_cache_key_distinguishes_each_view_input() {
+        let planes = [
+            [1.0, 0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, -1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, -1.0, 1.0],
+        ];
+        let bounds = Some([-100.0, 100.0, -200.0, 200.0]);
+        let main = model_visibility_key(Some(planes), bounds, false);
+        assert_eq!(main, model_visibility_key(Some(planes), bounds, false));
+
+        let mut reflected_planes = planes;
+        reflected_planes[0][3] += 0.25;
+        assert_ne!(
+            main,
+            model_visibility_key(Some(reflected_planes), bounds, false),
+            "reflection frusta must keep their own visibility output"
+        );
+        assert_ne!(
+            main,
+            model_visibility_key(Some(planes), Some([-90.0, 100.0, -200.0, 200.0]), false),
+            "resident bounds are part of the cache key"
+        );
+        assert_ne!(
+            main,
+            model_visibility_key(Some(planes), bounds, true),
+            "unbounded residency policy changes culling side effects"
+        );
+        assert_ne!(
+            main,
+            model_visibility_key(None, bounds, false),
+            "an uncullled view cannot reuse a frustum-cull result"
+        );
+    }
 
     #[test]
     fn conservative_model_cell_frustum_rejects_only_outside_boxes() {

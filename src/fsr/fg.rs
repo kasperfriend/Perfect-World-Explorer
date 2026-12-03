@@ -1204,6 +1204,7 @@ impl FrameGeneration {
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
+        let finish_started = std::time::Instant::now();
         // Only the legacy in-composition path registers a UI resource for the
         // swapchain to blend; the default path hands FFX `HUDLessColor` and lets
         // it extract the UI from the presented frame instead.
@@ -1236,7 +1237,11 @@ impl FrameGeneration {
         let backbuffer: d3d12::Resource = unsafe { std::mem::transmute(raw_backbuffer) };
 
         // --- Native copy: composition -> backbuffer.
+        // The native ring can wait for a previous GPU frame before its command
+        // list is reusable; measure that separately from SDK dispatch and Present.
+        let ring_acquire_started = std::time::Instant::now();
         let slot_index = self.ring.acquire("FSR FG")?;
+        let ring_acquire_ms = ring_acquire_started.elapsed().as_secs_f64() * 1000.0;
         let list = &mut self.ring.slot_mut(slot_index).list;
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(
@@ -1278,7 +1283,9 @@ impl FrameGeneration {
             barrier(&backbuffer, D3D12_STATE_COPY_DEST, D3D12_STATE_PRESENT),
         ];
         list.resource_barrier(&restore);
+        let ring_retire_started = std::time::Instant::now();
         self.ring.retire(slot_index, &self.queue, "FSR FG")?;
+        let ring_retire_ms = ring_retire_started.elapsed().as_secs_f64() * 1000.0;
 
         // --- Legacy path only: register the UI so the swapchain blends it.
         let ui_resource = if ui_visible {
@@ -1387,37 +1394,38 @@ impl FrameGeneration {
         let dispatch_started = std::time::Instant::now();
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
-        if dispatch_ms >= 5.0 {
-            crate::diag!(
-                TimingFrame,
-                "[FSR FG] SDK dispatch CPU {:.2} ms",
-                dispatch_ms
-            );
-        }
         if rc != super::imp::FFX_API_RETURN_OK {
             drop(backbuffer);
             return Err(format!("ffxDispatch frame generation failed (0x{rc:x})"));
         }
 
         // --- Present through the proxy (frame pacing + interpolation).
-        // Separate DXGI Present blocking from the SDK dispatch and native-ring
-        // fence waits above; this makes a long present attributable instead of
-        // folding it into the frame's undifferentiated present phase.
+        // Keep the existing sync interval until a capture identifies the source:
+        // changing it blindly could break generated-frame pacing or cause tearing.
         let present_started = std::time::Instant::now();
         let hr = unsafe { (*sc).Present(1, 0) };
         let present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
-        // Present can block on every vsynced frame; sample at most once
-        // every 60 frames so the diagnostic cannot become the bottleneck.
+        let total_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
+        let other_ms =
+            (total_ms - ring_acquire_ms - ring_retire_ms - dispatch_ms - present_ms).max(0.0);
+
+        // Emit one combined sample at most every 60 frames. This distinguishes a
+        // DXGI vsync wait from a native ring-fence stall or the SDK dispatch.
         static PRESENT_FRAME_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        static LAST_PRESENT_LOG_FRAME: std::sync::atomic::AtomicU64 =
+        static LAST_PHASE_LOG_FRAME: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(u64::MAX);
         let present_frame =
             PRESENT_FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if present_ms >= 5.0 {
-            let last = LAST_PRESENT_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        if ring_acquire_ms >= 5.0
+            || ring_retire_ms >= 5.0
+            || dispatch_ms >= 5.0
+            || present_ms >= 5.0
+            || other_ms >= 5.0
+        {
+            let last = LAST_PHASE_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
             if (last == u64::MAX || present_frame.saturating_sub(last) >= 60)
-                && LAST_PRESENT_LOG_FRAME
+                && LAST_PHASE_LOG_FRAME
                     .compare_exchange(
                         last,
                         present_frame,
@@ -1428,8 +1436,13 @@ impl FrameGeneration {
             {
                 crate::diag!(
                     TimingFrame,
-                    "[FSR FG] DXGI Present CPU {:.2} ms",
-                    present_ms
+                    "[FSR FG] CPU {:.2} ms total: ring acquire {:.2}, ring retire/submit {:.2}, SDK dispatch {:.2}, DXGI Present {:.2}, other {:.2}",
+                    total_ms,
+                    ring_acquire_ms,
+                    ring_retire_ms,
+                    dispatch_ms,
+                    present_ms,
+                    other_ms
                 );
             }
         }
