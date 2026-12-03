@@ -2532,6 +2532,401 @@ impl GpuPage {
     }
 }
 
+/// A whole-world GPU page whose large buffer and atlas payloads are still
+/// being uploaded. The render loop advances this object with a bounded byte
+/// budget each frame; a page is not exposed to drawing until every write lands.
+pub struct PendingWorldPageUpload {
+    page: Option<Page>,
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_format: wgpu::IndexFormat,
+    index_bytes_saved: u64,
+    normal: Arc<wgpu::BindGroup>,
+    reflected: Arc<wgpu::BindGroup>,
+    atlas_thumb: AtlasThumb,
+    atlas_allocation: Arc<crate::mem_stats::Allocation>,
+    atlas_format: wgpu::TextureFormat,
+    atlas_texture: Option<wgpu::Texture>,
+    use_compressed_atlas: bool,
+    vertex_cursor: usize,
+    index_cursor: usize,
+    atlas_mip: usize,
+    atlas_row: usize,
+}
+
+impl PendingWorldPageUpload {
+    const MAX_WRITE_BYTES: usize = 256 * 1024;
+
+    /// Allocate empty GPU destinations and bind groups, but do not copy page
+    /// payloads. Shared-atlas pages reuse their source resources and need only
+    /// their own vertex/index buffers.
+    pub fn begin(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        normal: &wgpu::Buffer,
+        reflected: &wgpu::Buffer,
+        existing: &[GpuPage],
+        mut page: Page,
+    ) -> Self {
+        let index_format = page_index_format(page.vertices.len());
+        let vertex_size = (page.vertices.len() * std::mem::size_of::<Vertex>()).max(4) as u64;
+        let index_bytes = page.indices.len()
+            * match index_format {
+                wgpu::IndexFormat::Uint16 => 2,
+                wgpu::IndexFormat::Uint32 => 4,
+            };
+        let index_size = (index_bytes.div_ceil(4).max(1) * 4) as u64;
+        let vertex = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("whole-world object vertices (time-sliced)"),
+            size: vertex_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("whole-world object indices (time-sliced)"),
+            size: index_size,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_bytes_saved = if index_format == wgpu::IndexFormat::Uint16 {
+            index_bytes as u64
+        } else {
+            0
+        };
+
+        let (normal, reflected, atlas_thumb, atlas_format, atlas_allocation, atlas_texture, use_compressed_atlas) =
+            if let Some(source_index) = page.shared_atlas {
+                let source = existing
+                    .get(source_index)
+                    .expect("shared atlas must precede its geometry");
+                page.rt_atlas_thumb.take();
+                (
+                    Arc::clone(&source.normal),
+                    Arc::clone(&source.reflected),
+                    Arc::clone(&source.atlas_thumb),
+                    source.atlas_format,
+                    Arc::clone(&source.atlas_allocation),
+                    None,
+                    false,
+                )
+            } else {
+                let compressed = page.compressed_atlas.as_ref().filter(|_| {
+                    device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                });
+                let atlas_format = match compressed.map(|atlas| atlas.format) {
+                    Some(crate::scenery_bc::AtlasFormat::Bc1) => {
+                        wgpu::TextureFormat::Bc1RgbaUnorm
+                    }
+                    Some(crate::scenery_bc::AtlasFormat::Bc3) => {
+                        wgpu::TextureFormat::Bc3RgbaUnorm
+                    }
+                    None => wgpu::TextureFormat::Rgba8Unorm,
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(if compressed.is_some() {
+                        "whole-world object atlas (time-sliced BC)"
+                    } else {
+                        "whole-world object atlas (time-sliced RGBA)"
+                    }),
+                    size: wgpu::Extent3d {
+                        width: SIDE as u32,
+                        height: page.used_height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 8,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: atlas_format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                let make = |buffer: &wgpu::Buffer| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("whole-world object material"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                        ],
+                    })
+                };
+                let normal = Arc::new(make(normal));
+                let reflected = Arc::new(make(reflected));
+                let atlas_thumb = if let Some(prepared) = page.rt_atlas_thumb.take() {
+                    prepared
+                } else if let Some(mip2) = page.mips.get(1) {
+                    Arc::new((
+                        (SIDE / 4).max(1),
+                        (page.used_height / 4).max(1),
+                        mip2.clone(),
+                    ))
+                } else {
+                    Arc::new((SIDE, page.used_height, Vec::new()))
+                };
+                let atlas_bytes = compressed
+                    .map(|atlas| atlas.total_bytes)
+                    .unwrap_or_else(|| {
+                        page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>()
+                    });
+                let allocation = Arc::new(crate::mem_stats::Allocation::new(
+                    crate::mem_stats::Category::ScenerAtlas,
+                    atlas_bytes as u64,
+                ));
+                (
+                    normal,
+                    reflected,
+                    atlas_thumb,
+                    atlas_format,
+                    allocation,
+                    Some(texture),
+                    compressed.is_some(),
+                )
+            };
+
+        Self {
+            page: Some(page),
+            vertex,
+            index,
+            index_format,
+            index_bytes_saved,
+            normal,
+            reflected,
+            atlas_thumb,
+            atlas_allocation,
+            atlas_format,
+            atlas_texture,
+            use_compressed_atlas,
+            vertex_cursor: 0,
+            index_cursor: 0,
+            atlas_mip: 0,
+            atlas_row: 0,
+        }
+    }
+
+    pub fn processed(&self) -> usize {
+        self.page.as_ref().map_or(0, |page| page.processed)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        let Some(page) = &self.page else {
+            return true;
+        };
+        self.vertex_cursor >= page.vertices.len()
+            && self.index_cursor >= page.indices.len()
+            && (self.atlas_texture.is_none() || self.atlas_mip >= 8)
+    }
+
+    /// Enqueue at most the supplied byte budget in bounded buffer chunks and
+    /// atlas row bands. Large page uploads can therefore resume next frame.
+    pub fn upload_step(&mut self, queue: &wgpu::Queue, byte_budget: usize) -> usize {
+        let Some(page) = self.page.as_ref() else {
+            return 0;
+        };
+        let mut written = 0usize;
+        let mut remaining = byte_budget;
+        while remaining >= 4 {
+            let complete = self.vertex_cursor >= page.vertices.len()
+                && self.index_cursor >= page.indices.len()
+                && (self.atlas_texture.is_none() || self.atlas_mip >= 8);
+            if complete {
+                break;
+            }
+            if self.vertex_cursor < page.vertices.len() {
+                let stride = std::mem::size_of::<Vertex>();
+                let max_vertices = remaining.min(Self::MAX_WRITE_BYTES) / stride;
+                if max_vertices == 0 {
+                    break;
+                }
+                let end = (self.vertex_cursor + max_vertices).min(page.vertices.len());
+                let bytes = bytemuck::cast_slice(&page.vertices[self.vertex_cursor..end]);
+                queue.write_buffer(&self.vertex, (self.vertex_cursor * stride) as u64, bytes);
+                let len = bytes.len();
+                self.vertex_cursor = end;
+                written += len;
+                remaining = remaining.saturating_sub(len);
+                continue;
+            }
+            if self.index_cursor < page.indices.len() {
+                match self.index_format {
+                    wgpu::IndexFormat::Uint16 => {
+                        // Buffer offsets and write sizes are four-byte aligned.
+                        let max_indices =
+                            ((remaining.min(Self::MAX_WRITE_BYTES) / 4).max(1)) * 2;
+                        let end = (self.index_cursor + max_indices).min(page.indices.len());
+                        let mut narrow: Vec<u16> = page.indices[self.index_cursor..end]
+                            .iter()
+                            .map(|&value| value as u16)
+                            .collect();
+                        if narrow.len() % 2 != 0 {
+                            narrow.push(0);
+                        }
+                        let bytes = bytemuck::cast_slice(&narrow);
+                        queue.write_buffer(&self.index, (self.index_cursor * 2) as u64, bytes);
+                        self.index_cursor = end;
+                        written += bytes.len();
+                        remaining = remaining.saturating_sub(bytes.len());
+                    }
+                    wgpu::IndexFormat::Uint32 => {
+                        let max_indices = remaining.min(Self::MAX_WRITE_BYTES) / 4;
+                        if max_indices == 0 {
+                            break;
+                        }
+                        let end = (self.index_cursor + max_indices).min(page.indices.len());
+                        let bytes = bytemuck::cast_slice(&page.indices[self.index_cursor..end]);
+                        queue.write_buffer(&self.index, (self.index_cursor * 4) as u64, bytes);
+                        self.index_cursor = end;
+                        written += bytes.len();
+                        remaining = remaining.saturating_sub(bytes.len());
+                    }
+                }
+                continue;
+            }
+            let Some(texture) = self.atlas_texture.as_ref() else {
+                break;
+            };
+            if self.atlas_mip >= 8 {
+                break;
+            }
+            let compressed = self.use_compressed_atlas;
+            let (row_bytes, rows_total, width_blocks, row_texels) = if compressed {
+                let atlas = page.compressed_atlas.as_ref().expect("BC payload selected");
+                let width = (SIDE >> self.atlas_mip).max(1);
+                let height = (page.used_height >> self.atlas_mip).max(1);
+                let blocks_x = width.div_ceil(4);
+                let blocks_y = height.div_ceil(4);
+                (
+                    blocks_x * atlas.format.bytes_per_block(),
+                    blocks_y,
+                    blocks_x,
+                    4,
+                )
+            } else {
+                let width = (SIDE >> self.atlas_mip).max(1);
+                let height = (page.used_height >> self.atlas_mip).max(1);
+                (width * 4, height, width, 1)
+            };
+            if row_bytes > remaining.min(Self::MAX_WRITE_BYTES) {
+                break;
+            }
+            let rows_left = rows_total.saturating_sub(self.atlas_row);
+            if rows_left == 0 {
+                self.atlas_mip += 1;
+                self.atlas_row = 0;
+                continue;
+            }
+            let rows_by_budget = remaining / row_bytes.max(1);
+            let rows_by_chunk = Self::MAX_WRITE_BYTES / row_bytes.max(1);
+            let rows = rows_left.min(rows_by_budget.min(rows_by_chunk));
+            if rows == 0 {
+                break;
+            }
+            let start = self.atlas_row * row_bytes;
+            let end = start + rows * row_bytes;
+            let bytes = if compressed {
+                &page.compressed_atlas.as_ref().unwrap().levels[self.atlas_mip][start..end]
+            } else if self.atlas_mip == 0 {
+                &page.atlas[start..end]
+            } else {
+                &page.mips[self.atlas_mip - 1][start..end]
+            };
+            let origin_y = self.atlas_row * row_texels;
+            let extent_height = rows * row_texels;
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: self.atlas_mip as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: origin_y as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes as u32),
+                    rows_per_image: Some(rows as u32),
+                },
+                wgpu::Extent3d {
+                    width: if compressed {
+                        width_blocks as u32 * 4
+                    } else {
+                        width_blocks as u32
+                    },
+                    height: extent_height as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.atlas_row += rows;
+            written += bytes.len();
+            remaining = remaining.saturating_sub(bytes.len());
+            if self.atlas_row >= rows_total {
+                self.atlas_mip += 1;
+                self.atlas_row = 0;
+            }
+        }
+        written
+    }
+
+    pub fn finish(self) -> GpuPage {
+        assert!(self.is_complete(), "page upload must finish before publication");
+        let mut page = self.page.expect("pending page owns its source page");
+        let (rt_triangles, rt_diag) = if let Some(prepared) = page.rt_triangles.take() {
+            (prepared, page.rt_diag)
+        } else if !page.atlas.is_empty() && page.shared_atlas.is_none() {
+            let height = page.atlas.len() / (SIDE * 4);
+            let (triangles, diag) = extract_rt_triangles(
+                &page.vertices,
+                &page.indices,
+                &page.atlas,
+                SIDE,
+                height,
+                false,
+            );
+            (triangles.into(), diag)
+        } else {
+            let (triangles, diag) = extract_rt_triangles(
+                &page.vertices,
+                &page.indices,
+                &self.atlas_thumb.2,
+                self.atlas_thumb.0,
+                self.atlas_thumb.1,
+                true,
+            );
+            (triangles.into(), diag)
+        };
+        GpuPage::from_uploaded_parts(
+            page,
+            self.normal,
+            self.reflected,
+            self.atlas_thumb,
+            self.atlas_format,
+            self.atlas_allocation,
+            rt_triangles,
+            rt_diag,
+            self.vertex,
+            self.index,
+            self.index_format,
+            self.index_bytes_saved,
+        )
+    }
+}
+
 fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; WORLD_VIEWS] {
     let mut order = Vec::new();
     for (page_idx, page) in pages.iter().enumerate() {
