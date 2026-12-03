@@ -1422,6 +1422,11 @@ impl FrameGeneration {
             std::sync::atomic::AtomicU64::new(0);
         static LAST_PHASE_LOG_FRAME: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(u64::MAX);
+        let present_frame = if timing_enabled {
+            PRESENT_FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
         if timing_enabled
             && (ring_acquire_ms >= 5.0
                 || ring_retire_ms >= 5.0
@@ -1429,8 +1434,6 @@ impl FrameGeneration {
                 || present_ms >= 5.0
                 || other_ms >= 5.0)
         {
-            let present_frame =
-                PRESENT_FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let last = LAST_PHASE_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
             if (last == u64::MAX || present_frame.saturating_sub(last) >= 60)
                 && LAST_PHASE_LOG_FRAME
