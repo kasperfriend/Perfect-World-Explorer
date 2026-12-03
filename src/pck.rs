@@ -1504,7 +1504,7 @@ pub fn read_entries_in(
             .find(|&piece| {
                 layout.start_of(piece).is_some_and(|start| {
                     first.offset as u64 >= start
-                        && first.offset as u64 < start.saturating_add(first_and_rest[piece].1)
+                        && (first.offset as u64) < start.saturating_add(first_and_rest[piece].1)
                 })
             })
             .ok_or_else(|| format!("PCK entry {} starts past the last package piece", first.name))?;
