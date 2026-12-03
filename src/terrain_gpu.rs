@@ -53,6 +53,8 @@ pub struct TerrainGpuShared {
     grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
     pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    mask_sampler: std::sync::Arc<wgpu::Sampler>,
 }
 
 pub struct TerrainGpu {
@@ -351,8 +353,8 @@ struct MaterialBindings {
     full_view: wgpu::TextureView,
     native_views: Vec<wgpu::TextureView>,
     light_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    mask_sampler: wgpu::Sampler,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    mask_sampler: std::sync::Arc<wgpu::Sampler>,
 }
 struct MaskResources {
     texture: crate::mem_stats::TrackedGpuTexture,
@@ -941,13 +943,19 @@ impl TerrainGpu {
         // Mirroring the colour lookup invents a conspicuous 2x2 reflected
         // pattern in rock/grass detail. Keep authored mips but wrap the colour
         // sources, matching the CPU sampler and the colour-layer shader lane.
-        let sampler = crate::terrain_upload::color_sampler(device);
+        let sampler = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.sampler))
+            .unwrap_or_else(|| std::sync::Arc::new(crate::terrain_upload::color_sampler(device)));
         // The mask/lightmap atlas is a packed page grid, not a tiled texture:
         // the fragment shader already clamps each tile's local UV to half a
         // Terrain masks now decode their packed R8 byte stream and perform the
         // same clamp-to-edge bilinear interpolation in WGSL. This sampler stays
         // for authored terrain lightmaps, which retain the original atlas path.
-        let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let mask_sampler = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.mask_sampler))
+            .unwrap_or_else(|| std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -955,7 +963,7 @@ impl TerrainGpu {
             mipmap_filter: wgpu::FilterMode::Nearest,
             anisotropy_clamp: 1,
             ..Default::default()
-        });
+        })));
         // Share the exact terrain day/night lightmap texture with grass.  The
         // client's grassrender.txt modulates grass by these two maps, not a
         // separate procedural directional light.
@@ -1179,6 +1187,8 @@ impl TerrainGpu {
                 grass_light_layout: std::sync::Arc::clone(&grass_light_layout),
                 pipeline: std::sync::Arc::new(pipeline),
                 far_pipeline: std::sync::Arc::new(far_pipeline),
+                sampler: std::sync::Arc::clone(&sampler),
+                mask_sampler: std::sync::Arc::clone(&mask_sampler),
             })
         };
         let pipeline = std::sync::Arc::clone(&shared.pipeline);
