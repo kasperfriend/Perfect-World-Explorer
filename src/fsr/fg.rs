@@ -1724,8 +1724,9 @@ impl FrameGeneration {
                 .dispatch_callback_context
                 .invocation_count
                 .load(Ordering::Relaxed);
-            let interval_presents =
-                self.frame_index.saturating_sub(self.last_session_status_frame_index);
+            let interval_presents = self
+                .frame_index
+                .saturating_sub(self.last_session_status_frame_index);
             let interval_dispatches =
                 dispatches.saturating_sub(self.last_session_status_dispatches);
             let seconds = report_interval.as_secs_f64().max(0.001);
