@@ -405,7 +405,7 @@ fn main() {
                     // u[48..50] are zero drift; u[50] is pixel scale and u[51] the native scale.
         u[50] = 2. / H as f32; // NDC pixel scale for lens-flare sprites
         u[51] = 8.; // descriptor scale
-        // u[52..56] are the sphere's X/Y rotation lane; neutral for this probe.
+                    // u[52..56] are the sphere's X/Y rotation lane; neutral for this probe.
         u
     };
 
