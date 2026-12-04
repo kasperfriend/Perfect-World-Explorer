@@ -1958,11 +1958,11 @@ mod tests {
     /// root per frame, in the same frame the loader admitted it.
     #[test]
     fn active_world_owners_contribute_camera_shake() {
-        let source = "MOXTVersion: 37\\nDedaultScale: 1\\nPlaySpeed: 1\\nDefaultAlpha: 1\\n\\
-            Raytrace: 0\\nFadeByDist: 0\\nFadeStart: 0\\nFadeEnd: 0\\n\\
-            Vec: 0, 0, 0\\nVec: 1, 1, 1\\nShakeCam: 1\\n\\
-            CtrlType: 112\\nStartTime: 0\\nEndTime: -1\\nBufLen: 256\\nAmplitude: 1\\n\\
-            WaveLen: 1\\nPersistence: 0.25\\nOctaveNum: 5\\nGFXELEMENTCOUNT: 0\\n";
+        let source = "MOXTVersion: 37\nDedaultScale: 1\nPlaySpeed: 1\nDefaultAlpha: 1\n\
+            Raytrace: 0\nFadeByDist: 0\nFadeStart: 0\nFadeEnd: 0\n\
+            Vec: 0, 0, 0\nVec: 1, 1, 1\nShakeCam: 1\n\
+            CtrlType: 112\nStartTime: 0\nEndTime: -1\nBufLen: 256\nAmplitude: 1\n\
+            WaveLen: 1\nPersistence: 0.25\nOctaveNum: 5\nGFXELEMENTCOUNT: 0\n";
         let mut manager = Manager::with_reader(root("gfx/scene/shake.gfx", source));
         manager.insert(request_path(1, true, "gfx/scene/shake.gfx")).unwrap();
         let mut publications = LightPublications::default();

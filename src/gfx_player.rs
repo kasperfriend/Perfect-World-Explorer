@@ -12493,8 +12493,8 @@ mod tests {
     fn two_d_render_root_forces_depth_test_off_on_its_elements() {
         let sprite = SPRITE.replace("ZEnable: 0", "ZEnable: 1");
         let header = header79(1).replace(
-            "ShakeCam: 0\\r\\n",
-            "ShakeCam: 0\\r\\n2DRender: 1\\r\\n2DBackLayer: 0\\r\\n",
+            "ShakeCam: 0\r\n",
+            "ShakeCam: 0\r\n2DRender: 1\r\n2DBackLayer: 0\r\n",
         );
         let source = header + &sprite;
         let mut player = build(&source);
