@@ -303,6 +303,7 @@ impl Population {
         let mut server_npc_placements = 0usize;
         let mut server_monster_placements = 0usize;
         let mut appended = 0usize;
+        let client_spawn_count = population.spawns.len();
         let mut matched_client_spawns = std::collections::HashSet::new();
         for record in imported {
             let template = if record.template_id >= 10_000 {
@@ -357,7 +358,7 @@ impl Population {
             }
             let matched_client = if kind == TemplateKind::Npc {
                 let radius = record.area_extents[0].abs().hypot(record.area_extents[2].abs()) * 0.5 + 2.0;
-                population.spawns.iter().enumerate()
+                population.spawns.iter().take(client_spawn_count).enumerate()
                     .filter(|(index, spawn)| {
                         !matched_client_spawns.contains(index)
                             && spawn.kind == TemplateKind::Npc
