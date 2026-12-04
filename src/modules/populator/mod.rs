@@ -1005,9 +1005,9 @@ impl Live {
     }
 }
 
-/// The shipped client placement records have no per-instance facing. Keep the
-/// model's authored forward direction until server-authored yaw data is
-/// available; invented per-record rotations make existing NPCs face randomly.
+/// Client task-NPC records have no per-instance facing. Imported server
+/// placements carry an area direction vector; only those records rotate from
+/// it, while client-authored records keep the model's original forward axis.
 fn initial_yaw(spawn: &Spawn) -> f32 {
     let Some(direction) = spawn.direction else { return 0.0; };
     let direction = Vec3::new(direction[0], 0.0, direction[2]);
@@ -2003,7 +2003,7 @@ pub struct Populator {
     live_world_radius: f32,
     live_world_residents_per_zone: usize,
     population: Option<Population>,
-    /// The immutable client-authored prefix of `population.spawns`.
+    /// The immutable prefix of client and selected-server authored placements.
     authored_spawn_count: usize,
     /// Preserve any authored route table when removing generated residents.
     authored_route_count: usize,
@@ -2385,10 +2385,12 @@ impl Populator {
                     })
                     .count();
                 format!(
-                    "{} client-placed NPCs ({} records total, {} server-placed): {} actors in range, {} drawn{}",
-                    self.authored_spawn_count,
+                    "{} client NPCs, {} server NPCs, {} server monsters ({} source records, {} unresolved): {} actors in range, {} drawn{}",
+                    self.authored_spawn_count.saturating_sub(population.server_npc_placements + population.server_monster_placements),
+                    population.server_npc_placements,
+                    population.server_monster_placements,
                     self.authored_spawn_count + population.unplaced + population.skipped,
-                    population.unplaced,
+                    population.server_unresolved_templates,
                     in_range,
                     self.live.len(),
                     if self.live_world {
