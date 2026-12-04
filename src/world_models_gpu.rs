@@ -851,9 +851,6 @@ pub struct World {
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
-    /// Cached from the last main-view update so the event loop can sleep when
-    /// every resident model clock is stopped, without walking model slots.
-    active_animations: std::sync::atomic::AtomicBool,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -1029,7 +1026,6 @@ impl World {
             alpha_cached_invisible: 0,
             alpha_cached_unready: 0,
             pose_culling: false,
-            active_animations: std::sync::atomic::AtomicBool::new(false),
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -2033,17 +2029,10 @@ impl World {
         self.owners.effect_warnings().to_vec()
     }
 
-    /// O(1) event-loop hint; the expensive clock scan happens in the existing
-    /// model update and is reduced to one atomic flag for idle-frame policy.
-    pub fn needs_continuous_redraw(&self) -> bool {
-        self.active_animations.load(Ordering::Relaxed) || self.owners.needs_continuous_update()
-    }
-
     /// Tick every resident playback clock once and evaluate poses needed by
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
     fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
-        self.active_animations.store(false, Ordering::Relaxed);
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         let frustum_revision = self.frustum_revision;
@@ -2057,7 +2046,6 @@ impl World {
         if threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
-            let active_animations = &self.active_animations;
             let chunk_size = (len + threads - 1) / threads;
             std::thread::scope(|s| {
                 for (inst_chunk, slot_chunk) in self
@@ -2074,7 +2062,6 @@ impl World {
                         let mut failed_skips = 0usize;
                         let mut playback_errors = 0usize;
                         let mut unchanged_skips = 0usize;
-                        let mut has_active_animation = false;
                         for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
                             if !cutoff_residency::contains(bounds, instance.placement.position) {
                                 outside_bounds_skips += 1;
@@ -2093,9 +2080,6 @@ impl World {
                                             slot.posed = Some(Err(e));
                                             continue;
                                         }
-                                    }
-                                    if !clock.stopped() {
-                                        has_active_animation = true;
                                     }
                                     clock.sample()
                                 }
@@ -2153,9 +2137,6 @@ impl World {
                             slot.pose_stale = false;
                             slot.posed = Some(result);
                         }
-                        if has_active_animation {
-                            active_animations.store(true, Ordering::Relaxed);
-                        }
                         counters
                             .pose_outside_bounds_skips
                             .fetch_add(outside_bounds_skips, Ordering::Relaxed);
@@ -2178,7 +2159,6 @@ impl World {
         let mut failed_skips = 0usize;
         let mut playback_errors = 0usize;
         let mut unchanged_skips = 0usize;
-        let mut has_active_animation = false;
         for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 outside_bounds_skips += 1;
@@ -2197,9 +2177,6 @@ impl World {
                             slot.posed = Some(Err(e));
                             continue;
                         }
-                    }
-                    if !clock.stopped() {
-                        has_active_animation = true;
                     }
                     clock.sample()
                 }
@@ -2250,7 +2227,6 @@ impl World {
             slot.pose_stale = false;
             slot.posed = Some(result);
         }
-        self.active_animations.store(has_active_animation, Ordering::Relaxed);
         self.counters
             .pose_outside_bounds_skips
             .fetch_add(outside_bounds_skips, Ordering::Relaxed);
