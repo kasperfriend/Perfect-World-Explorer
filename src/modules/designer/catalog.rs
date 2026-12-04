@@ -5,6 +5,7 @@
 //! face, equipment, or preset tables into silently plausible garbage.
 
 use crate::ecmodel;
+use super::elements_layout::{self, FieldValue, Record};
 use std::collections::HashMap;
 
 pub const ELEMENTS_V27: u32 = 0x3000_001b;
@@ -25,8 +26,8 @@ pub fn unsupported_layout(version: u32) -> String {
         );
     }
     format!(
-        "elements.data is v{number}, not the v27 layout this build reads; \
-         the face and equipment tables are version-specific and are not guessed"
+        "elements.data is v{number}, not a supported Walker layout (v7, v27, v156, v159); \
+         other face and equipment table layouts are not guessed"
     )
 }
 
@@ -621,6 +622,271 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Dispatch only to layouts with verified table definitions. Unknown revisions
+    /// remain unavailable rather than being interpreted with a nearby version's offsets.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let raw_version = bytes
+            .get(..4)
+            .ok_or_else(|| "elements.data is shorter than its version header".to_string())?;
+        let raw_version = u32::from_le_bytes(raw_version.try_into().unwrap());
+        match raw_version {
+            ELEMENTS_V27 => Self::parse_v27(bytes),
+            0x3000_0007 => Self::parse_versioned(bytes, 7),
+            0x3000_009c => Self::parse_versioned(bytes, 156),
+            0x3000_009f => Self::parse_versioned(bytes, 159),
+            _ => Err(unsupported_layout(raw_version)),
+        }
+    }
+
+    fn parse_versioned(bytes: &[u8], version: u32) -> Result<Self, String> {
+        let tables = elements_layout::parse_tables(bytes, version)?;
+        let mut catalog = Self::default();
+
+        for record in tables.get("WEAPON_SUB_TYPE") {
+            catalog.weapon_actions.insert(
+                record_u32(record, "ID")?,
+                record_i32(record, "action_type")?,
+            );
+        }
+        for record in tables.get("WEAPON_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let subtype = record_u32(record, "id_sub_type")?;
+            catalog.weapons.push(WeaponItem {
+                id,
+                subtype,
+                name: record_text(record, "Name")?,
+                right_model: record_path(record, "file_model_right")?,
+                left_model: record_path(record, "file_model_left")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                action_type: catalog.weapon_actions.get(&subtype).copied().unwrap_or(-1),
+            });
+        }
+        for record in tables.get("ARMOR_SUB_TYPE") {
+            catalog.armor_equip_masks.insert(
+                record_u32(record, "ID")?,
+                record_u32(record, "equip_mask")?,
+            );
+        }
+        for record in tables.get("ARMOR_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let location = record_i32(record, "equip_location")?;
+            let Some(slot) = ArmorSlot::from_location(location) else {
+                continue;
+            };
+            catalog.armor.push(ArmorItem {
+                id,
+                subtype: record_u32(record, "id_sub_type")?,
+                name: record_text(record, "Name")?,
+                realname: record_text(record, "realname")?,
+                slot,
+                equip_location: location,
+                class_mask: record_u32(record, "character_combo_id")?,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                id_hair: record_u32_or(record, "id_hair", 0),
+                id_hair_texture: record_u32_or(record, "id_hair_texture", 0),
+            });
+        }
+        for record in tables.get("FLYSWORD_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let mode = match record_u32(record, "fly_mode")? {
+                0 => FlightMode::FlySword,
+                1 => FlightMode::Wing,
+                2 => FlightMode::DoubleWheel,
+                value => return Err(format!("flight item {id} has invalid fly mode {value}")),
+            };
+            catalog.flights.push(FlightItem {
+                id,
+                name: record_text(record, "Name")?,
+                model: record_path(record, "file_model")?,
+                secondary_model: record_path_or(record, "file_model2", ""),
+                mode,
+                required_level: record_i32(record, "require_player_level_min")?,
+                class_mask: Some(record_u32(record, "character_combo_id")?),
+                normal_speed: (
+                    record_f32(record, "speed_increase_min")?,
+                    record_f32(record, "speed_increase_max")?,
+                ),
+                rush_speed: Some((
+                    record_f32(record, "speed_rush_increase_min")?,
+                    record_f32(record, "speed_rush_increase_max")?,
+                )),
+                flight_time: Some((
+                    record_f32(record, "time_max_min")?,
+                    record_f32(record, "time_max_max")?,
+                )),
+                time_per_element: record_f32(record, "time_increase_per_element")?,
+                mp_launch: 0,
+                mp_per_second: 0,
+            });
+        }
+        for record in tables.get("WINGMANWING_ESSENCE") {
+            let speed = record_f32(record, "speed_increase")?;
+            catalog.flights.push(FlightItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                model: record_path(record, "file_model")?,
+                secondary_model: String::new(),
+                mode: FlightMode::Wing,
+                required_level: record_i32(record, "require_player_level_min")?,
+                class_mask: None,
+                normal_speed: (speed, speed),
+                rush_speed: None,
+                flight_time: None,
+                time_per_element: 0.0,
+                mp_launch: record_i32(record, "mp_launch")?,
+                mp_per_second: record_i32(record, "mp_per_second")?,
+            });
+        }
+        for record in tables.get("MONSTER_ESSENCE") {
+            catalog.monsters.push(MonsterItem {
+                id: record_u32(record, "ID")?,
+                monster_type: record_u32(record, "id_type")?,
+                name: record_text(record, "Name")?.trim().to_string(),
+                short_desc: record_text(record, "desc")?.trim().to_string(),
+                model: record_path(record, "file_model")?,
+                level: record_u32(record, "level")?,
+                hp: record_u32(record, "life")?,
+            });
+        }
+        for record in tables.get("NPC_ESSENCE") {
+            catalog.npcs.push(NpcItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?.trim().to_string(),
+                model: record_path(record, "file_model")?,
+                greeting: record_text(record, "hello_msg")?.trim().to_string(),
+            });
+        }
+        for record in tables.get("FACE_TEXTURE_ESSENCE") {
+            catalog.face_textures.push(FaceTexture {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                base: record_path(record, "file_base_tex")?,
+                high: record_path(record, "file_high_tex")?,
+                part: record_u32(record, "tex_part_id")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                user_data: record_u32(record, "user_data")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_SHAPE_ESSENCE") {
+            catalog.face_shapes.push(FaceShape {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_shape")?,
+                part: record_u32(record, "shape_part_id")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                user_data: record_u32(record, "user_data")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_HAIR_ESSENCE") {
+            catalog.hair.push(HairItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                skin: record_path(record, "file_hair_skin")?,
+                model: record_path(record, "file_hair_model")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_MOUSTACHE_ESSENCE") {
+            catalog.moustache.push(ExtraSkin {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_moustache_skin")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_FALING_ESSENCE") {
+            catalog.faling.push(ExtraSkin {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_faling_skin")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("CUSTOMIZEDATA_ESSENCE") {
+            catalog.presets.push(Preset {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_data")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+            });
+        }
+        for record in tables.get("CHARRACTER_CLASS_CONFIG") {
+            let class_id = record_u32(record, "character_class_id")? as usize;
+            if let Some(class) = Class::ALL.get(class_id).copied() {
+                catalog.class_speeds.insert(
+                    class,
+                    ClassSpeeds {
+                        walk: record_f32(record, "walk_speed")?,
+                        run: record_f32(record, "run_speed")?,
+                        swim: record_f32(record, "swim_speed")?,
+                        fly: record_f32(record, "fly_speed")?,
+                    },
+                );
+            }
+        }
+        for record in tables.get("FASHION_SUB_TYPE") {
+            catalog.fashion_equip_masks.insert(
+                record_u32(record, "ID")?,
+                record_u32(record, "equip_fashion_mask")?,
+            );
+        }
+        for record in tables.get("FASHION_ESSENCE") {
+            let location = record_i32(record, "equip_location")?;
+            let Some(slot) = ArmorSlot::from_location(location) else {
+                continue;
+            };
+            catalog.fashion.push(FashionItem {
+                id: record_u32(record, "ID")?,
+                subtype: record_u32(record, "id_sub_type")?,
+                name: record_text(record, "Name")?,
+                realname: record_text(record, "realname")?,
+                slot,
+                equip_location: location,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                dye_count: record_i32(record, "require_dye_count")?,
+                gender: record_u32(record, "gender")?,
+                id_hair: record_u32_or(record, "id_hair", 0),
+                id_hair_texture: record_u32_or(record, "id_hair_texture", 0),
+            });
+        }
+        for record in tables.get("PET_ESSENCE") {
+            if record_u32(record, "id_type")? == 8781 {
+                catalog.mounts.push(MountItem {
+                    id: record_u32(record, "ID")?,
+                    name: record_text(record, "Name")?,
+                    model: record_path(record, "file_model")?,
+                    class_mask: record_u32(record, "character_combo_id")?,
+                    max_level: record_i32(record, "level_max")?,
+                    required_level: record_i32(record, "level_require")?,
+                    speed_a: record_f32(record, "speed_a")?,
+                    speed_b: record_f32(record, "speed_b")?,
+                    sound_type: record_u32_or(record, "pet_snd_type", 0),
+                });
+            }
+        }
+        Ok(catalog)
+    }
+
     pub fn weapon(&self, id: u32) -> Option<&WeaponItem> {
         self.weapons.iter().find(|item| item.id == id)
     }
@@ -740,6 +1006,47 @@ impl Catalog {
         items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         items
     }
+}
+
+fn record_i32(record: &Record, field: &str) -> Result<i32, String> {
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => Ok(*value),
+        Some(_) => Err(format!("elements.data field {field} is not an integer")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_u32(record: &Record, field: &str) -> Result<u32, String> {
+    Ok(record_i32(record, field)? as u32)
+}
+fn record_f32(record: &Record, field: &str) -> Result<f32, String> {
+    match record.get(field) {
+        Some(FieldValue::Float(value)) if value.is_finite() => Ok(*value),
+        Some(FieldValue::Float(_)) => Err(format!("elements.data field {field} is not finite")),
+        Some(_) => Err(format!("elements.data field {field} is not a float")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_text(record: &Record, field: &str) -> Result<String, String> {
+    match record.get(field) {
+        Some(FieldValue::Text(value)) => Ok(value.clone()),
+        Some(_) => Err(format!("elements.data field {field} is not text")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_u32_or(record: &Record, field: &str, default: u32) -> u32 {
+    record.get(field).and_then(|value| match value {
+        FieldValue::Int(value) => Some(*value as u32),
+        _ => None,
+    }).unwrap_or(default)
+}
+fn record_path(record: &Record, field: &str) -> Result<String, String> {
+    Ok(ecmodel::normalize(&record_text(record, field)?))
+}
+fn record_path_or(record: &Record, field: &str, default: &str) -> String {
+    record.get(field).and_then(|value| match value {
+        FieldValue::Text(value) => Some(value.as_str()),
+        _ => None,
+    }).map(ecmodel::normalize).unwrap_or_else(|| default.to_string())
 }
 
 fn parses_section(section: usize) -> bool {
