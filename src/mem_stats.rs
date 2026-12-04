@@ -542,7 +542,8 @@ impl DxgiMemoryMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-#[test]
+
+    #[test]
     fn process_cpu_is_reported_as_core_equivalents_and_machine_percent() {
         let sample = process_cpu_sample(
             5_000_000,
