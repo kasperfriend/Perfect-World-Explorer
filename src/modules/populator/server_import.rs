@@ -310,9 +310,13 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
         if version >= 7 {
             r.skip(8)?; // controller id and maximum count
         }
-        let generator_bytes = count.checked_mul(20).ok_or("resource generator size overflow")?;
+        let generator_bytes = count
+            .checked_mul(20)
+            .ok_or("resource generator size overflow")?;
         if generator_bytes > r.remaining() {
-            return Err(format!("resource area {area_index} has a truncated generator list"));
+            return Err(format!(
+                "resource area {area_index} has a truncated generator list"
+            ));
         }
         r.skip(generator_bytes)?;
     }
@@ -320,13 +324,26 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     // Dynamic object record: v5 has no section; v6-8: 19 B, v9: 23 B,
     // v10-11: 24 B. The compressed direction is deliberately not decoded as
     // a yaw; treating its bytes as an angle would create incorrect rotation.
-    let dyn_stride = if version >= 10 { 24 } else if version >= 9 { 23 } else { 19 };
-    let dynamic_bytes = dynamic_count.checked_mul(dyn_stride).ok_or("dynamic object size overflow")?;
-    if dynamic_bytes > r.remaining() { return Err("npcgen.data has a truncated dynamic object section".into()); }
+    let dyn_stride = if version >= 10 {
+        24
+    } else if version >= 9 {
+        23
+    } else {
+        19
+    };
+    let dynamic_bytes = dynamic_count
+        .checked_mul(dyn_stride)
+        .ok_or("dynamic object size overflow")?;
+    if dynamic_bytes > r.remaining() {
+        return Err("npcgen.data has a truncated dynamic object section".into());
+    }
     r.skip(dynamic_bytes)?;
 
     let controller_stride = if version >= 8 { 199 } else { 195 };
-    if controller_count.checked_mul(controller_stride).is_none_or(|needed| needed > r.remaining()) {
+    if controller_count
+        .checked_mul(controller_stride)
+        .is_none_or(|needed| needed > r.remaining())
+    {
         return Err("npcgen.data has a truncated controller section".into());
     }
     let mut controller_active = HashMap::with_capacity(controller_count);
@@ -339,46 +356,77 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
         let already = 4 + 4 + 128 + 1;
         r.skip(stride - already)?;
         if controller_active.insert(id, active).is_some() {
-            return Err(format!("npcgen.data v{version} contains duplicate controller id {id}"));
+            return Err(format!(
+                "npcgen.data v{version} contains duplicate controller id {id}"
+            ));
         }
     }
     if r.remaining() != 0 {
-        return Err(format!("npcgen.data v{version} has {} unexplained trailing bytes", r.remaining()));
+        return Err(format!(
+            "npcgen.data v{version} has {} unexplained trailing bytes",
+            r.remaining()
+        ));
     }
 
     let mut output = MapImport {
-        map_id: map_id.to_string(), npcgen_version: version, areas: ai_count,
-        generators: total_generators, ..Default::default()
+        map_id: map_id.to_string(),
+        npcgen_version: version,
+        areas: ai_count,
+        generators: total_generators,
+        ..Default::default()
     };
     let mut instance_counter: u32 = 1000;
     for (area_index, area) in areas.into_iter().enumerate() {
         let active = area.controller == 0
-            || controller_active.get(&(area.controller as u32)).copied().unwrap_or(true);
+            || controller_active
+                .get(&(area.controller as u32))
+                .copied()
+                .unwrap_or(true);
         if !area.init || !active {
-            if !active { output.inactive_areas += 1; }
+            if !active {
+                output.inactive_areas += 1;
+            }
             continue;
         }
         for (generator_index, generator) in area.generators.into_iter().enumerate() {
             let count = if matches!(area.group_type, 1 | 2) && generator_index == 0 {
                 generator.count.min(1)
-            } else { generator.count };
-            let new_len = output.spawns.len().checked_add(count as usize).ok_or("spawn count overflow")?;
+            } else {
+                generator.count
+            };
+            let new_len = output
+                .spawns
+                .len()
+                .checked_add(count as usize)
+                .ok_or("spawn count overflow")?;
             if new_len > MAX_OUTPUT_SPAWNS {
-                return Err(format!("map {map_id} exceeds the safe {MAX_OUTPUT_SPAWNS} spawn import limit"));
+                return Err(format!(
+                    "map {map_id} exceeds the safe {MAX_OUTPUT_SPAWNS} spawn import limit"
+                ));
             }
             for instance in 0..count {
                 instance_counter = instance_counter.wrapping_add(1);
                 let instance_id = 0x8000_0000u32 | (instance_counter & 0x3fff_ffff);
                 let position = position_in_area(area.position, area.extents, instance_id, instance);
                 output.spawns.push(ImportedSpawn {
-                    template_id: generator.template_id, model_fingerprint: 0, position, direction: area.direction,
-                    area_center: area.position, area_extents: area.extents,
-                    area_type: area.area_type, group_type: area.group_type,
-                    area_index: area_index as u32, generator_index: generator_index as u32,
-                    respawn_seconds: generator.refresh, dead_seconds: generator.dead_time,
-                    aggressive: generator.aggressive, path_id: generator.path_id,
-                    path_loop: generator.loop_type, path_runs: generator.speed_flag == 1,
-                    ground_offset: generator.ground_offset, water_offset: generator.water_offset,
+                    template_id: generator.template_id,
+                    model_fingerprint: 0,
+                    position,
+                    direction: area.direction,
+                    area_center: area.position,
+                    area_extents: area.extents,
+                    area_type: area.area_type,
+                    group_type: area.group_type,
+                    area_index: area_index as u32,
+                    generator_index: generator_index as u32,
+                    respawn_seconds: generator.refresh,
+                    dead_seconds: generator.dead_time,
+                    aggressive: generator.aggressive,
+                    path_id: generator.path_id,
+                    path_loop: generator.loop_type,
+                    path_runs: generator.speed_flag == 1,
+                    ground_offset: generator.ground_offset,
+                    water_offset: generator.water_offset,
                     respawn_lower: generator.refresh_lower,
                 });
             }
@@ -405,35 +453,49 @@ struct Segment {
 }
 impl Segment {
     fn bezier(&self, points: &[[f32; 3]], t: f32) -> [f32; 3] {
-        let (p0, p1, p2, p3) = (points[self.start], self.control_a, self.control_b, points[self.end]);
+        let (p0, p1, p2, p3) = (
+            points[self.start],
+            self.control_a,
+            self.control_b,
+            points[self.end],
+        );
         let mut out = [0.0; 3];
         for axis in 0..3 {
             let c = 3.0 * (p1[axis] - p0[axis]);
             let b = 3.0 * (p2[axis] - p1[axis]) - c;
             let a = p3[axis] - p0[axis] - c - b;
-            out[axis] = a*t*t*t + b*t*t + c*t + p0[axis];
+            out[axis] = a * t * t * t + b * t * t + c * t + p0[axis];
         }
         out
     }
 }
 fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
     const SPEED: f32 = 8.0;
-    if curve.segments.is_empty() || curve.points.is_empty() { return; }
+    if curve.segments.is_empty() || curve.points.is_empty() {
+        return;
+    }
     let duration = |i: usize| (curve.segments[i].length * (1000.0 / SPEED)) as i32;
-    let total: i32 = (0..curve.segments.len()).map(duration).fold(0i32, i32::saturating_add);
+    let total: i32 = (0..curve.segments.len())
+        .map(duration)
+        .fold(0i32, i32::saturating_add);
     let mut elapsed = 0i32;
     let mut segment = 0usize;
     let mut segment_start = 0i32;
     let mut segment_duration = duration(0);
     let mut moving = true;
-    let position = |moving: bool, elapsed: i32, segment_start: i32, segment: usize, segment_duration: i32| {
-        if moving {
-            let t = if segment_duration > 0 { (elapsed - segment_start) as f32 / segment_duration as f32 } else { 0.0 };
-            curve.segments[segment].bezier(&curve.points, t)
-        } else {
-            curve.segments[curve.segments.len()-1].bezier(&curve.points, 1.0)
-        }
-    };
+    let position =
+        |moving: bool, elapsed: i32, segment_start: i32, segment: usize, segment_duration: i32| {
+            if moving {
+                let t = if segment_duration > 0 {
+                    (elapsed - segment_start) as f32 / segment_duration as f32
+                } else {
+                    0.0
+                };
+                curve.segments[segment].bezier(&curve.points, t)
+            } else {
+                curve.segments[curve.segments.len() - 1].bezier(&curve.points, 1.0)
+            }
+        };
     if total <= 0 {
         out.push(position(true, 0, 0, 0, segment_duration));
         return;
@@ -455,8 +517,13 @@ fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
             }
         }
         let next = position(moving, elapsed, segment_start, segment, segment_duration);
-        let distance = ((next[0]-current[0]).powi(2) + (next[1]-current[1]).powi(2) + (next[2]-current[2]).powi(2)).sqrt();
-        if !moving || distance < 1e-3 { break; }
+        let distance = ((next[0] - current[0]).powi(2)
+            + (next[1] - current[1]).powi(2)
+            + (next[2] - current[2]).powi(2))
+        .sqrt();
+        if !moving || distance < 1e-3 {
+            break;
+        }
     }
 }
 
@@ -464,58 +531,112 @@ fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
 /// sampled point routes the server path manager walks. Curves chained through
 /// global IDs are concatenated; cyclic chains are stopped safely.
 pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> {
-    if bytes.is_empty() { return Ok(HashMap::new()); }
+    if bytes.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut r = Reader::new(bytes);
     let version = r.i32()?;
-    if !(0..=1).contains(&version) { return Err(format!("unsupported path.sev version {version}")); }
+    if !(0..=1).contains(&version) {
+        return Err(format!("unsupported path.sev version {version}"));
+    }
     let count = checked_count(r.i32()?, "path curve", MAX_AREAS)?;
     let mut curves = Vec::with_capacity(count);
     let mut ids = HashSet::with_capacity(count);
     for _ in 0..count {
         let curve_version = r.u32()?;
         let id = r.i32()?;
-        let (global, next_global) = if curve_version >= 2 { (r.i32()?, r.i32()?) } else { (-1, -1) };
-        if !ids.insert(id) { return Err(format!("path.sev contains duplicate curve id {id}")); }
+        let (global, next_global) = if curve_version >= 2 {
+            (r.i32()?, r.i32()?)
+        } else {
+            (-1, -1)
+        };
+        if !ids.insert(id) {
+            return Err(format!("path.sev contains duplicate curve id {id}"));
+        }
         let point_count = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
-        if point_count.checked_mul(24).is_none_or(|needed| needed > r.remaining()) {
+        if point_count
+            .checked_mul(24)
+            .is_none_or(|needed| needed > r.remaining())
+        {
             return Err(format!("path.sev curve {id} has a truncated point table"));
         }
         let mut points = Vec::with_capacity(point_count);
         for _ in 0..point_count {
             let point = r.vec3()?;
-            if !point.iter().all(|v| v.is_finite()) { return Err(format!("path.sev curve {id} has a non-finite point")); }
+            if !point.iter().all(|v| v.is_finite()) {
+                return Err(format!("path.sev curve {id} has a non-finite point"));
+            }
             points.push(point);
             r.skip(12)?; // tangent direction stored alongside each point
         }
         let segment_count = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
-        if segment_count.checked_mul(36).is_none_or(|needed| needed > r.remaining()) {
+        if segment_count
+            .checked_mul(36)
+            .is_none_or(|needed| needed > r.remaining())
+        {
             return Err(format!("path.sev curve {id} has a truncated segment table"));
         }
         let mut segments = Vec::with_capacity(segment_count);
         for _ in 0..segment_count {
             let control_a = r.vec3()?;
             let control_b = r.vec3()?;
-            if !control_a.iter().chain(control_b.iter()).all(|v| v.is_finite()) { return Err(format!("path.sev curve {id} has non-finite Bezier controls")); }
-            let start = checked_count(r.i32()?, "path segment start index", point_count.saturating_sub(1).max(1))?;
-            let end = checked_count(r.i32()?, "path segment end index", point_count.saturating_sub(1).max(1))?;
+            if !control_a
+                .iter()
+                .chain(control_b.iter())
+                .all(|v| v.is_finite())
+            {
+                return Err(format!(
+                    "path.sev curve {id} has non-finite Bezier controls"
+                ));
+            }
+            let start = checked_count(
+                r.i32()?,
+                "path segment start index",
+                point_count.saturating_sub(1).max(1),
+            )?;
+            let end = checked_count(
+                r.i32()?,
+                "path segment end index",
+                point_count.saturating_sub(1).max(1),
+            )?;
             let length = r.f32()?;
             if start >= point_count || end >= point_count || !length.is_finite() || length < 0.0 {
                 return Err(format!("path.sev curve {id} has an invalid segment"));
             }
-            segments.push(Segment { control_a, control_b, start, end, length });
+            segments.push(Segment {
+                control_a,
+                control_b,
+                start,
+                end,
+                length,
+            });
         }
-        curves.push(Curve { id, global, next_global, points, segments });
+        curves.push(Curve {
+            id,
+            global,
+            next_global,
+            points,
+            segments,
+        });
     }
-    if r.remaining() != 0 { return Err(format!("path.sev has {} trailing bytes", r.remaining())); }
+    if r.remaining() != 0 {
+        return Err(format!("path.sev has {} trailing bytes", r.remaining()));
+    }
     let mut global_ids = HashSet::new();
     for curve in &curves {
         if curve.global > 0 && !global_ids.insert(curve.global) {
-            return Err(format!("path.sev contains duplicate global curve id {}", curve.global));
+            return Err(format!(
+                "path.sev contains duplicate global curve id {}",
+                curve.global
+            ));
         }
     }
-    let by_global: HashMap<i32, usize> = curves.iter().enumerate()
+    let by_global: HashMap<i32, usize> = curves
+        .iter()
+        .enumerate()
         .filter(|(_, curve)| curve.global > 0)
-        .map(|(index, curve)| (curve.global, index)).collect();
+        .map(|(index, curve)| (curve.global, index))
+        .collect();
     let mut routes = HashMap::new();
     let mut total_route_points = 0usize;
     for curve in &curves {
@@ -524,21 +645,31 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         let mut visited = HashSet::new();
         while let Some(part) = current {
             if !visited.insert(part.id) {
-                return Err(format!("path.sev contains a cyclic curve chain starting at {}", curve.id));
+                return Err(format!(
+                    "path.sev contains a cyclic curve chain starting at {}",
+                    curve.id
+                ));
             }
             sample_curve(part, &mut points);
             current = if part.next_global < 0 {
                 None
             } else {
                 let next = by_global.get(&part.next_global).ok_or_else(|| {
-                    format!("path.sev curve {} references missing next global id {}", part.id, part.next_global)
+                    format!(
+                        "path.sev curve {} references missing next global id {}",
+                        part.id, part.next_global
+                    )
                 })?;
                 Some(&curves[*next])
             };
         }
-        total_route_points = total_route_points.checked_add(points.len()).ok_or("route point count overflow")?;
+        total_route_points = total_route_points
+            .checked_add(points.len())
+            .ok_or("route point count overflow")?;
         if total_route_points > MAX_OUTPUT_SPAWNS {
-            return Err(format!("path.sev expands beyond the safe {MAX_OUTPUT_SPAWNS} sampled route-point limit"));
+            return Err(format!(
+                "path.sev expands beyond the safe {MAX_OUTPUT_SPAWNS} sampled route-point limit"
+            ));
         }
         routes.insert(curve.id, points);
     }
@@ -546,18 +677,19 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
 }
 
 pub const ELEMENTS_V7_SIZES: [usize; 58] = [
-    84,68,356,1404,68,72,1104,68,72,1156,68,68,376,68,68,368,68,364,68,624,
-    68,348,516,488,348,348,352,348,208,888,68,892,68,340,68,436,84,196,1500,
-    72,1224,72,72,200,200,196,196,644,584,72,460,328,72,68,1224,72,68,848,
+    84, 68, 356, 1404, 68, 72, 1104, 68, 72, 1156, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
+    348, 516, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 436, 84, 196, 1500, 72,
+    1224, 72, 72, 200, 200, 196, 196, 644, 584, 72, 460, 328, 72, 68, 1224, 72, 68, 848,
 ];
 const ELEMENTS_V156_SIZES: [usize; 58] = [
-    84,68,356,1556,68,72,1132,68,72,1172,68,68,376,68,68,368,68,364,68,624,
-    68,348,776,488,348,348,352,348,208,888,68,892,68,340,68,476,84,196,1664,
-    72,4392,72,72,200,200,1092,1124,644,1096,72,460,328,72,68,1228,72,68,880,
+    84, 68, 356, 1556, 68, 72, 1132, 68, 72, 1172, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
+    348, 776, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 476, 84, 196, 1664, 72,
+    4392, 72, 72, 200, 200, 1092, 1124, 644, 1096, 72, 460, 328, 72, 68, 1228, 72, 68, 880,
 ];
 
 fn read_u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let slice = bytes.get(offset..offset.checked_add(4).ok_or("elements offset overflow")?)
+    let slice = bytes
+        .get(offset..offset.checked_add(4).ok_or("elements offset overflow")?)
         .ok_or_else(|| format!("elements.data is truncated at byte {offset}"))?;
     Ok(u32::from_le_bytes(slice.try_into().unwrap()))
 }
@@ -567,11 +699,19 @@ fn insert_server_template(
     id: u32,
     model: &str,
 ) -> Result<(), String> {
-    if id == 0 { return Ok(()); }
-    let fingerprint = if model.trim().is_empty() { 0 } else { model_fingerprint(model) };
+    if id == 0 {
+        return Ok(());
+    }
+    let fingerprint = if model.trim().is_empty() {
+        0
+    } else {
+        model_fingerprint(model)
+    };
     if let Some(previous) = output.insert(id, fingerprint) {
         if previous != fingerprint {
-            return Err(format!("server elements.data contains conflicting model paths for template {id}"));
+            return Err(format!(
+                "server elements.data contains conflicting model paths for template {id}"
+            ));
         }
     }
     Ok(())
@@ -583,12 +723,13 @@ fn insert_server_template(
 fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>), String> {
     let raw_version = read_u32_at(bytes, 0)?;
     if raw_version >> 16 != 0x3000 {
-        return Err(format!("unrecognized elements.data header 0x{raw_version:08x}"));
+        return Err(format!(
+            "unrecognized elements.data header 0x{raw_version:08x}"
+        ));
     }
     let version = raw_version & 0xffff;
     if version == 27 {
-        let catalog = Catalog::parse_v27(bytes)
-            .map_err(|e| format!("elements.data v27: {e}"))?;
+        let catalog = Catalog::parse_v27(bytes).map_err(|e| format!("elements.data v27: {e}"))?;
         let mut models = HashMap::new();
         for item in &catalog.monsters {
             insert_server_template(&mut models, item.id, &item.model)?;
@@ -605,22 +746,32 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
             "unsupported server elements.data version {other}; supported template layouts: 7, 27, 156 and 159"
         )),
     };
-    if bytes.len() < header_size { return Err("elements.data header is truncated".into()); }
+    if bytes.len() < header_size {
+        return Err("elements.data header is truncated".into());
+    }
     let mut offset = header_size;
     let mut models = HashMap::new();
     for (table_index, record_size) in sizes.iter().copied().enumerate() {
         let count = read_u32_at(bytes, offset)? as usize;
         offset = offset.checked_add(4).ok_or("elements offset overflow")?;
-        let table_bytes = count.checked_mul(record_size).ok_or("elements table size overflow")?;
-        let end = offset.checked_add(table_bytes).ok_or("elements table end overflow")?;
-        let records = bytes.get(offset..end)
+        let table_bytes = count
+            .checked_mul(record_size)
+            .ok_or("elements table size overflow")?;
+        let end = offset
+            .checked_add(table_bytes)
+            .ok_or("elements table end overflow")?;
+        let records = bytes
+            .get(offset..end)
             .ok_or_else(|| format!("elements.data table {table_index} is truncated"))?;
         if table_index == 38 || table_index == 57 {
             let model_offset = if table_index == 38 { 144 } else { 80 };
             for record in records.chunks_exact(record_size) {
                 let id = u32::from_le_bytes(record[..4].try_into().unwrap());
                 let raw_model = &record[model_offset..model_offset + 128];
-                let end = raw_model.iter().position(|byte| *byte == 0).unwrap_or(raw_model.len());
+                let end = raw_model
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(raw_model.len());
                 let model = String::from_utf8_lossy(&raw_model[..end]);
                 insert_server_template(&mut models, id, model.trim())?;
             }
@@ -633,10 +784,14 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
                 return Err(format!("elements.data v{version}: expected exporter tag 0xab7689dd after table 19, got 0x{tag:08x}"));
             }
             let len = read_u32_at(bytes, offset + 4)? as usize;
-            offset = offset.checked_add(8).and_then(|v| v.checked_add(len))
+            offset = offset
+                .checked_add(8)
+                .and_then(|v| v.checked_add(len))
                 .and_then(|v| v.checked_add(4))
                 .ok_or("elements exporter block size overflow")?;
-            if offset > bytes.len() { return Err("elements.data exporter block is truncated".into()); }
+            if offset > bytes.len() {
+                return Err("elements.data exporter block is truncated".into());
+            }
         }
     }
     Ok((version, models))
@@ -652,18 +807,31 @@ pub fn model_fingerprint(model: &str) -> u64 {
     hash
 }
 fn find_elements_file(root: &Path) -> Result<Option<PathBuf>, String> {
-    for candidate in ["elements.data", "data/elements.data", "element/data/elements.data", "config/elements.data"] {
+    for candidate in [
+        "elements.data",
+        "data/elements.data",
+        "element/data/elements.data",
+        "config/elements.data",
+    ] {
         let path = root.join(candidate);
-        if path.is_file() { return Ok(Some(path)); }
+        if path.is_file() {
+            return Ok(Some(path));
+        }
     }
     let entries = fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
-        let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
-        if !kind.is_dir() { continue; }
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        if !kind.is_dir() {
+            continue;
+        }
         for candidate in ["config/elements.data", "elements.data"] {
             let path = entry.path().join(candidate);
-            if path.is_file() { return Ok(Some(path)); }
+            if path.is_file() {
+                return Ok(Some(path));
+            }
         }
     }
     Ok(None)
@@ -671,17 +839,30 @@ fn find_elements_file(root: &Path) -> Result<Option<PathBuf>, String> {
 
 fn safe_label(label: &str) -> Result<String, String> {
     let label = label.trim();
-    if label.is_empty() || label.len() > 40
+    if label.is_empty()
+        || label.len() > 40
         || !label.chars().any(|c| c.is_ascii_alphanumeric())
-        || !label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
     {
-        return Err("release label must be 1–40 characters using letters, digits, spaces, '.', '-' or '_'".into());
+        return Err(
+            "release label must be 1–40 characters using letters, digits, spaces, '.', '-' or '_'"
+                .into(),
+        );
     }
     Ok(label.to_string())
 }
 fn slug(label: &str) -> String {
-    label.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c.to_ascii_lowercase() } else { '-' })
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_matches('-')
         .to_string()
