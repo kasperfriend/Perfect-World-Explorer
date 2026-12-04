@@ -103,6 +103,8 @@ pub struct DynamicLight {
 #[derive(Default, Debug)]
 pub struct LightPublications {
     entries: Vec<(u64, DynamicLight)>,
+    /// Reused projection for the grid; do not allocate a new light Vec every tick.
+    scratch: Vec<DynamicLight>,
 }
 impl LightPublications {
     /// Pending publications for this frame. Membership is not live-light state:
@@ -126,8 +128,10 @@ impl LightPublications {
         self.entries.retain(|(id, _)| *id != identity);
     }
     pub fn consume_into(&mut self, grid: &mut StaticGrid) {
-        let lights: Vec<_> = self.entries.drain(..).map(|(_, light)| light).collect();
-        grid.update_dynamic(&lights);
+        self.scratch.clear();
+        self.scratch
+            .extend(self.entries.drain(..).map(|(_, light)| light));
+        grid.update_dynamic(&self.scratch);
     }
 }
 
@@ -219,6 +223,11 @@ impl StaticGrid {
     /// Rebuild the dynamic list each frame. The client takes at most three
     /// runtime candidates per cell in source order (0x425b09).
     pub fn update_dynamic(&mut self, lights: &[DynamicLight]) {
+        // Producers republish every tick, but unchanged light values do not
+        // change a candidate cell or any model's nearest-light result.
+        if self.dynamic.as_slice() == lights {
+            return;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.dynamic.clear();
         self.dynamic.extend_from_slice(lights);
