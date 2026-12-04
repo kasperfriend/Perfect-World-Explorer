@@ -89,13 +89,19 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
 }
 
 fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
+    const DATASETS: &[&str] = &[
+        include_str!("elements_layouts.tsv"),
+        include_str!("elements_layouts_01.tsv"),
+        include_str!("elements_layouts_02.tsv"),
+    ];
     let mut layouts = Vec::new();
-    let mut current: Option<Layout> = None;
 
-    for (line_number, line) in include_str!("elements_layouts.tsv").lines().enumerate() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for dataset in DATASETS {
+        let mut current: Option<Layout> = None;
+        for (line_number, line) in dataset.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
         let parts: Vec<&str> = line.split('|').collect();
         match parts.first().copied() {
             Some("V") => {
@@ -169,8 +175,9 @@ fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
         }
     }
 
-    if let Some(layout) = current {
-        finish_layout(layout, &mut layouts)?;
+        if let Some(layout) = current {
+            finish_layout(layout, &mut layouts)?;
+        }
     }
     Ok(layouts)
 }
