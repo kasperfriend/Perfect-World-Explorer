@@ -760,8 +760,7 @@ pub fn set_host_cursor_clip(handle: usize, clipped: bool) -> Result<(), String> 
             x: rect.right,
             y: rect.bottom,
         };
-        if ClientToScreen(hwnd, &mut top_left) == 0
-            || ClientToScreen(hwnd, &mut bottom_right) == 0
+        if ClientToScreen(hwnd, &mut top_left) == 0 || ClientToScreen(hwnd, &mut bottom_right) == 0
         {
             return Err(format!(
                 "Could not map viewer client area to screen: {}",
@@ -1188,8 +1187,7 @@ fn paint_loading_art_band(
     // changing client area. The expensive image crop is rebuilt only after the
     // user stops dragging; this GDI stretch keeps every intermediate frame filled.
     let source_top = (top as u64 * art.height as u64 / height as u64) as i32;
-    let source_bottom = ((bottom as u64 * art.height as u64 + height as u64 - 1)
-        / height as u64)
+    let source_bottom = ((bottom as u64 * art.height as u64 + height as u64 - 1) / height as u64)
         .min(art.height as u64) as i32;
     let source_rows = (source_bottom - source_top).max(1);
     unsafe {
@@ -1512,9 +1510,8 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
     // Do not recreate a screen-sized GDI bitmap for every intermediate drag
     // size. Reuse it while it fits, otherwise paint directly until the
     // debounced resize is complete and one correctly sized buffer can be made.
-    let fits_current = buffer.memory_dc != 0
-        && buffer.width >= width as i32
-        && buffer.height >= height as i32;
+    let fits_current =
+        buffer.memory_dc != 0 && buffer.width >= width as i32 && buffer.height >= height as i32;
     let fresh_surface = if resizing {
         false
     } else {
@@ -1977,13 +1974,12 @@ impl LoadingWindow {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
-            let (resize_request_tx, resize_request_rx) =
-                std::sync::mpsc::sync_channel::<(
-                    u32,
-                    u32,
-                    std::sync::Arc<image::RgbaImage>,
-                    String,
-                )>(1);
+            let (resize_request_tx, resize_request_rx) = std::sync::mpsc::sync_channel::<(
+                u32,
+                u32,
+                std::sync::Arc<image::RgbaImage>,
+                String,
+            )>(1);
             let (resize_result_tx, resize_result_rx) =
                 std::sync::mpsc::channel::<(u32, u32, Result<LoadingArt, String>)>();
             let _resize_worker = std::thread::Builder::new()
@@ -2084,7 +2080,9 @@ impl LoadingWindow {
                         if let Some(mut guard) = lock_loading_state() {
                             if let Some(state) = guard.as_mut() {
                                 state.resize_in_flight = false;
-                                if let std::sync::mpsc::TrySendError::Full((width, height, _, _)) = error {
+                                if let std::sync::mpsc::TrySendError::Full((width, height, _, _)) =
+                                    error
+                                {
                                     state.pending_resize =
                                         Some((width, height, std::time::Instant::now()));
                                 } else {
