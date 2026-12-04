@@ -284,7 +284,7 @@ mod gpu {
         moon_right: [f32; 4],
         moon_up: [f32; 4],
         moon_map_center: [f32; 4],
-        map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
+        map_data: [f32; 4], // light-map coverage, light-map depth, fog start distance, max shaft view distance
         fog: [f32; 4],      // density, top height, visibility contrast, max view distance
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
@@ -1257,7 +1257,7 @@ mod gpu {
                         settings.canopy_fog_start_distance,
                         effective_fog_distance(settings.canopy_fog_distance, frame.far),
                     ),
-                    0.0,
+                    frame.far.max(0.0).min(SHAFT_MAX_DISTANCE),
                 ],
                 fog: [
                     if settings.canopy_fog_enabled {
@@ -1910,17 +1910,18 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let far_h = fog.inv_view_projection * vec4<f32>(ndc, 0.0001, 1.0);
     let far_world = far_h.xyz / max(abs(far_h.w), 1e-5) * sign(far_h.w);
     let ray_dir = normalize(far_world - fog.eye.xyz);
-    var max_distance = min(fog.fog.w, 4096.0);
+    var max_distance = min(fog.map_data.w, 4096.0);
     if depth > 0.0 {
         let world_h = fog.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
         let world = world_h.xyz / max(abs(world_h.w), 1e-5) * sign(world_h.w);
         max_distance = min(max_distance, distance(world, fog.eye.xyz));
     }
     max_distance = max(max_distance, 0.0);
-    // Fog starts at a user-controlled distance from the camera, not at the
-    // camera plane. This keeps nearby/foreground objects crisp and unobscured.
-    let start_distance = clamp(fog.map_data.z, 0.0, max_distance);
-    if max_distance <= start_distance {
+    // The shaft volume reaches to the visible surface/far plane. Fog's own
+    // start/end controls gate only fog extinction, never the direct shafts.
+    let fog_end_distance = clamp(fog.fog.w, 0.0, max_distance);
+    let fog_start_distance = clamp(fog.map_data.z, 0.0, fog_end_distance);
+    if max_distance <= 0.0 {
         textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -1928,7 +1929,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
-    var previous_t = start_distance;
+    var previous_t = 0.0;
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
     var shaft_transmittance = 1.0;
@@ -1951,14 +1952,13 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     for (var step = 0u; step < steps; step = step + 1u) {
         let u = (f32(step) + jitter) / f32(steps);
-        let t = start_distance
-            + (max_distance - start_distance) * pow(clamp(u, 0.0, 1.0), 1.65);
+        let t = max_distance * pow(clamp(u, 0.0, 1.0), 1.65);
         let segment = max(t - previous_t, 0.0);
         previous_t = t;
         let world = fog.eye.xyz + ray_dir * t;
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let noise = hash_noise(world, fog.quality.x);
-        let density = fog.fog.x * height * noise;
+        let density = select(0.0, fog.fog.x * height * noise, t >= fog_start_distance && t <= fog_end_distance);
         let shaft_density = select(0.0, 0.0008 * height * noise, shaft_enabled);
         if density <= 1e-6 && shaft_density <= 1e-6 { continue; }
         // Ambient/environment scattering belongs only to the fog layer.
@@ -2383,6 +2383,8 @@ mod tests {
     fn direct_shafts_do_not_contribute_to_fog_extinction_or_alpha() {
         let shader = gpu::CANOPY_SHADER;
         assert!(shader.contains("let shaft_density = select(0.0, 0.0008 * height * noise, shaft_enabled);"));
+        assert!(shader.contains("t >= fog_start_distance && t <= fog_end_distance"));
+        assert!(shader.contains("let t = max_distance * pow(clamp(u, 0.0, 1.0), 1.65);"));
         assert!(shader.contains("shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation) * shaft_source;"));
         assert!(shader.contains("vec4<f32>(scatter + shaft_scatter, transmittance)"));
         assert!(shader.contains("Alpha contains fog opacity only"));
