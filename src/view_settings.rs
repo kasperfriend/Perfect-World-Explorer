@@ -76,7 +76,6 @@ impl MinimapShape {
     }
 }
 
-
 /// How much work the viewer performs while its window is not focused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BackgroundActivity {
@@ -1659,7 +1658,10 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
     }
     #[test]
     fn background_activity_defaults_to_reduced_and_round_trips() {
-        assert_eq!(ViewSettings::default().background_activity, BackgroundActivity::Reduced);
+        assert_eq!(
+            ViewSettings::default().background_activity,
+            BackgroundActivity::Reduced
+        );
         assert_eq!(BackgroundActivity::Full.interval(), None);
         assert_eq!(
             BackgroundActivity::Reduced.interval(),
