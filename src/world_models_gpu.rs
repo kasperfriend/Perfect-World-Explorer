@@ -43,6 +43,47 @@ struct Producer {
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProducerActivationKey {
+    view: [u32; 3],
+    resident_bounds: Option<[u32; 4]>,
+    night: u32,
+    producers: usize,
+}
+
+impl ProducerActivationKey {
+    fn new(
+        view: Option<(f32, f32, f32)>,
+        resident_bounds: Option<[f32; 4]>,
+        night: f32,
+        producers: usize,
+    ) -> Self {
+        let (x, z, radius) = view.unwrap_or((0., 0., -1.));
+        Self {
+            view: [x.to_bits(), z.to_bits(), radius.to_bits()],
+            resident_bounds: resident_bounds.map(|bounds| bounds.map(f32::to_bits)),
+            night: night.to_bits(),
+            producers,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProducerAttenuationKey {
+    eye: [u32; 3],
+    distance: u32,
+    producers: usize,
+}
+
+impl ProducerAttenuationKey {
+    fn new(eye: [f32; 3], distance: f32, producers: usize) -> Self {
+        Self {
+            eye: eye.map(f32::to_bits),
+            distance: distance.to_bits(),
+            producers,
+        }
+    }
+}
 
 /// `FadeGFX`'s transition length: `SetAlphaTransition(max_alpha * fAlpha, 3000)`
 /// over three seconds, `EC_ManOrnament.cpp:961-966`.
@@ -617,6 +658,16 @@ pub struct World {
     /// pass needs anyway.
     terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
     producers: Vec<Producer>,
+    /// Model-event hooks can move producer positions after every pose update.
+    /// Hook-free scene placements keep their activation result until the view,
+    /// resident window, day/night state or producer set changes.
+    has_hooked_producers: bool,
+    producer_activation_key: Option<ProducerActivationKey>,
+    /// Only scene effects currently carry attenuation; model-event producers
+    /// keep authored alpha. Indices avoid scanning every non-attenuating event.
+    attenuating_producers: Vec<usize>,
+    attenuation_key: Option<ProducerAttenuationKey>,
+    attenuation_settled: bool,
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
     effects: Option<gfx_effect_gpu::Draw>,
@@ -811,6 +862,11 @@ impl World {
             owners: gfx_owner::Manager::new(),
             terrain: None,
             producers: Vec::new(),
+            has_hooked_producers: false,
+            producer_activation_key: None,
+            attenuating_producers: Vec::new(),
+            attenuation_key: None,
+            attenuation_settled: false,
             effects: None,
             effect_trace_printed: false,
             effect_quads: Vec::new(),
@@ -1062,6 +1118,7 @@ impl World {
                 // A fresh root starts where `LoadGFXFromFile` + `FadeGFX(true)`
                 // leave it: at zero alpha, three seconds from full, or at full
                 // alpha when the record says it never attenuates.
+                let producer_index = self.producers.len();
                 self.producers.push(Producer {
                     identity,
                     valid_time: Some(effect.valid_time),
@@ -1071,6 +1128,10 @@ impl World {
                     active: false,
                     fade: if effect.attenuation { 0. } else { 1. },
                 });
+                if effect.attenuation {
+                    self.attenuating_producers.push(producer_index);
+                }
+                self.producer_activation_key = None;
                 installed += 1;
             }
         }
@@ -1179,6 +1240,7 @@ impl World {
                     self.reported.push(format!("{described}: {error}"));
                     continue;
                 }
+                self.has_hooked_producers |= record.is_some();
                 self.producers.push(Producer {
                     identity,
                     valid_time: None,
@@ -1192,6 +1254,7 @@ impl World {
                         local,
                     }),
                 });
+                self.producer_activation_key = None;
                 installed += 1;
             }
         }
@@ -1335,27 +1398,43 @@ impl World {
         if self.producers.is_empty() {
             return;
         }
-        let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
-        let bounds = self.resident_bounds;
-        let mut census = [0usize; 4];
-        let owners = &mut self.owners;
-        for producer in &mut self.producers {
-            let dx = producer.position[0] - x;
-            let dz = producer.position[2] - z;
-            let near = dx * dx + dz * dz <= radius * radius;
-            let resident = cutoff_residency::contains(bounds, producer.position);
-            let visible = match producer.valid_time {
-                Some(mode) => crate::scene::effect_visible(mode, night),
-                None => true,
-            };
-            crate::effect_census::record(&mut census, near, resident, visible);
-            let active = near && resident && visible;
-            if producer.active != active {
-                producer.active = active;
-                owners.set_active(producer.identity, active);
+        let key = ProducerActivationKey::new(
+            self.view,
+            self.resident_bounds,
+            night,
+            self.producers.len(),
+        );
+        // Only hook-free producers have fixed world positions. A cache hit
+        // proves every activation gate and the census are unchanged; owners do
+        // not need another O(producer-count) distance/bounds walk this frame.
+        if self.has_hooked_producers || self.producer_activation_key != Some(key) {
+            let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
+            let bounds = self.resident_bounds;
+            let mut census = [0usize; 4];
+            let owners = &mut self.owners;
+            for producer in &mut self.producers {
+                let dx = producer.position[0] - x;
+                let dz = producer.position[2] - z;
+                let near = dx * dx + dz * dz <= radius * radius;
+                let resident = cutoff_residency::contains(bounds, producer.position);
+                let visible = match producer.valid_time {
+                    Some(mode) => crate::scene::effect_visible(mode, night),
+                    None => true,
+                };
+                crate::effect_census::record(&mut census, near, resident, visible);
+                let active = near && resident && visible;
+                if producer.active != active {
+                    producer.active = active;
+                    owners.set_active(producer.identity, active);
+                }
             }
+            self.census = census;
+            self.producer_activation_key = if self.has_hooked_producers {
+                None
+            } else {
+                Some(key)
+            };
         }
-        self.census = census;
         self.apply_attenuation(delta_ms, eye);
     }
     /// Ramp every attenuating root's alpha toward "visible inside the retail
@@ -1381,32 +1460,47 @@ impl World {
     /// stored, and nothing else in the frame writes it back, so returning early
     /// here would hold that root invisible for the rest of the session.
     fn apply_attenuation(&mut self, delta_ms: u32, eye: [f32; 3]) {
-        let off = self.effect_distance <= 0.;
         let distance = self.effect_distance;
-        let owners = &mut self.owners;
-        let counters = &self.counters;
-        for producer in self
-            .producers
-            .iter_mut()
-            .filter(|producer| producer.attenuation)
-        {
+        let key = ProducerAttenuationKey::new(
+            eye,
+            distance,
+            self.attenuating_producers.len(),
+        );
+        let off = distance <= 0.;
+        if self.attenuation_settled && self.attenuation_key == Some(key) {
             if off {
-                if producer.fade != 1. {
-                    producer.fade = 1.;
-                    owners.set_attenuation(producer.identity, 1.);
-                }
-                counters
+                self.counters
                     .producer_attenuation_off_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
+                    .fetch_add(self.attenuating_producers.len(), Ordering::Relaxed);
             }
-            let target = attenuation_target(distance, producer.position, eye);
+            return;
+        }
+
+        let owners = &mut self.owners;
+        let mut settled = true;
+        for &index in &self.attenuating_producers {
+            let producer = &mut self.producers[index];
+            let target = if off {
+                1.
+            } else {
+                attenuation_target(distance, producer.position, eye)
+            };
             let next = attenuation_step(producer.fade, target, delta_ms);
             if producer.fade != next {
                 producer.fade = next;
                 owners.set_attenuation(producer.identity, next);
             }
+            if producer.fade != target {
+                settled = false;
+            }
+            if off {
+                self.counters
+                    .producer_attenuation_off_skips
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
+        self.attenuation_key = Some(key);
+        self.attenuation_settled = settled;
     }
     pub fn update(
         &mut self,
@@ -1438,10 +1532,7 @@ impl World {
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
-            let has_hooked_producers = self
-                .producers
-                .iter()
-                .any(|producer| producer.hook.is_some());
+            let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
             self.advance_poses(delta_ms, has_hooked_producers);
             // 2. Hook-attached producers resolve their parent from those poses
