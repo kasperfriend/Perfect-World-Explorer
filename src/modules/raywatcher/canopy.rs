@@ -325,6 +325,31 @@ mod gpu {
         }
     }
 
+    /// Keep a light-space map anchored in world space while the camera moves
+    /// inside its useful footprint. Re-centering on every quality refresh made
+    /// distant shaft occluders swim even though the underlying scene was static.
+    fn light_map_candidate(
+        previous: Option<LightMapTransform>,
+        eye: Vec3,
+        direction: Vec3,
+        force_recenter: bool,
+    ) -> (LightMapTransform, bool) {
+        let direction_basis = light_map_transform(Vec3::ZERO, direction);
+        let recenter = force_recenter
+            || previous.map_or(true, |old| {
+                let offset = eye - old.center;
+                let x = offset.dot(direction_basis.right).abs();
+                let y = offset.dot(direction_basis.up).abs();
+                let limit = SHAFT_MAP_COVERAGE * 0.30;
+                x > limit || y > limit
+            });
+        let center = match previous {
+            Some(old) if !recenter => old.center,
+            _ => eye,
+        };
+        (light_map_transform(center, direction), recenter)
+    }
+
     #[cfg(test)]
     mod light_map_transform_tests {
         use super::*;
@@ -357,6 +382,48 @@ mod gpu {
             let basis = light_map_transform(Vec3::ZERO, Vec3::Y);
             assert!(basis.right.distance(Vec3::NEG_Z) < 1e-5);
             assert!(basis.up.distance(Vec3::X) < 1e-5);
+        }
+
+        #[test]
+        fn light_map_anchor_does_not_follow_small_camera_motion() {
+            let first = light_map_transform(Vec3::ZERO, Vec3::Y);
+            let (next, recentered) =
+                light_map_candidate(Some(first), Vec3::new(120.0, 0.0, 80.0), Vec3::Y, false);
+            assert!(!recentered);
+            assert_eq!(next.center, Vec3::ZERO);
+        }
+
+        #[test]
+        fn light_map_recenters_only_after_leaving_its_footprint() {
+            let first = light_map_transform(Vec3::ZERO, Vec3::Y);
+            let within = light_map_candidate(
+                Some(first),
+                Vec3::new(SHAFT_MAP_COVERAGE * 0.29, 0.0, 0.0),
+                Vec3::Y,
+                false,
+            );
+            assert!(!within.1);
+            assert_eq!(within.0.center, Vec3::ZERO);
+
+            let outside = light_map_candidate(
+                Some(first),
+                Vec3::new(SHAFT_MAP_COVERAGE * 0.31, 0.0, 0.0),
+                Vec3::Y,
+                false,
+            );
+            assert!(outside.1);
+            assert_eq!(outside.0.center, Vec3::new(SHAFT_MAP_COVERAGE * 0.31, 0.0, 0.0));
+        }
+
+        #[test]
+        fn light_map_direction_can_update_without_moving_its_anchor() {
+            let first = light_map_transform(Vec3::ZERO, Vec3::Y);
+            let direction = Vec3::new(0.2, 0.97, 0.0).normalize();
+            let (next, recentered) =
+                light_map_candidate(Some(first), Vec3::new(100.0, 20.0, 50.0), direction, false);
+            assert!(!recentered);
+            assert_eq!(next.center, first.center);
+            assert!(next.direction.distance(direction) < 1e-5);
         }
     }
 
@@ -1183,12 +1250,10 @@ mod gpu {
             let eye = frame.eye;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
-            let sun_candidate = light_map_transform(eye, sun_dir);
-            let moon_candidate = light_map_transform(eye, moon_dir);
-            let moved_far = self
+            let camera_teleported = self
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
-            let force_map_refresh = self.previous_eye.is_none() || moved_far;
+            let force_map_refresh = self.previous_eye.is_none() || camera_teleported;
             let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
@@ -1201,14 +1266,26 @@ mod gpu {
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            let sun_refresh = self.sun_map_transform.is_none()
+            let (sun_candidate, sun_recenter) = light_map_candidate(
+                self.sun_map_transform,
+                eye,
+                sun_dir,
+                force_map_refresh || self.last_sun_refresh.is_none(),
+            );
+            let (moon_candidate, moon_recenter) = light_map_candidate(
+                self.moon_map_transform,
+                eye,
+                moon_dir,
+                force_map_refresh || self.last_moon_refresh.is_none(),
+            );
+            let sun_refresh = sun_recenter
                 || should_refresh_map(
                     frame.frame,
                     self.last_sun_refresh,
                     force_map_refresh,
                     quality.sun_refresh_frames(),
                 );
-            let moon_refresh = self.moon_map_transform.is_none()
+            let moon_refresh = moon_recenter
                 || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
@@ -1307,7 +1384,8 @@ mod gpu {
 
             let history_read = self.history_index;
             let history_write = 1 - history_read;
-            let camera_reset = frame.history_valid == 0 || moved_far;
+            let camera_reset =
+                frame.history_valid == 0 || camera_teleported || sun_recenter || moon_recenter;
             let history_valid =
                 self.previous_view_projection.is_some() && !camera_reset && !celestial_changed;
             let previous_vp = self

@@ -480,8 +480,8 @@ pub struct GbufPrepParams {
 }
 
 /// CPU mirror of [`GBUF_PREP_SHADER`]'s tolerance-aware water-plane classification.
-const WATER_BOUNDS_TOLERANCE: f32 = 1.0;
-const WATER_HEIGHT_TOLERANCE: f32 = 1.0;
+const WATER_BOUNDS_TOLERANCE: f32 = 0.25;
+const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
 
 pub fn classify_surface_roughness(
     normal: glam::Vec3,
@@ -556,8 +556,8 @@ struct PrepParams {
 @group(0) @binding(4) var out_norm: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var out_raster: texture_storage_2d<rgba16float, write>;
 
-const WATER_BOUNDS_TOLERANCE: f32 = 1.0;
-const WATER_HEIGHT_TOLERANCE: f32 = 1.0;
+const WATER_BOUNDS_TOLERANCE: f32 = 0.25;
+const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
 
 fn reconstruct_pos(px: vec2<i32>, z: f32, render: vec2<f32>) -> vec3<f32> {
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / render;
@@ -6851,19 +6851,19 @@ mod phase_r1_tests {
         // Small reconstruction drift at the plane edge must not punch a stripe
         // through the water. The CPU and WGSL use the same one-world-unit tolerance.
         assert_eq!(
-            classify_surface_roughness(flat_normal, glam::Vec3::new(101.0, 10.9, 0.0), &water),
+            classify_surface_roughness(flat_normal, glam::Vec3::new(100.2, 10.2, 0.0), &water),
             0.06
         );
         assert_eq!(
-            classify_surface_roughness(flat_normal, glam::Vec3::new(102.1, 10.0, 0.0), &water),
+            classify_surface_roughness(flat_normal, glam::Vec3::new(100.3, 10.0, 0.0), &water),
             0.92
         );
         assert_eq!(
-            classify_surface_roughness(flat_normal, glam::Vec3::new(0.0, 11.1, 0.0), &water),
+            classify_surface_roughness(flat_normal, glam::Vec3::new(0.0, 10.3, 0.0), &water),
             0.92
         );
-        assert!(GBUF_PREP_SHADER.contains("const WATER_BOUNDS_TOLERANCE: f32 = 1.0;"));
-        assert!(GBUF_PREP_SHADER.contains("const WATER_HEIGHT_TOLERANCE: f32 = 1.0;"));
+        assert!(GBUF_PREP_SHADER.contains("const WATER_BOUNDS_TOLERANCE: f32 = 0.25;"));
+        assert!(GBUF_PREP_SHADER.contains("const WATER_HEIGHT_TOLERANCE: f32 = 0.25;"));
         assert_eq!(
             classify_surface_roughness(slope_normal, glam::Vec3::new(0.0, 10.0, 0.0), &water),
             0.92
