@@ -248,7 +248,6 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
                 // Ground areas get their final height from the target client's
                 // terrain at runtime; box areas retain their sampled Y.
                 if area.area_type != 1 { position[1] = area.position[1]; }
-                position[1] += generator.ground_offset;
                 output.spawns.push(ImportedSpawn {
                     template_id: generator.template_id, model_fingerprint: 0, position, direction: area.direction,
                     area_center: area.position, area_extents: area.extents,
