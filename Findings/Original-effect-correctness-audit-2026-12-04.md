@@ -124,4 +124,6 @@ The current branch additionally restores the native sky-sphere X/Y angle accumul
 
 The flare shader now places each of its 15 atlas ghosts using the recovered signed per-sprite axis-offset table, rather than evenly interpolating between the sun and screen centre. The size and UV tables remain intact. This is a narrower parity improvement, not a complete flare port: the exact viewport metric, native camera-view direction input, 54-point occlusion mask and off-screen accumulation/band-object pass remain open. No original-client visual comparison was possible in this environment.
 
+The previous flare shader also carried an unused 1×1 depth texture and a six-sample placeholder whose `|| true` fallback always returned fully visible. That was not native occlusion and performed no scene-depth rejection. The placeholder texture, sampler, rebinding method and guessed taps have been removed; the visible result is unchanged and the flare weight is explicitly the sun visibility fade. The native 54-point mask, accumulation target and band-object pass remain unimplemented rather than represented by a fake depth path.
+
 The trail ResetLoopEnd fix remains intentionally scoped to the element-152 trail class. The ribbon, child and emitter overrides have different native implementations and caller gates; they are not inferred from the trail behaviour.
