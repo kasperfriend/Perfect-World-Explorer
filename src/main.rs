@@ -5092,7 +5092,7 @@ fn main() {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             // A handoff child does not own the top-level host;
                             // the original renderer continues to pump it.
-                            if viewer_mode
+                            if host_window != 0
                                 && ((!host_child && !windows_setup::pump_host_messages())
                                     || !windows_setup::host_window_exists(host_window))
                             {
