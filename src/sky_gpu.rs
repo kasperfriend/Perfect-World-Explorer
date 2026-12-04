@@ -125,9 +125,6 @@ pub struct SkyFrame {
     /// (the angle only advances when the descriptor's third slot is non-zero,
     /// and it is zero). Both numbers are `x` and `y` here.
     pub drift: [f32; 2],
-    /// Two-axis rotation of the surrounding sky sphere; celestial billboards
-    /// remain in their independently recovered world directions.
-    pub sphere_angles: [f32; 2],
 }
 
 impl Default for SkyFrame {
@@ -142,7 +139,6 @@ impl Default for SkyFrame {
             tint: [1.0; 3],
             disc_brightness: DISC_BRIGHTNESS,
             drift: [0.0; 2],
-            sphere_angles: [0.0; 2],
         }
     }
 }
@@ -171,10 +167,6 @@ struct Uniform {
     /// of one pixel (`2 / height`, used for flare sprites), and `w` the
     /// viewer's roof texture-matrix scale.
     sky: [f32; 4],
-    /// `xy` the inverse X/Y rotation of the sky sphere in radians. This is
-    /// separate from the roof texture matrix: the sphere rotates, while its
-    /// celestial overlays keep their independently computed directions.
-    sphere_rot: [f32; 4],
 }
 
 pub struct SkyGpu {
@@ -278,7 +270,7 @@ pub(crate) fn glow_lookup_center(disc: &image::RgbaImage, glow: &image::RgbaImag
 }
 
 pub(crate) const SHADER: &str = r#"
-struct Params {inv:mat4x4<f32>,time:vec4<f32>,celestial:vec4<f32>,celestial2:vec4<f32>,background:vec4<f32>,tint:vec4<f32>,sets:vec4<f32>,glow_center:vec4<f32>,moon_glow:vec4<f32>,skyrot:vec4<f32>,sphere_rot:vec4<f32>};
+struct Params {inv:mat4x4<f32>,time:vec4<f32>,celestial:vec4<f32>,celestial2:vec4<f32>,background:vec4<f32>,tint:vec4<f32>,sets:vec4<f32>,glow_center:vec4<f32>,moon_glow:vec4<f32>,skyrot:vec4<f32>};
 // Recovered `CECSunMoon::Init` templates: world units in the disc plane at
 // distance 100. Mirrors `sky_celestial::SUN_HALF_EXTENT` and friends.
 const SUN_HALF:f32=10.0;
@@ -359,14 +351,6 @@ fn cap_uv(d:vec3<f32>)->vec2<f32>{
  let dy=clamp(d.y,0.0,1.0);
  let t=-47.685848*dy+sqrt(226.05995+2273.93991*dy*dy);
  return vec2<f32>(0.5)+d.xz*(t/30.070580);
-}
-fn sky_local(d:vec3<f32>,angles:vec2<f32>)->vec3<f32>{
- let ay=-angles.y;
- let cy=cos(ay);let sy=sin(ay);
- let yrot=vec3<f32>(cy*d.x+sy*d.z,d.y,-sy*d.x+cy*d.z);
- let ax=-angles.x;
- let cx=cos(ax);let sx=sin(ax);
- return vec3<f32>(yrot.x,cx*yrot.y-sx*yrot.z,sx*yrot.y+cx*yrot.z);
 }
 fn sample_sky(d:vec3<f32>,base:i32,bg:vec3<f32>,tint:vec3<f32>)->vec4<f32>{
  let tn=clamp(tint,vec3<f32>(0.0),vec3<f32>(1.0));
@@ -527,81 +511,6 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
 // of that block's six dwords is the metric is the one value still unpinned - it
 // is the fifth (`[esp+0x290]`) - so the viewer takes the viewport height, the
 // reading that keeps the largest sprite a little over twice the sun disc.
-fn flare_size(i:i32)->f32{
- if i==0 {return 0.06;} if i==1 {return 0.45;} if i==2 {return 0.35;}
- if i==3 {return 0.04;} if i==4 {return 0.09;} if i==5 {return 0.05;}
- if i==6 {return 0.04;} if i==7 {return 0.015;} if i==8 {return 0.02;}
- if i==9 {return 0.07;} if i==10 {return 0.12;} if i==11 {return 0.03;}
- if i==12 {return 0.03;} if i==13 {return 0.15;} return 0.30;
-}
-fn flare_offset(i:i32)->f32{
- if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}
- if i==3 {return 40.0;} if i==4 {return 25.0;} if i==5 {return 20.0;}
- if i==6 {return 10.0;} if i==7 {return 4.0;} if i==8 {return -2.5;}
- if i==9 {return -4.0;} if i==10 {return -4.4;} if i==11 {return -4.5;}
- if i==12 {return -6.2;} if i==13 {return -8.0;} return -9.0;
-}
-fn flare_uv_origin(i:i32)->vec2<f32>{
- if i==0 {return vec2<f32>(0.75,0.25);} if i==1 {return vec2<f32>(0.25,0.5);}
- if i==2 {return vec2<f32>(0.5,0.5);} if i==3 {return vec2<f32>(0.0,0.0);}
- if i==4 {return vec2<f32>(0.25,0.0);} if i==5 {return vec2<f32>(0.0,0.0);}
- if i==6 {return vec2<f32>(0.5,0.0);} if i==7 {return vec2<f32>(0.75,0.0);}
- if i==8 {return vec2<f32>(0.75,0.0);} if i==9 {return vec2<f32>(0.5,0.0);}
- if i==10 {return vec2<f32>(0.5,0.0);} if i==11 {return vec2<f32>(0.5,0.0);}
- if i==12 {return vec2<f32>(0.0,0.5);} if i==13 {return vec2<f32>(0.25,0.25);}
- return vec2<f32>(0.5,0.25);
-}
-fn flare_uv_size(i:i32)->f32{
- if i==2 {return 0.5;} return 0.25;
-}
-fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,ring:i32)->vec3<f32>{
- if weight<=0.0 {return color;}
- // `glow_center.zw` is the painted disc's centre: the host already dropped
- // the emitted point by the quad's half extent (`flare_anchor`), because the
- // recovered template hangs `half` below the point it is emitted from.
- let sun=p.glow_center.zw;
- // Native `0x4b6270` (`add ebx,0xc0` per sprite, `cmp ebp,0x3c` for 15) reads
- // one integer viewport metric and stores each sprite's size as
- // `size[i] * metric`. The exact host metric dword is not yet identified, so
- // this implementation provisionally uses viewport height `h`. Each signed
- // `flare_offset(i)` is already a pixel distance and is applied once, without
- // another factor of two. The recovered view-direction input to `0x450b30`
- // is also not yet pinned; `dir_pix` currently uses the line from the sun to
- // screen centre. All screen-space work below is done in pixels so non-square
- // viewports keep that provisional line direction aspect-correct.
- // `sun` and `ndc` are in NDC (-1..1).
- let px=p.skyrot.z;
- let h=2.0/px;
- let vp_w=h*aspect;
- let sun_pix=vec2<f32>(sun.x*0.5+0.5, sun.y*0.5+0.5)*vec2<f32>(vp_w,h);
- let centre_pix=vec2<f32>(vp_w,h)*0.5;
- let to_centre=centre_pix - sun_pix;
- let dir_pix=select(vec2<f32>(0.0,-1.0), normalize(to_centre), length(to_centre)>1e-6);
- let ndc_pix=vec2<f32>(ndc.x*0.5+0.5, ndc.y*0.5+0.5)*vec2<f32>(vp_w,h);
- var out=color;
- // The sunflare bitmap is the bright sprite at the optical axis. The 4x4
- // flares atlas below supplies the separate ghost sprites along that axis.
- let sunflare_half=0.16*h;
- let sunflare_q=(ndc_pix-sun_pix)/max(sunflare_half,1e-6);
- if abs(sunflare_q.x)<=1.0 && abs(sunflare_q.y)<=1.0 {
-  let sunflare_uv=sunflare_q*0.5+vec2<f32>(0.5);
-  let sunflare=textureSampleLevel(skies,smp,sunflare_uv,ring,0.);
-  out=clamp(out+sunflare.rgb*sunflare.a*(weight*disc_brightness())*p.tint.rgb*0.65,vec3<f32>(0.),vec3<f32>(1.));
- }
- for(var i:i32=0;i<15;i=i+1){
-  // The native builder places each sprite at sun_screen + direction *
-  // axis_offset[i]. These are signed pixel offsets, not an evenly spaced
-  // interpolation along the screen-centre line.
-  let c_pix = sun_pix + dir_pix * flare_offset(i);
-  let half_pix=flare_size(i)*h;
-  let q=(ndc_pix - c_pix)/max(half_pix,1e-6);
-  if abs(q.x)>1.0 || abs(q.y)>1.0 {continue;}
-  let uv=flare_uv_origin(i)+vec2<f32>(q.x*0.5+0.5,q.y*0.5+0.5)*flare_uv_size(i);
-  let tex=textureSampleLevel(skies,smp,uv,flare,0.);
-  out=clamp(out+tex.rgb*tex.a*(weight*disc_brightness())*p.tint.rgb,vec3<f32>(0.0),vec3<f32>(1.0));
- }
- return out;
-}
 @fragment fn fs(i:O)->@location(0) vec4<f32>{
  let v=p.inv*vec4<f32>(i.clip,1.,1.);let d=normalize(v.xyz/v.w);
  // Layers 0..8 are the three `sky.lst` sets (clear, overcast, sunset);
@@ -613,10 +522,10 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  let base=i32(clamp(p.sets.x,0.,2.))*3;
  let incoming=i32(clamp(p.sets.y,0.,2.))*3;
  let swap=clamp(p.sets.z,0.,1.);
- let sky_d=sky_local(d,p.sphere_rot.xy);
- var sky=sample_sky(sky_d,base,p.background.rgb,p.tint.rgb);
+ let sky_ray=d;
+ var sky=sample_sky(sky_ray,base,p.background.rgb,p.tint.rgb);
  if swap>0. && incoming!=base {
-  let other=sample_sky(sky_d,incoming,p.background.rgb,p.tint.rgb);
+  let other=sample_sky(sky_ray,incoming,p.background.rgb,p.tint.rgb);
   sky=vec4<f32>(mix(sky.rgb,other.rgb,swap),mix(sky.a,other.a,swap));
  }
  var color=mix(p.background.rgb,sky.rgb,clamp(sky.a,0.,1.));
@@ -636,12 +545,6 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  if d.y > 0.0 {
   color=celestial(color,d,p.celestial,9,11,night);
   color=celestial(color,d,p.celestial2,10,12,night);
-  // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
-  // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
-  // half extent in NDC; the host has already subtracted it (swelled by the night
-  // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
-  // rather than on the point the quad is emitted from.
-  color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
  }
  return vec4<f32>(color,1.);
 }
@@ -675,22 +578,6 @@ pub const NATIVE_SKY_DRIFT_SCALE: f32 = 8.0;
 /// on every 30 Hz tick (`0x8f14bc` is the tick length), i.e. `rate` per second.
 /// The descriptor's angle slot stays zero, so there is no rotation.
 pub const SKY_DRIFT_RATE: f32 = 0.003;
-
-/// Native `A3DSkySphere` angle rates in radians per second on X and Y.
-pub const SKY_SPHERE_ROTATION_RATE: f32 = 0.018;
-
-/// Advance the sphere's native angle accumulators from elapsed milliseconds.
-/// The 1/30 factor in `0x79a0e0` is a tick length, not a per-render-frame
-/// increment, so the same rate is preserved at any frame rate.
-pub fn advance_sky_sphere_angles(mut angles: [f32; 2], delta_ms: f32) -> [f32; 2] {
-    if !delta_ms.is_finite() || delta_ms <= 0.0 {
-        return angles;
-    }
-    let step = SKY_SPHERE_ROTATION_RATE * (delta_ms / 1000.0);
-    angles[0] += step;
-    angles[1] += step;
-    angles
-}
 
 /// The vertical field of view `update` builds its projection with.
 pub(crate) const FOV_DEGREES: f32 = 70.;
@@ -1033,11 +920,7 @@ impl SkyGpu {
                             if glow_layers[1] { 1. } else { 0. },
                             0.,
                         ],
-                        // No rotation until `begin_frame` uploads the first frame:
-                        // the sphere's angles start at zero in the client too
-                        // (`0x7995e0` clears +0x10..+0x18).
                         sky: [0.; 4],
-                        sphere_rot: [0.; 4],
                     }),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 }),
@@ -1238,7 +1121,6 @@ impl SkyGpu {
                 2. / h.max(1) as f32,
                 SKY_DRIFT_SCALE,
             ],
-            sphere_rot: [frame.sphere_angles[0], frame.sphere_angles[1], 0., 0.],
         };
         queue.write_buffer(
             if reflected {
@@ -1260,10 +1142,9 @@ impl SkyGpu {
     pub fn shine_texture_present(&self, sun: bool) -> bool {
         self.glow_layers[usize::from(!sun)]
     }
-    /// Whether the two flare-chain sprites (`sunflare.bmp`, `flares.bmp`)
-    /// decoded. The chain is drawn only when both are present.
+    /// The unverified lens-flare projection/occlusion path is intentionally disabled.
     pub fn flare_texture_present(&self) -> bool {
-        self.glow_layers[2] && self.glow_layers[3]
+        false
     }
     /// `sky_id_day` resolved through `sky.lst`.
     pub fn day_set(&self) -> usize {
@@ -1336,7 +1217,6 @@ impl SkyGpu {
                 2. / h.max(1) as f32,
                 SKY_DRIFT_SCALE,
             ],
-            sphere_rot: [frame.sphere_angles[0], frame.sphere_angles[1], 0., 0.],
         };
         queue.write_buffer(&self.normal_buf, 0, bytemuck::bytes_of(&uniform));
     }
@@ -1609,13 +1489,11 @@ mod reflection_tests {
         assert!(SHADER.contains("shine_ramp("));
         assert!(SHADER.contains("if strength>0.0 && el>SUN_SHINE_HORIZON"));
         assert!(SHADER.contains("if d.y > 0.0 {"));
-        assert!(SHADER.contains("color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(SHADER.contains("p.moon_glow.z>0.5"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
         assert!(SHADER.contains("flare_chain("));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,sunflare_uv,ring,0.)"));
-        assert!(SHADER.contains("textureSampleLevel(skies,smp,uv,flare,0.)"));
     }
 
     #[test]
@@ -1675,22 +1553,11 @@ mod reflection_tests {
     }
 
     #[test]
-    fn flare_uses_native_signed_axis_offsets_and_atlas_tables() {
-        // 0x4b6270's 15 entries; the non-monotonic signs are important:
-        // several ghosts sit on the far side of the sun, not in a uniform row
-        // from the sun to the viewport centre.
-        assert!(SHADER
-            .contains("if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}"));
-        assert!(SHADER.contains("if i==7 {return 4.0;}"));
-        assert!(SHADER.contains("if i==8 {return -2.5;}"));
-        assert!(SHADER.contains("if i==9 {return -4.0;}"));
-        assert!(SHADER.contains("if i==13 {return -8.0;} return -9.0;"));
-        assert!(SHADER.contains("fn flare_offset(i:i32)->f32"));
-        assert!(SHADER.contains("let c_pix = sun_pix + dir_pix * flare_offset(i);"));
-        assert!(!SHADER.contains("let t = f32(i) * 0.1142857;"));
-        assert!(SHADER.contains("fn flare_size(i:i32)->f32"));
-        assert!(SHADER.contains("fn flare_uv_origin(i:i32)->vec2<f32>"));
-        assert!(SHADER.contains("fn flare_uv_size(i:i32)->f32"));
+    fn unsupported_off_axis_lens_flare_ghosts_are_not_rendered() {
+        assert!(!SHADER.contains("flare_offset"));
+        assert!(!SHADER.contains("flare_size"));
+        assert!(!SHADER.contains("for(var i:i32=0;i<15;i=i+1)"));
+        assert!(!SHADER.contains("flare_chain"));
     }
 
     #[test]
@@ -1698,40 +1565,18 @@ mod reflection_tests {
         let frame = SkyFrame::default();
         assert_eq!(frame.hour, 12.0);
         assert_eq!(frame.night_weight, 0.0);
-        assert_eq!(frame.sphere_angles, [0.0; 2]);
         assert_eq!(crate::sky_time::night_weight(frame.hour), Some(0.0));
     }
 
     #[test]
-    fn sky_sphere_rotation_matches_native_axes_and_is_frame_rate_independent() {
-        let mut at_30_hz = [0.0; 2];
-        for _ in 0..30 {
-            at_30_hz = advance_sky_sphere_angles(at_30_hz, 1000.0 / 30.0);
-        }
-        let mut at_60_hz = [0.0; 2];
-        for _ in 0..60 {
-            at_60_hz = advance_sky_sphere_angles(at_60_hz, 1000.0 / 60.0);
-        }
-        for axis in 0..2 {
-            assert!((at_30_hz[axis] - SKY_SPHERE_ROTATION_RATE).abs() < 1e-6);
-            assert!((at_60_hz[axis] - at_30_hz[axis]).abs() < 1e-6);
-        }
-        assert_eq!(advance_sky_sphere_angles(at_30_hz, 0.0), at_30_hz);
-        assert_eq!(advance_sky_sphere_angles(at_30_hz, f32::NAN), at_30_hz);
-
-        // The recovered lookup is Rx(-ax) * Ry(-ay) * d; celestial overlays
-        // stay on the unrotated view ray.
-        let direction = Vec3::new(0.2, 0.4, 0.8).normalize();
-        let angles = [0.31, 0.17];
-        let rotated = (Mat4::from_rotation_x(-angles[0]) * Mat4::from_rotation_y(-angles[1]))
-            .transform_vector3(direction);
-        assert!(rotated.is_finite());
-        assert!((rotated.length() - 1.0).abs() < 1e-6);
-        assert!(SHADER.contains("fn sky_local(d:vec3<f32>,angles:vec2<f32>)"));
-        assert!(SHADER.contains("let sky_d=sky_local(d,p.sphere_rot.xy);"));
-        assert!(SHADER.contains("color=celestial(color,d,p.celestial,9,11,night);"));
-        assert!(SHADER.contains("flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
+    fn sky_panorama_and_transition_use_the_unrotated_camera_ray() {
+        assert!(!SHADER.contains("sky_local"));
+        assert!(!SHADER.contains("sphere_rot"));
+        assert!(SHADER.contains("var sky=sample_sky(sky_ray,base"));
+        assert!(SHADER.contains("let other=sample_sky(sky_ray,incoming"));
+        assert!(SHADER.contains("color=celestial(color,d,p.celestial"));
     }
+
     fn ray(projection: Mat4, view: Mat4, clip: glam::Vec2, reflected: bool) -> Vec3 {
         let v = sky_inverse(projection, view, reflected) * glam::Vec4::new(clip.x, clip.y, 1., 1.);
         (v.truncate() / v.w).normalize()

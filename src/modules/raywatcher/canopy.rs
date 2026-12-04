@@ -314,18 +314,49 @@ mod gpu {
         } else {
             Vec3::Y
         };
-        let axis = if direction.y.abs() > 0.95 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
-        let right = direction.cross(axis).normalize_or_zero();
-        let up = right.cross(direction).normalize_or_zero();
+        let light_rotation = glam::Quat::from_rotation_arc(Vec3::Y, direction);
+        let right = (light_rotation * Vec3::NEG_Z).normalize_or_zero();
+        let up = (light_rotation * Vec3::X).normalize_or_zero();
         LightMapTransform {
             center,
             direction,
             right,
             up,
+        }
+    }
+
+    #[cfg(test)]
+    mod light_map_transform_tests {
+        use super::*;
+
+        #[test]
+        fn light_basis_is_continuous_across_the_old_vertical_threshold() {
+            let direction_at = |y: f32| {
+                let x = (1.0 - y * y).sqrt();
+                Vec3::new(x, y, 0.0)
+            };
+            let before = light_map_transform(Vec3::ZERO, direction_at(0.9499));
+            let after = light_map_transform(Vec3::ZERO, direction_at(0.9501));
+
+            assert!(before.right.dot(after.right) > 0.9999);
+            assert!(before.up.dot(after.up) > 0.9999);
+            for (basis, direction) in [
+                (before, direction_at(0.9499)),
+                (after, direction_at(0.9501)),
+            ] {
+                assert!((basis.right.length() - 1.0).abs() < 1e-5);
+                assert!((basis.up.length() - 1.0).abs() < 1e-5);
+                assert!(basis.right.dot(direction).abs() < 1e-5);
+                assert!(basis.up.dot(direction).abs() < 1e-5);
+                assert!(basis.right.dot(basis.up).abs() < 1e-5);
+            }
+        }
+
+        #[test]
+        fn light_basis_keeps_its_original_orientation_at_zenith() {
+            let basis = light_map_transform(Vec3::ZERO, Vec3::Y);
+            assert!(basis.right.distance(Vec3::NEG_Z) < 1e-5);
+            assert!(basis.up.distance(Vec3::X) < 1e-5);
         }
     }
 
