@@ -38,7 +38,11 @@ impl Archive {
                 package: None,
                 entries: HashMap::new(),
                 root: Some(root.to_path_buf()),
-                label: path.file_name().and_then(|name| name.to_str()).unwrap_or("archive").to_owned(),
+                label: path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("archive")
+                    .to_owned(),
             }),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
@@ -58,7 +62,11 @@ impl Archive {
             package: Some(package),
             entries,
             root,
-            label: path.file_name().and_then(|name| name.to_str()).unwrap_or("archive").to_owned(),
+            label: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("archive")
+                .to_owned(),
         })
     }
 
@@ -66,7 +74,10 @@ impl Archive {
         let root = self.root.as_ref()?;
         let relative = Path::new(path);
         if relative.components().any(|component| {
-            matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
         }) {
             return None;
         }
@@ -76,21 +87,28 @@ impl Archive {
     pub fn contains(&self, path: &str) -> bool {
         let normalized = ecmodel::normalize(path);
         self.entries.contains_key(&normalized)
-            || self.loose_path(&normalized).is_some_and(|path| path.is_file())
+            || self
+                .loose_path(&normalized)
+                .is_some_and(|path| path.is_file())
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
         let normalized = ecmodel::normalize(path);
         if let Some(entry) = self.entries.get(&normalized) {
-            let package = self.package.as_ref().ok_or_else(|| {
-                format!("{} package handle is unavailable", self.label)
-            })?;
+            let package = self
+                .package
+                .as_ref()
+                .ok_or_else(|| format!("{} package handle is unavailable", self.label))?;
             return package.read(entry);
         }
-        let loose = self.loose_path(&normalized)
+        let loose = self
+            .loose_path(&normalized)
             .ok_or_else(|| format!("invalid loose {} path: {normalized}", self.label))?;
         fs::read(&loose).map_err(|error| {
-            format!("missing {} entry or loose file {normalized}: {error}", self.label)
+            format!(
+                "missing {} entry or loose file {normalized}: {error}",
+                self.label
+            )
         })
     }
 }
@@ -109,7 +127,10 @@ mod tests {
 
         let archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
         assert!(archive.contains("models/players/test.ski"));
-        assert_eq!(archive.read("models/players/test.ski").unwrap(), b"loose asset");
+        assert_eq!(
+            archive.read("models/players/test.ski").unwrap(),
+            b"loose asset"
+        );
         assert!(!archive.contains("../outside.ski"));
         assert!(archive.read("../outside.ski").is_err());
 
