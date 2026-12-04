@@ -251,3 +251,16 @@ print exactly which names were found):
 - The game client, its DLLs, archives, extracted assets and derived caches
   are **not** included in, or redistributable as part of, this project.
 - `Modules/Walker` and `Modules/Populator` are part of this project (GPL-2.0).
+
+
+## Perfect World elements.data layout metadata
+
+The v7, v156 and v159 table sizes and selected field offsets in
+`src/modules/designer/elements_layout.rs` are adapted from the independently
+validated layouts in `mur1ll0/pw-universal-server`.
+
+- Copyright: Copyright (c) 2026 Murillo Andre Maleski
+- License: MIT
+- License text: `licenses/pw-universal-server-MIT.txt`
+
+The Walker-specific parser implementation is original to this repository.
