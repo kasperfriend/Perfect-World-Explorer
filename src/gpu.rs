@@ -6777,8 +6777,10 @@ impl Renderer {
                             } else {
                                 1.0
                             };
-                        for (&cell, &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt)) in
-                            grid.iter()
+                        for (
+                            &cell,
+                            &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt),
+                        ) in grid.iter()
                         {
                             if cnt == 0 || col_w <= 1e-5 {
                                 continue;
