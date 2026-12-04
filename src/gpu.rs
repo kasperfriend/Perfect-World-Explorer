@@ -7,17 +7,21 @@ use crate::scenery_visibility::{
 use crate::Terrain;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+#[cfg(windows)]
+use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
 use wgpu::util::DeviceExt;
+#[cfg(not(windows))]
+use winit::window::Fullscreen;
 use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, Fullscreen, WindowBuilder},
+    window::{CursorGrabMode, WindowBuilder},
 };
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
@@ -8199,11 +8203,16 @@ fn selected_map_label(catalog: &crate::world_catalog::Catalog, id: &str) -> Stri
 
 /// A child signals readiness only after its visible window has presented a
 /// usable frame, not when its data structures merely exist in memory.
-fn signal_handoff_first_frame(signaled: &mut bool) {
+fn signal_handoff_first_frame(signaled: &mut bool, host_window: usize) {
     if *signaled || !crate::world_handoff::is_handoff_child() {
         return;
     }
     *signaled = true;
+    // The host is shared with every process in the handoff chain. Publish it
+    // only after the replacement has presented a complete frame, so the parent
+    // never hides the outgoing renderer while this child is still blank.
+    #[cfg(windows)]
+    crate::world_handoff::publish_window_handle(host_window);
     crate::world_handoff::publish_progress("First world frame is ready.");
     crate::world_handoff::signal_ready();
 }
@@ -8226,14 +8235,13 @@ fn handoff_ready_exit_plan() -> HandoffReadyExit {
         exit_event_loop: true,
     }
 }
-/// Bring the old window back after a handoff that did not produce a world.
+/// Bring the old renderer child back after a handoff that did not produce a world.
 ///
-/// The child's loading window publishes its handle as soon as it exists, and
-/// the old window hides itself at that point so only one loading screen is on
-/// screen. When the child then fails or its watcher stops, the handoff is over
-/// but the old window is still hidden; without this the error would be reported
-/// to a window the user cannot see. Showing a window that is already visible is
-/// a no-op, and `winit` 0.29 has no `is_visible` getter to check first.
+/// A replacement only publishes the shared host handle after its renderer has
+/// presented a complete frame. If a later watcher or process failure occurs,
+/// the old renderer may already have been hidden; restore it so the error is
+/// reported in the still-live application window. Showing an already visible
+/// window is a no-op, and `winit` 0.29 has no `is_visible` getter to check first.
 fn restore_old_window(window: &winit::window::Window) {
     window.set_visible(true);
     window.focus_window();
@@ -8683,6 +8691,7 @@ fn spawn_world_handoff(
     client_root: &std::path::Path,
     map_id: &str,
     focused: bool,
+    host_window: usize,
 ) -> Result<
     (
         crate::world_handoff::Files,
@@ -8697,6 +8706,13 @@ fn spawn_world_handoff(
     files.set_focused(focused);
     let mut command = std::process::Command::new(exe);
     command.arg(client_root).arg("--world").arg(&id);
+    #[cfg(windows)]
+    command
+        .arg("--host-window")
+        .arg(host_window.to_string())
+        .arg("--host-child");
+    #[cfg(not(windows))]
+    let _host_window = host_window;
     files.configure(&mut command);
     #[cfg(windows)]
     {
@@ -8899,11 +8915,23 @@ async fn adapter(
 
     Ok((a, d, q))
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunExit {
+    /// A replacement world has taken over the shared host window. Keep this
+    /// process alive only to let the original host owner pump its close message.
+    HandoffComplete,
+    /// The user closed the viewer or the host window was closed externally.
+    CloseHost,
+}
+
 pub fn run(
     mut t: Terrain,
     all_to_vram: bool,
+    host_window: usize,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
-) -> Result<(), String> {
+) -> Result<RunExit, String> {
+    #[cfg(not(windows))]
+    let _host_window = host_window;
     let gpu_load_started = Instant::now();
     let mut last_gpu_load_mark = gpu_load_started;
     macro_rules! gpu_load_mark {
@@ -8947,14 +8975,25 @@ pub fn run(
     #[cfg(windows)]
     crate::windows_setup::loading_progress("Preparing GPU world and textures...".into());
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
-    let window = Arc::new(
-        WindowBuilder::new()
-            .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
-            .with_maximized(true)
-            .with_visible(false)
-            .build(&event_loop)
-            .map_err(|e| e.to_string())?,
-    );
+    let builder = WindowBuilder::new()
+        .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
+        .with_visible(false);
+    #[cfg(windows)]
+    let builder = builder.with_decorations(false).with_resizable(false);
+    #[cfg(windows)]
+    let builder = {
+        let (width, height) = crate::windows_setup::host_client_size(host_window);
+        let hwnd = std::num::NonZeroIsize::new(host_window as isize)
+            .ok_or_else(|| "The persistent host window handle is null".to_string())?;
+        let parent = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+        // SAFETY: the host HWND is validated before entering gpu::run and is
+        // retained by the original process until every renderer child exits.
+        let builder = unsafe { builder.with_parent_window(Some(parent)) };
+        builder.with_inner_size(winit::dpi::PhysicalSize::new(width.max(1), height.max(1)))
+    };
+    #[cfg(not(windows))]
+    let builder = builder.with_maximized(true);
+    let window = Arc::new(builder.build(&event_loop).map_err(|e| e.to_string())?);
     let mut instance = make_instance();
     let mut surface = instance
         .create_surface(window.clone())
@@ -8989,10 +9028,13 @@ pub fn run(
     #[cfg(not(windows))]
     let adapter_luid = None;
     let mut memory_monitor = crate::mem_stats::DxgiMemoryMonitor::new(adapter_luid);
-    window.set_title(&format!(
+    let app_title = format!(
         "Perfect World Explorer — {} — click mouse to look, Esc menu, WASD fly",
         adapter.get_info().name
-    ));
+    );
+    window.set_title(&app_title);
+    #[cfg(windows)]
+    crate::windows_setup::set_host_title(host_window, &app_title);
     let caps = surface.get_capabilities(&adapter);
     let surface_format = *caps
         .formats
@@ -9216,14 +9258,16 @@ pub fn run(
     let mut ambience = crate::music::AmbiencePlayer::new_for_map(&t.element, &zones_path);
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
     #[cfg(windows)]
-    drop(loading);
+    let mut loading = loading;
     window.set_visible(true);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window_hwnd(&window) {
+        // ShowWindow can place a child at the top of its siblings. Move it to
+        // the bottom immediately afterwards so the loading child (or outgoing
+        // renderer) remains visible until this surface has presented a frame.
+        crate::windows_setup::set_child_window_z_order(hwnd as usize, false);
+    }
     if crate::world_handoff::is_handoff_child() {
-        // The child publishes its HWND; only the old foreground process may
-        // activate it. This process must not call SetForegroundWindow itself.
-        if let Ok(hwnd) = window_hwnd(&window) {
-            crate::world_handoff::publish_window_handle(hwnd as usize);
-        }
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
     let mut water_areas = t.water.clone();
@@ -9462,7 +9506,7 @@ pub fn run(
     let mut zone_check = Instant::now() - std::time::Duration::from_secs(1);
     let mut zone_banner: Option<(String, Instant)> = None;
     let mut settings_tab = 0usize;
-    let mut fullscreen_applied = false;
+    let mut fullscreen_applied = settings.fullscreen;
     let mut menu_page = MenuPage::Main;
     let mut streaming = false;
     let mut keys = HashSet::new();
@@ -9487,6 +9531,8 @@ pub fn run(
     let mut world_swap_rx: Option<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>> =
         None;
     let mut handoff_ready_signaled = false;
+    let handoff_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handoff_completed_signal = handoff_completed.clone();
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();
     let mut last = Instant::now();
@@ -10486,7 +10532,17 @@ pub fn run(
                         zone_initialized=true;last_zone=zone;
                     }
                     if !settings.show_zone_entry {zone_banner=None;}
-                    if settings.fullscreen!=fullscreen_applied {window.set_fullscreen(if settings.fullscreen{Some(Fullscreen::Borderless(window.current_monitor()))}else{None});fullscreen_applied=settings.fullscreen;}
+                    if settings.fullscreen != fullscreen_applied {
+                        #[cfg(windows)]
+                        crate::windows_setup::set_host_fullscreen(host_window, settings.fullscreen);
+                        #[cfg(not(windows))]
+                        window.set_fullscreen(if settings.fullscreen {
+                            Some(Fullscreen::Borderless(window.current_monitor()))
+                        } else {
+                            None
+                        });
+                        fullscreen_applied = settings.fullscreen;
+                    }
                     fsr_framegen_stage_diag(framegen.as_ref(), "zone and fullscreen updates completed");
 
                     let want_world=settings.whole_world && !settings.detail.terrain_cutoff && !renderer.detail.terrain_cutoff;
@@ -11577,11 +11633,11 @@ pub fn run(
                                     // Recovery events are polled by the event loop,
                                     // never by this overlay.
                                     if world_loading_active {
-                                        // The same UI the standalone loading window
-                                        // shows: the client's picture filling the view,
-                                        // with the DirectStorage readout, throughput
-                                        // graph, totals, an indeterminate bar and the
-                                        // status line over a darkened strip.
+                                        // The same visual content as the embedded
+                                        // startup loading child: the client's picture
+                                        // filling the view, with DirectStorage readout,
+                                        // throughput graph, totals, an indeterminate bar
+                                        // and status line over a darkened strip.
                                         // `input` is the stable accessor across egui
                                         // versions; the viewport's rect is what the
                                         // picture has to cover.
@@ -12109,7 +12165,20 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     );
                                     first_frame_timing_logged = true;
                                 }
-                                signal_handoff_first_frame(&mut handoff_ready_signaled);
+                                #[cfg(windows)]
+                                {
+                                    if let Ok(hwnd) = window_hwnd(&window) {
+                                        crate::windows_setup::set_child_window_z_order(hwnd as usize, true);
+                                    }
+                                    // The renderer now owns the visible surface;
+                                    // release the loading image child only after
+                                    // the swapchain has produced a complete frame.
+                                    drop(loading.take());
+                                }
+                                signal_handoff_first_frame(
+                                    &mut handoff_ready_signaled,
+                                    host_window,
+                                );
                             }
                             if let Some(session) = latency.as_mut() {
                                 session.present_end();
@@ -12170,6 +12239,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
+                #[cfg(windows)]
+                if !crate::windows_setup::host_window_exists(host_window) {
+                    target.exit();
+                    return;
+                }
                 if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
                     memory_monitor.sample();
                     memory_monitor.log("sample");
@@ -12477,11 +12551,10 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 world_loading_status = status;
                             }
                             Ok(crate::world_handoff::Message::WindowShown) => {
-                                // The replacement's own loading window is now on
-                                // screen with the same picture this overlay drew.
-                                // Hiding this window hands the screen over without
-                                // a visible swap, and stops two maximised loading
-                                // screens from fighting over the foreground.
+                                // The replacement renderer is already attached
+                                // to the same host HWND. Hiding this child hands
+                                // the host's client area over without creating or
+                                // activating another top-level window.
                                 window.set_visible(false);
                             }
                             Ok(crate::world_handoff::Message::Ready { activated }) => {
@@ -12498,6 +12571,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 world_loading_active = false;
                                 handoff_files = None;
                                 keys.clear();
+                                handoff_completed_signal.store(true, std::sync::atomic::Ordering::SeqCst);
                                 close_old_window_after_handoff_ready(target, &window);
                                 return;
                             }
@@ -12574,6 +12648,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 window.request_redraw();
             }
             _ => {}
+        })
+        .map(|_| {
+            if handoff_completed.load(std::sync::atomic::Ordering::SeqCst) {
+                RunExit::HandoffComplete
+            } else {
+                RunExit::CloseHost
+            }
         })
         .map_err(|e| e.to_string())
 }
@@ -13764,50 +13845,129 @@ mod handoff_exit_tests {
         assert!(src.contains("fn DeleteObject(obj: Handle) -> i32;"));
     }
 
-    /// The replacement's loading window is the one that has to be on screen.
+    /// The launcher, startup loading art and every renderer share one host HWND.
     ///
-    /// A Teleport List change spawns a separate process. That process opened
-    /// its own loading window for the world being loaded, but published only
-    /// the viewer window it builds later, so the old process kept its own
-    /// overlay on screen on top of the maximised loading window and the two
-    /// fought for the foreground. Publishing the loading window's handle as
-    /// soon as it exists hands the screen over to the window that will become
-    /// the new world.
+    /// World handoffs attach the replacement renderer as a sibling child of
+    /// that host. It remains behind the outgoing renderer until it has presented
+    /// a complete frame, at which point the shared host is published to the old
+    /// process and the previous renderer can be hidden without a black flash.
     #[test]
-    fn the_replacement_publishes_its_loading_window_first() {
-        let src = include_str!("windows_setup.rs");
-        // Only the code, so the assertions cannot match their own text.
-        let src = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        let publish = src
-            .find("crate::world_handoff::publish_window_handle(hwnd as usize);")
-            .expect("the replacement loading window publishes its handle");
-        let show = src
-            .find("ShowWindow(hwnd, if windowed { 5 } else { 3 });")
-            .expect("the loading window is shown");
+    fn the_replacement_reuses_the_host_and_hands_off_after_its_first_frame() {
+        let windows = include_str!("windows_setup.rs");
+        let windows_code = &windows[..windows.find("#[cfg(test)]").unwrap_or(windows.len())];
         assert!(
-            show < publish,
-            "the handle is published only once the window is shown"
+            windows_code.contains("0x5000_0000"),
+            "the loading artwork must be a WS_CHILD | WS_VISIBLE window"
         );
-        // And only once that window has painted, so the handover cannot show a
-        // window that is still empty.
-        let paint = src
-            .find("UpdateWindow(hwnd);")
-            .expect("the first paint is forced before the handover");
         assert!(
-            paint < publish,
-            "the window is painted before it is handed over"
+            windows_code.contains("host as Hwnd"),
+            "the loading artwork must be parented to the persistent host"
         );
-        // Publishing must be conditional, or a normal startup would write a
-        // handle into a file no old process is watching.
-        assert!(src.contains("if crate::world_handoff::is_handoff_child() {"));
+        assert!(
+            !windows_code.contains("publish_window_handle("),
+            "the loading child must not publish a second top-level window"
+        );
+        assert!(
+            windows_code.contains("[\"PerfectWorldExplorerLoading\", \"Window Class\"]"),
+            "host resizes must target render surfaces without stretching launcher controls"
+        );
+        assert!(
+            windows_code.contains("const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000;"),
+            "the retained host must use the viewer's resizable overlapped-window style"
+        );
+        assert!(
+            windows_code.contains("prepare_host_windowed_style(hwnd);"),
+            "client selection must promote the same host to the viewer frame"
+        );
+        let loading_raise = windows_code
+            .find("SetWindowPos(\n                hwnd,\n                std::ptr::null_mut(), // HWND_TOP")
+            .expect("the loading child is raised above launcher controls");
+        let loading_show = windows_code
+            .find("ShowWindow(hwnd, 5); // SW_SHOW")
+            .expect("the loading child is shown");
+        assert!(
+            loading_raise < loading_show,
+            "the loading image must cover the retained launcher UI before display"
+        );
+
+        let gpu = include_str!("gpu.rs");
+        assert!(
+            gpu.contains("with_parent_window(Some(parent))"),
+            "the wgpu renderer must be a child of the persistent host"
+        );
+        assert!(
+            gpu.contains("with_decorations(false).with_resizable(false)"),
+            "the renderer child must not create a second title bar or frame"
+        );
+        let present = gpu
+            .find("frame.present();\n                                // The window now has a presentation history")
+            .expect("the first completed surface presentation");
+        let handoff = gpu
+            .find("signal_handoff_first_frame(\n                                    &mut handoff_ready_signaled,\n                                    host_window,\n                                );")
+            .expect("the replacement signals handoff after presentation");
+        assert!(
+            present < handoff,
+            "the old renderer must not be hidden before the replacement presents"
+        );
+        let publish = gpu
+            .find("crate::world_handoff::publish_window_handle(host_window);")
+            .expect("the replacement publishes the existing host HWND");
+        assert!(
+            publish < handoff,
+            "the host handle is published as part of first-frame readiness"
+        );
     }
 
-    /// A failed handoff must not leave the only window invisible.
+    #[test]
+    fn destroying_the_loading_child_cannot_deadlock_the_first_frame() {
+        let windows = include_str!("windows_setup.rs");
+        let code = windows
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the Windows runtime source");
+        let start = code
+            .find("pub fn start_for(")
+            .expect("the embedded loading window entry point");
+        let create = code[start..]
+            .find("let hwnd = CreateWindowExW(")
+            .map(|offset| start + offset)
+            .expect("the loading child creation");
+        assert!(
+            code[create..create + 160].contains("WS_EX_NOPARENTNOTIFY"),
+            "the child must not synchronously notify the host while Drop joins its owner thread"
+        );
+        assert!(code.contains("const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;"));
+    }
+
+    #[test]
+    fn initial_loading_restores_the_windowed_placement_before_applying_fullscreen() {
+        let windows = include_str!("windows_setup.rs");
+        let code = windows
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the Windows runtime source");
+        assert!(code.contains("save_host_loading_placement(hwnd, handle);"));
+        assert!(code.contains("restore_host_loading_placement(handle);"));
+        let prepare = code
+            .find("pub fn prepare_host_window(")
+            .expect("host display-mode restoration");
+        let end = code[prepare..]
+            .find("/// Set a renderer child")
+            .map(|offset| prepare + offset)
+            .expect("end of host display-mode restoration");
+        let block = &code[prepare..end];
+        assert!(
+            block.find("restore_host_loading_placement(handle);").unwrap()
+                < block.find("set_host_fullscreen(handle, true);").unwrap()
+        );
+        assert!(!block.contains("SW_MAXIMIZE"));
+    }
+
+    /// A failed handoff must not leave the shared host with no renderer.
     ///
-    /// The old window hides itself as soon as the replacement publishes a
-    /// window handle, which now happens while the replacement is still loading.
-    /// Both ways a handoff can end without a world therefore have to bring it
-    /// back, or the error is reported to a window the user cannot see.
+    /// The outgoing renderer is hidden only after the replacement has presented
+    /// a frame, but a later watcher failure can still arrive after that point.
+    /// Both failure paths must therefore restore the old renderer child.
     #[test]
     fn a_failed_handoff_brings_the_old_window_back() {
         // Only the code above the tests, or these assertions would match
