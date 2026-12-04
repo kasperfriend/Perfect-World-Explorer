@@ -3,6 +3,7 @@
 //! Server release labels are deliberately separate from the npcgen binary
 //! version. The user supplies the release label (for example "1.4.2"); this
 //! parser independently validates npcgen.data versions 5 through 11.
+use crate::modules::designer::catalog::Catalog;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -17,6 +18,9 @@ const DATA_MAGIC: &[u8; 8] = b"PWEPOP01";
 #[derive(Clone, Debug)]
 pub struct ImportedSpawn {
     pub template_id: u32,
+    /// Fingerprint of the server release's own template model path. Zero means
+    /// the server elements.data did not contain this template.
+    pub model_fingerprint: u64,
     pub position: [f32; 3],
     pub direction: [f32; 3],
     pub area_center: [f32; 3],
@@ -400,6 +404,23 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         routes.insert(curve.id, points);
     }
     Ok(routes)
+}
+
+fn model_fingerprint(model: &str) -> u64 {
+    let normalized = model.replace('\\', "/").to_ascii_lowercase();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in normalized.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+fn find_elements_file(root: &Path) -> Option<PathBuf> {
+    for candidate in ["elements.data", "data/elements.data", "element/data/elements.data"] {
+        let path = root.join(candidate);
+        if path.is_file() { return Some(path); }
+    }
+    None
 }
 
 fn safe_label(label: &str) -> Result<String, String> {
