@@ -1348,6 +1348,7 @@ mod tests {
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
         s.canopy_fog_enabled = true;
+        s.canopy_shafts_enabled = true;
         s.canopy_sun_quality = canopy::ShaftQuality::High;
         s.canopy_moon_shafts = false;
         s.canopy_fog_density = 0.082;
@@ -1448,6 +1449,7 @@ mod tests {
         assert_eq!(s.canopy_shaft_strength, 0.0);
         assert_eq!(s.canopy_resolution_scale, 4);
         assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
+        assert!(!s.canopy_shafts_enabled, "direct shafts stay off by default");
     }
 
     #[test]
