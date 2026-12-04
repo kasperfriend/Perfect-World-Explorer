@@ -226,7 +226,6 @@ pub struct WorldDrawChunk {
 #[derive(Clone, Debug)]
 struct WorldVisibleRuns {
     frustum: [[f32; 4]; 6],
-    sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
 }
 
@@ -234,7 +233,6 @@ struct WorldVisibleRuns {
 struct PageVisibleRuns {
     frustum: [[f32; 4]; 6],
     view: Pass,
-    sdr_only: bool,
     runs: Vec<(u32, u32)>,
 }
 
@@ -2560,7 +2558,6 @@ impl GpuPage {
             if refresh {
                 *entry = Some(WorldVisibleRuns {
                     frustum: *frustum,
-                    sdr_only,
                     runs: world_visible_runs(list, frustum, sdr_only),
                 });
             }
@@ -2605,7 +2602,6 @@ impl GpuPage {
                 *entry = Some(PageVisibleRuns {
                     frustum: *frustum,
                     view,
-                    sdr_only,
                     runs: selected_visible_runs(
                         self.count,
                         &self.placements,
@@ -2780,6 +2776,144 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    fn broad_test_frustum() -> [[f32; 4]; 6] {
+        [
+            [1., 0., 0., 100.],
+            [-1., 0., 0., 100.],
+            [0., 1., 0., 100.],
+            [0., -1., 0., 100.],
+            [0., 0., 1., 100.],
+            [0., 0., -1., 100.],
+        ]
+    }
+
+    #[test]
+    fn cached_local_visibility_builder_preserves_native_gates_and_contiguous_ranges() {
+        let placements = [
+            PlacementRange {
+                start: 0,
+                end: 10,
+                export_id: 1,
+                order: 0,
+                visibility: Visibility { reflect: true, refract: false },
+            },
+            PlacementRange {
+                start: 10,
+                end: 20,
+                export_id: 2,
+                order: 1,
+                visibility: Visibility { reflect: true, refract: false },
+            },
+            PlacementRange {
+                start: 20,
+                end: 30,
+                export_id: 3,
+                order: 2,
+                visibility: Visibility { reflect: false, refract: true },
+            },
+            PlacementRange {
+                start: 30,
+                end: 40,
+                export_id: 4,
+                order: 3,
+                visibility: Visibility { reflect: true, refract: true },
+            },
+        ];
+        let bounds = [
+            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
+            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
+            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
+            PlacementBounds { min: [200.; 3], max: [210.; 3], has_sdr: true },
+        ];
+        let frustum = broad_test_frustum();
+        assert_eq!(
+            selected_visible_runs(
+                40, &placements, &bounds, [-10.; 3], [10.; 3],
+                true, Pass::Reflection, &frustum, false
+            ),
+            vec![(0, 20)]
+        );
+        assert_eq!(
+            selected_visible_runs(
+                40, &placements, &bounds, [-10.; 3], [10.; 3],
+                true, Pass::Refraction, &frustum, false
+            ),
+            vec![(20, 30)]
+        );
+    }
+
+    #[test]
+    fn cached_sdr_visibility_keeps_only_pages_and_placements_with_sdr() {
+        let placements = [
+            PlacementRange {
+                start: 0,
+                end: 10,
+                export_id: 1,
+                order: 0,
+                visibility: Visibility { reflect: true, refract: true },
+            },
+            PlacementRange {
+                start: 10,
+                end: 20,
+                export_id: 2,
+                order: 1,
+                visibility: Visibility { reflect: true, refract: true },
+            },
+        ];
+        let bounds = [
+            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
+            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: false },
+        ];
+        let frustum = broad_test_frustum();
+        assert_eq!(
+            selected_visible_runs(
+                20, &placements, &bounds, [-10.; 3], [10.; 3],
+                true, Pass::Main, &frustum, true
+            ),
+            vec![(0, 10)]
+        );
+        assert!(selected_visible_runs(
+            20, &placements, &bounds, [-10.; 3], [10.; 3],
+            false, Pass::Main, &frustum, true
+        ).is_empty());
+    }
+
+    #[test]
+    fn cached_world_visibility_merges_adjacent_draws_without_changing_order() {
+        let frustum = broad_test_frustum();
+        let list = WorldDrawList {
+            cmds: vec![
+                WorldDrawCmd {
+                    page: 0, start: 0, end: 10,
+                    min: [-5.; 3], max: [5.; 3], has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 0, start: 10, end: 20,
+                    min: [-5.; 3], max: [5.; 3], has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 1, start: 0, end: 10,
+                    min: [-5.; 3], max: [5.; 3], has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 1, start: 10, end: 20,
+                    min: [200.; 3], max: [210.; 3], has_sdr: true,
+                },
+            ],
+            chunks: vec![
+                WorldDrawChunk {
+                    min: [-10.; 3], max: [10.; 3], has_sdr: true,
+                    start: 0, end: 4,
+                },
+            ],
+            visible_cache: RefCell::new([None, None]),
+        };
+        assert_eq!(
+            world_visible_runs(&list, &frustum, false),
+            vec![(0, 0, 20), (1, 0, 10)]
+        );
+    }
 
     #[test]
     fn index_format_is_selected_per_page_vertex_count() {
