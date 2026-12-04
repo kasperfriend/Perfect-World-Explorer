@@ -2021,6 +2021,8 @@ pub struct Populator {
     library_error: Option<String>,
     renderer: Option<Renderer>,
     live: Vec<Live>,
+    /// Reused per-frame occupancy snapshot for ambient route validation.
+    occupied_scratch: Vec<Vec3>,
     eye: Vec3,
     reload_pending: bool,
     /// One-shot camera move the settings window can ask the host for.
@@ -2088,6 +2090,7 @@ impl Default for Populator {
             library_error: None,
             renderer: None,
             live: Vec::new(),
+            occupied_scratch: Vec::with_capacity(MAX_VISIBLE),
             eye: Vec3::ZERO,
             reload_pending: false,
             camera_request: None,
@@ -2912,7 +2915,9 @@ impl Populator {
         }
         self.motion_seconds += delta;
         let delta_ms = (delta * 1000.).round().clamp(0., u32::MAX as f32) as u32;
-        let mut occupied: Vec<Vec3> = self.live.iter().map(|live| live.position).collect();
+        let mut occupied = std::mem::take(&mut self.occupied_scratch);
+        occupied.clear();
+        occupied.extend(self.live.iter().map(|live| live.position));
         for (live_index, live) in self.live.iter_mut().enumerate() {
             if live.failure.is_some() || live.wedged {
                 continue;
@@ -2999,6 +3004,7 @@ impl Populator {
             }
             occupied[live_index] = live.position;
         }
+        self.occupied_scratch = occupied;
     }
 
     /// Re-resolves placements the host's hull loader has caught up with.
