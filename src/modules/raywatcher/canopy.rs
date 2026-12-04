@@ -3047,7 +3047,9 @@ mod tests {
         assert!(shader.contains("let aperture = map_aperture(sun_map"));
         assert!(shader.contains("let aperture = map_aperture(moon_map"));
         assert!(shader.contains("return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);"));
-        assert!(shader.contains("let first_cutout = shaft.map.y;") == false);
+        assert!(shader.contains("var first_cutout = shaft.map.y;"));
+        assert!(shader.contains("first_cutout = min(first_cutout, hit.t);"));
+        assert!(shader.contains("first_solid, first_cutout, 1.0"));
         assert!(rust_source.contains("const MAX_GOD_RAY_LENGTH: f32 = 128.0;"));
         assert!(shader.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
