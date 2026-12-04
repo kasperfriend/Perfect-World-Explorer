@@ -5321,10 +5321,12 @@ impl Renderer {
             &self.device,
             &self.queue,
             (!gpu_culling).then_some(self.terrain_runs.as_slice()),
-            Some(&self.far_terrain_runs),
+            (!gpu_culling).then_some(self.far_terrain_runs.as_slice()),
         );
         self.terrain_gpu
             .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
+        self.terrain_gpu
+            .prepare_gpu_culled_far(&self.queue, encoder, matrix);
     }
     /// Queue every resident near block for the full-world minimap. Arena slots
     /// are sparse by design, so a full draw must still use explicit block ranges.
@@ -5354,16 +5356,22 @@ impl Renderer {
                 &mut self.map_terrain_runs,
             );
         }
-        self.terrain_gpu
-            .visible_far_runs_into(matrix, &mut self.map_far_runs);
+        if !gpu_culling {
+            self.terrain_gpu
+                .visible_far_runs_into(matrix, &mut self.map_far_runs);
+        } else {
+            self.map_far_runs.clear();
+        }
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
             (!gpu_culling).then_some(self.map_terrain_runs.as_slice()),
-            Some(&self.map_far_runs),
+            (!gpu_culling).then_some(self.map_far_runs.as_slice()),
         );
         self.terrain_gpu
             .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
+        self.terrain_gpu
+            .prepare_gpu_culled_far(&self.queue, encoder, matrix);
     }
     /// Queue only the terrain blocks the water surface can sample. This
     /// prevents water's small scissor rectangle from still submitting the
@@ -5415,16 +5423,22 @@ impl Renderer {
                 &mut self.reflected_terrain_runs,
             );
         }
-        self.terrain_gpu
-            .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+        if !gpu_culling {
+            self.terrain_gpu
+                .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+        } else {
+            self.reflected_far_runs.clear();
+        }
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
             (!gpu_culling).then_some(self.reflected_terrain_runs.as_slice()),
-            Some(&self.reflected_far_runs),
+            (!gpu_culling).then_some(self.reflected_far_runs.as_slice()),
         );
         self.terrain_gpu
             .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
+        self.terrain_gpu
+            .prepare_gpu_culled_far(&self.queue, encoder, matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -7004,14 +7018,14 @@ impl Renderer {
         let fog_check_enabled =
             crate::diagnostics::enabled(crate::diagnostics::Channel::FogCheck);
         if gpu_culls_near && !fog_check_enabled {
-            // The GPU compaction shader applies the same span/frustum predicate.
-            // Do not walk every near block on the CPU only to throw that list
-            // away when the GPU indirect path is active.
+            // Both near and far span bounds are compacted by the GPU later in
+            // this command buffer. Do not walk either immutable span list on
+            // the CPU just to discard the resulting draw records.
             terrain_runs.clear();
+            far_terrain_runs.clear();
         } else if parallelize_terrain_culling(spans.len(), far_span_count) {
-            // Keep the two large culls parallel when both near and far meshes
-            // are substantial; otherwise the scoped OS-thread startup costs
-            // more than running these small linear walks sequentially.
+            // Keep the two large culls parallel when diagnostics request the
+            // CPU reference path or the adapter lacks multi-draw indirect.
             std::thread::scope(|s| {
                 s.spawn(|| {
                     crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs)
@@ -7029,7 +7043,11 @@ impl Renderer {
         } else {
             0
         };
-        let far_terrain_run_count = far_terrain_runs.len();
+        let far_terrain_run_count = if fog_check_enabled || !gpu_culls_near {
+            far_terrain_runs.len()
+        } else {
+            0
+        };
         let span_count = spans.len();
         // One indirect record per run, so the terrain itself is one call per mesh
         // instead of one call per run.
