@@ -2472,9 +2472,7 @@ impl Populator {
             let release_dir = if self.placement_version.is_empty() {
                 None
             } else {
-                server_import::release_slug(&self.placement_version).ok().map(|slug| {
-                    server_import::placement_store_root().join(slug)
-                })
+                server_import::find_release_dir(&self.placement_version)
             };
             match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
                 Ok(population) => {
