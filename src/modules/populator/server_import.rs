@@ -794,6 +794,46 @@ mod tests {
         b
     }
 
+    fn auxiliary_npcgen(version: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_u32(&mut b, version);
+        push_i32(&mut b, 0); // AI areas
+        push_i32(&mut b, 1); // resource areas
+        if version >= 6 { push_i32(&mut b, 1); } // dynamic objects
+        if version >= 7 { push_i32(&mut b, 1); } // controllers
+        push_vec3(&mut b, [1.0, 2.0, 3.0]); // resource position
+        push_f32(&mut b, 4.0); // X extent
+        push_f32(&mut b, 5.0); // Z extent
+        push_i32(&mut b, 0); // resource generators
+        b.extend_from_slice(&[1, 1, 1]); // init, auto revive, valid once
+        push_u32(&mut b, 0); // generator id
+        if version >= 6 {
+            b.extend_from_slice(&[0, 0]); // compressed direction
+            b.push(0); // radius
+        }
+        if version >= 7 {
+            push_i32(&mut b, 0); // controller id
+            push_i32(&mut b, 0); // max count
+        }
+        if version >= 6 {
+            push_u32(&mut b, 92); // dynamic object id
+            push_vec3(&mut b, [10.0, 20.0, 30.0]);
+            b.extend_from_slice(&[0, 0]); // compressed direction
+            b.push(0); // radius
+            if version >= 9 { push_i32(&mut b, 0); }
+            if version >= 10 { b.push(1); }
+        }
+        if version >= 7 {
+            push_u32(&mut b, 7);
+            push_i32(&mut b, 0);
+            b.extend_from_slice(&[0; 128]);
+            b.push(1);
+            let stride = if version >= 8 { 199 } else { 195 };
+            b.extend_from_slice(&vec![0; stride - 137]);
+        }
+        b
+    }
+
     fn empty_npcgen(version: u32) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&version.to_le_bytes());
@@ -818,6 +858,24 @@ mod tests {
         let disabled = parse_npcgen(&one_spawn_npcgen(7, false), "world").unwrap();
         assert!(disabled.spawns.is_empty());
         assert_eq!(disabled.inactive_areas, 1);
+    }
+
+    #[test]
+    fn resource_dynamic_and_controller_sections_keep_their_versioned_offsets() {
+        for version in 5..=11 {
+            let parsed = parse_npcgen(&auxiliary_npcgen(version), "world").unwrap();
+            assert_eq!(parsed.npcgen_version, version);
+            assert_eq!(parsed.spawns.len(), 0);
+            assert_eq!(parsed.areas, 0);
+        }
+    }
+
+    #[test]
+    fn model_fingerprint_normalizes_case_and_path_separators() {
+        assert_eq!(
+            model_fingerprint(r"Models\NPCs\Town\guard.ecm"),
+            model_fingerprint("models/npcs/town/guard.ecm")
+        );
     }
 
     #[test]
