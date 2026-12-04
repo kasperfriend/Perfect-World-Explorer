@@ -1,6 +1,6 @@
 # Populator placement datasets
 
-Converted server placements are stored here by release label:
+Bundled converted server placements are discovered here by release label. User-imported datasets are stored in the writable per-user data directory (`%LOCALAPPDATA%\\PerfectWorldExplorer\\Populator\\placements` on Windows), so installing the viewer under a read-only directory does not block importing.
 
 ```text
 placements/
@@ -30,7 +30,7 @@ same-ID template points at a different model. It does not copy server
 archives or proprietary game assets into the application. NPC and monster templates are resolved against
 the currently selected client's own `elements.data` at runtime.
 
-The selected release is remembered in `data/populator/selected_release.txt`.
+The selected release is remembered in the per-user `selected_release.txt` next to the imported datasets. User datasets take precedence over a bundled dataset with the same release label.
 
 No server placement datasets are bundled by default. Users import data from
 their own server files; redistribution rights for converted game data remain
