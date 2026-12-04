@@ -282,14 +282,13 @@ impl Population {
         let Some(release_dir) = release_dir else { return Ok(population); };
         let map_id = map_dir.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| format!("cannot determine map id from {}", map_dir.display()))?;
-        let placement_file = release_dir.join(map_id).join("placements.pwp");
-        if !placement_file.is_file() {
+        let Some(placement_file) = super::server_import::converted_map_file(release_dir, map_id) else {
             population.mob_placement = format!(
                 "Selected placement release has no converted map {}; client placements remain active.",
                 map_id
             );
             return Ok(population);
-        }
+        };
         let elements_path = element.join("data/elements.data");
         let bytes = fs::read(&elements_path)
             .map_err(|error| format!("{}: {error}", elements_path.display()))?;
