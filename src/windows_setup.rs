@@ -2420,7 +2420,6 @@ pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
     }
 }
 
-
 // A child created on the loading thread must not synchronously notify the host
 // thread when it is created or destroyed. The host joins the loading thread
 // after the first rendered frame; WM_PARENTNOTIFY would wait on that blocked host.
