@@ -757,10 +757,17 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         }
         let outer_width = frame.right - frame.left;
         let outer_height = frame.bottom - frame.top;
-        let screen_width = GetSystemMetrics(0);
-        let screen_height = GetSystemMetrics(1);
-        let x = ((screen_width - outer_width) / 2).max(0);
-        let y = ((screen_height - outer_height) / 2).max(0);
+        // Center relative to the host's monitor, not the primary display. A
+        // launcher opened on a secondary monitor must keep its loading phase
+        // on that same display.
+        let work = monitor_work_area(hwnd).unwrap_or(WindowRect {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(0),
+            bottom: GetSystemMetrics(1),
+        });
+        let x = work.left + ((work.right - work.left - outer_width) / 2).max(0);
+        let y = work.top + ((work.bottom - work.top - outer_height) / 2).max(0);
         // SWP_NOZORDER | SWP_NOACTIVATE. The host stays the same HWND.
         SetWindowPos(
             hwnd,
@@ -1570,9 +1577,36 @@ const MIN_ART_HEIGHT: u32 = 240;
 const OVERLAY_STRIP_HEIGHT: u32 = 178;
 const OVERLAY_FADE_HEIGHT: u32 = 72;
 const OVERLAY_MAX_ALPHA: f32 = 0.78;
-fn fit_loading_window_size(width: u32, height: u32) -> (u32, u32) {
-    let screen_width = unsafe { GetSystemMetrics(0).max(640) } as u32;
-    let screen_height = unsafe { GetSystemMetrics(1).max(480) } as u32;
+fn monitor_work_area(hwnd: Hwnd) -> Option<WindowRect> {
+    unsafe {
+        if hwnd.is_null() {
+            return None;
+        }
+        let monitor = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            monitor: WindowRect::default(),
+            work: WindowRect::default(),
+            flags: 0,
+        };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.work)
+    }
+}
+
+fn fit_loading_window_size(handle: usize, width: u32, height: u32) -> (u32, u32) {
+    // Use the monitor containing the persistent host. GetSystemMetrics only
+    // describes the primary display and can shrink/crop artwork on other screens.
+    let work = monitor_work_area(handle as Hwnd).unwrap_or(WindowRect {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(0) },
+        bottom: unsafe { GetSystemMetrics(1) },
+    });
+    let screen_width = (work.right - work.left).max(640) as u32;
+    let screen_height = (work.bottom - work.top).max(480) as u32;
     let max_width = screen_width.saturating_sub(48).max(320);
     let max_height = screen_height.saturating_sub(96).max(240);
     let scale = (max_width as f32 / width.max(1) as f32)
@@ -1717,7 +1751,7 @@ impl LoadingWindow {
             .unwrap_or((1280, 720));
         if resize_host {
             let (loading_width, loading_height) =
-                fit_loading_window_size(source_size.0, source_size.1);
+                fit_loading_window_size(host_window, source_size.0, source_size.1);
             resize_host_for_loading(host_window, loading_width, loading_height);
         }
         let (client_width, client_height) = host_client_size(host_window);
