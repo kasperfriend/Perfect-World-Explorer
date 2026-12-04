@@ -1910,9 +1910,9 @@ impl World {
         let mut unready = 0usize;
         for (slot_index, entry) in self.slots.iter().enumerate() {
             self.alpha_key.push(slot_index as u64);
-            self.alpha_key.push(u64::from(entry.visible));
+            self.alpha_key.push(entry.visible as u64);
             self.alpha_key.push(entry.draw_generation);
-            self.alpha_key.push(u64::from(entry.draw.is_some()));
+            self.alpha_key.push(entry.draw.is_some() as u64);
             match &entry.transform {
                 Ok(transform) => {
                     self.alpha_key.push(1);
