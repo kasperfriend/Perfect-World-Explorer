@@ -111,12 +111,13 @@ fn mix(mut x: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
-fn position_in_area(center: [f32; 3], ext: [f32; 3], seed: u64) -> [f32; 3] {
+fn position_in_area(center: [f32; 3], ext: [f32; 3], instance_id: u32, index: u32) -> [f32; 3] {
     if ext.iter().all(|v| v.abs() < 1e-3) { return center; }
-    let unit = |v: u64| ((mix(v) >> 40) as f32) / 16_777_216.0;
+    let seed = ((instance_id as u64) << 20) | index as u64;
+    let unit = |value: u64| ((mix(value) >> 40) as f32) / 16_777_216.0;
     let x = unit(seed);
-    let y = unit(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
     let z = unit(seed ^ 0xA5A5_A5A5_A5A5_A5A5);
+    let y = unit(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
     [
         center[0] + (x - 0.5) * ext[0],
         center[1] + (y - 0.5) * ext[1],
@@ -247,6 +248,7 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
         map_id: map_id.to_string(), npcgen_version: version, areas: ai_count,
         generators: total_generators, ..Default::default()
     };
+    let mut instance_counter: u32 = 1000;
     for (area_index, area) in areas.into_iter().enumerate() {
         let active = area.controller == 0
             || controller_active.get(&(area.controller as u32)).copied().unwrap_or(true);
@@ -263,11 +265,9 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
                 return Err(format!("map {map_id} exceeds the safe {MAX_OUTPUT_SPAWNS} spawn import limit"));
             }
             for instance in 0..count {
-                let seed = ((area_index as u64) << 32) ^ ((generator_index as u64) << 16) ^ instance as u64;
-                let mut position = position_in_area(area.position, area.extents, seed);
-                // Ground areas get their final height from the target client's
-                // terrain at runtime; box areas retain their sampled Y.
-                if area.area_type != 1 { position[1] = area.position[1]; }
+                instance_counter = instance_counter.wrapping_add(1);
+                let instance_id = 0x8000_0000u32 | (instance_counter & 0x3fff_ffff);
+                let position = position_in_area(area.position, area.extents, instance_id, instance);
                 output.spawns.push(ImportedSpawn {
                     template_id: generator.template_id, model_fingerprint: 0, position, direction: area.direction,
                     area_center: area.position, area_extents: area.extents,
@@ -1176,8 +1176,8 @@ mod tests {
     fn positions_are_stable_and_spread_inside_extents() {
         let center = [100., 20., -50.];
         let ext = [20., 10., 40.];
-        let a = position_in_area(center, ext, 123);
-        assert_eq!(a, position_in_area(center, ext, 123));
+        let a = position_in_area(center, ext, 0x8000_03e9, 123);
+        assert_eq!(a, position_in_area(center, ext, 0x8000_03e9, 123));
         assert!((90.0..=110.0).contains(&a[0]));
         assert!((15.0..=25.0).contains(&a[1]));
         assert!((-70.0..=-30.0).contains(&a[2]));
