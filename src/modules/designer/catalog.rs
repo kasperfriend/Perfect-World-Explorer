@@ -648,18 +648,14 @@ impl Catalog {
             0x3000_009f => Some(Self::parse_versioned(bytes, 159)),
             _ => None,
         };
-        if let Some(Ok(catalog)) = known_layout.as_ref() {
-            return Ok(catalog.clone());
-        }
-        let configured = elements_config::parse_tables(bytes, version)
-            .and_then(Self::from_parsed_tables);
-        match (known_layout, configured) {
-            (_, Ok(catalog)) => Ok(catalog),
-            (Some(Err(primary)), Err(fallback)) => {
-                Err(format!("{primary}; configured-layout fallback: {fallback}"))
-            }
-            (None, Err(fallback)) => Err(format!("{}; {fallback}", unsupported_layout(raw_version))),
-            (Some(Ok(_)), Err(_)) => unreachable!("successful primary parse returned above"),
+        match known_layout {
+            Some(Ok(catalog)) => Ok(catalog),
+            Some(Err(primary)) => elements_config::parse_tables(bytes, version)
+                .and_then(Self::from_parsed_tables)
+                .map_err(|fallback| format!("{primary}; configured-layout fallback: {fallback}")),
+            None => elements_config::parse_tables(bytes, version)
+                .and_then(Self::from_parsed_tables)
+                .map_err(|fallback| format!("{}; {fallback}", unsupported_layout(raw_version))),
         }
     }
 
