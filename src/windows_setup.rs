@@ -1056,12 +1056,14 @@ fn resize_child_windows(parent: Hwnd) {
                     // The loading child owns a different UI thread. SetWindowPos
                     // would synchronously wait for that thread from the host's
                     // WM_SIZE handler, freezing the host and its progress bar.
-                    let _ = PostMessageW(
+                    if PostMessageW(
                         child,
                         WM_APP_LOADING_RESIZE,
                         width as usize,
                         height as isize,
-                    );
+                    ) == 0 {
+                        eprintln!("[Window] could not queue a loading-child resize request");
+                    }
                 } else {
                     // The winit renderer shares the host thread, so this resize
                     // does not wait on another message pump.
