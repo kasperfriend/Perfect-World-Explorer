@@ -1053,7 +1053,7 @@ impl World {
             self.textures.retain(|_, (texture, _)| {
                 let pointer = std::sync::Arc::as_ptr(texture) as usize;
                 let local = local_refs.get(&pointer).copied().unwrap_or(1);
-                let shared_pool = usize::from(content_textures.owns(texture));
+                let shared_pool = if content_textures.owns(texture) { 1 } else { 0 };
                 std::sync::Arc::strong_count(texture) > local + shared_pool
             });
             self.receivers.trim_unreferenced();
