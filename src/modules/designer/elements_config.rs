@@ -88,12 +88,13 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
     }
 }
 
+const DATASETS: &[&str] = &[
+    include_str!("elements_layouts.tsv"),
+    include_str!("elements_layouts_01.tsv"),
+    include_str!("elements_layouts_02.tsv"),
+];
+
 fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
-    const DATASETS: &[&str] = &[
-        include_str!("elements_layouts.tsv"),
-        include_str!("elements_layouts_01.tsv"),
-        include_str!("elements_layouts_02.tsv"),
-    ];
     let mut layouts = Vec::new();
 
     for dataset in DATASETS {
@@ -515,8 +516,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configured_layouts_skip_variable_sections_and_reach_eof() {
-        for version in [6, 7, 10, 12, 13, 70] {
+    fn every_bundled_layout_skips_variable_sections_and_reaches_eof() {
+        let versions: std::collections::BTreeSet<u32> = DATASETS
+            .iter()
+            .flat_map(|dataset| dataset.lines())
+            .filter_map(|line| line.strip_prefix("V|"))
+            .filter_map(|rest| rest.split('|').next())
+            .filter_map(|version| version.parse().ok())
+            .collect();
+        assert!(!versions.is_empty());
+
+        for version in versions {
             for layout in layouts_for(version).expect("bundled layout") {
                 let bytes = synthetic_file_for_layout(&layout, &[])
                     .unwrap_or_else(|error| panic!("{}: {error}", layout.variant));
