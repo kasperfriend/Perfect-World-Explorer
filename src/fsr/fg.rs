@@ -74,7 +74,9 @@ const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x200;
 static FFX_API_MUTEX: Mutex<()> = Mutex::new(());
 
 fn lock_ffx_api() -> MutexGuard<'static, ()> {
-    FFX_API_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    FFX_API_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 const FFX_API_RETURN_ERROR_PARAMETER: u32 = 6;
@@ -109,7 +111,9 @@ unsafe extern "C" fn dispatch_frame_generation(
         Ordering::Relaxed,
     );
     if rc == super::imp::FFX_API_RETURN_OK {
-        callback.successful_dispatches.fetch_add(1, Ordering::Relaxed);
+        callback
+            .successful_dispatches
+            .fetch_add(1, Ordering::Relaxed);
     } else {
         callback.last_error.store(rc, Ordering::Release);
     }
@@ -754,39 +758,39 @@ impl FrameGeneration {
                 {
                     let _ffx_lock = lock_ffx_api();
                     unsafe {
-                    let mut disable = FfxConfigureDescFrameGeneration {
-                        header: FfxApiHeader::new(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION),
-                        swap_chain: proxy,
-                        present_callback: std::ptr::null_mut(),
-                        present_callback_user_context: std::ptr::null_mut(),
-                        frame_generation_callback: std::ptr::null_mut(),
-                        frame_generation_callback_user_context: std::ptr::null_mut(),
-                        frame_generation_enabled: false,
-                        allow_async_workloads: false,
-                        hudless_color: FfxApiResource::EMPTY,
-                        flags: 0,
-                        only_present_generated: false,
-                        generation_rect: FfxApiRect2D {
-                            left: 0,
-                            top: 0,
-                            width: width as i32,
-                            height: height as i32,
-                        },
-                        frame_id: 0,
-                    };
-                    let configure_rc = (loader.configure)(&mut fg, &mut disable.header);
-                    if configure_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] disabling partial frame-generation context failed (0x{configure_rc:x})"));
-                    }
-                    let fg_destroy_rc = (loader.destroy_context)(&mut fg, std::ptr::null());
-                    if fg_destroy_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] destroying partial frame-generation context failed (0x{fg_destroy_rc:x})"));
-                    }
-                    let sc_destroy_rc = (loader.destroy_context)(&mut sc, std::ptr::null());
-                    if sc_destroy_rc != super::imp::FFX_API_RETURN_OK {
-                        super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
-                    }
-                    (*(proxy as *mut IDXGISwapChain4)).Release();
+                        let mut disable = FfxConfigureDescFrameGeneration {
+                            header: FfxApiHeader::new(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION),
+                            swap_chain: proxy,
+                            present_callback: std::ptr::null_mut(),
+                            present_callback_user_context: std::ptr::null_mut(),
+                            frame_generation_callback: std::ptr::null_mut(),
+                            frame_generation_callback_user_context: std::ptr::null_mut(),
+                            frame_generation_enabled: false,
+                            allow_async_workloads: false,
+                            hudless_color: FfxApiResource::EMPTY,
+                            flags: 0,
+                            only_present_generated: false,
+                            generation_rect: FfxApiRect2D {
+                                left: 0,
+                                top: 0,
+                                width: width as i32,
+                                height: height as i32,
+                            },
+                            frame_id: 0,
+                        };
+                        let configure_rc = (loader.configure)(&mut fg, &mut disable.header);
+                        if configure_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] disabling partial frame-generation context failed (0x{configure_rc:x})"));
+                        }
+                        let fg_destroy_rc = (loader.destroy_context)(&mut fg, std::ptr::null());
+                        if fg_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] destroying partial frame-generation context failed (0x{fg_destroy_rc:x})"));
+                        }
+                        let sc_destroy_rc = (loader.destroy_context)(&mut sc, std::ptr::null());
+                        if sc_destroy_rc != super::imp::FFX_API_RETURN_OK {
+                            super::diag(&format!("[FSR FG] destroying partial swapchain context failed (0x{sc_destroy_rc:x})"));
+                        }
+                        (*(proxy as *mut IDXGISwapChain4)).Release();
                     }
                 }
                 return Err(error);
@@ -1015,7 +1019,9 @@ impl FrameGeneration {
     }
 
     pub fn compose_view(&self) -> wgpu::TextureView {
-        self.active_compose().texture.create_view(&Default::default())
+        self.active_compose()
+            .texture
+            .create_view(&Default::default())
     }
 
     /// View of the surface the UI is drawn into.
@@ -1106,7 +1112,8 @@ impl FrameGeneration {
             present_callback_user_context: std::ptr::null_mut(),
             frame_generation_callback: dispatch_frame_generation as *const () as *mut c_void,
             frame_generation_callback_user_context: (&*self.callback_context
-                as *const FfxFrameGenerationCallbackContext) as *mut c_void,
+                as *const FfxFrameGenerationCallbackContext)
+                as *mut c_void,
             frame_generation_enabled: enabled,
             allow_async_workloads: true,
             // The scene without the UI. FFX extracts the UI as the difference
@@ -1505,7 +1512,10 @@ impl FrameGeneration {
         // list and output resource while Present schedules frame generation.
         self.callback_context.last_error.store(0, Ordering::Release);
         let callback_count_before = self.callback_context.callback_count.load(Ordering::Acquire);
-        let callback_cpu_ns_before = self.callback_context.dispatch_cpu_ns.load(Ordering::Acquire);
+        let callback_cpu_ns_before = self
+            .callback_context
+            .dispatch_cpu_ns
+            .load(Ordering::Acquire);
         // --- Present through the proxy (frame pacing + interpolation).
         // Keep the existing sync interval until a capture identifies the source:
         // changing it blindly could break generated-frame pacing or cause tearing.
@@ -1525,9 +1535,13 @@ impl FrameGeneration {
         }
         drop(ffx_lock);
         let callback_count_after = self.callback_context.callback_count.load(Ordering::Acquire);
-        let callback_cpu_ns_after = self.callback_context.dispatch_cpu_ns.load(Ordering::Acquire);
+        let callback_cpu_ns_after = self
+            .callback_context
+            .dispatch_cpu_ns
+            .load(Ordering::Acquire);
         let callback_calls = callback_count_after.saturating_sub(callback_count_before);
-        let dispatch_ms = callback_cpu_ns_after.saturating_sub(callback_cpu_ns_before) as f64 / 1_000_000.0;
+        let dispatch_ms =
+            callback_cpu_ns_after.saturating_sub(callback_cpu_ns_before) as f64 / 1_000_000.0;
         let present_ms =
             present_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
         let total_ms =
@@ -1585,10 +1599,15 @@ impl FrameGeneration {
         }
         drop(backbuffer);
         self.frame_index += 1;
-        self.dispatch_count = self.callback_context.successful_dispatches.load(Ordering::Acquire);
+        self.dispatch_count = self
+            .callback_context
+            .successful_dispatches
+            .load(Ordering::Acquire);
         let callback_error = self.callback_context.last_error.swap(0, Ordering::AcqRel);
         if callback_error != 0 {
-            return Err(format!("FSR frame-generation callback dispatch failed (0x{callback_error:x})"));
+            return Err(format!(
+                "FSR frame-generation callback dispatch failed (0x{callback_error:x})"
+            ));
         }
 
         // The session log is unconditional: this samples the entire FSR proxy
