@@ -75,9 +75,49 @@ impl DerefMut for SceneLightRecords {
     }
 }
 
+impl IntoIterator for SceneLightRecords {
+    type Item = SceneLight;
+    type IntoIter = std::vec::IntoIter<SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SceneLightRecords {
+    type Item = &'a SceneLight;
+    type IntoIter = std::slice::Iter<'a, SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SceneLightRecords {
+    type Item = &'a mut SceneLight;
+    type IntoIter = std::slice::IterMut<'a, SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.revision = NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.records.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SceneLights {
     pub lights: SceneLightRecords,
+}
+
+impl SceneLights {
+    pub fn new(lights: Vec<SceneLight>) -> Self {
+        Self { lights: lights.into() }
+    }
+}
+
+impl From<Vec<SceneLight>> for SceneLights {
+    fn from(lights: Vec<SceneLight>) -> Self {
+        Self::new(lights)
+    }
 }
 fn u32_at(b: &[u8], p: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(
@@ -276,13 +316,9 @@ impl Default for StaticGrid {
 }
 impl StaticGrid {
     pub fn update(&mut self, lights: &SceneLights, center: [f32; 3]) {
-        // The cheap tests come first: the retail rule is a move of one 12-unit
-        // cell in X or Z, and comparing the captured corpus is a record-by-record
-        // comparison of every light on the map. Flying fast crosses a cell nearly
-        // every frame, so the old order paid that whole comparison — and then
-        // rebuilt anyway — on each of those frames. The corpus test only has to
-        // answer "did the map change under a camera that did not", which cannot
-        // matter while the camera is moving.
+        // The source revision changes on every mutable Vec-style access, so a
+        // stationary camera can recognize its immutable light corpus in O(1).
+        // Camera cell crossings retain the client's original 12-unit threshold.
         let source_revision = lights.lights.revision();
         if self.initialized
             && (center[0] - self.center[0]).abs() < 12.
@@ -518,6 +554,20 @@ mod tests {
             bounds_max: position.map(|v| v + 100.),
             flags: 1,
         }
+    }
+
+    #[test]
+    fn scene_light_record_revision_tracks_mutable_vec_access() {
+        let mut records = SceneLightRecords::from(vec![fixture([0.; 3], 10.)]);
+        let original = records.revision();
+        assert_eq!(records.len(), 1);
+        records[0] = fixture([100.; 3], 10.);
+        let replaced = records.revision();
+        assert_ne!(replaced, original, "same-length index replacement invalidates the corpus");
+        records.push(fixture([200.; 3], 10.));
+        assert_ne!(records.revision(), replaced, "push invalidates the corpus");
+        records.clear();
+        assert_eq!(records.len(), 0);
     }
 
     #[test]
