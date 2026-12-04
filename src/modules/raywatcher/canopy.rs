@@ -1,10 +1,9 @@
-//! Independent ambient volumetric fog and directional Sun/Moon shafts for Raywatcher.
+//! Independent ambient volumetric fog and occlusion-defined Sun/Moon god rays.
 //!
-//! The two 512x512 light-space maps shape only the separate additive shaft layer;
-//! the fog layer is isotropic and does not sample those maps. Both layers share
-//! one bounded view-ray march and have separate radiance/transmittance histories.
-//! The CPU helpers below are references for map visibility, phase, step
-//! distribution and temporal-rejection rules.
+//! The fog layer is isotropic. The shaft layer emits only through illuminated
+//! light-space openings bordered by blocked samples; fully open space contributes
+//! no shaft radiance. Both use the same bounded world-sample march but keep their
+//! radiance and history independent.
 
 #[cfg(not(target_arch = "wasm32"))]
 use glam::{Mat4, Vec3};
@@ -81,6 +80,29 @@ pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
         1.0
     };
     visibility.clamp(0.0, 1.0).powf(exponent)
+}
+
+/// Keep direct-light shafts only where a lit sample borders local occlusion.
+/// Fully open atmosphere and fully shadowed samples both produce no beam.
+pub fn shaft_beam_visibility(
+    center_visibility: f32,
+    neighborhood_visibility: f32,
+    strength: f32,
+) -> f32 {
+    let center = if center_visibility.is_finite() {
+        center_visibility.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let neighborhood = if neighborhood_visibility.is_finite() {
+        neighborhood_visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    shaft_visibility_with_strength(
+        (center * (1.0 - neighborhood) * 4.0).clamp(0.0, 1.0),
+        strength,
+    )
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const FOG_DENSITY_UNIT: f32 = 0.001;
@@ -329,7 +351,7 @@ mod gpu {
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, shared volume start distance, unused
         fog: [f32; 4], // fog density, shared volume top, shaft occlusion contrast, max view distance
-        shaft: [f32; 4], // independent density, brightness, dynamic occluders present, reserved
+        shaft: [f32; 4], // ray energy per world unit, brightness, dynamic occluders present, reserved
         extents: [u32; 4], // render width/height, fog width/height
         quality: [u32; 4], // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, fog enabled, shafts enabled
@@ -2051,14 +2073,13 @@ fn map_texel_visibility(
     return clamp(shaft_data.x, 0.0, 1.0);
 }
 
-fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
+fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> vec2<f32> {
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return 1.0;
+        return vec2<f32>(1.0);
     }
     let dim = vec2<i32>(textureDimensions(map_tex));
-    // The old integer lookup produced razor-sharp one-map-texel transitions.
-    // Bilinear filtering makes leaf gaps and object silhouettes blend smoothly
-    // across adjacent 512x512 shaft texels rather than snapping between them.
+    // The same four taps provide filtered center visibility and the local
+    // light-space neighbourhood. This adds no extra map fetches.
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
@@ -2068,12 +2089,14 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let bottom_right = map_texel_visibility(map_tex, base + vec2<i32>(1, 1), dim, sample_depth);
     let top = mix(top_left, top_right, frac.x);
     let bottom = mix(bottom_left, bottom_right, frac.x);
-    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    let center = clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    let neighborhood = (top_left + top_right + bottom_left + bottom_right) * 0.25;
+    return vec2<f32>(center, neighborhood);
 }
 
-fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_depth: f32) -> f32 {
+fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_depth: f32) -> vec2<f32> {
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return 1.0;
+        return vec2<f32>(1.0);
     }
     let dim = vec2<i32>(textureDimensions(map_tex));
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
@@ -2094,7 +2117,9 @@ fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_dep
     let v11 = select(0.0, 1.0, d11 >= 1.0 || sample_depth >= d11 * fog.map_data.y);
     let top = mix(v00, v10, frac.x);
     let bottom = mix(v01, v11, frac.x);
-    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    let center = clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+    let neighborhood = (v00 + v10 + v01 + v11) * 0.25;
+    return vec2<f32>(center, neighborhood);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2159,7 +2184,6 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
     var previous_t = start_distance;
     var fog_transmittance = 1.0;
-    var shaft_transmittance = 1.0;
     var fog_scatter = vec3<f32>(0.0);
     var shaft_scatter = vec3<f32>(0.0);
     // These gates are deliberately independent: shafts do not require fog,
@@ -2207,12 +2231,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let medium_noise = hash_noise(world, fog.quality.x);
         let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);
-        let shaft_density = select(
-            0.0,
-            fog.shaft.x * height * medium_noise,
-            shafts_contribute,
-        );
-        if fog_density <= 1e-6 && shaft_density <= 1e-6 { continue; }
+        // This is radiance accumulation along an occlusion-defined ray, not a
+        // participating atmosphere: it never attenuates the rest of the view.
+        let shaft_energy_density = select(0.0, fog.shaft.x * height, shafts_contribute);
+        if fog_density <= 1e-6 && shaft_energy_density <= 1e-6 { continue; }
 
         // Fog is a separate isotropic environment layer.
         if fog_density > 1e-6 {
@@ -2232,19 +2254,21 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
                 let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
                 let static_visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
-                // A fully blocked static sample makes combined visibility exactly
-                // zero, so avoid four dynamic-depth loads and the exponentiation.
-                if static_visibility > 0.0 {
-                    var dynamic_visibility = 1.0;
+                // Fully open atmosphere has no local shadow contrast and must
+                // contribute zero: only lit openings bordered by occlusion are rays.
+                if static_visibility.x > 0.0 {
+                    var dynamic_visibility = vec2<f32>(1.0);
                     if fog.shaft.z > 0.5 {
                         dynamic_visibility =
                             dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
                     }
-                    let visibility = pow(
-                        static_visibility * dynamic_visibility,
+                    let center_visibility = static_visibility.x * dynamic_visibility.x;
+                    let neighborhood_visibility = static_visibility.y * dynamic_visibility.y;
+                    let beam_visibility = pow(
+                        clamp(center_visibility * (1.0 - neighborhood_visibility) * 4.0, 0.0, 1.0),
                         max(fog.fog.z, 0.001),
                     );
-                    directional_source += fog.sun_colour.rgb * sun_phase * visibility;
+                    directional_source += fog.sun_colour.rgb * sun_phase * beam_visibility;
                 }
             }
             if moon_on {
@@ -2254,29 +2278,26 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
                 let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
                 let static_visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
-                // Same exact-zero early-out as the Sun path.
-                if static_visibility > 0.0 {
-                    var dynamic_visibility = 1.0;
+                if static_visibility.x > 0.0 {
+                    var dynamic_visibility = vec2<f32>(1.0);
                     if fog.shaft.z > 0.5 {
                         dynamic_visibility =
                             dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
                     }
-                    let visibility = pow(
-                        static_visibility * dynamic_visibility,
+                    let center_visibility = static_visibility.x * dynamic_visibility.x;
+                    let neighborhood_visibility = static_visibility.y * dynamic_visibility.y;
+                    let beam_visibility = pow(
+                        clamp(center_visibility * (1.0 - neighborhood_visibility) * 4.0, 0.0, 1.0),
                         max(fog.fog.z, 0.001),
                     );
                     directional_source +=
-                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * beam_visibility);
                 }
             }
-            let shaft_attenuation = exp(-shaft_density * segment);
-            shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation)
-                * directional_source * fog.shaft.y;
-            shaft_transmittance *= shaft_attenuation;
+            let ray_energy = 1.0 - exp(-shaft_energy_density * segment);
+            shaft_scatter += ray_energy * directional_source * fog.shaft.y;
         }
-        if (!fog_contributes || fog_transmittance < 0.01)
-            && (!shafts_contribute || shaft_transmittance < 0.01)
-        {
+        if fog_contributes && fog_transmittance < 0.01 && !shafts_contribute {
             break;
         }
     }
@@ -2890,9 +2911,19 @@ mod tests {
         assert_eq!(shaft_visibility_with_strength(0.0, 0.0), 0.0);
     }
 
+    #[test]
+    fn beam_mask_rejects_clear_air_and_shadow_but_keeps_lit_openings() {
+        assert_eq!(shaft_beam_visibility(1.0, 1.0, 1.0), 0.0);
+        assert_eq!(shaft_beam_visibility(0.0, 0.0, 1.0), 0.0);
+        assert_eq!(shaft_beam_visibility(1.0, 0.75, 1.0), 1.0);
+        assert_eq!(shaft_beam_visibility(0.5, 0.5, 1.0), 1.0);
+        assert!(shaft_beam_visibility(0.8, 0.9, 1.0) < 0.33);
+        assert_eq!(shaft_beam_visibility(f32::NAN, 0.0, 1.0), 0.0);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn fog_shader_hoists_constant_phase_and_keeps_fog_and_shafts_independent() {
+    fn shafts_only_accumulate_in_lit_gaps_next_to_occlusion() {
         let shader = gpu::CANOPY_SHADER;
         let rust_source = include_str!("canopy.rs");
         let loop_start = shader
@@ -2909,10 +2940,11 @@ mod tests {
         assert!(loop_body.contains(
             "let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);"
         ));
-        assert!(loop_body.contains("fog.shaft.x * height * medium_noise"));
-        assert!(loop_body.contains("directional_source * fog.shaft.y"));
+        assert!(loop_body.contains("fog.shaft.x * height, shafts_contribute"));
+        assert!(!loop_body.contains("shaft_transmittance"));
+        assert!(loop_body.contains("1.0 - neighborhood_visibility) * 4.0"));
+        assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
-        assert!(loop_body.contains("shaft_scatter += shaft_transmittance"));
         assert!(loop_body.contains("textureStore(out_raw_fog"));
         assert!(loop_body.contains("textureStore(out_shafts"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
@@ -2920,13 +2952,15 @@ mod tests {
         assert!(rust_source.contains("settings.canopy_shaft_brightness"));
         assert!(shader.contains("let static_visibility = map_visibility(sun_map"));
         assert!(shader.contains("let static_visibility = map_visibility(moon_map"));
-        assert!(shader.contains("if static_visibility > 0.0"));
+        assert!(shader.contains("return vec2<f32>(center, neighborhood);"));
+        assert!(shader.contains("if static_visibility.x > 0.0"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;"
         ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
+        assert!(shader.contains("neighborhood_visibility = static_visibility.y * dynamic_visibility.y"));
         assert!(shader.contains("if fog.shaft.z > 0.5"));
         assert!(shader.contains("let direction = shaft.light_dir.xyz;"));
         assert!(!shader.contains("normalize(shaft.light_dir.xyz)"));
