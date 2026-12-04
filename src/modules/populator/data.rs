@@ -313,6 +313,12 @@ impl Population {
                 unresolved += 1;
                 continue;
             };
+            if record.model_fingerprint == 0
+                || super::server_import::model_fingerprint(&model) != record.model_fingerprint
+            {
+                unresolved += 1;
+                continue;
+            }
             let route = if record.path_id > 0 {
                 let key = (record.path_id, record.path_loop);
                 if let Some(index) = route_indices.get(&key).copied() {
