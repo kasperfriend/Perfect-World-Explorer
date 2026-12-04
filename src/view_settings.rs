@@ -1658,6 +1658,34 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(!super::post_required(false, false, false, false));
     }
     #[test]
+    fn background_activity_defaults_to_reduced_and_round_trips() {
+        assert_eq!(ViewSettings::default().background_activity, BackgroundActivity::Reduced);
+        assert_eq!(BackgroundActivity::Full.interval(), None);
+        assert_eq!(
+            BackgroundActivity::Reduced.interval(),
+            Some(std::time::Duration::from_nanos(66_666_667))
+        );
+        assert_eq!(
+            BackgroundActivity::Minimal.interval(),
+            Some(std::time::Duration::from_secs(1))
+        );
+
+        for activity in BackgroundActivity::ALL {
+            let text = format!("background_activity={}\\n", activity.token());
+            let decoded = ViewSettings::decode(&text);
+            assert_eq!(decoded.background_activity, activity);
+            let encoded = decoded.encode();
+            assert!(encoded.contains(&format!("background_activity={}", activity.token())));
+            assert_eq!(ViewSettings::decode(&encoded), decoded);
+        }
+
+        assert_eq!(
+            ViewSettings::decode("background_activity=unknown\\n").background_activity,
+            BackgroundActivity::Reduced
+        );
+    }
+
+    #[test]
     fn cutoff_is_independent_of_fog_and_backwards_compatible() {
         assert!(
             !ViewSettings::decode("atmospheric_fog=true\natmospheric_fog_explicit=true")
