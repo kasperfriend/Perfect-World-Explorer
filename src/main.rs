@@ -5043,7 +5043,14 @@ fn main() {
     // created fails with "EventLoop can't be recreated"; a post-load failure
     // therefore restarts a fresh process on the main world.
     let mut preferred_world = selected_world.clone();
-    let load_terrain = |world_id: &str, notice: Option<String>| -> Result<Terrain, String> {
+    // The host HWND belongs to this thread. Keep its message queue moving while
+    // expensive terrain reads run elsewhere, otherwise the close button and
+    // resize messages stall until the entire world has loaded.
+    let load_path = path.clone();
+    let load_client_root = client_root.clone();
+    let load_direct_without_safe_id = direct_without_safe_id;
+    let load_all_to_vram = all_to_vram;
+    let load_terrain = move |world_id: &str, notice: Option<String>| -> Result<Terrain, String> {
         let fallback = notice.is_some();
         let progress = if fallback {
             "Selected map failed; preparing the main world...".to_string()
@@ -5054,43 +5061,88 @@ fn main() {
         // An unsafe direct folder name is resolved from the path itself on the
         // first attempt; the fallback retry uses the owning client root and the
         // safe main-world ID, so a broken instance can still return to `world`.
-        let preferred = if direct_without_safe_id && !fallback {
+        let preferred = if load_direct_without_safe_id && !fallback {
             None
         } else {
             Some(world_id)
         };
         let load_root = if fallback {
-            client_root.as_path()
+            load_client_root.as_path()
         } else {
-            path.as_path()
+            load_path.as_path()
         };
-        terrain(load_root, all_to_vram, preferred, notice)
+        terrain(load_root, load_all_to_vram, preferred, notice)
     };
-    let (t, fallback_notice) =
-        match world_load::load_with_main_world_fallback_notified(&preferred_world, load_terrain) {
-            Ok((loaded, notice)) => (loaded, notice),
-            Err(error) => {
-                // A replacement child must report failure before showing its
-                // own error; otherwise the old window would wait for a
-                // readiness signal that will never arrive.
-                world_handoff::publish_failure(&error);
-                eprintln!("Error: {error}");
-                #[cfg(windows)]
-                drop(loading);
-                #[cfg(windows)]
-                {
-                    if !host_child {
-                        windows_setup::show_error(&error);
+    #[cfg(windows)]
+    let loading_result = {
+        let load_world = preferred_world.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("initial-world-load".into())
+            .spawn(move || {
+                let result =
+                    world_load::load_with_main_world_fallback_notified(&load_world, load_terrain);
+                let _ = result_tx.send(result);
+            });
+        match worker {
+            Ok(worker) => {
+                let result = loop {
+                    match result_rx.recv_timeout(std::time::Duration::from_millis(16)) {
+                        Ok(result) => break result,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // A handoff child does not own the top-level host;
+                            // the original renderer continues to pump it.
+                            if (!host_child && !windows_setup::pump_host_messages())
+                                || !windows_setup::host_window_exists(host_window)
+                            {
+                                // The user closed the host. Detach the worker and
+                                // let process shutdown terminate it; never block
+                                // the close path on a potentially long disk load.
+                                drop(worker);
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            break Err("World loading worker exited without a result".into());
+                        }
                     }
-                    if host_owner {
-                        windows_setup::close_host_window(host_window);
-                    } else if host_child && !world_handoff::is_handoff_child() {
-                        windows_setup::request_host_close(host_window);
-                    }
+                };
+                if worker.join().is_err() {
+                    Err("World loading worker panicked".to_string())
+                } else {
+                    result
                 }
-                std::process::exit(1);
             }
-        };
+            Err(error) => Err(format!("Unable to start world loading worker: {error}")),
+        }
+    };
+    #[cfg(not(windows))]
+    let loading_result =
+        world_load::load_with_main_world_fallback_notified(&preferred_world, load_terrain);
+    let (t, fallback_notice) = match loading_result {
+        Ok((loaded, notice)) => (loaded, notice),
+        Err(error) => {
+            // A replacement child must report failure before showing its
+            // own error; otherwise the old window would wait for a
+            // readiness signal that will never arrive.
+            world_handoff::publish_failure(&error);
+            eprintln!("Error: {error}");
+            #[cfg(windows)]
+            drop(loading);
+            #[cfg(windows)]
+            {
+                if !host_child {
+                    windows_setup::show_error(&error);
+                }
+                if host_owner {
+                    windows_setup::close_host_window(host_window);
+                } else if host_child && !world_handoff::is_handoff_child() {
+                    windows_setup::request_host_close(host_window);
+                }
+            }
+            std::process::exit(1);
+        }
+    };
     if let Some(notice) = fallback_notice.as_deref() {
         preferred_world = "world".into();
         // The fallback is a recovery, not a choice: `selected_world` stays the
