@@ -5125,6 +5125,25 @@ mod tests {
     }
 
     #[test]
+    fn imported_server_direction_controls_actor_yaw() {
+        let mut spawn = spawn(None);
+        spawn.direction = Some([1.0, 0.0, 0.0]);
+        assert!((initial_yaw(&spawn) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        spawn.direction = Some([0.0, 99.0, -1.0]);
+        assert!(initial_yaw(&spawn).abs() < 1e-6);
+    }
+
+    #[test]
+    fn server_ground_offset_is_applied_after_terrain_resolution() {
+        let mut ground_spawn = spawn(None);
+        ground_spawn.height_offset = 0.75;
+        assert!((stand_height(&ground_spawn, 12.0, None, false) - 12.75).abs() < 1e-6);
+        let mut box_spawn = spawn(Some(30.0));
+        box_spawn.height_offset = 0.0;
+        assert!((stand_height(&box_spawn, 12.0, None, false) - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn transform_maps_local_axes_into_the_world() {
         let at = Vec3::new(3., 4., 5.);
         let identity = transform(at, 0.);
