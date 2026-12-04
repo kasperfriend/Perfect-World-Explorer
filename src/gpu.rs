@@ -10637,14 +10637,10 @@ pub fn run(
                     // of a world with no buildings at all.
                     let skip_local_scenery =
                         renderer.world_done && !renderer.world_pages.is_empty();
-                    let stale = match &aim {
-                        Some(aim) => {
-                            aim != &renderer.lod
-                                || renderer.detail != settings.detail
-                                || renderer.local_scenery_skipped != skip_local_scenery
-                        }
-                        None => false,
-                    };
+                    let stale = !streaming
+                        && (renderer.detail != settings.detail
+                            || renderer.local_scenery_skipped != skip_local_scenery
+                            || aim.as_ref().is_some_and(|aim| aim != &renderer.lod));
                     if stale {
                         let request = (
                             camera.pos.x,
