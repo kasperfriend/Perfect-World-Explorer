@@ -2386,6 +2386,9 @@ pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
 // A child created on the loading thread must not synchronously notify the host
 // thread when it is created or destroyed. The host joins the loading thread
 // after the first rendered frame; WM_PARENTNOTIFY would wait on that blocked host.
+// The loading child is destroyed by its own UI thread while LoadingWindow::drop
+// joins that thread. WM_PARENTNOTIFY is synchronous; without this extended
+// style it waits on the host thread that is currently blocked in join().
 const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
 
 fn host_loading_placement_path(handle: usize) -> PathBuf {
