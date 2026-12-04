@@ -1962,4 +1962,15 @@ mod tests {
         assert_eq!(later.flights[0].secondary_model, "models/test_flight_alt.ecm");
         assert_eq!(later.speeds(Class::Blademaster).unwrap().run, 5.25);
     }
+
+    
+    #[test]
+    fn parses_latest_bundled_v190_catalogue_records() {
+        let catalog = configured_mount_and_flight(190, "PW_1.5.6_v190", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.flights.len(), 1);
+        assert_eq!(catalog.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
 }
