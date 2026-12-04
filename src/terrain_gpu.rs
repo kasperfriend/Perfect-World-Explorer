@@ -1320,8 +1320,9 @@ impl TerrainGpu {
             // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
             // here. `Caps::default()` is the stock 1.4.2 state: a device with a pixel
             // pipeline and neither terrain-env mode flag set, i.e. `Variant::Batch3Layer`.
-            let variant = crate::terrain_shading::select(crate::terrain_shading::Caps::default())
-                .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
+            let variant =
+                crate::terrain_shading::select(crate::terrain_shading::Caps::default())
+                    .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
             debug_assert_eq!(variant, crate::terrain_shading::Variant::Batch3Layer);
             let state = crate::terrain_shading::pass_state(variant);
             // 0x7cd789 pushes D3DCULL_NONE (1); the state type keeps the restored
@@ -1404,7 +1405,7 @@ impl TerrainGpu {
                 multisample: Default::default(),
                 multiview: None,
             });
-    
+
             let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("terrain block GPU culling shader"),
                 source: wgpu::ShaderSource::Wgsl(TERRAIN_CULL_SHADER.into()),
@@ -1652,13 +1653,7 @@ impl TerrainGpu {
             .stager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let masks = upload_masks(
-            device,
-            queue,
-            &mut stager,
-            &upload.materials,
-            &self.tex_map,
-        )?;
+        let masks = upload_masks(device, queue, &mut stager, &upload.materials, &self.tex_map)?;
         stager.finish(device, queue);
         self.mask_bytes = masks.bytes;
         self.bind = self.resources.bind(device, normal, &masks);
@@ -1756,8 +1751,7 @@ impl TerrainGpu {
         }
         scratch.clear();
         scratch.extend(runs.iter().map(|&(start, count)| {
-            let mut command =
-                crate::indirect_args::record(start..start + count, 0..1);
+            let mut command = crate::indirect_args::record(start..start + count, 0..1);
             if let Some(stride) = base_vertex_stride {
                 command.base_vertex = terrain_base_vertex(start, stride);
             }
@@ -1821,16 +1815,12 @@ impl TerrainGpu {
         }
 
         self.cull_span_scratch.clear();
-        self.cull_span_scratch.extend(spans.iter().map(|span| TerrainCullSpan {
-            min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
-            max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
-            draw: [
-                span.count,
-                span.start,
-                span.vertex_start,
-                0,
-            ],
-        }));
+        self.cull_span_scratch
+            .extend(spans.iter().map(|span| TerrainCullSpan {
+                min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
+                max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
+                draw: [span.count, span.start, span.vertex_start, 0],
+            }));
         queue.write_buffer(
             &self.near_cull_spans,
             0,
@@ -1840,11 +1830,7 @@ impl TerrainGpu {
             matrix: matrix.to_cols_array_2d(),
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(
-            &self.near_cull_uniform,
-            0,
-            bytemuck::bytes_of(&uniform),
-        );
+        queue.write_buffer(&self.near_cull_uniform, 0, bytemuck::bytes_of(&uniform));
 
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain GPU culling resources"),
@@ -1948,7 +1934,7 @@ impl TerrainGpu {
                     }
                 }
                 // Arena-backed draws always provide explicit per-block runs.
-                None => {},
+                None => {}
             }
         }
     }
@@ -2840,7 +2826,8 @@ mod tests {
     #[test]
     fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
@@ -2864,12 +2851,7 @@ mod tests {
             layers: 2,
             mip_levels: 4,
         };
-        let texture = terrain_texture_array(
-            &device,
-            &pool,
-            "terrain array pool test",
-            key,
-        );
+        let texture = terrain_texture_array(&device, &pool, "terrain array pool test", key);
         let identity = std::sync::Arc::as_ptr(&texture);
         let expected_bytes = crate::mem_stats::texture_allocation_bytes(
             key.format,
@@ -2889,7 +2871,9 @@ mod tests {
             pool.take(different).is_none(),
             "array reuse must match every descriptor field"
         );
-        let reused = pool.take(key).expect("matching released array should be reused");
+        let reused = pool
+            .take(key)
+            .expect("matching released array should be reused");
         assert_eq!(std::sync::Arc::as_ptr(&reused), identity);
         assert_eq!(pool.retained_bytes(), 0);
     }
@@ -2897,7 +2881,8 @@ mod tests {
     #[test]
     fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
@@ -2949,11 +2934,7 @@ mod tests {
         ];
         let matrix = glam::Mat4::IDENTITY;
         let mut cpu_runs = Vec::new();
-        crate::terrain_residency::visible_block_runs_into(
-            &spans,
-            matrix,
-            &mut cpu_runs,
-        );
+        crate::terrain_residency::visible_block_runs_into(&spans, matrix, &mut cpu_runs);
         assert_eq!(cpu_runs.len(), 2);
 
         let gpu_spans: Vec<_> = spans
@@ -3064,10 +3045,22 @@ mod tests {
             label: Some("terrain culling parity resources"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: input.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: args.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: counter.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: counter.as_entire_binding(),
+                },
             ],
         });
 
@@ -3102,15 +3095,16 @@ mod tests {
         queue.submit(Some(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
         device.poll(wgpu::Maintain::Wait);
         rx.recv().unwrap().unwrap();
         let bytes = readback.slice(..).get_mapped_range().to_vec();
         readback.unmap();
-        let gpu_records: &[crate::indirect_args::DrawIndexedArgs] =
-            bytemuck::cast_slice(&bytes);
+        let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
         let mut actual: Vec<_> = gpu_records
             .iter()
             .filter(|record| record.index_count != 0)
@@ -3120,11 +3114,7 @@ mod tests {
             .iter()
             .map(|&(start, count)| {
                 let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
-                (
-                    start,
-                    count,
-                    (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32,
-                )
+                (start, count, (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32)
             })
             .collect();
         actual.sort_unstable();

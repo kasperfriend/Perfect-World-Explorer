@@ -71,9 +71,7 @@ impl StitchPool {
                         let (queue, ready, space) = &*worker_shared;
                         let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
                         while queue.tasks.is_empty() {
-                            queue = ready
-                                .wait(queue)
-                                .unwrap_or_else(|error| error.into_inner());
+                            queue = ready.wait(queue).unwrap_or_else(|error| error.into_inner());
                         }
                         let task = queue.tasks.pop_front().expect("ready queue was non-empty");
                         space.notify_one();
@@ -98,9 +96,7 @@ impl StitchPool {
         let (queue, ready, space) = &*self.shared;
         let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
         while queue.tasks.len() >= queue.capacity {
-            queue = space
-                .wait(queue)
-                .unwrap_or_else(|error| error.into_inner());
+            queue = space.wait(queue).unwrap_or_else(|error| error.into_inner());
         }
         queue.tasks.push_back(task);
         ready.notify_one();
@@ -111,10 +107,13 @@ fn stitch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_string()))
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+        })
         .unwrap_or_else(|| "unknown panic in terrain stitching worker".to_string())
 }
-
 
 /// One resident block: the geometry built for its level plus the bounds the
 /// per-view visibility test needs.
@@ -408,16 +407,8 @@ impl Residency {
                     .map_err(|_| "terrain stitching worker pool stopped unexpectedly")?;
                 match result {
                     Ok((vertices, indices, bounds)) => {
-                        built[order] = Some((
-                            x,
-                            y,
-                            level,
-                            cases,
-                            was_present,
-                            vertices,
-                            indices,
-                            bounds,
-                        ));
+                        built[order] =
+                            Some((x, y, level, cases, was_present, vertices, indices, bounds));
                     }
                     Err(error) if first_error.is_none() => first_error = Some(error),
                     Err(_) => {}
@@ -626,11 +617,7 @@ pub fn visible_runs_into(spans: &[Span], matrix: Mat4, runs: &mut Vec<(u32, u32)
 /// Near terrain uses one draw record per resident block because each block's
 /// local index buffer is based at a different vertex slot. Far meshes keep the
 /// adjacent-run merge used by their single shared vertex buffer.
-pub fn visible_block_runs_into(
-    spans: &[Span],
-    matrix: Mat4,
-    runs: &mut Vec<(u32, u32)>,
-) {
+pub fn visible_block_runs_into(spans: &[Span], matrix: Mat4, runs: &mut Vec<(u32, u32)>) {
     visible_runs_with_planes_into(spans, &planes(matrix), runs, false);
 }
 
@@ -748,11 +735,7 @@ mod tests {
         let mut residency = Residency::default();
         let win = window(0, 0, 2, 1);
         residency
-            .update_stitched(
-                &win,
-                |_, _| (3, [0; 4]),
-                |x, _, _| Ok(block(x as f32)),
-            )
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
             .unwrap();
 
         let mut vertices = Vec::new();
@@ -779,7 +762,10 @@ mod tests {
         assert_eq!(first.len(), 2);
         for snapshot in &first {
             let resident = &residency.blocks[&snapshot.block];
-            assert!(std::sync::Arc::ptr_eq(&snapshot.vertices, &resident.vertices));
+            assert!(std::sync::Arc::ptr_eq(
+                &snapshot.vertices,
+                &resident.vertices
+            ));
             assert!(std::sync::Arc::ptr_eq(&snapshot.indices, &resident.indices));
             assert_eq!(snapshot.fingerprint, resident.fingerprint);
             assert_eq!(
@@ -800,7 +786,10 @@ mod tests {
         assert_eq!(unchanged.loaded + unchanged.remeshed, 0);
         let second = residency.snapshot(&win);
         assert_eq!(second[0].fingerprint, first[0].fingerprint);
-        assert!(std::sync::Arc::ptr_eq(&second[0].vertices, &first[0].vertices));
+        assert!(std::sync::Arc::ptr_eq(
+            &second[0].vertices,
+            &first[0].vertices
+        ));
     }
 
     #[test]
@@ -898,9 +887,7 @@ mod tests {
         assert!(failed.contains("fixture stitching panic"), "{failed}");
 
         let built = residency
-            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| {
-                Ok(block(x as f32))
-            })
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| Ok(block(x as f32)))
             .unwrap();
         assert_eq!(built.loaded, 4);
         assert_eq!(built.triangles, 4);
@@ -917,9 +904,7 @@ mod tests {
             .update_stitched(&win, state, |x, _, _| Ok(block(x as f32)))
             .unwrap();
         parallel
-            .update_stitched_parallel(&win, state, |x, _, _, _| {
-                Ok(block(x as f32))
-            })
+            .update_stitched_parallel(&win, state, |x, _, _, _| Ok(block(x as f32)))
             .unwrap();
 
         let serial_blocks = serial.snapshot(&win);
@@ -1172,16 +1157,16 @@ mod tests {
             block: (0, 0),
             start: 0,
             count: 6,
-                vertex_start: 0,
-                vertex_count: 0,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
         };
         let behind = Span {
             block: (1, 0),
             start: 6,
             count: 6,
-                vertex_start: 0,
-                vertex_count: 0,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-0.5, -0.5, -2., 0.5, 0.5, -1.],
         };
         let spans = [visible, behind, visible];
@@ -1210,8 +1195,8 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
-                vertex_start: 0,
-                vertex_count: 0,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-1., y0, -30., 1., y1, -25.],
         };
         let spans = [
@@ -1245,8 +1230,8 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
-                vertex_start: 0,
-                vertex_count: 0,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [x - 32., -500., -32., x + 32., 2000., 32.],
         };
         let spans = [span(0, 0.), span(6, 5000.)];

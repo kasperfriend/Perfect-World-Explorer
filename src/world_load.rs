@@ -210,22 +210,20 @@ mod tests {
     #[test]
     fn failed_in_process_swap_preparation_retries_the_main_world() {
         let mut attempts = Vec::new();
-        let (prepared, notice) = load_with_main_world_fallback_notified(
-            "instance-01",
-            |world_id, notice| {
+        let (prepared, notice) =
+            load_with_main_world_fallback_notified("instance-01", |world_id, notice| {
                 attempts.push(world_id.to_string());
                 match world_id {
                     // Model decoding, stitching or renderer creation can fail
                     // after the terrain itself has loaded.
-                    "instance-01" => Err::<(String, Option<String>), _>(
-                        "renderer preparation failed".into(),
-                    ),
+                    "instance-01" => {
+                        Err::<(String, Option<String>), _>("renderer preparation failed".into())
+                    }
                     "world" => Ok((world_id.to_string(), notice)),
                     _ => Err("unexpected world".into()),
                 }
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
 
         assert_eq!(attempts, ["instance-01", "world"]);
         assert_eq!(prepared.0, "world");
