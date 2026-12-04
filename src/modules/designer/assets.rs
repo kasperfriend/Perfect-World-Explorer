@@ -20,6 +20,7 @@ pub struct Assets {
     pub textures: Archive,
     pub gfx: Archive,
     pub catalog: Catalog,
+    pub catalog_warning: Option<String>,
     pub bounds: SliderBounds,
 }
 impl Assets {
@@ -32,11 +33,18 @@ impl Assets {
         let elements_path = element.join("data/elements.data");
         let elements = fs::read(&elements_path)
             .map_err(|error| format!("{}: {error}", elements_path.display()))?;
-        let catalog = Catalog::parse_v27(&elements)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let (catalog, catalog_warning) = match Catalog::parse_v27(&elements) {
+            Ok(catalog) => (catalog, None),
+            Err(error) => (
+                Catalog::default(),
+                Some(format!(
+                    "{error}; Walker will use files present in this client and omit catalogue-only equipment"
+                )),
+            ),
+        };
         let mut facedata = facedata;
         let bounds_path = "facedata/整容卷/普通整容卷限制参数.ini";
-        let bounds = SliderBounds::parse(&facedata.read(bounds_path)?)
+        let bounds = SliderBounds::parse(&facedata.read(bounds_path).unwrap_or_default())
             .map_err(|error| format!("{bounds_path}: {error}"))?;
         Ok(Self {
             element: element.to_owned(),
@@ -46,6 +54,7 @@ impl Assets {
             textures,
             gfx,
             catalog,
+            catalog_warning,
             bounds,
         })
     }
