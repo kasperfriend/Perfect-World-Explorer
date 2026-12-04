@@ -1035,6 +1035,8 @@ pub fn close_host_window(handle: usize) {
     }
 }
 
+const WM_APP_LOADING_RESIZE: u32 = 0x8001;
+
 fn resize_child_windows(parent: Hwnd) {
     unsafe {
         let (width, height) = client_size(parent);
@@ -1050,15 +1052,29 @@ fn resize_child_windows(parent: Hwnd) {
                 std::ptr::null(),
             );
             while !child.is_null() {
-                SetWindowPos(
-                    child,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    0x0004 | 0x0010,
-                );
+                if class_name == "PerfectWorldExplorerLoading" {
+                    // The loading child owns a different UI thread. SetWindowPos
+                    // would synchronously wait for that thread from the host's
+                    // WM_SIZE handler, freezing the host and its progress bar.
+                    let _ = PostMessageW(
+                        child,
+                        WM_APP_LOADING_RESIZE,
+                        width as usize,
+                        height as isize,
+                    );
+                } else {
+                    // The winit renderer shares the host thread, so this resize
+                    // does not wait on another message pump.
+                    SetWindowPos(
+                        child,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        0x0004 | 0x0010,
+                    );
+                }
                 child = FindWindowExW(parent, child, class.as_ptr(), std::ptr::null());
             }
         }
@@ -1515,6 +1531,22 @@ unsafe extern "system" fn loading_window_proc(
     lparam: isize,
 ) -> isize {
     match msg {
+        WM_APP_LOADING_RESIZE => {
+            // Resize on the loading child’s own thread. The host only posts this
+            // request and never waits for image refitting or painting.
+            let width = (wparam as u32).max(MIN_ART_WIDTH);
+            let height = (lparam as u32).max(MIN_ART_HEIGHT);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0x0004 | 0x0010,
+            );
+            0
+        }
         0x000f => {
             // WM_PAINT
             paint_loading_window(hwnd);
@@ -1694,6 +1726,18 @@ pub struct LoadingWindow {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl LoadingWindow {
+    /// Stop painting without waiting for the loading thread. The handle stays
+    /// owned until the renderer event loop exits, so first-frame presentation
+    /// never blocks on cross-thread window teardown.
+    pub(crate) fn request_stop(&self) {
+        if let Some(lock) = LOADING_SENDER.get() {
+            match lock.lock() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
+        }
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Open the embedded loading surface and start delivering progress.
     ///
     /// `client` is the client root or element folder that supplies the loading
@@ -1943,6 +1987,11 @@ impl LoadingWindow {
             if IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
+            // The loading thread owns this GDI state; release it after its final
+            // paint and WM_DESTROY instead of making the renderer join mid-frame.
+            if let Some(mut guard) = lock_loading_state() {
+                *guard = None;
+            }
         });
         loop {
             match ready_rx.recv_timeout(std::time::Duration::from_millis(10)) {
@@ -1970,12 +2019,7 @@ impl LoadingWindow {
 }
 impl Drop for LoadingWindow {
     fn drop(&mut self) {
-        if let Some(lock) = LOADING_SENDER.get() {
-            if let Ok(mut guard) = lock.lock() {
-                *guard = None;
-            }
-        }
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             if let Err(payload) = thread.join() {
                 let detail = payload
