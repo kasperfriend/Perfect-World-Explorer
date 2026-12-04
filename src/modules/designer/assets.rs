@@ -32,7 +32,7 @@ impl Assets {
         let gfx = Archive::open_optional(&element.join("gfx.pck"), element)?;
         let elements_path = element.join("data/elements.data");
         let (catalog, catalog_warning) = match fs::read(&elements_path) {
-            Ok(elements) => match Catalog::parse_v27(&elements) {
+            Ok(elements) => match Catalog::parse(&elements) {
                 Ok(catalog) => (catalog, None),
                 Err(error) => (
                     Catalog::default(),
