@@ -2130,12 +2130,15 @@ impl Populator {
             Ok(zones) => (zones, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        let placement_root = server_import::placement_store_root();
+        let placement_version = server_import::load_selected_release(&placement_root);
         Self {
             element,
             map_dir,
             map: Some(map),
             city_zones,
             city_zone_error,
+            placement_version,
             ..Self::default()
         }
     }
@@ -3461,11 +3464,17 @@ impl Populator {
             .show_ui(ui, |ui| {
                 if ui.selectable_label(self.placement_version.is_empty(), "Client placements only").clicked() {
                     self.placement_version.clear();
+                    if let Err(error) = server_import::save_selected_release(&placement_root, "") {
+                        self.server_import_status = Some(format!("Could not save placement selection: {error}"));
+                    }
                     self.reload_pending = true;
                 }
                 for version in self.available_placement_versions.clone() {
                     if ui.selectable_label(self.placement_version == version, &version).clicked() {
                         self.placement_version = version;
+                        if let Err(error) = server_import::save_selected_release(&placement_root, &self.placement_version) {
+                            self.server_import_status = Some(format!("Could not save placement selection: {error}"));
+                        }
                         self.reload_pending = true;
                     }
                 }
@@ -3493,6 +3502,9 @@ impl Populator {
                     self.available_placement_versions =
                         server_import::available_releases(&placement_root).unwrap_or_default();
                     self.placement_version = report.release_label.clone();
+                    if let Err(error) = server_import::save_selected_release(&placement_root, &self.placement_version) {
+                        self.server_import_status = Some(format!("Import succeeded, but selection could not be saved: {error}"));
+                    }
                     self.reload_pending = true;
                     self.server_import_status = Some(format!(
                         "Imported {} maps for {}: {} placements. Output: {}",
