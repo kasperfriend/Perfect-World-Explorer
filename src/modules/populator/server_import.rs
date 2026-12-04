@@ -654,6 +654,56 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn push_i32(bytes: &mut Vec<u8>, value: i32) { bytes.extend_from_slice(&value.to_le_bytes()); }
+    fn push_u32(bytes: &mut Vec<u8>, value: u32) { bytes.extend_from_slice(&value.to_le_bytes()); }
+    fn push_f32(bytes: &mut Vec<u8>, value: f32) { bytes.extend_from_slice(&value.to_le_bytes()); }
+    fn push_vec3(bytes: &mut Vec<u8>, value: [f32; 3]) { for v in value { push_f32(bytes, v); } }
+
+    fn one_spawn_npcgen(version: u32, controller_active: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_u32(&mut b, version);
+        push_i32(&mut b, 1); // AI areas
+        push_i32(&mut b, 0); // resource areas
+        if version >= 6 { push_i32(&mut b, 0); } // dynamic objects
+        if version >= 7 { push_i32(&mut b, 1); } // controllers
+        push_i32(&mut b, 0); // ground area
+        push_i32(&mut b, 1); // one generator
+        push_vec3(&mut b, [10.0, 20.0, 30.0]);
+        push_vec3(&mut b, [0.0, 0.0, 1.0]);
+        push_vec3(&mut b, [8.0, 4.0, 6.0]);
+        push_i32(&mut b, 0); // npc type
+        push_i32(&mut b, 0); // group type
+        b.extend_from_slice(&[1, 1, 1]); // init, auto revive, valid once
+        push_u32(&mut b, 99); // generator id
+        if version >= 7 {
+            push_i32(&mut b, 7); // controller id
+            push_i32(&mut b, 0); // lifetime
+            push_i32(&mut b, 0); // max number
+        }
+        push_u32(&mut b, 12345); // template
+        push_u32(&mut b, 2); // count
+        push_i32(&mut b, 30); // refresh
+        push_u32(&mut b, 0); // died times
+        push_u32(&mut b, 1); // aggressive
+        push_f32(&mut b, 0.0); // water offset
+        push_f32(&mut b, 0.5); // ground offset
+        b.extend_from_slice(&[0; 16]); // faction data
+        push_i32(&mut b, 77); // path id
+        push_i32(&mut b, 2); // loop type
+        push_i32(&mut b, 1); // run flag
+        push_i32(&mut b, 60); // dead time
+        if version >= 11 { push_i32(&mut b, 15); } // lower refresh
+        if version >= 7 {
+            push_u32(&mut b, 7); // controller record id
+            push_i32(&mut b, 0); // controller id
+            b.extend_from_slice(&[0; 128]); // name
+            b.push(u8::from(controller_active));
+            let stride = if version >= 8 { 199 } else { 195 };
+            b.extend_from_slice(&vec![0; stride - 137]);
+        }
+        b
+    }
+
     fn empty_npcgen(version: u32) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&version.to_le_bytes());
@@ -663,6 +713,23 @@ mod tests {
         if version >= 7 { b.extend_from_slice(&0i32.to_le_bytes()); }
         b
     }
+    #[test]
+    fn npcgen_versioned_records_decode_and_controller_state_is_respected() {
+        for version in [5, 6, 7, 8, 9, 10, 11] {
+            let parsed = parse_npcgen(&one_spawn_npcgen(version, true), "world").unwrap();
+            assert_eq!(parsed.npcgen_version, version);
+            assert_eq!(parsed.spawns.len(), 2, "format v{version}");
+            assert_eq!(parsed.spawns[0].template_id, 12345);
+            assert_eq!(parsed.spawns[0].path_id, 77);
+            assert_eq!(parsed.spawns[0].direction, [0.0, 0.0, 1.0]);
+            assert_eq!(parsed.spawns[0].ground_offset, 0.5);
+            if version >= 11 { assert_eq!(parsed.spawns[0].respawn_lower, 15); }
+        }
+        let disabled = parse_npcgen(&one_spawn_npcgen(7, false), "world").unwrap();
+        assert!(disabled.spawns.is_empty());
+        assert_eq!(disabled.inactive_areas, 1);
+    }
+
     #[test]
     fn accepts_all_supported_npcgen_headers_without_confusing_release_version() {
         for version in 5..=11 {
