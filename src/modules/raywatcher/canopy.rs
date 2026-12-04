@@ -210,12 +210,6 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
 }
 
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
-pub fn shaft_angular_gate(cos_theta: f32) -> f32 {
-    let t = ((cos_theta.clamp(-1.0, 1.0) - 0.94) / (0.995 - 0.94)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
 pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let g = g.clamp(-0.95, 0.95);
     let c = cos_theta.clamp(-1.0, 1.0);
@@ -2188,13 +2182,14 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // layer remains isotropic and independent of this angular response.
     var sun_phase = 0.0;
     if sun_on {
-        sun_phase = shaft_angular_gate(dot(ray_dir, fog.sun_dir.xyz))
-            * phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.92) * 12.5663706;
+        // Shafts are defined by world-space direct-light visibility, not by
+        // a camera/view-direction phase lobe. Their contrast comes from the
+        // Sun visibility map and geometry blockers below.
+        sun_phase = 1.0;
     }
     var moon_phase = 0.0;
     if moon_on {
-        moon_phase = shaft_angular_gate(dot(ray_dir, fog.moon_dir.xyz))
-            * phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.90) * 12.5663706;
+        moon_phase = 1.0;
     }
     for (var step = 0u; step < steps; step = step + 1u) {
         // Jitter the sample *inside* this step, but integrate the complete
@@ -2895,16 +2890,6 @@ mod tests {
         assert_eq!(shaft_visibility_with_strength(0.0, 0.0), 0.0);
     }
 
-    #[test]
-    fn shaft_angular_gate_rejects_off_axis_haze_and_keeps_the_beam_core() {
-        assert_eq!(shaft_angular_gate(0.90), 0.0);
-        assert_eq!(shaft_angular_gate(0.94), 0.0);
-        assert_eq!(shaft_angular_gate(0.995), 1.0);
-        assert_eq!(shaft_angular_gate(1.0), 1.0);
-        let middle = shaft_angular_gate(0.9675);
-        assert!(middle > 0.0 && middle < 1.0);
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn fog_shader_hoists_constant_phase_and_keeps_fog_and_shafts_independent() {
@@ -2915,16 +2900,10 @@ mod tests {
             .expect("volumetric march loop");
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
-        assert!(before_loop.contains("sun_phase = phase_hg("));
-        assert!(before_loop.contains("moon_phase = phase_hg("));
-        assert!(
-            !loop_body.contains("phase_hg("),
-            "phase is constant per view ray"
-        );
-        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.sun_dir.xyz), 0.92)"));
-        assert!(before_loop.contains("shaft_angular_gate(dot(ray_dir, fog.sun_dir.xyz))"));
-        assert!(before_loop.contains("phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.90)"));
-        assert!(before_loop.contains("shaft_angular_gate(dot(ray_dir, fog.moon_dir.xyz))"));
+        assert!(before_loop.contains("sun_phase = 1.0;"));
+        assert!(before_loop.contains("moon_phase = 1.0;"));
+        assert!(!before_loop.contains("phase_hg(dot(ray_dir"));
+        assert!(!before_loop.contains("shaft_angular_gate"));
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
         assert!(before_loop.contains("let shafts_enabled = fog.celestial.w != 0u;"));
         assert!(loop_body.contains(
