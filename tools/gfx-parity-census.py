@@ -48,15 +48,18 @@ PARSED_ONLY = set()
 UNREAD = {
     # `NoChangeDir`, `FadeByDist` and `ShakeCam` are read by the player
     # (`advance_with_terrain`, `alpha_fade`, `root_shake`), so they are not here.
-    'root': [('2DRender', True), ('2DBackLayer', True), ('PhysExist', True)],
+    # `2DRender` now forces the element/model depth-test state off in the player;
+    # its separate screen-space projection and `2DBackLayer` scheduling remain open.
+    'root': [('2DBackLayer', True), ('PhysExist', True)],
     'any': [
         ('NoDownSample', True), ('DummyEle', None),
     ],
     'sprite': [('MaxExtent', None)],
     'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
+    # Average-generation keys are consumed by `gfx_player::average_sample`;
+    # only the independent ScaleNoOff channel remains unread here.
     'particle': [
-        ('AlphaSeg', None), ('BetaSeg', None), ('IsAvgGen', None),
-        ('AvgGenSeg', None), ('IsAvgGenSeq', None), ('ScaleNoOff', True),
+        ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
     ],
     'light': [
         ('LightType', None), ('FallOff', None), ('Attenuation0', None),
@@ -99,10 +102,10 @@ DEFAULTS = {
 #   MaxExtent                       cull extent only (the loader derives it)
 #   NoDownSample                    mip policy
 #   AlphaSeg/BetaSeg                read only by `A3DEllipsoidEmitter::GenAverage`,
-#                                   which runs under `IsAvgGen`, and 6,604 of the
+#                                   which runs under the average-generation path, and 6,604 of the
 #                                   6,641 records that write the key write the
-#                                   client's default 10 (`IsAvgGen` itself stays
-#                                   in the blocking set)
+#                                   client's default 10; the average-generation
+#                                   flags themselves are consumed by the player
 #   Attenuation0/FallOff/Phi/Theta  the light consumer forces
 #                                   `stored_attenuation = (0, 0.4, 0)` for a
 #                                   dynamic light (`scene_lights.rs:319-322`,
