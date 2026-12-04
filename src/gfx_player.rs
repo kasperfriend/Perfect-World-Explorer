@@ -2571,9 +2571,7 @@ fn element_cycle(element: &Element) -> f32 {
 fn base_texture_animation_rewinds(element: &Element) -> bool {
     let common = &element.common;
     let multi_frame = common.tex_row.max(1).saturating_mul(common.tex_col.max(1)) > 1;
-    common.reset_loop_end
-        && multi_frame
-        && !matches!(element.id, 110 | 120..=125 | 200)
+    common.reset_loop_end && multi_frame && !matches!(element.id, 110 | 120..=125 | 200)
 }
 
 /// Latest completed keypoint-span boundary between two element-local timestamps.
@@ -12707,13 +12705,34 @@ mod tests {
 
     #[test]
     fn loop_boundary_is_detected_before_repeat_delay_finishes() {
-        assert_eq!(latest_element_loop_boundary(None, 110., 100., 150., 2), Some(100.));
-        assert_eq!(latest_element_loop_boundary(Some(110.), 149., 100., 150., 2), None);
-        assert_eq!(latest_element_loop_boundary(Some(149.), 151., 100., 150., 2), None);
-        assert_eq!(latest_element_loop_boundary(Some(200.), 260., 100., 150., 2), Some(250.));
-        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150., 2), Some(250.));
-        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150., -1), Some(400.));
-        assert_eq!(latest_element_loop_boundary(Some(100.), 150., 100., 150., 2), None);
+        assert_eq!(
+            latest_element_loop_boundary(None, 110., 100., 150., 2),
+            Some(100.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(110.), 149., 100., 150., 2),
+            None
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(149.), 151., 100., 150., 2),
+            None
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(200.), 260., 100., 150., 2),
+            Some(250.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(90.), 460., 100., 150., 2),
+            Some(250.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(90.), 460., 100., 150., -1),
+            Some(400.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(100.), 150., 100., 150., 2),
+            None
+        );
     }
 
     /// The version-76 boundary on the depth test. The rule came from the static
