@@ -5670,7 +5670,8 @@ fn emit_particles(
         for _ in 0..count {
             let mut state = spawn(particle, path, rng, average, &particle_context);
             if snap_to_ground {
-                state.position = snap_particle_position(state.position, particle_context.placement, ground);
+                state.position =
+                    snap_particle_position(state.position, particle_context.placement, ground);
                 state.previous = state.position;
                 state.origin = state.position;
             }
@@ -9709,21 +9710,35 @@ mod tests {
     fn scale_no_offset_controls_only_the_particle_emitter_origin() {
         let centre = |scale_no_off: bool| {
             let element = PARTICLE
-                .replace("ScaleNoOff: 0", &format!("ScaleNoOff: {}", scale_no_off as u32))
-                .replace("Position: 0.000000, 0.000000, 0.000000", "Position: 10.000000, 0.000000, 0.000000")
+                .replace(
+                    "ScaleNoOff: 0",
+                    &format!("ScaleNoOff: {}", scale_no_off as u32),
+                )
+                .replace(
+                    "Position: 0.000000, 0.000000, 0.000000",
+                    "Position: 10.000000, 0.000000, 0.000000",
+                )
                 .replace("Scale: 1.000000", "Scale: 0.500000");
             let mut player = build(&(header37(1) + &element));
             step(&mut player, 250.);
             let quad = player.quads().first().expect("one particle was emitted");
-            quad.positions.iter().fold(Vec3::ZERO, |sum, p| sum + Vec3::from_array(*p))
+            quad.positions
+                .iter()
+                .fold(Vec3::ZERO, |sum, p| sum + Vec3::from_array(*p))
                 / 4.
         };
         // header37(1) carries DefaultScale: 2, so the ordinary branch is
         // 10 * 0.5 * 2 = 10; ScaleNoOff keeps the keypoint offset at 10 * 2.
         let scaled = centre(false);
         let unscaled = centre(true);
-        assert!((scaled.x - 10.).abs() < 1e-3, "scaled emitter offset: {scaled}");
-        assert!((unscaled.x - 20.).abs() < 1e-3, "unscaled emitter offset: {unscaled}");
+        assert!(
+            (scaled.x - 10.).abs() < 1e-3,
+            "scaled emitter offset: {scaled}"
+        );
+        assert!(
+            (unscaled.x - 20.).abs() < 1e-3,
+            "unscaled emitter offset: {unscaled}"
+        );
         assert!((scaled.y - unscaled.y).abs() < 1e-3);
         assert!((scaled.z - unscaled.z).abs() < 1e-3);
     }
