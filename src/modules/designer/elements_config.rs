@@ -341,3 +341,170 @@ fn advance(bytes: &[u8], offset: usize, count: usize, size: usize) -> Result<usi
     }
     Ok(end)
 }
+
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestValue<'a> {
+    Int(i64),
+    Float(f64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_record(
+    version: u32,
+    variant: &str,
+    table_name: &str,
+    values: &[(&str, TestValue<'_>)],
+) -> Result<Vec<u8>, String> {
+    let layout = layouts_for(version)?
+        .into_iter()
+        .find(|layout| layout.variant == variant)
+        .ok_or_else(|| format!("missing synthetic layout {variant}"))?;
+    let table = layout.tables.iter()
+        .find(|table| table.name == table_name)
+        .ok_or_else(|| format!("missing synthetic table {table_name}"))?;
+    let mut record = vec![0; table.record_size];
+    for (name, value) in values {
+        let field = table.fields.iter()
+            .find(|field| field.name == *name)
+            .ok_or_else(|| format!("missing synthetic field {table_name}.{name}"))?;
+        let end = field.offset + field.size;
+        let target = record.get_mut(field.offset..end)
+            .ok_or_else(|| format!("synthetic field {table_name}.{name} exceeds record"))?;
+        match (field.kind, value) {
+            (FieldKind::Int, TestValue::Int(value)) => match target.len() {
+                2 => target.copy_from_slice(&i16::try_from(*value).map_err(|_| "int16 test value overflow")?.to_le_bytes()),
+                4 => target.copy_from_slice(&i32::try_from(*value).map_err(|_| "int32 test value overflow")?.to_le_bytes()),
+                8 => target.copy_from_slice(&value.to_le_bytes()),
+                _ => return Err(format!("unsupported integer test width {}", target.len())),
+            },
+            (FieldKind::Float, TestValue::Float(value)) => match target.len() {
+                4 => target.copy_from_slice(&(*value as f32).to_le_bytes()),
+                8 => target.copy_from_slice(&value.to_le_bytes()),
+                _ => return Err(format!("unsupported float test width {}", target.len())),
+            },
+            (FieldKind::WString, TestValue::Text(value)) => {
+                for (index, unit) in value.encode_utf16().enumerate() {
+                    let start = index * 2;
+                    if start + 2 > target.len() { break; }
+                    target[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+            }
+            (FieldKind::GbkString, TestValue::Text(value)) => {
+                let (encoded, _, _) = encoding_rs::GBK.encode(value);
+                let count = encoded.len().min(target.len());
+                target[..count].copy_from_slice(&encoded[..count]);
+            }
+            (FieldKind::Bytes, TestValue::Bytes(value)) => {
+                let count = value.len().min(target.len());
+                target[..count].copy_from_slice(&value[..count]);
+            }
+            _ => return Err(format!("test value type does not match {table_name}.{name}")),
+        }
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+fn synthetic_file_for_layout(
+    layout: &Layout,
+    records: &[(&str, Vec<Vec<u8>>)],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(0x3000_0000u32 | layout.version).to_le_bytes());
+    let mut conversation_pending = false;
+
+    for table in &layout.tables {
+        bytes.resize(bytes.len() + table.skip_bytes, 0);
+        match table.kind {
+            TableKind::Conversation => conversation_pending = true,
+            TableKind::Special20 => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            TableKind::Special100 => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            TableKind::Fixed => {
+                let supplied = records.iter()
+                    .find(|(name, _)| *name == table.name)
+                    .map(|(_, rows)| rows.as_slice())
+                    .unwrap_or(&[]);
+                let generated_marker;
+                let rows = if conversation_pending && table.name == "FACE_TEXTURE_ESSENCE" && supplied.is_empty() {
+                    if table.skip_bytes != 0 {
+                        return Err("synthetic conversation fixture requires zero FACE_TEXTURE_ESSENCE skip".to_string());
+                    }
+                    let path = "facedata\\synthetic_face.dds";
+                    let marker = synthetic_record(
+                        layout.version,
+                        &layout.variant,
+                        "FACE_TEXTURE_ESSENCE",
+                        &[("file_base_tex", TestValue::Text(path))],
+                    )?;
+                    generated_marker = vec![marker];
+                    generated_marker.as_slice()
+                } else {
+                    supplied
+                };
+                if conversation_pending {
+                    if table.name != "FACE_TEXTURE_ESSENCE" {
+                        return Err("conversation table is not followed by FACE_TEXTURE_ESSENCE".to_string());
+                    }
+                    let field = table.fields.iter().find(|field| field.name == "file_base_tex")
+                        .ok_or("FACE_TEXTURE_ESSENCE has no file_base_tex field")?;
+                    if field.offset != 68 {
+                        return Err(format!("unexpected face texture path offset {}", field.offset));
+                    }
+                    if rows.first().is_none_or(|record| {
+                        !record.get(field.offset..field.offset + 9).is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"facedata\\"))
+                    }) {
+                        return Err("synthetic face record lacks facedata marker".to_string());
+                    }
+                    conversation_pending = false;
+                }
+                bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for record in rows {
+                    if record.len() != table.record_size {
+                        return Err(format!("wrong synthetic record size for {}", table.name));
+                    }
+                    bytes.extend_from_slice(record);
+                }
+            }
+        }
+    }
+    if conversation_pending {
+        return Err("conversation table had no following face texture table".to_string());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_layouts_skip_variable_sections_and_reach_eof() {
+        for version in [6, 7, 10, 12, 13, 70] {
+            for layout in layouts_for(version).expect("bundled layout") {
+                let bytes = synthetic_file_for_layout(&layout, &[])
+                    .unwrap_or_else(|error| panic!("{}: {error}", layout.variant));
+                assert!(
+                    parse_with_layout(&bytes, &layout).is_ok(),
+                    "{}",
+                    layout.variant
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_config_version() {
+        assert!(layouts_for(999).unwrap().is_empty());
+    }
+}
