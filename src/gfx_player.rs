@@ -5645,8 +5645,7 @@ fn emit_particles(
         for _ in 0..count {
             let mut state = spawn(particle, path, rng, average, context);
             if snap_to_ground {
-                state.position =
-                    snap_particle_position(state.position, context.placement, ground);
+                state.position = snap_particle_position(state.position, context.placement, ground);
                 state.previous = state.position;
                 state.origin = state.position;
             }
