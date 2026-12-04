@@ -68,33 +68,67 @@ struct Reader<'a> {
     pos: usize,
 }
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self { Self { bytes, pos: 0 } }
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(n).ok_or("npcgen offset overflow")?;
-        let value = self.bytes.get(self.pos..end)
+        let value = self
+            .bytes
+            .get(self.pos..end)
             .ok_or_else(|| format!("truncated binary data at byte {}", self.pos))?;
         self.pos = end;
         Ok(value)
     }
-    fn u8(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
-    fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    fn u64(&mut self) -> Result<u64, String> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
-    fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    fn f32(&mut self) -> Result<f32, String> { Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    fn vec3(&mut self) -> Result<[f32; 3], String> { Ok([self.f32()?, self.f32()?, self.f32()?]) }
-    fn skip(&mut self, n: usize) -> Result<(), String> { self.take(n).map(|_| ()) }
-    fn remaining(&self) -> usize { self.bytes.len().saturating_sub(self.pos) }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn vec3(&mut self) -> Result<[f32; 3], String> {
+        Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+    fn skip(&mut self, n: usize) -> Result<(), String> {
+        self.take(n).map(|_| ())
+    }
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
 }
 
 #[derive(Clone)]
 struct PendingGenerator {
-    template_id: u32, count: u32, refresh: i32, aggressive: u32,
-    water_offset: f32, ground_offset: f32, path_id: i32,
-    loop_type: i32, speed_flag: i32, dead_time: i32, refresh_lower: i32,
+    template_id: u32,
+    count: u32,
+    refresh: i32,
+    aggressive: u32,
+    water_offset: f32,
+    ground_offset: f32,
+    path_id: i32,
+    loop_type: i32,
+    speed_flag: i32,
+    dead_time: i32,
+    refresh_lower: i32,
 }
 struct PendingArea {
-    area_type: i32, position: [f32; 3], direction: [f32; 3], extents: [f32; 3],
-    group_type: i32, init: bool, controller: i32, generators: Vec<PendingGenerator>,
+    area_type: i32,
+    position: [f32; 3],
+    direction: [f32; 3],
+    extents: [f32; 3],
+    group_type: i32,
+    init: bool,
+    controller: i32,
+    generators: Vec<PendingGenerator>,
 }
 
 fn checked_count(value: i32, what: &str, limit: usize) -> Result<usize, String> {
@@ -112,7 +146,9 @@ fn mix(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 fn position_in_area(center: [f32; 3], ext: [f32; 3], instance_id: u32, index: u32) -> [f32; 3] {
-    if ext.iter().all(|v| v.abs() < 1e-3) { return center; }
+    if ext.iter().all(|v| v.abs() < 1e-3) {
+        return center;
+    }
     let seed = ((instance_id as u64) << 20) | index as u64;
     let unit = |value: u64| ((mix(value) >> 40) as f32) / 16_777_216.0;
     let x = unit(seed);
@@ -132,14 +168,27 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     let mut r = Reader::new(bytes);
     let version = r.u32()?;
     if !(5..=11).contains(&version) {
-        return Err(format!("unsupported npcgen.data format version {version} (supported: 5–11)"));
+        return Err(format!(
+            "unsupported npcgen.data format version {version} (supported: 5–11)"
+        ));
     }
     let ai_count = checked_count(r.i32()?, "AI area", MAX_AREAS)?;
     let resource_count = checked_count(r.i32()?, "resource area", MAX_AREAS)?;
-    let dynamic_count = if version >= 6 { checked_count(r.i32()?, "dynamic object", MAX_AREAS)? } else { 0 };
-    let controller_count = if version >= 7 { checked_count(r.i32()?, "controller", MAX_AREAS)? } else { 0 };
+    let dynamic_count = if version >= 6 {
+        checked_count(r.i32()?, "dynamic object", MAX_AREAS)?
+    } else {
+        0
+    };
+    let controller_count = if version >= 7 {
+        checked_count(r.i32()?, "controller", MAX_AREAS)?
+    } else {
+        0
+    };
     let area_stride = if version >= 7 { 71 } else { 59 };
-    if ai_count.checked_mul(area_stride).is_none_or(|needed| needed > r.remaining()) {
+    if ai_count
+        .checked_mul(area_stride)
+        .is_none_or(|needed| needed > r.remaining())
+    {
         return Err("npcgen.data has a truncated AI area section".into());
     }
 
@@ -148,7 +197,9 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     for area_index in 0..ai_count {
         let area_type = r.i32()?;
         let count = checked_count(r.i32()?, "generator in area", MAX_GENERATORS_PER_AREA)?;
-        total_generators = total_generators.checked_add(count).ok_or("generator count overflow")?;
+        total_generators = total_generators
+            .checked_add(count)
+            .ok_or("generator count overflow")?;
         let position = r.vec3()?;
         let direction = r.vec3()?;
         let extents = r.vec3()?;
@@ -163,11 +214,18 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
             let _life_time = r.i32()?;
             let _max_num = r.i32()?;
             id
-        } else { 0 };
+        } else {
+            0
+        };
 
         let generator_stride = if version >= 11 { 64 } else { 60 };
-        if count.checked_mul(generator_stride).is_none_or(|needed| needed > r.remaining()) {
-            return Err(format!("AI area {area_index} has a truncated generator list"));
+        if count
+            .checked_mul(generator_stride)
+            .is_none_or(|needed| needed > r.remaining())
+        {
+            return Err(format!(
+                "AI area {area_index} has a truncated generator list"
+            ));
         }
         let mut generators = Vec::with_capacity(count);
         for _ in 0..count {
@@ -186,33 +244,66 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
             let refresh_lower = if version >= 11 { r.i32()? } else { 0 };
             if template_id != 0 {
                 generators.push(PendingGenerator {
-                    template_id, count, refresh, aggressive, water_offset, ground_offset,
-                    path_id, loop_type, speed_flag, dead_time, refresh_lower,
+                    template_id,
+                    count,
+                    refresh,
+                    aggressive,
+                    water_offset,
+                    ground_offset,
+                    path_id,
+                    loop_type,
+                    speed_flag,
+                    dead_time,
+                    refresh_lower,
                 });
             }
         }
         if !matches!(area_type, 0 | 1) {
-            return Err(format!("AI area {area_index} uses unsupported area type {area_type}"));
+            return Err(format!(
+                "AI area {area_index} uses unsupported area type {area_type}"
+            ));
         }
-        if !position.iter().chain(direction.iter()).chain(extents.iter()).all(|v| v.is_finite()) {
-            return Err(format!("AI area {area_index} contains non-finite coordinates"));
+        if !position
+            .iter()
+            .chain(direction.iter())
+            .chain(extents.iter())
+            .all(|v| v.is_finite())
+        {
+            return Err(format!(
+                "AI area {area_index} contains non-finite coordinates"
+            ));
         }
-        areas.push(PendingArea { area_type, position, direction, extents, group_type, init, controller, generators });
+        areas.push(PendingArea {
+            area_type,
+            position,
+            direction,
+            extents,
+            group_type,
+            init,
+            controller,
+            generators,
+        });
     }
 
     // Resource areas are parsed and consumed even though Populator currently
     // renders NPC/monster templates only. Their format differs at v6 and v7.
-    let resource_stride = if version >= 7 { 42 } else if version >= 6 { 34 } else { 31 };
-    if resource_count.checked_mul(resource_stride).is_none_or(|needed| needed > r.remaining()) {
+    let resource_stride = if version >= 7 {
+        42
+    } else if version >= 6 {
+        34
+    } else {
+        31
+    };
+    if resource_count
+        .checked_mul(resource_stride)
+        .is_none_or(|needed| needed > r.remaining())
+    {
         return Err("npcgen.data has a truncated resource area section".into());
     }
     for _ in 0..resource_count {
         r.skip(20)?; // position and X/Z extents
         let count = checked_count(r.i32()?, "resource generator", MAX_GENERATORS_PER_AREA)?;
         r.skip(7)?; // init, auto-revive, valid-once, generator id
-        if version >= 6 { r.skip(3)?; } // compressed direction and radius
-        if version >= 7 { r.skip(8)?; } // controller id and max count
-        r.skip(count.checked_mul(20).ok_or("resource generator size overflow")?)?;
     }
 
     // Dynamic object record: v5 has no section; v6-8: 19 B, v9: 23 B,
