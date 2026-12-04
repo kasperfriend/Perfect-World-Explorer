@@ -23,7 +23,6 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::WindowBuilder,
 };
-#[cfg(not(windows))]
 use winit::window::CursorGrabMode;
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
@@ -8202,7 +8201,24 @@ fn set_cursor_capture(
     capture: bool,
 ) -> Result<(), String> {
     #[cfg(windows)]
-    let result = crate::windows_setup::set_host_cursor_clip(host_window, capture);
+    let result = {
+        // Keep Winit's internal grabbed flag in sync, then apply confinement
+        // against the top-level host rather than the renderer child HWND.
+        let mode = if capture {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        let winit_result = window.set_cursor_grab(mode).map_err(|error| error.to_string());
+        let host_result = crate::windows_setup::set_host_cursor_clip(host_window, capture);
+        match (winit_result, host_result) {
+            (_, Ok(())) => Ok(()),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(winit_error), Err(host_error)) => {
+                Err(format!("{host_error} (Winit cursor state: {winit_error})"))
+            }
+        }
+    };
 
     #[cfg(not(windows))]
     let result = if capture {
