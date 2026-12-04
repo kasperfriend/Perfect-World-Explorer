@@ -56,10 +56,9 @@ UNREAD = {
     ],
     'sprite': [('MaxExtent', None)],
     'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
-    # Average-generation keys are consumed by `gfx_player::average_sample`;
-    # only the independent ScaleNoOff channel remains unread here.
+    # Average-generation keys are consumed by `gfx_player::average_sample`.
     'particle': [
-        ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
+        ('AlphaSeg', None), ('BetaSeg', None),
     ],
     'light': [
         ('LightType', None), ('FallOff', None), ('Attenuation0', None),

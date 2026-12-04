@@ -2504,11 +2504,12 @@ fn advance_element(
             placement.w_axis.z
         );
     }
-    // `IsDummy` marks an element the client builds but never submits: `冲击波1`
-    // keeps a whole child element behind it. Note that `DummyEle` is *not* this
-    // flag — it names another element to take a basis from, and the drawable
-    // elements of `场景鱼群` and `水瀑术_手轨迹` are `IsDummy: 0` with empty
-    // `DummyEle`, so gating on it deletes real geometry.
+    // `IsDummy` marks an element the root builds but omits from its ordinary
+    // tick/render loops. `DummyEle` is a separate particle-emitter attachment:
+    // each live particle clones the named dummy element and supplies its own
+    // transform, colour, scale, tick and render calls. It is not a shared basis
+    // alias. The per-particle attachment lifecycle is not implemented here yet;
+    // do not conflate it with the root-level `IsDummy` scheduling gate.
     if element.common.is_dummy {
         stats.dummies += 1;
         return Ok(done);
@@ -8687,12 +8688,12 @@ mod tests {
         );
     }
 
-    /// `IsDummy` marks an element the client builds but never submits, and it is
-    /// the *only* such flag: `DummyEle` names another element to inherit a basis
-    /// from, so gating on it deletes real geometry — the `场景鱼群` shoal and the
-    /// `水瀑术_手轨迹` particle are both `IsDummy: 0` with empty `DummyEle`.
+    /// `IsDummy` controls the root element's ordinary tick/render scheduling.
+    /// This test does not exercise the separate `DummyEle` feature, which clones
+    /// a dummy-marked element per live particle and supplies particle-specific
+    /// transform, colour, scale, tick and render state.
     #[test]
-    fn a_dummy_element_is_built_but_never_drawn() {
+    fn an_is_dummy_element_is_built_but_never_drawn() {
         let dummy = (header37(1) + SPRITE).replace("IsDummy: 0", "IsDummy: 1");
         let mut player = build(&dummy);
         step(&mut player, 0.);

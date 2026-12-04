@@ -678,9 +678,13 @@ counts above are still the 6 November measurement.)*
 element in the same root and 196 do not (they name `Unnamed1`-style elements that
 are not in that root, presumably living in a child). The dominant pairs are
 123→110 (140), 120→101 (117), 110→101 (106) and 101→110 (106), i.e. emitters and
-sprites binding to each other. `IsDummy` is set on 522 elements but only 2 of
-those carry a `DummyEle` that resolves, so dummy binding is close to a no-op in
-retail data.
+sprites binding to each other. `IsDummy` is set on 522 elements. `DummyEle` is
+not a shared basis reference: the 1.5.2 Angelica source shows it attaches a clone
+of the named dummy element to each live particle, with particle-specific
+matrix/colour/scale/tick/render. Only two records in this older corpus measurement
+carry a resolving `DummyEle` name, but the feature still requires a per-particle
+instance lifecycle; this source is corroboration rather than a byte-for-byte
+1.4.2 guarantee.
 
 **The gate ladder.** The shared-key loader is `0x6f99f0` and the sprite loader
 `0x71df00`; each optional key is behind a `cmp` on the file version. Shared keys:
@@ -926,7 +930,7 @@ Added by the field census, in the order the corpus says they matter:
 * **`Pos1Enable`/`Pos2Enable`** (16 lines each in 202 light roots) and the ribbon's
   **`EnableMat`/`EnableOrgPos1/2`** (11 lines each in 990 roots) gate keypoint
   channels that the viewer reads unconditionally.
-* **`ScaleNoOff`** (249 lines) and **`StrokeAmp`** (11 lines in 7 lightning roots).
+* **`StrokeAmp`** (11 lines in 7 lightning roots); `ScaleNoOff` is now applied to the particle emitter-origin transform, with a new non-unit-scale regression. The implementation is source-corroborated by the public 1.5.2 Angelica client, but still needs an original 1.4.2 frame comparison.
 * The unidentified multiplier at `(element+0x10)+0x1ec` and the byte at
   element+0x148 that switches the corner builder to `0x71f1be`.
 * `IsAvgGen` is worth 84 elements, not the 6,641 its key count suggests, and
