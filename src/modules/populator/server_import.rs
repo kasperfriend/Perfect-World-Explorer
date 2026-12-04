@@ -1279,7 +1279,9 @@ mod tests {
         map.routes.insert(77, vec![[0.0,0.0,0.0],[8.0,0.0,0.0]]);
         write_map(&path, &map).unwrap();
         let (version, spawns, routes) = read_map(&path).unwrap();
-        let _ = fs::remove_file(&path);
+        if let Err(error) = fs::remove_file(&path) {
+            eprintln!("test cleanup could not remove {}: {error}", path.display());
+        }
         assert_eq!(version, 11);
         assert_eq!(spawns.len(), 1);
         assert_eq!(spawns[0].template_id, 12345);
