@@ -2469,6 +2469,7 @@ fn advance_element(
                 dt_s,
                 stats,
                 out,
+                drape,
             );
         }
         Runtime::Ribbon(ribbon) => emit_ribbon(ribbon, element, &context, dt_s, stats, out),
@@ -5507,6 +5508,7 @@ fn emit_particles(
     dt: f32,
     stats: &mut Stats,
     out: &mut Vec<EffectQuad>,
+    ground: Option<GroundSampler<'_>>,
 ) {
     // A `Warp: 1` element is registered with the distortion pass, not drawn
     // (`skip_warp`); the class makes no difference.
@@ -5540,8 +5542,20 @@ fn emit_particles(
                 _ => None,
             })
         });
+        let snap_to_ground = particle_ground_snap_enabled(
+            particle.is_bind,
+            particle.facing,
+            particle.start_on_ground,
+        );
         for _ in 0..count {
-            particles.push(spawn(particle, path, rng, average, context));
+            let mut state = spawn(particle, path, rng, average, context);
+            if snap_to_ground {
+                state.position =
+                    snap_particle_position(state.position, context.placement, ground);
+                state.previous = state.position;
+                state.origin = state.position;
+            }
+            particles.push(state);
         }
     }
     if dt > 0. {
@@ -6105,6 +6119,45 @@ fn spawn(
         scale,
         scale_noise: 0.,
         color_remainder: [0.; 4],
+    }
+}
+
+/// Native `0x715cee`: query terrain at particle birth when
+/// `(IsBind && Facing) || IsStartOnGrnd`, then replace the particle's world Y
+/// with the returned ground height. Particle state is local to the element in
+/// this player, so convert through the element transform for the query and back
+/// before the renderer applies that transform.
+fn particle_ground_snap_enabled(is_bind: bool, facing: u32, start_on_ground: bool) -> bool {
+    (is_bind && facing != 0) || start_on_ground
+}
+
+fn snap_particle_position(
+    position: Vec3,
+    placement: Mat4,
+    ground: Option<GroundSampler<'_>>,
+) -> Vec3 {
+    let Some(ground) = ground else {
+        return position;
+    };
+    let world = placement.transform_point3(position);
+    if !world.is_finite() {
+        return position;
+    }
+    let Some(height) = (ground.height)(world.x, world.z) else {
+        return position;
+    };
+    if !height.is_finite() {
+        return position;
+    }
+    let inverse = placement.inverse();
+    if !inverse.is_finite() {
+        return position;
+    }
+    let snapped = inverse.transform_point3(Vec3::new(world.x, height, world.z));
+    if snapped.is_finite() {
+        snapped
+    } else {
+        position
     }
 }
 
@@ -15021,5 +15074,50 @@ mod tests {
         let pair = vec![Vec3::new(0., 0., 0.), Vec3::new(2., 0., 0.)];
         let (point, _) = sample_curve_ratio(&pair, 0.5);
         assert!((point - Vec3::new(1., 0., 0.)).length() < 1e-5, "{point}");
+    }
+}
+
+
+#[cfg(test)]
+mod particle_ground_snap_tests {
+    use super::*;
+
+    #[test]
+    fn particle_ground_snap_uses_native_gate_and_world_space_height() {
+        assert!(!particle_ground_snap_enabled(false, 0, false));
+        assert!(!particle_ground_snap_enabled(true, 0, false));
+        assert!(!particle_ground_snap_enabled(false, 1, false));
+        assert!(particle_ground_snap_enabled(true, 1, false));
+        assert!(particle_ground_snap_enabled(false, 0, true));
+
+        let placement = Mat4::from_translation(Vec3::new(12.0, 4.0, -8.0))
+            * Mat4::from_rotation_y(0.4)
+            * Mat4::from_scale(Vec3::new(2.0, 3.0, 0.5));
+        let local = Vec3::new(1.0, 2.0, -3.0);
+        let world = placement.transform_point3(local);
+        let height_at = |x: f32, z: f32| Some(x * 0.2 + z * 0.1 + 6.0);
+        let ground = GroundSampler {
+            height: &height_at,
+            near_ground: false,
+        };
+        let snapped = snap_particle_position(local, placement, Some(ground));
+        let snapped_world = placement.transform_point3(snapped);
+        let expected_height = height_at(world.x, world.z).unwrap();
+
+        assert!((snapped_world.x - world.x).abs() < 1e-4);
+        assert!((snapped_world.z - world.z).abs() < 1e-4);
+        assert!((snapped_world.y - expected_height).abs() < 1e-4);
+    }
+
+    #[test]
+    fn particle_ground_snap_leaves_position_unchanged_without_a_ground_hit() {
+        let position = Vec3::new(1.0, 2.0, 3.0);
+        let height_miss = |_x: f32, _z: f32| None;
+        let ground = GroundSampler {
+            height: &height_miss,
+            near_ground: false,
+        };
+        assert_eq!(snap_particle_position(position, Mat4::IDENTITY, Some(ground)), position);
+        assert_eq!(snap_particle_position(position, Mat4::IDENTITY, None), position);
     }
 }
