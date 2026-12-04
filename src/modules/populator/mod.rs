@@ -3142,7 +3142,9 @@ impl Populator {
         // cannot stop the rest of the population from appearing.
         self.posed_scratch
             .resize_with(self.live.len(), || None);
-        self.posed_scratch.fill(None);
+        for staged in &mut self.posed_scratch {
+            *staged = None;
+        }
         for index in 0..self.live.len() {
             let live = &mut self.live[index];
             if live.failure.is_some() || live.wedged {
