@@ -148,6 +148,8 @@ pub struct Spawn {
     pub height: Option<f32>,
     /// Server-authored offset above the sampled terrain/floor.
     pub height_offset: f32,
+    /// Box areas clamp their sampled Y to at least the terrain height.
+    pub clamp_height_to_terrain: bool,
     /// Server-authored area direction. None means the source has no facing data.
     pub direction: Option<[f32; 3]>,
     pub task_count: u16,
@@ -237,6 +239,7 @@ impl Population {
                 anchor: [entry.x as f32, entry.z as f32],
                 height: (entry.height > 0).then_some(entry.height as f32),
                 height_offset: 0.0,
+                clamp_height_to_terrain: false,
                 direction: None,
                 task_count: entry.task_count,
                 route: None,
@@ -358,7 +361,8 @@ impl Population {
                 model,
                 anchor: [record.position[0], record.position[2]],
                 height: (record.area_type == 1).then_some(record.position[1]),
-                height_offset: if record.area_type == 1 { 0.0 } else { record.ground_offset },
+                height_offset: record.ground_offset,
+                clamp_height_to_terrain: record.area_type == 1,
                 direction: Some(record.direction),
                 task_count: 0,
                 route,
@@ -535,6 +539,7 @@ mod tests {
             anchor,
             height: None,
             height_offset: 0.0,
+            clamp_height_to_terrain: false,
             direction: None,
             task_count: 0,
             route: None,
