@@ -461,6 +461,29 @@ pub fn placement_store_root() -> PathBuf {
         .join("data/populator/placements")
 }
 
+pub fn load_selected_release(output_root: &Path) -> String {
+    output_root.parent()
+        .and_then(|parent| fs::read_to_string(parent.join("selected_release.txt")).ok())
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+pub fn save_selected_release(output_root: &Path, release: &str) -> Result<(), String> {
+    let Some(parent) = output_root.parent() else { return Err("placement data directory has no parent".into()); };
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let path = parent.join("selected_release.txt");
+    if release.trim().is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    } else {
+        let label = safe_label(release)?;
+        fs::write(&path, label).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
     let exact = release_dir.join(map_id).join("placements.pwp");
     if exact.is_file() { return Some(exact); }
