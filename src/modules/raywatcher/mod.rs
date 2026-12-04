@@ -947,6 +947,10 @@ impl Raywatcher {
         }
         if let Some(v) = get("canopy_shafts_enabled").and_then(parse_flag) {
             s.canopy_shafts_enabled = v;
+        } else if get("canopy_fog_enabled").and_then(parse_flag) == Some(true) {
+            // Legacy profiles used one combined toggle. Preserve their old
+            // fog-plus-shafts behavior unless the new independent key exists.
+            s.canopy_shafts_enabled = true;
         }
         if let Some(v) = get("canopy_sun_quality").and_then(|v| canopy::ShaftQuality::parse(&v)) {
             s.canopy_sun_quality = v;
