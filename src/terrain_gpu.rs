@@ -553,9 +553,7 @@ fn gpu_terrain_culling_requested() -> bool {
     })
 }
 
-fn terrain_cull_spans(
-    spans: &[crate::terrain_residency::Span],
-) -> Vec<TerrainCullSpan> {
+fn terrain_cull_spans(spans: &[crate::terrain_residency::Span]) -> Vec<TerrainCullSpan> {
     spans
         .iter()
         .map(|span| TerrainCullSpan {
@@ -1722,7 +1720,10 @@ impl TerrainGpu {
         // The far mesh's patches share one vertex/index buffer, so their
         // indirect records use base_vertex=0. Cache their bounds and binding
         // once per residency update just like the near block arena.
-        let far_spans = self.far.as_ref().map_or(&[][..], |far| far.spans.as_slice());
+        let far_spans = self
+            .far
+            .as_ref()
+            .map_or(&[][..], |far| far.spans.as_slice());
         let far_count = far_spans.len();
         if far_count > self.far_capacity as usize {
             self.far_capacity = (far_count as u32).next_power_of_two();
@@ -2056,11 +2057,7 @@ impl TerrainGpu {
             matrix: matrix.to_cols_array_2d(),
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(
-            &self.far_cull_uniform,
-            0,
-            bytemuck::bytes_of(&uniform),
-        );
+        queue.write_buffer(&self.far_cull_uniform, 0, bytemuck::bytes_of(&uniform));
         let Some(bind) = self.far_cull_bind.as_ref() else {
             self.gpu_culled_far = false;
             return false;
@@ -2103,8 +2100,8 @@ impl TerrainGpu {
         };
         if let Some(far) = &self.far {
             let has_gpu_draws = self.gpu_culled_far && self.far_records > 0;
-            let has_cpu_draws = !self.gpu_culled_far
-                && (far_runs.is_none() || self.far_records > 0);
+            let has_cpu_draws =
+                !self.gpu_culled_far && (far_runs.is_none() || self.far_records > 0);
             if has_gpu_draws || has_cpu_draws {
                 p.set_pipeline(&self.far_pipeline);
                 p.set_bind_group(0, bind, &[]);
