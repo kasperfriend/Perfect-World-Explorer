@@ -2,7 +2,14 @@
 //! Client scene-light grid and candidate selection in 0x425470 / 0x4250c0.
 //! Published runtime lights feed ordinary world-model queries. GFX controller
 //! playback/production is a separate, still unfinished integration path.
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_STATIC_GRID_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneLight {
@@ -95,18 +102,29 @@ pub struct DynamicLight {
     pub color: [f32; 4],
 }
 
+/// Last consumed value and its position in publication order. The order matters
+/// because cell ties retain the source's first three candidates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PublishedLight {
+    light: DynamicLight,
+    position: usize,
+}
+
 /// Per-consumption GFX publication queue, not the set of live FX objects.
-/// Retail AddLightParam suppresses duplicate insertion by object identity;
-/// params may change while the first insertion position is retained. The
-/// consumer clears publication membership after building dynamic cells
-/// (0x425bf8..0x425c2c), so live objects must publish again next update.
+/// The frame-local vector preserves retail order; identity maps make repeated
+/// updates and comparisons with the previous frame constant-time per emitter.
 #[derive(Default, Debug)]
 pub struct LightPublications {
     entries: Vec<(u64, DynamicLight)>,
+    entry_indices: HashMap<u64, usize>,
+    previous: HashMap<u64, PublishedLight>,
+    changed: bool,
+    last_grid_identity: Option<u64>,
+    last_grid_revision: Option<u64>,
 }
 impl LightPublications {
-    /// Pending publications for this frame. Membership is not live-light state:
-    /// it is cleared by `consume_into` after the dynamic cells are built.
+    /// Pending publications for this frame. Membership is cleared after the
+    /// dynamic cells have consumed the complete live set.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -115,21 +133,60 @@ impl LightPublications {
         self.entries.is_empty()
     }
     pub fn publish(&mut self, identity: u64, light: DynamicLight) {
-        if let Some((_, current)) = self.entries.iter_mut().find(|(id, _)| *id == identity) {
-            *current = light;
+        let position = if let Some(position) = self.entry_indices.get(&identity).copied() {
+            self.entries[position].1 = light;
+            position
         } else {
+            let position = self.entries.len();
             self.entries.push((identity, light));
+            self.entry_indices.insert(identity, position);
+            position
+        };
+        let unchanged = self.previous.get(&identity).is_some_and(|previous| {
+            previous.position == position && previous.light == light
+        });
+        if !unchanged {
+            self.changed = true;
         }
     }
-    /// Destroy/unregister before consumption, preserving other insertion order.
+    /// Destroy/unregister before consumption, preserving remaining order.
     pub fn unregister(&mut self, identity: u64) {
-        self.entries.retain(|(id, _)| *id != identity);
+        let Some(position) = self.entry_indices.remove(&identity) else {
+            return;
+        };
+        self.entries.remove(position);
+        for (index, (remaining, _)) in self.entries.iter().enumerate().skip(position) {
+            self.entry_indices.insert(*remaining, index);
+        }
+        self.changed = true;
     }
     pub fn consume_into(&mut self, grid: &mut StaticGrid) {
-        // Compare pending publications against the resident grid directly.
-        // Stable lights need no temporary projection or per-frame clone.
-        grid.update_dynamic_entries(&self.entries);
+        // Each emitter already evaluates its live light. If every identity,
+        // position and value matches the previous frame, the dynamic grid is
+        // unchanged too: skip its second full scan, copies and cell rebuild.
+        let grid_is_synced = self.last_grid_identity == Some(grid.identity)
+            && self.last_grid_revision == Some(grid.revision);
+        let changed = self.changed || self.entries.len() != self.previous.len() || !grid_is_synced;
+        if changed {
+            grid.update_dynamic_entries(&self.entries);
+            self.previous.clear();
+            self.previous.extend(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (identity, light))| {
+                        (*identity, PublishedLight {
+                            light: *light,
+                            position,
+                        })
+                    }),
+            );
+            self.last_grid_identity = Some(grid.identity);
+            self.last_grid_revision = Some(grid.revision);
+        }
         self.entries.clear();
+        self.entry_indices.clear();
+        self.changed = false;
     }
 }
 
@@ -138,6 +195,7 @@ impl LightPublications {
 /// A separate runtime list is rebuilt by update_dynamic.
 #[derive(Debug)]
 pub struct StaticGrid {
+    identity: u64,
     center: [f32; 3],
     initialized: bool,
     static_records: Vec<SceneLight>,
@@ -150,6 +208,7 @@ pub struct StaticGrid {
 impl Default for StaticGrid {
     fn default() -> Self {
         Self {
+            identity: NEXT_STATIC_GRID_ID.fetch_add(1, Ordering::Relaxed),
             center: [0.; 3],
             initialized: false,
             static_records: Vec::new(),
