@@ -5253,8 +5253,8 @@ impl Renderer {
                     let (bmin, bmax) = page.page_bounds();
                     let pmin = glam::Vec3::from_array(bmin);
                     let pmax = glam::Vec3::from_array(bmax);
-                    let clamped = camera.pos.clamp(pmin, pmax);
-                    let page_dist = camera.pos.distance(clamped);
+                    let clamped = camera.view_position().clamp(pmin, pmax);
+                    let page_dist = camera.view_position().distance(clamped);
                     if page_dist <= detail_radius {
                         suspect_pages.push((
                             page_dist,
@@ -5360,7 +5360,7 @@ impl Renderer {
                     let bmax = Vec3::from_array(pmax);
                     let center = (bmin + bmax) * 0.5;
                     let half = (bmax - bmin) * 0.5;
-                    let dist_sq = (camera.pos - center).abs().max(half).distance_squared(half);
+                    let dist_sq = (camera.view_position() - center).abs().max(half).distance_squared(half);
                     if dist_sq <= detail_radius_sq {
                         Some((dist_sq, idx))
                     } else {
@@ -5914,7 +5914,7 @@ impl Renderer {
                 height: w.height,
             })
             .collect();
-        prioritize_raywatcher_water_surfaces(&mut active_water, camera.pos);
+        prioritize_raywatcher_water_surfaces(&mut active_water, camera.view_position());
         let need_point_lights = plan.effects.lighting
             || plan.point_light_shadows
             || !layered
@@ -8165,7 +8165,7 @@ fn receiving_model_frame_with(
         water_fog: [
             uniform.clip[0],
             0.075,
-            if uniform.clip[1] < -0.5 && camera.pos.y > uniform.clip[0] {
+            if uniform.clip[1] < -0.5 && camera.view_position().y > uniform.clip[0] {
                 1.
             } else {
                 0.
