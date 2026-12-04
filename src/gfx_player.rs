@@ -13081,7 +13081,7 @@ mod tests {
                 .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8))
                 .replace(
                     "CtrlMethodCount: 1",
-                    "InterpolateMode: 0\\r\\nTimeSpan: 50\\r\\nPosition: 0, 0, 0\\r\\nColor: -1\\r\\nScale: 1.000000\\r\\nDirection: 0, 0, 0, 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 1",
+                    "InterpolateMode: 0\r\nTimeSpan: 50\r\nPosition: 0, 0, 0\r\nColor: -1\r\nScale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 1",
                 );
             let mut player = build(&source);
             // Three 30 ms steps leave the first play at 90 ms, in its second
@@ -13098,10 +13098,14 @@ mod tests {
         let (flagged_before, flagged_after) = run(true);
         let (unflagged_before, unflagged_after) = run(false);
         assert_eq!(flagged_before, 3);
-        assert!(flagged_after < flagged_before,
-            "the new play starts at keypoint 0 and must still reset the ring");
-        assert_eq!(unflagged_after, unflagged_before,
-            "without ResetLoopEnd the keypoint change must not clear the ring");
+        assert!(
+            flagged_after < flagged_before,
+            "the new play starts at keypoint 0 and must still reset the ring"
+        );
+        assert_eq!(
+            unflagged_after, unflagged_before,
+            "without ResetLoopEnd the keypoint change must not clear the ring"
+        );
     }
 
     /// A ground normal tilted `degrees` away from world up, in the XY plane.
