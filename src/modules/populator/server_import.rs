@@ -871,18 +871,20 @@ fn user_populator_root() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let fallback = match std::env::current_exe() {
-        Ok(executable) => executable.parent().map(Path::to_path_buf).unwrap_or_else(|| {
-            match std::env::current_dir() {
+        Ok(executable) => executable
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| match std::env::current_dir() {
                 Ok(path) => path,
                 Err(error) => {
                     eprintln!("[Populator] unable to resolve current directory: {error}");
                     PathBuf::from(".")
                 }
-            }
-        }),
+            }),
         Err(error) => {
             eprintln!("[Populator] unable to resolve executable directory: {error}");
             match std::env::current_dir() {
@@ -894,27 +896,41 @@ fn user_populator_root() -> PathBuf {
             }
         }
     };
-    base.unwrap_or(fallback).join("PerfectWorldExplorer/Populator")
+    base.unwrap_or(fallback)
+        .join("PerfectWorldExplorer/Populator")
 }
 
 fn directory_is_writable(path: &Path) -> bool {
     if let Err(error) = fs::create_dir_all(path) {
-        eprintln!("[Populator] cannot create placement directory {}: {error}", path.display());
+        eprintln!(
+            "[Populator] cannot create placement directory {}: {error}",
+            path.display()
+        );
         return false;
     }
     let probe = path.join(format!(".pwe-write-test-{}", std::process::id()));
-    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
         Ok(file) => {
             drop(file);
             if let Err(error) = fs::remove_file(&probe) {
-                eprintln!("[Populator] cannot remove write-test file {}: {error}", probe.display());
+                eprintln!(
+                    "[Populator] cannot remove write-test file {}: {error}",
+                    probe.display()
+                );
             }
             true
         }
         Err(error) => {
-            eprintln!("[Populator] placement directory {} is not writable: {error}", path.display());
+            eprintln!(
+                "[Populator] placement directory {} is not writable: {error}",
+                path.display()
+            );
             false
-        },
+        }
     }
 }
 
@@ -925,8 +941,13 @@ pub fn placement_store_root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         let bundled = bundled_placement_store_root();
-        if directory_is_writable(&bundled) { bundled } else { user_populator_root().join("placements") }
-    }).clone()
+        if directory_is_writable(&bundled) {
+            bundled
+        } else {
+            user_populator_root().join("placements")
+        }
+    })
+    .clone()
 }
 
 /// Read-only datasets shipped alongside the application (or in the repository
@@ -940,7 +961,9 @@ pub fn bundled_placement_store_root() -> PathBuf {
         }
     };
     let current = current_dir.join("data/populator/placements");
-    if current.join("README.md").is_file() { return current; }
+    if current.join("README.md").is_file() {
+        return current;
+    }
     let executable_dir = match std::env::current_exe() {
         Ok(path) => path.parent().map(Path::to_path_buf),
         Err(error) => {
@@ -948,7 +971,10 @@ pub fn bundled_placement_store_root() -> PathBuf {
             None
         }
     };
-    if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data/populator/placements").is_dir()) {
+    if let Some(dir) = executable_dir
+        .as_ref()
+        .filter(|dir| dir.join("data/populator/placements").is_dir())
+    {
         return dir.join("data/populator/placements");
     }
     current
@@ -965,8 +991,12 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
     let mut roots = vec![placement_store_root()];
     let user_root = user_populator_root().join("placements");
     let bundled_root = bundled_placement_store_root();
-    if !roots.contains(&user_root) { roots.push(user_root); }
-    if !roots.contains(&bundled_root) { roots.push(bundled_root); }
+    if !roots.contains(&user_root) {
+        roots.push(user_root);
+    }
+    if !roots.contains(&bundled_root) {
+        roots.push(bundled_root);
+    }
     for root in roots {
         let candidate = root.join(&slug);
         let marker_path = candidate.join("release.txt");
@@ -978,7 +1008,10 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
                 continue;
             }
         };
-        if marker.lines().any(|line| line.strip_prefix("release=").is_some_and(|value| value.trim() == label)) {
+        if marker.lines().any(|line| {
+            line.strip_prefix("release=")
+                .is_some_and(|value| value.trim() == label)
+        }) {
             return Some(candidate);
         }
     }
@@ -1015,12 +1048,17 @@ pub fn save_selected_release(_output_root: &Path, release: &str) -> Result<(), S
 
 pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
     let exact = release_dir.join(map_id).join("placements.pwp");
-    if exact.is_file() { return Some(exact); }
+    if exact.is_file() {
+        return Some(exact);
+    }
     let entries = match fs::read_dir(release_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("[Populator] cannot enumerate {}: {error}", release_dir.display());
+            eprintln!(
+                "[Populator] cannot enumerate {}: {error}",
+                release_dir.display()
+            );
             return None;
         }
     };
@@ -1028,20 +1066,33 @@ pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                eprintln!("[Populator] cannot read an entry in {}: {error}", release_dir.display());
+                eprintln!(
+                    "[Populator] cannot read an entry in {}: {error}",
+                    release_dir.display()
+                );
                 continue;
             }
         };
         let kind = match entry.file_type() {
             Ok(kind) => kind,
             Err(error) => {
-                eprintln!("[Populator] cannot inspect {}: {error}", entry.path().display());
+                eprintln!(
+                    "[Populator] cannot inspect {}: {error}",
+                    entry.path().display()
+                );
                 continue;
             }
         };
-        if kind.is_dir() && entry.file_name().to_string_lossy().eq_ignore_ascii_case(map_id) {
+        if kind.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(map_id)
+        {
             let candidate = entry.path().join("placements.pwp");
-            if candidate.is_file() { return Some(candidate); }
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1050,14 +1101,23 @@ pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
 pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
     let mut releases = Vec::new();
     let mut roots = vec![output_root.to_path_buf()];
-    for root in [user_populator_root().join("placements"), bundled_placement_store_root()] {
-        if !roots.contains(&root) { roots.push(root); }
+    for root in [
+        user_populator_root().join("placements"),
+        bundled_placement_store_root(),
+    ] {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
     }
     for root in roots {
-        if !root.exists() { continue; }
+        if !root.exists() {
+            continue;
+        }
         for entry in fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
             let marker = entry.path().join("release.txt");
             let contents = match fs::read_to_string(&marker) {
                 Ok(contents) => contents,
@@ -1067,8 +1127,13 @@ pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
                     continue;
                 }
             };
-            if let Some(label) = contents.lines().find_map(|line| line.strip_prefix("release=")) {
-                if !label.trim().is_empty() { releases.push(label.trim().to_string()); }
+            if let Some(label) = contents
+                .lines()
+                .find_map(|line| line.strip_prefix("release="))
+            {
+                if !label.trim().is_empty() {
+                    releases.push(label.trim().to_string());
+                }
             }
         }
     }
@@ -1086,25 +1151,34 @@ fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let entries = fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
         let candidate = entry.path().join("npcgen.data");
         if candidate.is_file() {
             let id = entry.file_name().to_string_lossy().to_string();
             maps.push((id, entry.path()));
         }
     }
-    maps.sort_by(|a,b| a.0.cmp(&b.0));
+    maps.sort_by(|a, b| a.0.cmp(&b.0));
     if maps.is_empty() {
         // Some distributions pass config/<realm>/ as the selected root.
         for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
             let nested = entry.path().join("config");
-            if nested.is_dir() { maps.extend(discover_maps(&nested)?); }
+            if nested.is_dir() {
+                maps.extend(discover_maps(&nested)?);
+            }
         }
     }
     if maps.is_empty() {
-        return Err(format!("no map folders containing npcgen.data were found under {}", root.display()));
+        return Err(format!(
+            "no map folders containing npcgen.data were found under {}",
+            root.display()
+        ));
     }
     let mut seen = HashSet::new();
     for (map_id, _) in &maps {
@@ -1121,29 +1195,36 @@ fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 /// Import all map-local npcgen.data files from a server config root. Every
 /// map is validated before any output is replaced, so a malformed dungeon
 /// cannot leave a half-imported release behind.
-pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Result<ImportReport, String> {
+pub fn import_config(
+    root: &Path,
+    release_label: &str,
+    output_root: &Path,
+) -> Result<ImportReport, String> {
     let label = safe_label(release_label)?;
     let elements_path = find_elements_file(root)?.ok_or_else(|| format!(
         "server elements.data was not found in {}; select the realm config folder containing elements.data and the map folders",
         root.display()
     ))?;
-    let elements_bytes = fs::read(&elements_path).map_err(|e| format!("{}: {e}", elements_path.display()))?;
+    let elements_bytes =
+        fs::read(&elements_path).map_err(|e| format!("{}: {e}", elements_path.display()))?;
     let (elements_version, server_models) = parse_server_template_models(&elements_bytes)
         .map_err(|e| format!("{}: {e}", elements_path.display()))?;
     let maps_found = discover_maps(root)?;
     let mut maps = Vec::with_capacity(maps_found.len());
     for (map_id, map_dir) in maps_found {
         let npcgen_path = map_dir.join("npcgen.data");
-        let bytes = fs::read(&npcgen_path).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
-        let mut parsed = parse_npcgen(&bytes, &map_id)
-            .map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
+        let bytes =
+            fs::read(&npcgen_path).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
+        let mut parsed =
+            parse_npcgen(&bytes, &map_id).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
         parsed.elements_version = elements_version;
         for spawn in &mut parsed.spawns {
             spawn.model_fingerprint = server_models.get(&spawn.template_id).copied().unwrap_or(0);
         }
         let path_path = map_dir.join("path.sev");
         let routes = if path_path.exists() {
-            let path_bytes = fs::read(&path_path).map_err(|e| format!("{}: {e}", path_path.display()))?;
+            let path_bytes =
+                fs::read(&path_path).map_err(|e| format!("{}: {e}", path_path.display()))?;
             parse_paths(&path_bytes).map_err(|e| format!("{}: {e}", path_path.display()))?
         } else {
             HashMap::new()
@@ -1168,7 +1249,9 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         ));
     }
     let staging = output_root.join(format!(".{}-importing", slug(&label)));
-    if staging.exists() { fs::remove_dir_all(&staging).map_err(|e| e.to_string())?; }
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+    }
     fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
     let write_result = (|| -> Result<(), String> {
         for map in &maps {
@@ -1180,21 +1263,34 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
                 label, map.elements_version, map.npcgen_version, map.areas, map.generators, map.spawns.len(), map.routes.len(),
                 map.inactive_areas, map.missing_paths.len()
             );
-            for id in &map.missing_paths { metadata.push_str(&format!("missing_path={id}\n")); }
+            for id in &map.missing_paths {
+                metadata.push_str(&format!("missing_path={id}\n"));
+            }
             fs::write(dir.join("metadata.txt"), metadata).map_err(|e| e.to_string())?;
         }
-        fs::write(staging.join("release.txt"), format!("release={label}\nmaps={}\n", maps.len()))
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            staging.join("release.txt"),
+            format!("release={label}\nmaps={}\n", maps.len()),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(error) = write_result {
         if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
-            eprintln!("[Populator] cannot clean failed import staging directory {}: {cleanup_error}", staging.display());
+            eprintln!(
+                "[Populator] cannot clean failed import staging directory {}: {cleanup_error}",
+                staging.display()
+            );
         }
         return Err(error);
     }
     fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))?;
-    Ok(ImportReport { release_label: label, config_root: root.to_path_buf(), maps, output_dir: destination })
+    Ok(ImportReport {
+        release_label: label,
+        config_root: root.to_path_buf(),
+        maps,
+        output_dir: destination,
+    })
 }
 
 fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
@@ -1205,7 +1301,13 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
     for s in &map.spawns {
         bytes.extend_from_slice(&s.template_id.to_le_bytes());
         bytes.extend_from_slice(&s.model_fingerprint.to_le_bytes());
-        for value in s.position.iter().chain(s.direction.iter()).chain(s.area_center.iter()).chain(s.area_extents.iter()) {
+        for value in s
+            .position
+            .iter()
+            .chain(s.direction.iter())
+            .chain(s.area_center.iter())
+            .chain(s.area_extents.iter())
+        {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&s.area_type.to_le_bytes());
@@ -1230,24 +1332,52 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
         bytes.extend_from_slice(&id.to_le_bytes());
         bytes.extend_from_slice(&(points.len() as i32).to_le_bytes());
         for point in points {
-            for value in point { bytes.extend_from_slice(&value.to_le_bytes()); }
+            for value in point {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A converted dataset file, including decoded route point lists.
-pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Vec<[f32; 3]>>), String> {
+pub fn read_map(
+    path: &Path,
+) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Vec<[f32; 3]>>), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut r = Reader::new(&bytes);
-    if r.take(8)? != DATA_MAGIC { return Err(format!("{} is not a Populator placement file", path.display())); }
+    if r.take(8)? != DATA_MAGIC {
+        return Err(format!(
+            "{} is not a Populator placement file",
+            path.display()
+        ));
+    }
     let version = r.u32()?;
-    if !(5..=11).contains(&version) { return Err(format!("{} has unsupported npcgen format version {version}", path.display())); }
-    let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
-    if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
-    const RECORD_SIZE: usize = 4 + 8 + 12*4 + 4*10 + 1 + 4*2;
-    let expected_min = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
-    if expected_min > bytes.len() { return Err(format!("{} is truncated: needs at least {expected_min} bytes", path.display())); }
+    if !(5..=11).contains(&version) {
+        return Err(format!(
+            "{} has unsupported npcgen format version {version}",
+            path.display()
+        ));
+    }
+    let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32))
+        .map_err(|_| "spawn count overflow")?;
+    if count > MAX_OUTPUT_SPAWNS {
+        return Err(format!(
+            "{} declares too many spawns ({count})",
+            path.display()
+        ));
+    }
+    const RECORD_SIZE: usize = 4 + 8 + 12 * 4 + 4 * 10 + 1 + 4 * 2;
+    let expected_min = count
+        .checked_mul(RECORD_SIZE)
+        .and_then(|n| n.checked_add(20))
+        .ok_or("placement file size overflow")?;
+    if expected_min > bytes.len() {
+        return Err(format!(
+            "{} is truncated: needs at least {expected_min} bytes",
+            path.display()
+        ));
+    }
     let mut spawns = Vec::with_capacity(count);
     for _ in 0..count {
         let template_id = r.u32()?;
@@ -1271,52 +1401,113 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
         let respawn_lower = r.i32()?;
         if template_id == 0
             || !matches!(area_type, 0 | 1)
-            || !position.iter().chain(direction.iter()).chain(area_center.iter()).chain(area_extents.iter()).chain([ground_offset, water_offset].iter()).all(|v| v.is_finite())
+            || !position
+                .iter()
+                .chain(direction.iter())
+                .chain(area_center.iter())
+                .chain(area_extents.iter())
+                .chain([ground_offset, water_offset].iter())
+                .all(|v| v.is_finite())
         {
-            return Err(format!("{} contains an invalid placement record", path.display()));
+            return Err(format!(
+                "{} contains an invalid placement record",
+                path.display()
+            ));
         }
-        spawns.push(ImportedSpawn { template_id, model_fingerprint, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
+        spawns.push(ImportedSpawn {
+            template_id,
+            model_fingerprint,
+            position,
+            direction,
+            area_center,
+            area_extents,
+            area_type,
+            group_type,
+            area_index,
+            generator_index,
+            respawn_seconds,
+            dead_seconds,
+            aggressive,
+            path_id,
+            path_loop,
+            path_runs,
+            ground_offset,
+            water_offset,
+            respawn_lower,
+        });
     }
     let route_count = checked_count(r.i32()?, "converted route", MAX_AREAS)?;
-    if route_count.checked_mul(8).is_none_or(|minimum| minimum > r.remaining()) {
+    if route_count
+        .checked_mul(8)
+        .is_none_or(|minimum| minimum > r.remaining())
+    {
         return Err(format!("{} has a truncated route table", path.display()));
     }
     let mut routes = HashMap::with_capacity(route_count);
     for _ in 0..route_count {
         let id = r.i32()?;
         let points = checked_count(r.i32()?, "converted route point", MAX_OUTPUT_SPAWNS)?;
-        if points.checked_mul(12).is_none_or(|needed| needed > r.remaining()) {
+        if points
+            .checked_mul(12)
+            .is_none_or(|needed| needed > r.remaining())
+        {
             return Err(format!("{} has a truncated route {id}", path.display()));
         }
         if points > 0 {
             let mut route = Vec::with_capacity(points);
             for _ in 0..points {
                 let point = r.vec3()?;
-                if !point.iter().all(|v| v.is_finite()) { return Err(format!("{} contains a non-finite route point", path.display())); }
+                if !point.iter().all(|v| v.is_finite()) {
+                    return Err(format!(
+                        "{} contains a non-finite route point",
+                        path.display()
+                    ));
+                }
                 route.push(point);
             }
-            if routes.insert(id, route).is_some() { return Err(format!("{} contains duplicate route id {id}", path.display())); }
+            if routes.insert(id, route).is_some() {
+                return Err(format!(
+                    "{} contains duplicate route id {id}",
+                    path.display()
+                ));
+            }
         }
     }
-    if r.remaining() != 0 { return Err(format!("{} has trailing data", path.display())); }
+    if r.remaining() != 0 {
+        return Err(format!("{} has trailing data", path.display()));
+    }
     Ok((version, spawns, routes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn push_i32(bytes: &mut Vec<u8>, value: i32) { bytes.extend_from_slice(&value.to_le_bytes()); }
-    fn push_u32(bytes: &mut Vec<u8>, value: u32) { bytes.extend_from_slice(&value.to_le_bytes()); }
-    fn push_f32(bytes: &mut Vec<u8>, value: f32) { bytes.extend_from_slice(&value.to_le_bytes()); }
-    fn push_vec3(bytes: &mut Vec<u8>, value: [f32; 3]) { for v in value { push_f32(bytes, v); } }
+    fn push_i32(bytes: &mut Vec<u8>, value: i32) {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_f32(bytes: &mut Vec<u8>, value: f32) {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_vec3(bytes: &mut Vec<u8>, value: [f32; 3]) {
+        for v in value {
+            push_f32(bytes, v);
+        }
+    }
 
     fn one_spawn_npcgen(version: u32, controller_active: bool) -> Vec<u8> {
         let mut b = Vec::new();
         push_u32(&mut b, version);
         push_i32(&mut b, 1); // AI areas
         push_i32(&mut b, 0); // resource areas
-        if version >= 6 { push_i32(&mut b, 0); } // dynamic objects
-        if version >= 7 { push_i32(&mut b, 1); } // controllers
+        if version >= 6 {
+            push_i32(&mut b, 0);
+        } // dynamic objects
+        if version >= 7 {
+            push_i32(&mut b, 1);
+        } // controllers
         push_i32(&mut b, 0); // ground area
         push_i32(&mut b, 1); // one generator
         push_vec3(&mut b, [10.0, 20.0, 30.0]);
