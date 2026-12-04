@@ -9608,6 +9608,25 @@ pub fn run(
                     ),
                     event => event,
                 };
+                #[cfg(windows)]
+                if !window_focused
+                    && matches!(
+                        &event,
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            ..
+                        }
+                    )
+                    && crate::windows_setup::host_window_is_foreground(host_window)
+                {
+                    // The click that activates the host should also be eligible
+                    // to capture the pointer; do not require a second click.
+                    window_focused = true;
+                    keys.clear();
+                    if let Some(files) = &handoff_files {
+                        files.set_focused(true);
+                    }
+                }
                 if world_loading_active && matches!(&event, WindowEvent::KeyboardInput { .. }) {
                     keys.clear();
                     return;
