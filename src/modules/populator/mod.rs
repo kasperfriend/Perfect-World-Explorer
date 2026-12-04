@@ -3147,8 +3147,7 @@ impl Populator {
         let time_advanced = self.time_advanced;
         // Evaluate every pose before touching GPU state, so one broken rig
         // cannot stop the rest of the population from appearing.
-        self.posed_scratch
-            .resize_with(self.live.len(), || None);
+        self.posed_scratch.resize_with(self.live.len(), || None);
         for staged in &mut self.posed_scratch {
             *staged = None;
         }
