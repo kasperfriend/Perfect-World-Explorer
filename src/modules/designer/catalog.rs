@@ -630,9 +630,9 @@ impl Catalog {
         self.monsters.iter().find(|item| item.id == id)
     }
     pub fn speeds(&self, class: Class) -> Option<ClassSpeeds> {
-        self.class_speeds.get(&class).copied().or(Some(ClassSpeeds {
-            // ponytail: legacy clients without a decoded speed table use the
-            // common native ground/swim speeds; version-specific flight remains unavailable.
+        Some(self.class_speeds.get(&class).copied().unwrap_or(ClassSpeeds {
+            // ponytail: clients without a decoded speed table use conservative
+            // common movement defaults until their native table is understood.
             walk: 1.5,
             run: 5.5,
             swim: 3.0,
