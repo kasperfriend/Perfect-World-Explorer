@@ -9635,11 +9635,6 @@ pub fn run(
                         eprintln!("Could not capture mouse: {:?}", result.err());
                     }
                 }
-                WindowEvent::Moved(_) => {
-                    // A move can cross onto a different monitor. Refresh its
-                    // pacing metadata on the next frame instead of waiting a second.
-                    monitor_info_checked = Instant::now() - MONITOR_INFO_REFRESH_INTERVAL;
-                }
                 WindowEvent::Focused(focused) => {
                     window_focused = focused;
                     // Clear on both gain and loss: a key released in another
