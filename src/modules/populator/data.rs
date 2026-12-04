@@ -314,7 +314,7 @@ impl Population {
                 model,
                 anchor: [record.position[0], record.position[2]],
                 height: (record.area_type == 1).then_some(record.position[1]),
-                height_offset: record.ground_offset,
+                height_offset: if record.area_type == 1 { 0.0 } else { record.ground_offset },
                 direction: Some(record.direction),
                 task_count: 0,
                 route: None,
