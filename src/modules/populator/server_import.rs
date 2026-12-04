@@ -451,20 +451,39 @@ fn slug(label: &str) -> String {
     label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
 }
-/// Resolve the shared dataset directory for both development builds and
-/// packaged executables. A repository working directory wins during
-/// development; otherwise datasets live beside the executable.
+/// Writable per-user storage for imported datasets and the selected release.
 pub fn placement_store_root() -> PathBuf {
-    let current = std::env::current_dir().unwrap_or_default();
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    let base = base.or_else(|| std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    base.join("PerfectWorldExplorer/Populator/placements")
+}
+
+/// Read-only datasets shipped alongside the application (or in the repository
+/// data directory when running from a development checkout).
+pub fn bundled_placement_store_root() -> PathBuf {
     let executable_dir = std::env::current_exe().ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
-    if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data").is_dir()) {
+    if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data/populator/placements").is_dir()) {
         return dir.join("data/populator/placements");
     }
-    if current.join("data").is_dir() {
-        return current.join("data/populator/placements");
+    std::env::current_dir().unwrap_or_default().join("data/populator/placements")
+}
+
+pub fn find_release_dir(label: &str) -> Option<PathBuf> {
+    let slug = release_slug(label).ok()?;
+    for root in [placement_store_root(), bundled_placement_store_root()] {
+        let candidate = root.join(&slug);
+        let marker = fs::read_to_string(candidate.join("release.txt")).ok()?;
+        if marker.lines().any(|line| line.strip_prefix("release=").is_some_and(|value| value.trim() == label)) {
+            return Some(candidate);
+        }
     }
-    executable_dir.unwrap_or(current).join("data/populator/placements")
+    None
 }
 
 pub fn load_selected_release(output_root: &Path) -> String {
@@ -506,15 +525,20 @@ pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
 }
 
 pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
-    if !output_root.exists() { return Ok(Vec::new()); }
     let mut releases = Vec::new();
-    for entry in fs::read_dir(output_root).map_err(|e| format!("{}: {e}", output_root.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
-        let marker = entry.path().join("release.txt");
-        let Ok(contents) = fs::read_to_string(&marker) else { continue; };
-        if let Some(label) = contents.lines().find_map(|line| line.strip_prefix("release=")) {
-            if !label.trim().is_empty() { releases.push(label.trim().to_string()); }
+    let bundled = bundled_placement_store_root();
+    let mut roots = vec![output_root.to_path_buf()];
+    if bundled != output_root { roots.push(bundled); }
+    for root in roots {
+        if !root.exists() { continue; }
+        for entry in fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+            let marker = entry.path().join("release.txt");
+            let Ok(contents) = fs::read_to_string(&marker) else { continue; };
+            if let Some(label) = contents.lines().find_map(|line| line.strip_prefix("release=")) {
+                if !label.trim().is_empty() { releases.push(label.trim().to_string()); }
+            }
         }
     }
     releases.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
