@@ -73,9 +73,13 @@ pub enum Class {
     Assassin = 5,
     Archer = 6,
     Cleric = 7,
+    Seeker = 8,
+    Mystic = 9,
+    Duskblade = 10,
+    Stormbringer = 11,
 }
 impl Class {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Blademaster,
         Self::Wizard,
         Self::Psychic,
@@ -84,6 +88,10 @@ impl Class {
         Self::Assassin,
         Self::Archer,
         Self::Cleric,
+        Self::Seeker,
+        Self::Mystic,
+        Self::Duskblade,
+        Self::Stormbringer,
     ];
     pub fn index(self) -> usize {
         self as usize
@@ -101,6 +109,10 @@ impl Class {
             Self::Assassin => "Assassin",
             Self::Archer => "Archer",
             Self::Cleric => "Cleric",
+            Self::Seeker => "Seeker",
+            Self::Mystic => "Mystic",
+            Self::Duskblade => "Duskblade",
+            Self::Stormbringer => "Stormbringer",
         }
     }
     pub fn allows(self, gender: Gender) -> bool {
@@ -136,6 +148,14 @@ impl Class {
             (Self::Archer, Gender::Female) => "羽芒女",
             (Self::Cleric, Gender::Male) => "羽灵男",
             (Self::Cleric, Gender::Female) => "羽灵女",
+            (Self::Seeker, Gender::Male) => "剑灵男",
+            (Self::Seeker, Gender::Female) => "剑灵女",
+            (Self::Mystic, Gender::Male) => "魅灵男",
+            (Self::Mystic, Gender::Female) => "魅灵女",
+            (Self::Duskblade, Gender::Male) => "夜影男",
+            (Self::Duskblade, Gender::Female) => "夜影女",
+            (Self::Stormbringer, Gender::Male) => "月仙男",
+            (Self::Stormbringer, Gender::Female) => "月仙女",
             _ => unreachable!("invalid class/gender combination"),
         }
     }
@@ -155,6 +175,14 @@ impl Class {
             (Self::Archer, Gender::Female) => "羽芒女标准脸",
             (Self::Cleric, Gender::Male) => "羽灵男标准脸",
             (Self::Cleric, Gender::Female) => "羽灵女标准脸",
+            (Self::Seeker, Gender::Male) => "剑灵男标准脸",
+            (Self::Seeker, Gender::Female) => "剑灵女标准脸",
+            (Self::Mystic, Gender::Male) => "魅灵男标准脸",
+            (Self::Mystic, Gender::Female) => "魅灵女标准脸",
+            (Self::Duskblade, Gender::Male) => "夜影男标准脸",
+            (Self::Duskblade, Gender::Female) => "夜影女标准脸",
+            (Self::Stormbringer, Gender::Male) => "月仙男标准脸",
+            (Self::Stormbringer, Gender::Female) => "月仙女标准脸",
             _ => unreachable!("invalid class/gender combination"),
         }
     }
