@@ -21,8 +21,10 @@ use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{CursorGrabMode, WindowBuilder},
+    window::WindowBuilder,
 };
+#[cfg(not(windows))]
+use winit::window::CursorGrabMode;
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
 
@@ -8191,6 +8193,33 @@ fn camera_motion_allowed(
     normal_input_allowed(window_focused, menu_open, loading) && captured
 }
 
+/// Capture or release the pointer for the renderer. Windows needs the host's
+/// screen-space client rectangle because the renderer itself is a child HWND;
+/// other platforms retain Winit's normal locked/confined cursor handling.
+fn set_cursor_capture(
+    window: &winit::window::Window,
+    host_window: usize,
+    capture: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = crate::windows_setup::set_host_cursor_clip(host_window, capture);
+
+    #[cfg(not(windows))]
+    let result = if capture {
+        window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            .map_err(|error| error.to_string())
+    } else {
+        window
+            .set_cursor_grab(CursorGrabMode::None)
+            .map_err(|error| error.to_string())
+    };
+
+    window.set_cursor_visible(!capture);
+    result
+}
+
 /// Fall back to the ID when a catalog record has been removed mid-session.
 fn selected_map_label(catalog: &crate::world_catalog::Catalog, id: &str) -> String {
     catalog
@@ -9513,8 +9542,11 @@ pub fn run(
     let mut streaming = false;
     let mut keys = HashSet::new();
     let mut captured = false;
-    // Winit sends Focused(true) when the visible window actually gains focus.
-    // Start conservatively so input cannot move the camera before that event.
+    // On Windows, the renderer is a child HWND and Winit's active/focused
+    // state does not reliably represent the persistent top-level host.
+    #[cfg(windows)]
+    let mut window_focused = crate::windows_setup::host_window_is_foreground(host_window);
+    #[cfg(not(windows))]
     let mut window_focused = false;
     let mut world_loading_active = false;
     let mut world_loading_status = String::from("Preparing the selected world...");
@@ -9553,6 +9585,13 @@ pub fn run(
     event_loop
         .run(move |event, target| match event {
             Event::WindowEvent { event, window_id } if window_id == window.id() => {
+                #[cfg(windows)]
+                let event = match event {
+                    WindowEvent::Focused(_) => WindowEvent::Focused(
+                        crate::windows_setup::host_window_is_foreground(host_window),
+                    ),
+                    event => event,
+                };
                 if world_loading_active && matches!(&event, WindowEvent::KeyboardInput { .. }) {
                     keys.clear();
                     return;
@@ -9567,10 +9606,9 @@ pub fn run(
                         menu_page = menu_page.right_click(captured);
                         keys.clear();
                         if captured {
-                            if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                            if let Err(error) = set_cursor_capture(&window, host_window, false) {
                                 eprintln!("[Input] releasing mouse capture failed: {error}");
                             }
-                            window.set_cursor_visible(true);
                             captured = false;
                         }
                         if input_debug() {
@@ -9582,7 +9620,7 @@ pub fn run(
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
                     if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state == ElementState::Pressed && !event.repeat && !world_loading_active {
                         menu_page=menu_page.escape();keys.clear();
-                        if captured {let _=window.set_cursor_grab(CursorGrabMode::None);window.set_cursor_visible(true);captured=false;}
+                        if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
                         if input_debug() {eprintln!("Escape menu: {:?}",menu_page);}
                         return;
                     }
@@ -9602,7 +9640,7 @@ pub fn run(
                     if event.physical_key==PhysicalKey::Code(KeyCode::KeyM) && event.state==ElementState::Pressed && !event.repeat && !world_loading_active && (menu_page!=MenuPage::Teleports) {
                         menu_page=if menu_page==MenuPage::WorldMap {MenuPage::Closed} else {MenuPage::WorldMap};
                         keys.clear(); map_refresh=Instant::now()-std::time::Duration::from_secs(10);
-                        if captured {let _=window.set_cursor_grab(CursorGrabMode::None);window.set_cursor_visible(true);captured=false;}
+                        if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
                         return;
                     }
                 }
@@ -9643,17 +9681,14 @@ pub fn run(
                     button: MouseButton::Left,
                     ..
                 } if normal_input_allowed(window_focused, menu_page.is_open(), world_loading_active) && !captured => {
-                    let result = window
-                        .set_cursor_grab(CursorGrabMode::Locked)
-                        .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
-                    if result.is_ok() {
-                        window.set_cursor_visible(false);
-                        captured = true;
-                        if input_debug() {
-                            eprintln!("Mouse captured");
+                    match set_cursor_capture(&window, host_window, true) {
+                        Ok(()) => {
+                            captured = true;
+                            if input_debug() {
+                                eprintln!("Mouse captured");
+                            }
                         }
-                    } else {
-                        eprintln!("Could not capture mouse: {:?}", result.err());
+                        Err(error) => eprintln!("Could not capture mouse: {error}"),
                     }
                 }
                 WindowEvent::Focused(focused) => {
@@ -9662,10 +9697,9 @@ pub fn run(
                     // application never sends us its KeyUp event.
                     keys.clear();
                     if !focused {
-                        if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                        if let Err(error) = set_cursor_capture(&window, host_window, false) {
                             eprintln!("[Input] releasing mouse capture failed: {error}");
                         }
-                        window.set_cursor_visible(true);
                         captured = false;
                     }
                     if let Some(files) = &handoff_files {
@@ -9673,6 +9707,12 @@ pub fn run(
                     }
                 }
                 WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
+                    #[cfg(windows)]
+                    if captured && window_focused {
+                        if let Err(error) = set_cursor_capture(&window, host_window, true) {
+                            eprintln!("[Input] could not update mouse confinement after resize: {error}");
+                        }
+                    }
                     config.width = s.width;
                     config.height = s.height;
                     if let Some(surface) = surface.as_ref() {
@@ -11873,10 +11913,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                             menu_page = MenuPage::Closed;
                                                             keys.clear();
                                                             if captured {
-                                                                if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+                                                                if let Err(error) = set_cursor_capture(&window, host_window, false) {
                                                                     eprintln!("[Input] releasing mouse capture failed: {error}");
                                                                 }
-                                                                window.set_cursor_visible(true);
                                                                 captured = false;
                                                             }
                                                         }
@@ -12241,9 +12280,25 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
             }
             Event::AboutToWait => {
                 #[cfg(windows)]
-                if !crate::windows_setup::host_window_exists(host_window) {
-                    target.exit();
-                    return;
+                {
+                    if !crate::windows_setup::host_window_exists(host_window) {
+                        target.exit();
+                        return;
+                    }
+                    let focused = crate::windows_setup::host_window_is_foreground(host_window);
+                    if focused != window_focused {
+                        window_focused = focused;
+                        keys.clear();
+                        if !focused {
+                            if let Err(error) = set_cursor_capture(&window, host_window, false) {
+                                eprintln!("[Input] releasing mouse capture after host deactivation failed: {error}");
+                            }
+                            captured = false;
+                        }
+                        if let Some(files) = &handoff_files {
+                            files.set_focused(focused);
+                        }
+                    }
                 }
                 if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
                     memory_monitor.sample();
