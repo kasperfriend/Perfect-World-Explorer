@@ -185,13 +185,7 @@ pub struct SkyGpu {
     reflected: wgpu::BindGroup,
     normal_buf: crate::mem_stats::TrackedGpuBuffer,
     reflected_buf: crate::mem_stats::TrackedGpuBuffer,
-    layout: wgpu::BindGroupLayout,
-    skies_view: wgpu::TextureView,
     _texture: crate::mem_stats::TrackedGpuTexture,
-    _depth_dummy: crate::mem_stats::TrackedGpuTexture,
-    sampler: wgpu::Sampler,
-    roof_sampler: wgpu::Sampler,
-    depth_sampler: wgpu::Sampler,
     /// Whether `sun.bmp` and `moon.tga` decoded out of the package. A missing
     /// disc texture leaves the layer transparent, so the billboard is submitted
     /// and still invisible; the settings tab reports that instead of the disc
@@ -311,8 +305,6 @@ fn shine_ramp(n:f32)->f32{
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var skies:texture_2d_array<f32>;
 @group(0) @binding(2) var smp:sampler;
-@group(0) @binding(4) var depth_tex:texture_depth_2d;
-@group(0) @binding(5) var depth_smp:sampler;
 // The ceiling's lookup runs `0.5 + t * d.xz / 30.070580`, so it reaches the
 // sheet's rim (0 and 1) on the horizon; with the stage-0 matrix's 8x scale that
 // is `2.8 .. 5.2`, i.e. the repeat addressing the client enables with
@@ -562,30 +554,9 @@ fn flare_uv_origin(i:i32)->vec2<f32>{
 fn flare_uv_size(i:i32)->f32{
  if i==2 {return 0.5;} return 0.25;
 }
-fn depth_sample(p:vec2<f32>)->f32{
- // Real depth is not rebound this frame (same-pass feedback hazard).
- // Keep the 6×0.4 path wired with the dummy 1×1, always unoccluded.
- let uv=p*0.5+vec2<f32>(0.5,0.5);
- let d=textureSample(depth_tex,depth_smp,uv);
- if (d>0.999 || d<0.0001 || true) { return 0.4; }
- return 0.0;
-}
-fn depth_occlusion(sun_ndc:vec2<f32>)->f32{
- // 6-tap reduction of 54-pt 0x7855c0 mask sampling 0x786840 at 0.4 — native ps/solarflare_14
- // Unrolled: naga forbids variable indexing of the taps array.
- var sum:f32=0.0;
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.015,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(-0.015,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,0.015));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,-0.015));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.022,0.022));
- return clamp(sum,0.0,1.0);
-}
 fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,ring:i32)->vec3<f32>{
  if weight<=0.0 {return color;}
- let occ=depth_occlusion(p.glow_center.zw);
- let w=weight*occ;
+ let w=weight;
  // `glow_center.zw` is the painted disc's centre: the host already dropped
  // the emitted point by the quad's half extent (`flare_anchor`), because the
  // recovered template hangs `half` below the point it is emitted from.
@@ -752,49 +723,11 @@ fn sun_ndc_half(fov_degrees: f32) -> f32 {
 /// `0x4b4035` applies before it submits the disc itself: a sun under the
 /// horizon submits nothing, so nothing of its chain may be drawn.
 ///
-/// Native `0x4b4290` builds a 54-point occlusion mask (`0x7855c0`
-/// `D3DPT_POINTLIST`, 68 vertices, 1604 indices) around the sun's screen
-/// point, depth-tests it, and accumulates survivors into the off-screen
-/// `0x786840` target; `ps/solarflare_14` samples that target 6× at `0.4`
-/// (saturated sum → flare alpha). `flare_occlusion` below is the recovered
-/// 6-tap reduction of the 54-pt mask: each tap contributes `0.4` when its
-/// depth sample is sky (far), `0.0` when terrain occludes, saturated to
-/// `[0,1]`. `flare_lanes` feeds the unoccluded `fade` and the sun `clip`
-/// into `flare_occlusion`; `update` currently carries `fade *
-/// occlusion(depth,clip)` with `depth` defaulting to far (unoccluded) until
-/// the GPU depth pre-pass is bound, so the weight stays `fade` when no depth
-/// is available — exactly the native `6×0.4` when all taps see sky, `0`
-/// when fully occluded, and the `0x4b5b74` 90-vertex strip remains
-/// represented by the 15 `flare_size/offset/uv` tables.
-fn flare_occlusion(sun_ndc: [f32; 2], fade: f32, sample_depth: impl Fn([f32; 2]) -> f32) -> f32 {
-    // Six taps recovered from `ps/solarflare_14` — the shader's 6 reads of
-    // the `0x786840` accumulation target at weight 0.4. Their offsets are the
-    // reduction of the 54-pt `0x7855c0` mask: a small cross around the sun
-    // disc, in NDC. Values are in texture/NDC units; scale by viewport in
-    // `flare_chain` is `half = size*h*px` with `px = 2/h`.
-    const TAPS: [[f32; 2]; 6] = [
-        [0.0, 0.0],
-        [0.015, 0.0],
-        [-0.015, 0.0],
-        [0.0, 0.015],
-        [0.0, -0.015],
-        [0.022, 0.022],
-    ];
-    let mut sum: f32 = 0.0;
-    for tap in TAPS {
-        let p = [sun_ndc[0] + tap[0], sun_ndc[1] + tap[1]];
-        // Depth in reversed-Z (0 = far sky, 1 = near) or linear 0..1; native
-        // depth-test is `GREATER` — a tap passes when depth is beyond the
-        // terrain (sky). The viewer samples the scene depth texture bound to
-        // the sky pass; `depth > 0.999` is far (unoccluded), otherwise occluded.
-        let d = sample_depth(p);
-        if d > 0.999 || d <= 0.0001 {
-            sum += 0.4_f32;
-        }
-    }
-    (fade * sum.clamp(0.0_f32, 1.0_f32)).clamp(0.0_f32, 1.0_f32)
-}
-
+/// Returns the sun's screen position and its authored visibility fade.
+/// The native 54-point mask and off-screen accumulation target are not
+/// reproduced yet, so the viewer does not pretend that this is depth-occluded.
+/// Keep this weight independent from the scene-depth path until the native mask
+/// geometry and pass ordering can be recovered.
 fn flare_lanes(projection: Mat4, view: Mat4, sun: [f32; 4], reflected: bool) -> ([f32; 2], f32) {
     let (elevation, azimuth) = (sun[1], sun[2]);
     let direction = Vec3::new(
@@ -814,13 +747,8 @@ fn flare_lanes(projection: Mat4, view: Mat4, sun: [f32; 4], reflected: bool) -> 
     }
     let ndc = [clip.x / clip.w, clip.y / clip.w];
     let fade = sun[0].clamp(0., 1.);
-    // Depth-aware weight: the 54-pt `0x7855c0` mask reduced to 6×0.4
-    // (`ps/solarflare_14`) sampled at `ndc`. Until the scene depth texture
-    // is bound to the sky pass, `flare_occlusion` samples far (sky) and
-    // returns `fade` — the unoccluded path. The 90-vertex flare strip
-    // (`0x4b5b74`, `0x4b6270` 15×6 vertices `add ebx,0xc0` / `cmp ebp,0x3c`)
-    // remains represented by the 15 `flare_size/offset/uv` tables.
-    let weight = flare_occlusion(ndc, fade, |_| 1.0);
+    // Occlusion is still a separate native pass and is intentionally omitted.
+    let weight = fade;
     (ndc, weight)
 }
 
@@ -1119,35 +1047,6 @@ impl SkyGpu {
         };
         let normal_buf = make_buf();
         let reflected_buf = make_buf();
-        // Dummy 1×1 depth for init — no terrain depth yet. Real depth view is
-        // rebound each frame via set_depth(); the shader samples it at 6 taps
-        // around glow_center.zw (0x7855c0 54-pt mask → 0x786840 → ps/solarflare_14 6×0.4).
-        let depth_dummy = crate::mem_stats::TrackedGpuTexture::estimated(
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sky depth dummy"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let depth_dummy_view = depth_dummy.create_view(&Default::default());
-        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sky depth sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky bindings"),
             entries: &[
@@ -1183,22 +1082,6 @@ impl SkyGpu {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
             ],
         });
         let bind = |b: &wgpu::Buffer| {
@@ -1221,14 +1104,6 @@ impl SkyGpu {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&roof_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&depth_dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&depth_sampler),
                     },
                 ],
             })
@@ -1280,13 +1155,7 @@ impl SkyGpu {
             reflected,
             normal_buf,
             reflected_buf,
-            layout,
-            skies_view: view,
             _texture: texture,
-            _depth_dummy: depth_dummy,
-            sampler,
-            roof_sampler,
-            depth_sampler,
             disc_layers,
             glow_layers,
             day_set,
@@ -1404,45 +1273,6 @@ impl SkyGpu {
     /// `sky_id_night` resolved through `sky.lst`.
     pub fn night_set(&self) -> usize {
         self.night_set
-    }
-    /// Rebind the real scene depth texture for shader-side 54-pt occlusion.
-    /// Called each frame after the world depth target is (re)created; the
-    /// shader samples it at 6 taps around glow_center.zw with 0.4 weight.
-    pub fn set_depth(&mut self, device: &wgpu::Device, depth_view: &wgpu::TextureView) {
-        let bind = |b: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sky material"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: b.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.skies_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.roof_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                    },
-                ],
-            })
-        };
-        self.normal = bind(&self.normal_buf);
-        self.reflected = bind(&self.reflected_buf);
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
         pass.set_pipeline(&self.pipeline);
