@@ -4,8 +4,8 @@
 //! consumption. A record layout from another client version must never shift the
 //! face, equipment, or preset tables into silently plausible garbage.
 
-use crate::ecmodel;
 use super::elements_layout::{self, FieldValue, Record};
+use crate::ecmodel;
 use std::collections::HashMap;
 
 pub const ELEMENTS_V27: u32 = 0x3000_001b;
@@ -670,10 +670,9 @@ impl Catalog {
             });
         }
         for record in tables.get("ARMOR_SUB_TYPE") {
-            catalog.armor_equip_masks.insert(
-                record_u32(record, "ID")?,
-                record_u32(record, "equip_mask")?,
-            );
+            catalog
+                .armor_equip_masks
+                .insert(record_u32(record, "ID")?, record_u32(record, "equip_mask")?);
         }
         for record in tables.get("ARMOR_ESSENCE") {
             let id = record_u32(record, "ID")?;
@@ -1040,19 +1039,26 @@ fn record_text(record: &Record, field: &str) -> Result<String, String> {
     }
 }
 fn record_u32_or(record: &Record, field: &str, default: u32) -> u32 {
-    record.get(field).and_then(|value| match value {
-        FieldValue::Int(value) => Some(*value as u32),
-        _ => None,
-    }).unwrap_or(default)
+    record
+        .get(field)
+        .and_then(|value| match value {
+            FieldValue::Int(value) => Some(*value as u32),
+            _ => None,
+        })
+        .unwrap_or(default)
 }
 fn record_path(record: &Record, field: &str) -> Result<String, String> {
     Ok(ecmodel::normalize(&record_text(record, field)?))
 }
 fn record_path_or(record: &Record, field: &str, default: &str) -> String {
-    record.get(field).and_then(|value| match value {
-        FieldValue::Text(value) => Some(value.as_str()),
-        _ => None,
-    }).map(ecmodel::normalize).unwrap_or_else(|| default.to_string())
+    record
+        .get(field)
+        .and_then(|value| match value {
+            FieldValue::Text(value) => Some(value.as_str()),
+            _ => None,
+        })
+        .map(ecmodel::normalize)
+        .unwrap_or_else(|| default.to_string())
 }
 
 fn parses_section(section: usize) -> bool {
@@ -1690,12 +1696,19 @@ mod tests {
     }
 
     fn versioned_mount_and_flight(version: u32) -> Catalog {
-        let (pet_size, pet_speed, flight_size, flight_model2, flight_level, flight_speed, class_size) =
-            if version == 7 {
-                (476, 380, 516, None, 464, 468, 160)
-            } else {
-                (684, 384, 776, Some(196), 592, 596, 208)
-            };
+        let (
+            pet_size,
+            pet_speed,
+            flight_size,
+            flight_model2,
+            flight_level,
+            flight_speed,
+            class_size,
+        ) = if version == 7 {
+            (476, 380, 516, None, 464, 468, 160)
+        } else {
+            (684, 384, 776, Some(196), 592, 596, 208)
+        };
 
         let mut pet = vec![0; pet_size];
         put_i32(&mut pet, 0, 500);
@@ -1727,7 +1740,11 @@ mod tests {
         put_f32(&mut flight, flight_speed + 20, 40.0);
         put_f32(&mut flight, flight_speed + 24, 0.5);
         put_i32(&mut flight, flight_speed + 28, 0);
-        put_i32(&mut flight, flight_speed + 32, Class::Blademaster.bit() as i32);
+        put_i32(
+            &mut flight,
+            flight_speed + 32,
+            Class::Blademaster.bit() as i32,
+        );
 
         let mut class = vec![0; class_size];
         put_i32(&mut class, 68, Class::Blademaster.index() as i32);
@@ -1781,5 +1798,4 @@ mod tests {
             assert!(Catalog::parse(&bytes).is_ok(), "v{version}");
         }
     }
-
 }
