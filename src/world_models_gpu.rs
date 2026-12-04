@@ -2564,6 +2564,7 @@ impl World {
             }
             self.alpha.retain(|candidate| candidate.slot != *slot);
         }
+        self.alpha_cached_missing_bounds = missing_bounds;
         self.counters
             .alpha_missing_bounds_skips
             .fetch_add(missing_bounds, Ordering::Relaxed);
