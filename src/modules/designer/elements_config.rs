@@ -223,11 +223,15 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
             TableKind::Special20 => offset = skip_variable_block(bytes, offset, true)?,
             TableKind::Special100 => offset = skip_variable_block(bytes, offset, false)?,
             TableKind::Fixed => {
-                if table.record_size == 0 {
-                    return Err(format!("table {} has a zero record size", table.index));
-                }
                 let count = read_u32(bytes, offset)? as usize;
                 let start = offset.checked_add(4).ok_or("table offset overflow")?;
+                if table.record_size == 0 {
+                    if count != 0 {
+                        return Err(format!("table {} has records but a zero record size", table.index));
+                    }
+                    offset = start;
+                    continue;
+                }
                 let end = advance(bytes, start, count, table.record_size)?;
                 if !table.fields.is_empty() {
                     let mut records = Vec::with_capacity(count);
@@ -468,8 +472,10 @@ fn synthetic_file_for_layout(
                     if field.offset != 68 {
                         return Err(format!("unexpected face texture path offset {}", field.offset));
                     }
-                    if rows.first().is_none_or(|record| {
-                        !record.get(field.offset..field.offset + 9).is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"facedata\\"))
+                    if rows.first().map_or(true, |record| {
+                        !record
+                            .get(field.offset..field.offset + 9)
+                            .map_or(false, |bytes| bytes.eq_ignore_ascii_case(b"facedata\\"))
                     }) {
                         return Err("synthetic face record lacks facedata marker".to_string());
                     }
