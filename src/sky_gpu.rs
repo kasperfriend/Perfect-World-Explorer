@@ -556,7 +556,6 @@ fn flare_uv_size(i:i32)->f32{
 }
 fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,ring:i32)->vec3<f32>{
  if weight<=0.0 {return color;}
- let w=weight;
  // `glow_center.zw` is the painted disc's centre: the host already dropped
  // the emitted point by the quad's half extent (`flare_anchor`), because the
  // recovered template hangs `half` below the point it is emitted from.
@@ -587,7 +586,7 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  if abs(sunflare_q.x)<=1.0 && abs(sunflare_q.y)<=1.0 {
   let sunflare_uv=sunflare_q*0.5+vec2<f32>(0.5);
   let sunflare=textureSampleLevel(skies,smp,sunflare_uv,ring,0.);
-  out=clamp(out+sunflare.rgb*sunflare.a*(w*disc_brightness())*p.tint.rgb*0.65,vec3<f32>(0.),vec3<f32>(1.));
+  out=clamp(out+sunflare.rgb*sunflare.a*(weight*disc_brightness())*p.tint.rgb*0.65,vec3<f32>(0.),vec3<f32>(1.));
  }
  for(var i:i32=0;i<15;i=i+1){
   // The native builder places each sprite at sun_screen + direction *
