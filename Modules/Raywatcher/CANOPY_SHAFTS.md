@@ -2,7 +2,7 @@
 
 ## Independent effects
 
-Raywatcher exposes two independent effects. **Volumetric fog** is an ambient/environment layer controlled only by **Enable volumetric fog**. **Sun/Moon god rays** are an additive direct-light effect controlled only by **Enable volumetric Sun/Moon light shafts**. Either effect can run by itself.
+Raywatcher exposes two independent effects. **Volumetric fog** is an ambient/environment layer controlled only by **Enable volumetric fog**. **Sun/Moon god rays** are an additive direct-light effect controlled only by **Enable Sun/Moon god rays**. Either effect can run by itself.
 
 The shaft pass is not a second fog or atmosphere. Fully open light-space regions produce **zero** shaft radiance, and fully shadowed regions also produce zero. A beam is emitted only in a lit opening bordered by nearby occlusion, so trees, foliage, terrain, buildings, characters and NPCs carve the visible rays. This local light-space contrast is what prevents a uniform Sun/Moon tint or scene-wide haze when fog is disabled.
 
@@ -21,10 +21,10 @@ Current-frame posed character/Populator geometry is projected into a separate de
 ## Controls
 
 - **Enable volumetric fog** — toggles only ambient/environment fog.
-- **Enable volumetric Sun/Moon light shafts** — toggles only direct Sun/Moon god rays. It does not enable fog.
+- **Enable Sun/Moon god rays** — toggles only direct Sun/Moon god rays. It does not enable fog.
 - **Fog density** — fog extinction slider in thousandths; 1.0 maps to 0.001.
 - **Ray energy** — controls radiance accumulated along occlusion-defined beams only; it is not an atmospheric density and does not create haze.
-- **Shaft brightness** — multiplier for direct directional Sun/Moon ray radiance.
+- **God-ray brightness** — multiplier for direct directional Sun/Moon ray radiance.
 - **Shaft occlusion contrast** — exponent applied to the local light-space beam mask.
 - **Volume top height**, **Volume max distance**, and **Volume start distance** — shared world-sampling bounds. Rays stop at the nearer visible surface or camera far plane; start distance skips the near-camera segment.
 - **Sun shaft quality** — Low / Medium / High allows up to 8 / 12 / 16 march steps per ray; short paths adaptively use fewer. Static light maps refresh only when their camera/light transform changes, subject to maximum cadences of 2 / 1 / 1 frames for the Sun and 2 frames for the Moon.
