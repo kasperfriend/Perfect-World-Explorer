@@ -2004,6 +2004,7 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
     let direction = shaft.light_dir.xyz;
     var transmission = 1.0;
     var first_solid = shaft.map.y;
+    var first_cutout = shaft.map.y;
     var t_min = 0.04;
     for (var layer = 0u; layer < 12u; layer = layer + 1u) {
         let hit = closest_hit(origin, direction, t_min, shaft.map.y);
@@ -2018,6 +2019,9 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         let mat_index = min(u32(round(tris[hit.index].b.w)), max(u32(shaft.map.z), 1u) - 1u);
         let material_opacity = clamp(materials[mat_index].surface.w, 0.0, 1.0);
         if has_leaf_mask || material_opacity < 0.99 {
+            // Preserve the first alpha-cutout depth separately from the first
+            // solid hit so real canopy holes can be found without colouring leaves.
+            first_cutout = min(first_cutout, hit.t);
             // Alpha-cutout geometry is the harvested foliage proxy. If its
             // source material did not preserve scalar alpha, use a conservative
             // 0.55 leaf opacity rather than treating it as a solid wall.
@@ -2030,7 +2034,7 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
             break;
         }
     }
-    return vec4<f32>(clamp(transmission, 0.0, 1.0), first_solid, 0.0, 1.0);
+    return vec4<f32>(clamp(transmission, 0.0, 1.0), first_solid, first_cutout, 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2139,16 +2143,40 @@ fn map_aperture(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> v
     let in5 = all(c5 >= vec2<i32>(0)) && all(c5 < dim);
     let in6 = all(c6 >= vec2<i32>(0)) && all(c6 < dim);
     let in7 = all(c7 >= vec2<i32>(0)) && all(c7 < dim);
-    let b0 = select(0.0, 1.0, in0 && sample_depth < p0.y && p0.y < fog.map_data.y);
-    let b1 = select(0.0, 1.0, in1 && sample_depth < p1.y && p1.y < fog.map_data.y);
-    let b2 = select(0.0, 1.0, in2 && sample_depth < p2.y && p2.y < fog.map_data.y);
-    let b3 = select(0.0, 1.0, in3 && sample_depth < p3.y && p3.y < fog.map_data.y);
-    let b4 = select(0.0, 1.0, in4 && sample_depth < p4.y && p4.y < fog.map_data.y);
-    let b5 = select(0.0, 1.0, in5 && sample_depth < p5.y && p5.y < fog.map_data.y);
-    let b6 = select(0.0, 1.0, in6 && sample_depth < p6.y && p6.y < fog.map_data.y);
-    let b7 = select(0.0, 1.0, in7 && sample_depth < p7.y && p7.y < fog.map_data.y);
+    let solid0 = in0 && sample_depth < p0.y && p0.y < fog.map_data.y;
+    let solid1 = in1 && sample_depth < p1.y && p1.y < fog.map_data.y;
+    let solid2 = in2 && sample_depth < p2.y && p2.y < fog.map_data.y;
+    let solid3 = in3 && sample_depth < p3.y && p3.y < fog.map_data.y;
+    let solid4 = in4 && sample_depth < p4.y && p4.y < fog.map_data.y;
+    let solid5 = in5 && sample_depth < p5.y && p5.y < fog.map_data.y;
+    let solid6 = in6 && sample_depth < p6.y && p6.y < fog.map_data.y;
+    let solid7 = in7 && sample_depth < p7.y && p7.y < fog.map_data.y;
+    let leaf0 = in0 && sample_depth < p0.z && p0.z < fog.map_data.y && p0.x < 0.999;
+    let leaf1 = in1 && sample_depth < p1.z && p1.z < fog.map_data.y && p1.x < 0.999;
+    let leaf2 = in2 && sample_depth < p2.z && p2.z < fog.map_data.y && p2.x < 0.999;
+    let leaf3 = in3 && sample_depth < p3.z && p3.z < fog.map_data.y && p3.x < 0.999;
+    let leaf4 = in4 && sample_depth < p4.z && p4.z < fog.map_data.y && p4.x < 0.999;
+    let leaf5 = in5 && sample_depth < p5.z && p5.z < fog.map_data.y && p5.x < 0.999;
+    let leaf6 = in6 && sample_depth < p6.z && p6.z < fog.map_data.y && p6.x < 0.999;
+    let leaf7 = in7 && sample_depth < p7.z && p7.z < fog.map_data.y && p7.x < 0.999;
+    let b0 = max(select(0.0, 1.0, solid0), select(0.0, 1.0 - p0.x, leaf0));
+    let b1 = max(select(0.0, 1.0, solid1), select(0.0, 1.0 - p1.x, leaf1));
+    let b2 = max(select(0.0, 1.0, solid2), select(0.0, 1.0 - p2.x, leaf2));
+    let b3 = max(select(0.0, 1.0, solid3), select(0.0, 1.0 - p3.x, leaf3));
+    let b4 = max(select(0.0, 1.0, solid4), select(0.0, 1.0 - p4.x, leaf4));
+    let b5 = max(select(0.0, 1.0, solid5), select(0.0, 1.0 - p5.x, leaf5));
+    let b6 = max(select(0.0, 1.0, solid6), select(0.0, 1.0 - p6.x, leaf6));
+    let b7 = max(select(0.0, 1.0, solid7), select(0.0, 1.0 - p7.x, leaf7));
+    let d0 = select(p0.y, p0.z, leaf0 && (!solid0 || p0.z < p0.y));
+    let d1 = select(p1.y, p1.z, leaf1 && (!solid1 || p1.z < p1.y));
+    let d2 = select(p2.y, p2.z, leaf2 && (!solid2 || p2.z < p2.y));
+    let d3 = select(p3.y, p3.z, leaf3 && (!solid3 || p3.z < p3.y));
+    let d4 = select(p4.y, p4.z, leaf4 && (!solid4 || p4.z < p4.y));
+    let d5 = select(p5.y, p5.z, leaf5 && (!solid5 || p5.z < p5.y));
+    let d6 = select(p6.y, p6.z, leaf6 && (!solid6 || p6.z < p6.y));
+    let d7 = select(p7.y, p7.z, leaf7 && (!solid7 || p7.z < p7.y));
     let blocked = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
-    let source_depth = (p0.y*b0 + p1.y*b1 + p2.y*b2 + p3.y*b3 + p4.y*b4 + p5.y*b5 + p6.y*b6 + p7.y*b7) / max(blocked, 1.0);
+    let source_depth = (d0*b0 + d1*b1 + d2*b2 + d3*b3 + d4*b4 + d5*b5 + d6*b6 + d7*b7) / max(blocked, 1e-4);
     return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);
 }
 
@@ -3019,6 +3047,7 @@ mod tests {
         assert!(shader.contains("let aperture = map_aperture(sun_map"));
         assert!(shader.contains("let aperture = map_aperture(moon_map"));
         assert!(shader.contains("return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);"));
+        assert!(shader.contains("let first_cutout = shaft.map.y;") == false);
         assert!(rust_source.contains("const MAX_GOD_RAY_LENGTH: f32 = 128.0;"));
         assert!(shader.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
