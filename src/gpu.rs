@@ -1499,6 +1499,12 @@ fn prioritize_raywatcher_water_surfaces(
     surfaces.truncate(MAX_SURFACES);
 }
 
+#[derive(Default)]
+struct WaterRunCache {
+    key: Option<([f32; 16], Option<[f32; 4]>)>,
+    near: Vec<(u32, u32)>,
+    far: Vec<(u32, u32)>,
+}
 impl WaterBatch {
     // Conservative homogeneous clip-space rejection for the rectangular bounds.
     fn visible(&self, matrix: Mat4) -> bool {
@@ -3096,6 +3102,9 @@ struct Renderer {
     /// Terrain runs restricted to each water surface's sampled rectangle.
     water_terrain_runs: Vec<(u32, u32)>,
     water_far_terrain_runs: Vec<(u32, u32)>,
+    /// Reuse water-plane visibility while both the camera matrix and sampled
+    /// screen rectangle stay unchanged. Each visible batch owns its own lists.
+    water_run_cache: Vec<WaterRunCache>,
     /// Visible runs for the realistic minimap, which is an orthographic
     /// window of `minimap_range` around the eye rather than the whole world.
     map_terrain_runs: Vec<(u32, u32)>,
@@ -4199,6 +4208,7 @@ impl Renderer {
             reflected_far_runs: Vec::new(),
             water_terrain_runs: Vec::new(),
             water_far_terrain_runs: Vec::new(),
+            water_run_cache: Vec::new(),
             map_terrain_runs: Vec::new(),
             map_far_runs: Vec::new(),
         })
@@ -4706,6 +4716,7 @@ impl Renderer {
             terrain_blocks_kept,
             terrain_blocks_uploaded
         );
+        self.water_run_cache.clear();
         self.grass.update(&self.device, &self.queue, m.grass);
         // A pre-pack source key lets unchanged local scenery bypass atlas
         // allocation, pixel copies and world-space mesh expansion entirely.
@@ -5381,28 +5392,38 @@ impl Renderer {
         matrix: Mat4,
         extent: (u32, u32),
         scissor: Option<[u32; 4]>,
+        cache_index: usize,
     ) {
-        if let Some(rect) = water_scissor_ndc_rect(extent, scissor) {
-            crate::terrain_residency::visible_block_runs_rect_into(
-                &self.spans,
-                matrix,
-                rect,
-                &mut self.water_terrain_runs,
-            );
-            self.terrain_gpu.visible_far_runs_rect_into(
-                matrix,
-                rect,
-                &mut self.water_far_terrain_runs,
-            );
-        } else {
-            crate::terrain_residency::visible_block_runs_into(
-                &self.spans,
-                matrix,
-                &mut self.water_terrain_runs,
-            );
-            self.terrain_gpu
-                .visible_far_runs_into(matrix, &mut self.water_far_terrain_runs);
+        let rect = water_scissor_ndc_rect(extent, scissor);
+        let key = (matrix.to_cols_array(), rect);
+        if self.water_run_cache.len() <= cache_index {
+            self.water_run_cache
+                .resize_with(cache_index + 1, WaterRunCache::default);
         }
+        let cache = &mut self.water_run_cache[cache_index];
+        if cache.key != Some(key) {
+            if let Some(rect) = rect {
+                crate::terrain_residency::visible_block_runs_rect_into(
+                    &self.spans,
+                    matrix,
+                    rect,
+                    &mut cache.near,
+                );
+                self.terrain_gpu
+                    .visible_far_runs_rect_into(matrix, rect, &mut cache.far);
+            } else {
+                crate::terrain_residency::visible_block_runs_into(
+                    &self.spans,
+                    matrix,
+                    &mut cache.near,
+                );
+                self.terrain_gpu
+                    .visible_far_runs_into(matrix, &mut cache.far);
+            }
+            cache.key = Some(key);
+        }
+        self.water_terrain_runs.clone_from(&cache.near);
+        self.water_far_terrain_runs.clone_from(&cache.far);
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
@@ -7551,7 +7572,7 @@ impl Renderer {
             }
             // Queue only the terrain blocks sampled by this water plane. The
             // water edge pass and both refraction branches consume these runs.
-            self.queue_water_main_runs(matrix, (w, h), refraction_scissor);
+            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
             if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
