@@ -113,6 +113,44 @@ pub fn choose_client(owner: Hwnd, initial: Option<&Path>) -> Result<Option<PathB
         result
     }
 }
+/// Select a server config root for the Populator's one-time placement importer.
+pub fn choose_server_config() -> Result<Option<PathBuf>, String> {
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null_mut(), 2);
+        let initialized = hr >= 0;
+        let title = wide("Select the server config folder containing map folders (world, a01, a02, ...)");
+        let mut info = BrowseInfo {
+            owner: std::ptr::null_mut(),
+            root: std::ptr::null(),
+            display_name: std::ptr::null_mut(),
+            title: title.as_ptr(),
+            flags: 0x1 | 0x10 | 0x40,
+            callback: None,
+            param: 0,
+            image: 0,
+        };
+        let pidl = SHBrowseForFolderW(&mut info);
+        if pidl.is_null() {
+            if initialized { CoUninitialize(); }
+            return Ok(None);
+        }
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let code = SHGetNameFromIDList(pidl, 0x80058000, &mut raw);
+        CoTaskMemFree(pidl);
+        let result = if code < 0 || raw.is_null() {
+            Err("Unable to obtain selected server config folder".into())
+        } else {
+            let mut n = 0usize;
+            while n < 32768 && *raw.add(n) != 0 { n += 1; }
+            let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, n)));
+            CoTaskMemFree(raw.cast());
+            if n == 32768 { Err("Selected path is too long".into()) } else { Ok(Some(path)) }
+        };
+        if initialized { CoUninitialize(); }
+        result
+    }
+}
+
 /// Case-insensitive file lookup for extracted client folders.
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
