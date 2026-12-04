@@ -37,7 +37,7 @@ raw-window-handle = "0.6"
 
 # Optimize the distributed viewer as a whole; keep debug/test profiles unchanged.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
