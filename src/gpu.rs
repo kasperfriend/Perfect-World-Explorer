@@ -8177,6 +8177,27 @@ fn normal_input_allowed(window_focused: bool, menu_open: bool, loading: bool) ->
     window_focused && !menu_open && !loading
 }
 
+/// Keep the event loop responsive while avoiding full scene renders for a
+/// window that cannot currently be seen. None means this platform cannot
+/// report minimized state, so it retains the normal rendering cadence.
+const MINIMIZED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn should_render_window(is_minimized: Option<bool>) -> bool {
+    is_minimized != Some(true)
+}
+
+#[cfg(test)]
+mod minimized_window_tests {
+    use super::should_render_window;
+
+    #[test]
+    fn only_a_confirmed_minimized_state_suppresses_rendering() {
+        assert!(!should_render_window(Some(true)));
+        assert!(should_render_window(Some(false)));
+        assert!(should_render_window(None));
+    }
+}
+
 /// Mouse-look additionally requires cursor capture.
 fn camera_motion_allowed(
     window_focused: bool,
@@ -9636,6 +9657,11 @@ pub fn run(
                     if let Some(encode)=present_encode.as_mut() {encode.resize(&renderer.device,s.width,s.height);}
                 }
                 WindowEvent::RedrawRequested => {
+                    // A minimized window has no visible frame to update. Ignore
+                    // redraws requested by the OS as well as our own scheduler.
+                    if !should_render_window(window.is_minimized()) {
+                        return;
+                    }
                     // Read the diagnostics mask once. All timing-only clocks
                     // below are optional, so ordinary rendering avoids creating
                     // and sampling Instants for values it will immediately drop.
@@ -12571,7 +12597,16 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                         }
                     }
                 }
-                window.request_redraw();
+                if should_render_window(window.is_minimized()) {
+                    target.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                    window.request_redraw();
+                } else {
+                    // Keep background channel/worker maintenance alive without
+                    // recording and presenting invisible world frames.
+                    target.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                        Instant::now() + MINIMIZED_POLL_INTERVAL,
+                    ));
+                }
             }
             _ => {}
         })
