@@ -176,6 +176,9 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
                 });
             }
         }
+        if !matches!(area_type, 0 | 1) {
+            return Err(format!("AI area {area_index} uses unsupported area type {area_type}"));
+        }
         if !position.iter().chain(direction.iter()).chain(extents.iter()).all(|v| v.is_finite()) {
             return Err(format!("AI area {area_index} contains non-finite coordinates"));
         }
@@ -402,6 +405,7 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
 fn safe_label(label: &str) -> Result<String, String> {
     let label = label.trim();
     if label.is_empty() || label.len() > 40
+        || !label.chars().any(|c| c.is_ascii_alphanumeric())
         || !label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
     {
         return Err("release label must be 1–40 characters using letters, digits, spaces, '.', '-' or '_'".into());
@@ -471,6 +475,15 @@ fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     }
     if maps.is_empty() {
         return Err(format!("no map folders containing npcgen.data were found under {}", root.display()));
+    }
+    let mut seen = HashSet::new();
+    for (map_id, _) in &maps {
+        if !seen.insert(map_id.to_ascii_lowercase()) {
+            return Err(format!(
+                "multiple realms contain a map named {}; select one realm's config folder rather than a parent containing several realms",
+                map_id
+            ));
+        }
     }
     Ok(maps)
 }
@@ -585,6 +598,7 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
     let mut r = Reader::new(&bytes);
     if r.take(8)? != DATA_MAGIC { return Err(format!("{} is not a Populator placement file", path.display())); }
     let version = r.u32()?;
+    if !(5..=11).contains(&version) { return Err(format!("{} has unsupported npcgen format version {version}", path.display())); }
     let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
     if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
     const RECORD_SIZE: usize = 4 + 12*4 + 4*10 + 1 + 4*2;
@@ -610,7 +624,10 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
         let ground_offset = r.f32()?;
         let water_offset = r.f32()?;
         let respawn_lower = r.i32()?;
-        if template_id == 0 || !position.iter().chain(direction.iter()).chain(area_center.iter()).chain(area_extents.iter()).all(|v| v.is_finite()) {
+        if template_id == 0
+            || !matches!(area_type, 0 | 1)
+            || !position.iter().chain(direction.iter()).chain(area_center.iter()).chain(area_extents.iter()).chain([ground_offset, water_offset].iter()).all(|v| v.is_finite())
+        {
             return Err(format!("{} contains an invalid placement record", path.display()));
         }
         spawns.push(ImportedSpawn { template_id, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
