@@ -357,6 +357,9 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         let (global, next_global) = if curve_version >= 2 { (r.i32()?, r.i32()?) } else { (-1, -1) };
         if !ids.insert(id) { return Err(format!("path.sev contains duplicate curve id {id}")); }
         let point_count = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
+        if point_count.checked_mul(24).is_none_or(|needed| needed > r.remaining()) {
+            return Err(format!("path.sev curve {id} has a truncated point table"));
+        }
         let mut points = Vec::with_capacity(point_count);
         for _ in 0..point_count {
             let point = r.vec3()?;
@@ -365,6 +368,9 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
             r.skip(12)?; // tangent direction stored alongside each point
         }
         let segment_count = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
+        if segment_count.checked_mul(36).is_none_or(|needed| needed > r.remaining()) {
+            return Err(format!("path.sev curve {id} has a truncated segment table"));
+        }
         let mut segments = Vec::with_capacity(segment_count);
         for _ in 0..segment_count {
             let control_a = r.vec3()?;
