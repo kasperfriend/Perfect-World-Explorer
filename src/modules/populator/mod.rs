@@ -3477,6 +3477,14 @@ impl Populator {
         );
         ui.label("Server config folder (the folder containing map folders):");
         ui.text_edit_singleline(&mut self.server_config_path);
+        #[cfg(windows)]
+        if ui.button("Browse for server config folder...").clicked() {
+            match crate::windows_setup::choose_server_config() {
+                Ok(Some(path)) => self.server_config_path = path.to_string_lossy().into_owned(),
+                Ok(None) => {}
+                Err(error) => self.server_import_status = Some(format!("Folder selection failed: {error}")),
+            }
+        }
         ui.label("Server release label (for example 1.4.2):");
         ui.text_edit_singleline(&mut self.server_release_label);
         if ui.button("Convert server placement files").clicked() {
