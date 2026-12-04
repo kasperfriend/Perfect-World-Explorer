@@ -2047,6 +2047,9 @@ pub struct Populator {
     /// `render` once per pass (main, reflection, refraction), so a pass only
     /// re-poses an actor whose `pose_index` is not this frame.
     frame_index: u64,
+    /// Per-pass pose staging. Reused across renders so a crowd does not allocate
+    /// one fresh Option slot per actor for each main/reflection/refraction pass.
+    posed_scratch: Vec<Option<Vec<PosedMesh>>>,
     /// Seconds since the labels were last tested for occlusion. Testing them is
     /// a hull raycast per actor, and a label does not change visibility faster
     /// than a few times a second.
@@ -2104,6 +2107,7 @@ impl Default for Populator {
             reported_pose_errors: 0,
             reported_walls: false,
             frame_index: 0,
+            posed_scratch: Vec::new(),
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
             stream_cache: None,
@@ -3136,7 +3140,9 @@ impl Populator {
         let time_advanced = self.time_advanced;
         // Evaluate every pose before touching GPU state, so one broken rig
         // cannot stop the rest of the population from appearing.
-        let mut posed: Vec<Option<Vec<PosedMesh>>> = (0..self.live.len()).map(|_| None).collect();
+        self.posed_scratch
+            .resize_with(self.live.len(), || None);
+        self.posed_scratch.fill(None);
         for index in 0..self.live.len() {
             let live = &mut self.live[index];
             if live.failure.is_some() || live.wedged {
@@ -3197,7 +3203,7 @@ impl Populator {
                             POPULATOR_RT_TRIS_PER_ACTOR,
                         );
                     }
-                    posed[index] = Some(meshes);
+                    self.posed_scratch[index] = Some(meshes);
                 }
                 Err(error) => live.failure = Some(error),
             }
@@ -3211,7 +3217,7 @@ impl Populator {
             // A pose identical to the one already on the GPU (scenery rigs, a
             // held pose, another pass of this frame) needs only the constants.
             let unchanged = live.uploaded_stamp.is_some() && live.uploaded_stamp == live.pose_stamp;
-            match (live.draw.take(), posed[index].take()) {
+            match (live.draw.take(), self.posed_scratch[index].take()) {
                 (Some(draw), Some(meshes)) if unchanged => {
                     drop(meshes);
                     match draw.update_constants(queue, asset.as_ref(), frame) {
