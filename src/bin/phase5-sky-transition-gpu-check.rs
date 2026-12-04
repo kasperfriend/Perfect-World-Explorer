@@ -141,9 +141,8 @@ fn read_back(
     bytes
 }
 
-/// One frame through the production shader. `params` is the exact 208-byte
-/// `Params` uniform: `inv`, `time`, `celestial`, `celestial2`, `background`,
-/// `tint`, `sets`, `glow_center`, `moon_glow`, `skyrot`.
+/// One frame through the production shader. `params` is the exact 224-byte
+/// `Params` uniform: `inv`, nine frame lanes and the final `sphere_rot` lane.
 fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -153,7 +152,7 @@ fn render(
     sampler: &wgpu::Sampler,
     roof_sampler: &wgpu::Sampler,
     t: &Target,
-    params: &[f32; 52],
+    params: &[f32; 56],
 ) -> Vec<u8> {
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("phase5 sky params"),
@@ -162,31 +161,6 @@ fn render(
         mapped_at_creation: false,
     });
     queue.write_buffer(&buf, 0, bytemuck::cast_slice(params));
-    // The binding layout still carries its legacy depth slots; use inert 1x1
-    // resources because the production sky shader no longer samples them.
-    let depth_dummy = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("phase5 sky depth dummy (render)"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let depth_view = depth_dummy.create_view(&Default::default());
-    let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("phase5 sky depth sampler (render)"),
-        address_mode_u: wgpu::AddressMode::ClampToEdge,
-        address_mode_v: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Nearest,
-        min_filter: wgpu::FilterMode::Nearest,
-        ..Default::default()
-    });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("phase5 sky bind"),
         layout,
@@ -206,14 +180,6 @@ fn render(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(roof_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(&depth_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::Sampler(&depth_sampler),
             },
         ],
     });
@@ -357,22 +323,6 @@ fn main() {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                count: None,
-            },
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -403,9 +353,10 @@ fn main() {
         multiview: None,
     });
 
-    // The production uniform layout: inv(16) time(4) celestial(4) celestial2(4)
-    // background(4) tint(4) sets(4) glow_center(4) skyrot(4) - `skyrot.xy` is the
-    // stage-0 sky texture-matrix translation and `skyrot.w` its diagonal scale,
+    // The production uniform layout is inv(16) followed by ten vec4 lanes:
+    // time, celestial, celestial2, background, tint, sets, glow_center,
+    // moon_glow, skyrot, and sphere_rot. `skyrot.xy` is the stage-0 sky
+    // texture-matrix translation and `skyrot.w` its diagonal scale,
     // both from `A3DSky`'s descriptor (`0x7995e0` scale 8, `0x42a98d` rates).
     // The translation stays at zero here so the bands this probe measures are
     // not slid, but the scale is the client's own 8 because the ceiling UVs run
@@ -429,7 +380,7 @@ fn main() {
         }
     };
     let uniform = |inv: Mat4, sets: (f32, f32, f32)| {
-        let mut u = [0f32; 52];
+        let mut u = [0f32; 56];
         u[..16].copy_from_slice(&inv.to_cols_array());
         u[16] = 19.; // hour
         u[17] = 0.; // night weight: this probe is about sets and altitude
@@ -454,6 +405,7 @@ fn main() {
                     // u[48..50] are zero drift; u[50] is pixel scale and u[51] the native scale.
         u[50] = 2. / H as f32; // NDC pixel scale for lens-flare sprites
         u[51] = 8.; // descriptor scale
+        // u[52..56] are the sphere's X/Y rotation lane; neutral for this probe.
         u
     };
 
