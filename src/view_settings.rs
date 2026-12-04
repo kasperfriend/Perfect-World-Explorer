@@ -245,14 +245,11 @@ pub struct ViewSettings {
     /// give XeSS the same control the other two providers have is to sharpen
     /// its output ourselves. Applies while `upscaling` is `xess`.
     pub xess_sharpness: f32,
-    /// Graphics: pacing strategy — `vsync` is the previous behaviour (the
-    /// display paces presents and no latency library is involved), `xell`
-    /// hands the decision to Intel Xe Low Latency (`xellSleep` plus the
-    /// per-frame simulation / render-submit / present markers) while keeping a
-    /// vsync'd, sync-interval-1 present. Independent of the upscaler and of
-    /// frame generation; XeSS Frame Generation owns its own XeLL context, in
-    /// which case that context is the one that runs (see
-    /// `crate::latency_owner`).
+    /// Graphics: presentation/latency strategy. `auto` uses NVIDIA NVAPI
+    /// to positively detect VRR on the active display when available and
+    /// otherwise keeps fixed-refresh FIFO pacing. `vsync` always keeps FIFO,
+    /// `xell` enables Intel Xe Low Latency, and `vrr` is the explicit DXGI
+    /// tearing-present override for supported FSR/XeSS-FG proxy swapchains.
     pub latency: LatencyMode,
     /// Graphics: folder to load the vendor upscaling SDKs from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, or `<exe>\sdk\` beside the viewer. The SDKs are
@@ -1441,7 +1438,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
 
     /// The Graphics -> Latency key: round-trips, defaults to VSync, and falls
     /// back to VSync on anything it does not recognise (a viewer that loses
-    /// its latency setting must not lose its present path).
+    /// its latency setting must retain the previous safe present path).
     #[test]
     fn latency_settings_round_trip() {
         assert_eq!(ViewSettings::default().latency, LatencyMode::Vsync);
