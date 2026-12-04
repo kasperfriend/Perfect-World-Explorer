@@ -96,6 +96,25 @@ fn page(right: bool, shared: bool) -> Page {
     }
     .finish()
 }
+fn upload_page(
+    d: &wgpu::Device,
+    q: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    normal: &wgpu::Buffer,
+    reflected: &wgpu::Buffer,
+    existing: &[GpuPage],
+    page: Page,
+) -> GpuPage
+where
+    GpuPage: Sized,
+{
+    // Use the current production API: fresh atlas pages upload once, while
+    // pages with a shared_atlas reference reuse the existing GPU texture and
+    // upload geometry only.
+    GpuPage::upload_world(d, q, layout, sampler, normal, reflected, existing, page)
+}
+
 fn fractional_alpha_page() -> Page {
     let mut page = page(false, false);
     // Exercise the production BC3 path for translucent scenery texels and
@@ -255,16 +274,18 @@ fn main() {
     });
     let mut shared_source = page(false, false);
     shared_source.prepare_compressed_atlas().unwrap();
-    let mut shared = vec![GpuPage::upload(
+    let source_gpu = upload_page(
         &d,
         &q,
         &layout,
         &sampler,
         &normal,
         &reflected,
+        &[],
         shared_source,
-    )];
-    let second = GpuPage::upload_world(
+    );
+    let mut shared = vec![source_gpu];
+    let second = upload_page(
         &d,
         &q,
         &layout,
@@ -287,13 +308,14 @@ fn main() {
     shared.push(second);
     let mut fractional_page = fractional_alpha_page();
     fractional_page.prepare_compressed_atlas().unwrap();
-    let fractional_gpu = GpuPage::upload(
+    let fractional_gpu = upload_page(
         &d,
         &q,
         &layout,
         &sampler,
         &normal,
         &reflected,
+        &[],
         fractional_page,
     );
     assert_eq!(
@@ -310,26 +332,27 @@ fn main() {
     reference_first.prepare_compressed_atlas().unwrap();
     let mut reference_second = page(false, false);
     reference_second.prepare_compressed_atlas().unwrap();
-    let reference = vec![
-        GpuPage::upload(
-            &d,
-            &q,
-            &layout,
-            &sampler,
-            &normal,
-            &reflected,
-            reference_first,
-        ),
-        GpuPage::upload(
-            &d,
-            &q,
-            &layout,
-            &sampler,
-            &normal,
-            &reflected,
-            reference_second,
-        ),
-    ];
+    let first_reference = upload_page(
+        &d,
+        &q,
+        &layout,
+        &sampler,
+        &normal,
+        &reflected,
+        &[],
+        reference_first,
+    );
+    let second_reference = upload_page(
+        &d,
+        &q,
+        &layout,
+        &sampler,
+        &normal,
+        &reflected,
+        &[],
+        reference_second,
+    );
+    let reference = vec![first_reference, second_reference];
     assert!(!reference[0].shares_atlas_with(&reference[1]));
     assert_eq!(GpuPage::draw_order(&reference), vec![(1, 0), (0, 0)]);
     assert_eq!(GpuPage::draw_order(&shared), vec![(0, 0), (1, 0)]);

@@ -142,6 +142,8 @@ pub struct StaticGrid {
     cells: [Vec<usize>; 100],
     dynamic_cells: [Vec<usize>; 100],
     dynamic: Vec<DynamicLight>,
+    /// Changes whenever the static/dynamic candidate set is rebuilt.
+    revision: u64,
 }
 impl Default for StaticGrid {
     fn default() -> Self {
@@ -152,6 +154,7 @@ impl Default for StaticGrid {
             cells: std::array::from_fn(|_| Vec::new()),
             dynamic_cells: std::array::from_fn(|_| Vec::new()),
             dynamic: Vec::new(),
+            revision: 0,
         }
     }
 }
@@ -173,6 +176,7 @@ impl StaticGrid {
         }
         // A replacement scene corpus invalidates cached indices even if the
         // camera did not move. Stable client data retains the retail threshold.
+        self.revision = self.revision.wrapping_add(1);
         self.static_records.clone_from(&lights.lights);
         self.center = center;
         self.initialized = true;
@@ -215,6 +219,7 @@ impl StaticGrid {
     /// Rebuild the dynamic list each frame. The client takes at most three
     /// runtime candidates per cell in source order (0x425b09).
     pub fn update_dynamic(&mut self, lights: &[DynamicLight]) {
+        self.revision = self.revision.wrapping_add(1);
         self.dynamic.clear();
         self.dynamic.extend_from_slice(lights);
         for cell in &mut self.dynamic_cells {
@@ -257,6 +262,10 @@ impl StaticGrid {
                 }
             }
         }
+    }
+    /// Revision for per-frame query caches shared by main/reflection/refraction views.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     /// Nearest among the cell's static and runtime candidates, not globally nearest.
     /// Returns none outside the client's grid bounds (including y < 0 or > 800).
@@ -389,6 +398,23 @@ mod tests {
         grid.update(&lights, [0.; 3]);
         assert!(grid.query([0.; 3], 1.).is_none());
     }
+    #[test]
+    fn grid_revision_tracks_static_and_dynamic_rebuilds() {
+        let lights = SceneLights {
+            lights: vec![fixture([0.; 3], 10.)],
+        };
+        let mut grid = StaticGrid::default();
+        let initial = grid.revision();
+        grid.update(&lights, [0.; 3]);
+        let static_revision = grid.revision();
+        assert_ne!(static_revision, initial);
+        // An unchanged static corpus and stationary camera retain the revision.
+        grid.update(&lights, [0.; 3]);
+        assert_eq!(grid.revision(), static_revision);
+        grid.update_dynamic(&[]);
+        assert_ne!(grid.revision(), static_revision);
+    }
+
     #[test]
     fn publications_overwrite_in_first_order_and_clear_after_consumption() {
         let light = |x| DynamicLight {

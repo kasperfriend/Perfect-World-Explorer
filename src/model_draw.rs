@@ -1,7 +1,7 @@
 //! Validated retained-asset -> ordinary drawing contract. Animation time and
 //! action selection are caller inputs, never inferred from the first SMD action.
 use crate::{
-    model_asset::{FaceShader, ModelAsset, PosedMesh},
+    model_asset::{FaceShader, GpuSkinPose, ModelAsset, PosedMesh},
     skin,
 };
 use std::borrow::Cow;
@@ -16,12 +16,16 @@ pub struct PreparedMesh<'a> {
     pub skin: usize,
     pub mesh: usize,
     pub vertices: Vec<Vertex>,
+    /// Source vertex count is retained separately because GPU-skinned meshes
+    /// deliberately do not allocate a CPU `vertices` vector.
+    pub vertex_count: usize,
     pub indices: Cow<'a, [u16]>,
     pub material: &'a skin::Material,
     pub color: u32,
     pub texture_paths: [String; 2],
     pub diffuse_alpha_only: bool,
     pub face_shader: Option<&'a FaceShader>,
+    pub gpu_skin: Option<GpuSkinPose>,
 }
 /// Validate the complete set before any GPU uploads. Missing/duplicate poses,
 /// changed topology and unsupported render overrides are errors, not permission
@@ -69,8 +73,9 @@ pub fn prepare<'a>(
                 return Err("rigid bone index out of range".into());
             }
         }
-        if mesh.vertices.len() != pose.vertices.len()
-            || mesh.vertices.is_empty()
+        let gpu_skin = pose.gpu_skin.is_some();
+        if mesh.vertices.is_empty()
+            || (!gpu_skin && mesh.vertices.len() != pose.vertices.len())
             || mesh.indices.is_empty()
             || mesh.indices.len() % 3 != 0
             || mesh
@@ -106,27 +111,31 @@ pub fn prepare<'a>(
         if color >> 24 != 255 {
             return Err("ordinary model draw requires an opaque mesh color".into());
         }
-        let mut vertices = Vec::with_capacity(pose.vertices.len());
-        for (source, posed) in mesh.vertices.iter().zip(&pose.vertices) {
-            let p = posed.position;
-            let n = posed.normal;
+        let mut vertices = Vec::with_capacity(if gpu_skin { 0 } else { pose.vertices.len() });
+        for (index, source) in mesh.vertices.iter().enumerate() {
+            // A GPU-skinned pose references immutable source position/normal;
+            // CPU poses reference the just-evaluated deformed arrays.
+            let (position, normal) = if gpu_skin {
+                (source.position, source.normal)
+            } else {
+                (pose.vertices[index].position, pose.vertices[index].normal)
+            };
             let uv = source.uv;
-            if !(p[0].is_finite()
-                && p[1].is_finite()
-                && p[2].is_finite()
-                && n[0].is_finite()
-                && n[1].is_finite()
-                && n[2].is_finite()
-                && uv[0].is_finite()
-                && uv[1].is_finite())
+            if !(position
+                .iter()
+                .chain(normal.iter())
+                .chain(uv.iter())
+                .all(|v| v.is_finite()))
             {
                 return Err("nonfinite posed model geometry/UV".into());
             }
-            vertices.push(Vertex {
-                position: posed.position,
-                normal: posed.normal,
-                uv: source.uv,
-            });
+            if !gpu_skin {
+                vertices.push(Vertex {
+                    position,
+                    normal,
+                    uv,
+                });
+            }
         }
         if asset.hidden_meshes.contains(&(pose.skin, pose.mesh)) {
             continue;
@@ -143,12 +152,14 @@ pub fn prepare<'a>(
             skin: pose.skin,
             mesh: pose.mesh,
             vertices,
+            vertex_count: mesh.vertices.len(),
             indices,
             material,
             color,
             texture_paths,
             diffuse_alpha_only: asset.diffuse_alpha_meshes.contains(&(pose.skin, pose.mesh)),
             face_shader,
+            gpu_skin: pose.gpu_skin.clone(),
         });
     }
     Ok(result)

@@ -14,17 +14,71 @@
 //!   `albedo`).
 
 // Versioned envelope for the opaque D3D12 driver PSO cache blob.
-const DXR_PSO_CACHE_MAGIC: &[u8; 8] = b"PWEDXRP1";
-const DXR_PSO_CACHE_VERSION: u32 = 1;
+const DXR_PSO_CACHE_MAGIC: &[u8; 8] = b"PWEDXRP2";
+const DXR_PSO_CACHE_VERSION: u32 = 2;
 const DXR_PSO_CACHE_HEADER_BYTES: usize = 28;
 const DXR_PSO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DXR_TRACE_SOURCE: &[u8] = include_bytes!("dxr_trace.hlsl");
+const PIPELINE_LIBRARY_MAGIC: &[u8; 8] = b"PWEPLIB1";
+const PIPELINE_LIBRARY_VERSION: u32 = 1;
+const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
+const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-fn dxr_pso_cache_key(shader_bytecode: &[u8], root_signature: &[u8], adapter_luid: [u8; 8]) -> u64 {
+fn encode_pipeline_library(
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > PIPELINE_LIBRARY_MAX_BYTES {
+        return None;
+    }
+    let mut encoded = Vec::with_capacity(PIPELINE_LIBRARY_HEADER_BYTES + payload.len());
+    encoded.extend_from_slice(PIPELINE_LIBRARY_MAGIC);
+    encoded.extend_from_slice(&PIPELINE_LIBRARY_VERSION.to_le_bytes());
+    encoded.extend_from_slice(&adapter_luid);
+    encoded.extend_from_slice(&driver_version.to_le_bytes());
+    encoded.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    encoded.extend_from_slice(payload);
+    Some(encoded)
+}
+
+fn decode_pipeline_library(
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+    bytes: &[u8],
+) -> Option<&[u8]> {
+    if bytes.len() < PIPELINE_LIBRARY_HEADER_BYTES
+        || &bytes[..8] != PIPELINE_LIBRARY_MAGIC
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION
+        || bytes[12..20] != adapter_luid[..]
+        || u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version
+    {
+        return None;
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;
+    if payload_len == 0
+        || payload_len > PIPELINE_LIBRARY_MAX_BYTES
+        || bytes.len() != PIPELINE_LIBRARY_HEADER_BYTES.checked_add(payload_len)?
+    {
+        return None;
+    }
+    Some(&bytes[PIPELINE_LIBRARY_HEADER_BYTES..])
+}
+
+fn dxr_pso_cache_key(
+    shader_source: &[u8],
+    shader_bytecode: &[u8],
+    root_signature: &[u8],
+    adapter_luid: [u8; 8],
+    driver_version: u64,
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in b"pwe-dxr-pso-cache-v1"
+    for byte in b"pwe-dxr-pso-cache-v2"
         .iter()
         .chain(adapter_luid.iter())
+        .chain(driver_version.to_le_bytes().iter())
         .chain(root_signature.iter())
+        .chain(shader_source.iter())
         .chain(shader_bytecode.iter())
     {
         hash ^= u64::from(*byte);
@@ -179,7 +233,7 @@ mod imp {
     use winapi::um::d3d12 as d12;
     use winapi::um::d3dcommon::ID3DBlob;
 
-    use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
+    use crate::fsr::{NativeCommandRing, NativeTexture2D};
     use crate::mem_stats::{dynamic_reallocated, Allocation, Category, DynamicBufferKind};
     use crate::modules::raywatcher::bvh::{RayMaterial, RayTriangle, SceneGeometry};
     use crate::modules::raywatcher::gpu::{
@@ -187,17 +241,38 @@ mod imp {
         TERRAIN_MAP_SIZE,
     };
 
+    /// This cache is deliberately opt-in. D3D12 driver blobs are opaque and
+    /// can be large; by default the renderer compiles normally and creates no
+    /// persistent pipeline state.
+    macro_rules! pipeline_cache_diag {
+        ($($arg:tt)*) => {{
+            let message = format!($($arg)*);
+            eprintln!("{message}");
+            crate::diagnostics::session(&message);
+        }};
+    }
+
+    fn pipeline_library_enabled() -> bool {
+        std::env::var_os("PWE_PIPELINE_LIBRARY").is_some_and(|value| value == "1")
+    }
+
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
         crate::app_paths::cache_root()
             .join("raywatcher")
-            .join(format!("dxr-pso-v1-{key:016x}.bin"))
+            .join(format!("dxr-pso-v2-{key:016x}.bin"))
+    }
+
+    fn pipeline_library_path() -> std::path::PathBuf {
+        crate::app_paths::cache_root()
+            .join("raywatcher")
+            .join("pipeline_library.bin")
     }
 
     fn remove_cache_file(path: &std::path::Path, operation: &str) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
+            Err(error) => pipeline_cache_diag!(
                 "[Raywatcher] {operation} {} failed: {error}",
                 path.display()
             ),
@@ -210,7 +285,7 @@ mod imp {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading DXR PSO cache metadata {} failed: {error}",
                     path.display()
                 );
@@ -227,7 +302,7 @@ mod imp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!(
+                pipeline_cache_diag!(
                     "[Raywatcher] reading DXR PSO cache {} failed: {error}",
                     path.display()
                 );
@@ -257,34 +332,218 @@ mod imp {
             return;
         };
         if let Err(err) = std::fs::create_dir_all(parent) {
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] Could not create DXR PSO cache folder ({}): {err}",
                 parent.display()
             );
             return;
         }
-        let temp = path.with_file_name(format!("dxr-pso-v1-{key:016x}.{}.tmp", std::process::id()));
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = path.with_file_name(format!(
+            "dxr-pso-{key:016x}-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&temp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
             file.write_all(&encoded)?;
             file.sync_all()?;
             drop(file);
-            match std::fs::rename(&temp, &path) {
-                Ok(()) => Ok(()),
-                Err(_err) if path.is_file() => {
-                    remove_cache_file(&temp, "removing temporary DXR PSO cache");
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
+            atomic_replace_file(&temp, &path)
         })();
         if let Err(err) = write_result {
             remove_cache_file(&temp, "removing temporary DXR PSO cache");
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] Could not write DXR PSO cache ({}): {err}",
                 path.display()
             );
         }
+    }
+
+    fn load_pipeline_library_blob(adapter_luid: [u8; 8], driver_version: u64) -> Option<Vec<u8>> {
+        let path = pipeline_library_path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                pipeline_cache_diag!(
+                    "[Raywatcher] reading D3D12 pipeline library metadata {} failed: {error}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        if metadata.len()
+            > (super::PIPELINE_LIBRARY_HEADER_BYTES + super::PIPELINE_LIBRARY_MAX_BYTES) as u64
+            || metadata.len() < super::PIPELINE_LIBRARY_HEADER_BYTES as u64
+        {
+            remove_cache_file(&path, "removing invalid D3D12 pipeline library");
+            return None;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                pipeline_cache_diag!(
+                    "[Raywatcher] reading D3D12 pipeline library {} failed: {error}",
+                    path.display()
+                );
+                remove_cache_file(&path, "removing unreadable D3D12 pipeline library");
+                return None;
+            }
+        };
+        match super::decode_pipeline_library(adapter_luid, driver_version, &bytes) {
+            Some(payload) => Some(payload.to_vec()),
+            None => {
+                pipeline_cache_diag!(
+                    "[Raywatcher] D3D12 pipeline library identity/version mismatch; rebuilding empty library"
+                );
+                remove_cache_file(&path, "removing incompatible D3D12 pipeline library");
+                None
+            }
+        }
+    }
+
+    fn atomic_replace_file(temp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::um::winbase::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+
+        let from: Vec<u16> = temp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn store_pipeline_library_blob(adapter_luid: [u8; 8], driver_version: u64, payload: &[u8]) {
+        let Some(encoded) = super::encode_pipeline_library(adapter_luid, driver_version, payload)
+        else {
+            eprintln!(
+                "[Raywatcher] serialized D3D12 pipeline library exceeded the cache size limit"
+            );
+            return;
+        };
+        let path = pipeline_library_path();
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "[Raywatcher] creating D3D12 pipeline library folder {} failed: {error}",
+                parent.display()
+            );
+            return;
+        }
+
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = path.with_file_name(format!(
+            "pipeline_library-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            atomic_replace_file(&temp, &path)
+        })();
+        if let Err(error) = result {
+            remove_cache_file(&temp, "removing temporary D3D12 pipeline library");
+            eprintln!(
+                "[Raywatcher] atomically writing D3D12 pipeline library {} failed: {error}",
+                path.display()
+            );
+        }
+    }
+
+    const IID_ID3D12_DEVICE1: GUID = GUID {
+        Data1: 0x77acce80,
+        Data2: 0x638e,
+        Data3: 0x4e65,
+        Data4: [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+    };
+    const IID_ID3D12_PIPELINE_LIBRARY: GUID = GUID {
+        Data1: 0xc64226a8,
+        Data2: 0x9201,
+        Data3: 0x46af,
+        Data4: [0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f],
+    };
+
+    const IID_ID3D12_DEVICE_FOR_DRIVER_VERSION: GUID = GUID {
+        Data1: 0x189819f1,
+        Data2: 0x1db6,
+        Data3: 0x4b57,
+        Data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    };
+
+    /// Return DXGI's driver-version integer for the adapter backing this D3D12
+    /// device. A missing version disables persistent blob reuse rather than
+    /// allowing one driver build to consume another build's opaque PSO.
+    unsafe fn dxgi_driver_version(target: winapi::shared::ntdef::LUID) -> Option<u64> {
+        use winapi::shared::dxgi::{
+            CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory,
+        };
+
+        let mut factory: *mut IDXGIFactory = null_mut();
+        let hr = CreateDXGIFactory(
+            &IID_IDXGIFactory,
+            &mut factory as *mut *mut IDXGIFactory as *mut *mut c_void,
+        );
+        if hr < 0 || factory.is_null() {
+            return None;
+        }
+
+        let mut found = None;
+        for index in 0..64u32 {
+            let mut adapter: *mut IDXGIAdapter = null_mut();
+            let hr = (*factory).EnumAdapters(index, &mut adapter);
+            if hr < 0 || adapter.is_null() {
+                break;
+            }
+            let mut desc: winapi::shared::dxgi::DXGI_ADAPTER_DESC = zeroed();
+            let desc_hr = (*adapter).GetDesc(&mut desc);
+            if desc_hr >= 0
+                && desc.AdapterLuid.LowPart == target.LowPart
+                && desc.AdapterLuid.HighPart == target.HighPart
+            {
+                let mut version = 0i64;
+                let version_hr = (*adapter).CheckInterfaceSupport(
+                    &IID_ID3D12_DEVICE_FOR_DRIVER_VERSION,
+                    &mut version as *mut i64 as *mut _,
+                );
+                if version_hr >= 0 && version > 0 {
+                    found = Some(version as u64);
+                }
+                com_release(adapter as *mut c_void);
+                break;
+            }
+            com_release(adapter as *mut c_void);
+        }
+        com_release(factory as *mut c_void);
+        found
     }
 
     const D3D12_FEATURE_D3D12_OPTIONS5: u32 = 27;
@@ -558,11 +817,19 @@ mod imp {
                 Some("DXR 1.1 shader was not compiled into this build (dxc.exe missing); Software mode runs instead".into()),
             );
         }
-        let (raw_device, _) = match raw_dx12(device) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return (false, Some(format!("{err}; Software mode runs instead")));
-            }
+        let raw_device = unsafe {
+            device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
+                hal_device.map(|hal_device| hal_device.raw_device().clone())
+            })
+        }
+        .flatten();
+        let Some(raw_device) = raw_device else {
+            return (
+                false,
+                Some(
+                    "DXR requires the wgpu Direct3D 12 backend; Software mode runs instead".into(),
+                ),
+            );
         };
         let mut opts5 = D3d12Options5::default();
         let hr = unsafe {
@@ -1040,7 +1307,20 @@ mod imp {
             if !ok {
                 return Err(reason.unwrap_or_else(|| "DXR 1.1 unavailable".into()));
             }
-            let (raw_device, raw_queue) = raw_dx12(device)?;
+            // Acquire the exact D3D12 device/queue wgpu created for this device.
+            // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
+            let (raw_device, raw_queue) = unsafe {
+                device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
+                    hal_device.map(|hal_device| {
+                        (
+                            hal_device.raw_device().clone(),
+                            hal_device.raw_queue().clone(),
+                        )
+                    })
+                })
+            }
+            .flatten()
+            .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
             let dev_ptr = raw_device.as_mut_ptr();
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
@@ -1243,8 +1523,25 @@ mod imp {
                 (*blob).GetBufferPointer() as *const u8,
                 (*blob).GetBufferSize(),
             );
-            let cache_key =
-                super::dxr_pso_cache_key(DXR_TRACE_DXIL, root_signature_bytes, adapter_luid_bytes);
+            let driver_version = dxgi_driver_version(adapter_luid);
+            let cache_key = super::dxr_pso_cache_key(
+                super::DXR_TRACE_SOURCE,
+                DXR_TRACE_DXIL,
+                root_signature_bytes,
+                adapter_luid_bytes,
+                driver_version.unwrap_or(0),
+            );
+            let pipeline_library_enabled = pipeline_library_enabled();
+            if let Some(version) = driver_version {
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR PSO cache identity: adapter {:02x?}, driver {version:016x}, key {cache_key:016x}",
+                    adapter_luid_bytes
+                );
+            } else {
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXGI driver version unavailable; persistent DXR PSO cache disabled for this adapter"
+                );
+            }
             let mut root_sig: *mut d12::ID3D12RootSignature = null_mut();
             let hr = (*dev_ptr).CreateRootSignature(
                 0,
@@ -1258,10 +1555,19 @@ mod imp {
                 return Err(format!("DXR CreateRootSignature failed (0x{hr:08x})"));
             }
 
-            let cached_pso = load_pso_cache(cache_key);
+            if !pipeline_library_enabled {
+                pipeline_cache_diag!(
+                    "[Raywatcher] D3D12 pipeline library disabled; set PWE_PIPELINE_LIBRARY=1 to reuse pipeline_library.bin"
+                );
+            }
+            let cached_pso = if pipeline_library_enabled && driver_version.is_some() {
+                load_pso_cache(cache_key)
+            } else {
+                None
+            };
             let mut cache_rejected = false;
             if cached_pso.is_some() {
-                eprintln!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
+                pipeline_cache_diag!("[Raywatcher] DXR driver PSO cache hit ({cache_key:016x})");
             }
             let mut pso_desc = d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: root_sig,
@@ -1278,33 +1584,137 @@ mod imp {
                 },
                 Flags: d12::D3D12_PIPELINE_STATE_FLAG_NONE,
             };
-            let mut pso: *mut d12::ID3D12PipelineState = null_mut();
-            let mut hr = (*dev_ptr).CreateComputePipelineState(
-                &pso_desc,
-                &IID_ID3D12_PIPELINE_STATE,
-                &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
-            );
-            if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
-                // Cached blobs can become stale after a driver update. Discard
-                // the entry and retry once with a normal cold compilation.
-                if !pso.is_null() {
-                    com_release(pso as *mut c_void);
-                    pso = null_mut();
+            let mut device1_guard: Option<ComGuard> = None;
+            let mut pipeline_library_guard: Option<ComGuard> = None;
+            let mut pipeline_library_name = Vec::<u16>::new();
+            if pipeline_library_enabled {
+                if let Some(version) = driver_version {
+                    pipeline_library_name = format!("pwe-dxr-{cache_key:016x}")
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    match com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE1) {
+                        Ok(device1) => {
+                            device1_guard = Some(ComGuard(device1));
+                            let cached_library =
+                                load_pipeline_library_blob(adapter_luid_bytes, version);
+                            let mut library: *mut d12::ID3D12PipelineLibrary = null_mut();
+                            let blob_ptr = cached_library
+                                .as_ref()
+                                .map_or(null(), |bytes| bytes.as_ptr() as *const c_void);
+                            let blob_len = cached_library.as_ref().map_or(0, |bytes| bytes.len());
+                            let mut library_hr = (*(device1 as *mut d12::ID3D12Device1))
+                                .CreatePipelineLibrary(
+                                    blob_ptr,
+                                    blob_len,
+                                    &IID_ID3D12_PIPELINE_LIBRARY,
+                                    &mut library as *mut *mut d12::ID3D12PipelineLibrary
+                                        as *mut *mut c_void,
+                                );
+                            if (library_hr < 0 || library.is_null())
+                                && cached_library.is_some()
+                            {
+                                pipeline_cache_diag!(
+                                    "[Raywatcher] D3D12 rejected pipeline_library.bin (0x{library_hr:08x}); starting with an empty library"
+                                );
+                                remove_cache_file(
+                                    &pipeline_library_path(),
+                                    "discarding rejected D3D12 pipeline library",
+                                );
+                                if !library.is_null() {
+                                    com_release(library as *mut c_void);
+                                    library = null_mut();
+                                }
+                                library_hr = (*(device1 as *mut d12::ID3D12Device1))
+                                    .CreatePipelineLibrary(
+                                        null(),
+                                        0,
+                                        &IID_ID3D12_PIPELINE_LIBRARY,
+                                        &mut library as *mut *mut d12::ID3D12PipelineLibrary
+                                            as *mut *mut c_void,
+                                    );
+                            }
+                            if library_hr >= 0 && !library.is_null() {
+                                pipeline_cache_diag!(
+                                    "[Raywatcher] D3D12 pipeline library {}",
+                                    if cached_library.is_some() { "loaded" } else { "created" }
+                                );
+                                pipeline_library_guard =
+                                    Some(ComGuard(library as *mut c_void));
+                            } else {
+                                pipeline_cache_diag!(
+                                    "[Raywatcher] D3D12 pipeline library unavailable (0x{library_hr:08x}); falling back to CachedPSO/cold creation"
+                                );
+                            }
+                        }
+                        Err(hr) => pipeline_cache_diag!(
+                            "[Raywatcher] ID3D12Device1 unavailable (0x{hr:08x}); pipeline library disabled for this device"
+                        ),
+                    }
                 }
-                eprintln!(
-                    "[Raywatcher] DXR PSO cache rejected by driver; recompiling without cache"
-                );
-                cache_rejected = true;
-                remove_pso_cache(cache_key);
-                pso_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
+            }
+
+            let mut pso: *mut d12::ID3D12PipelineState = null_mut();
+            let mut pso_from_library = false;
+            if let Some(library) = pipeline_library_guard.as_ref() {
+                let mut loaded: *mut c_void = null_mut();
+                // The pipeline library stores its own driver-managed state.
+                // Keep CachedPSO only for the CreateComputePipelineState
+                // fallback, not as part of the library load descriptor.
+                let mut library_desc = pso_desc;
+                library_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
                     pCachedBlob: null(),
                     CachedBlobSizeInBytes: 0,
                 };
+                let library_hr = (*(library.0 as *mut d12::ID3D12PipelineLibrary))
+                    .LoadComputePipeline(
+                        pipeline_library_name.as_ptr(),
+                        &library_desc,
+                        &IID_ID3D12_PIPELINE_STATE,
+                        &mut loaded,
+                    );
+                if library_hr >= 0 && !loaded.is_null() {
+                    pso = loaded as *mut d12::ID3D12PipelineState;
+                    pso_from_library = true;
+                    pipeline_cache_diag!(
+                        "[Raywatcher] D3D12 pipeline library hit ({cache_key:016x})"
+                    );
+                } else {
+                    pipeline_cache_diag!(
+                        "[Raywatcher] D3D12 pipeline library miss/reject (0x{library_hr:08x}); trying CachedPSO"
+                    );
+                }
+            }
+
+            let mut hr = 0;
+            if pso.is_null() {
                 hr = (*dev_ptr).CreateComputePipelineState(
                     &pso_desc,
                     &IID_ID3D12_PIPELINE_STATE,
                     &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
                 );
+                if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
+                    // Cached blobs can become stale after a driver update. Discard
+                    // the entry and retry once with a normal cold compilation.
+                    if !pso.is_null() {
+                        com_release(pso as *mut c_void);
+                        pso = null_mut();
+                    }
+                    pipeline_cache_diag!(
+                        "[Raywatcher] DXR CachedPSO blob rejected by driver; recompiling without cache"
+                    );
+                    cache_rejected = true;
+                    remove_pso_cache(cache_key);
+                    pso_desc.CachedPSO = d12::D3D12_CACHED_PIPELINE_STATE {
+                        pCachedBlob: null(),
+                        CachedBlobSizeInBytes: 0,
+                    };
+                    hr = (*dev_ptr).CreateComputePipelineState(
+                        &pso_desc,
+                        &IID_ID3D12_PIPELINE_STATE,
+                        &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
+                    );
+                }
             }
             if hr < 0 || pso.is_null() {
                 if !pso.is_null() {
@@ -1318,7 +1728,52 @@ mod imp {
             // A stale driver blob was removed above; save the freshly
             // compiled replacement now instead of forcing another cold compile
             // on the next launch.
-            if cached_pso.is_none() || cache_rejected {
+            if !pso_from_library {
+                if let (Some(library), Some(version)) =
+                    (pipeline_library_guard.as_ref(), driver_version)
+                {
+                    let library = library.0 as *mut d12::ID3D12PipelineLibrary;
+                    let store_hr = (*library).StorePipeline(pipeline_library_name.as_ptr(), pso);
+                    if store_hr >= 0 {
+                        let serialized_size = (*library).GetSerializedSize();
+                        if serialized_size > 0
+                            && serialized_size <= super::PIPELINE_LIBRARY_MAX_BYTES
+                        {
+                            let mut serialized = vec![0u8; serialized_size];
+                            let serialize_hr = (*library)
+                                .Serialize(serialized.as_mut_ptr() as *mut c_void, serialized_size);
+                            if serialize_hr >= 0 {
+                                store_pipeline_library_blob(
+                                    adapter_luid_bytes,
+                                    version,
+                                    &serialized,
+                                );
+                                pipeline_cache_diag!(
+                                    "[Raywatcher] D3D12 pipeline library stored ({cache_key:016x}, {} bytes)",
+                                    serialized.len()
+                                );
+                            } else {
+                                pipeline_cache_diag!(
+                                    "[Raywatcher] serializing D3D12 pipeline library failed (0x{serialize_hr:08x}); current process keeps the compiled pipeline"
+                                );
+                            }
+                        } else {
+                            pipeline_cache_diag!(
+                                "[Raywatcher] D3D12 pipeline library size {serialized_size} is outside the persistent cache limit"
+                            );
+                        }
+                    } else {
+                        pipeline_cache_diag!(
+                            "[Raywatcher] storing DXR compute pipeline in library failed (0x{store_hr:08x})"
+                        );
+                    }
+                }
+            }
+
+            if pipeline_library_enabled
+                && driver_version.is_some()
+                && (cached_pso.is_none() || cache_rejected)
+            {
                 let mut cached_blob: *mut ID3DBlob = null_mut();
                 let cache_hr = (*pso).GetCachedBlob(&mut cached_blob);
                 if cache_hr >= 0 && !cached_blob.is_null() {
@@ -2758,8 +3213,31 @@ mod dxr_pso_cache_tests {
     use super::{decode_dxr_pso_cache, dxr_pso_cache_key, encode_dxr_pso_cache};
 
     #[test]
+    fn pipeline_library_envelope_binds_blob_to_adapter_and_driver() {
+        let luid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let encoded =
+            super::encode_pipeline_library(luid, 0x1234, b"serialized d3d12 library").unwrap();
+        assert_eq!(
+            super::decode_pipeline_library(luid, 0x1234, &encoded),
+            Some(&b"serialized d3d12 library"[..])
+        );
+        assert!(super::decode_pipeline_library([0; 8], 0x1234, &encoded).is_none());
+        assert!(super::decode_pipeline_library(luid, 0x5678, &encoded).is_none());
+        assert!(super::decode_pipeline_library(luid, 0x1234, &encoded[..35]).is_none());
+        let mut corrupt = encoded;
+        corrupt[8] ^= 0xff;
+        assert!(super::decode_pipeline_library(luid, 0x1234, &corrupt).is_none());
+    }
+
+    #[test]
     fn cached_pso_round_trips_and_is_bound_to_its_key() {
-        let key = dxr_pso_cache_key(b"shader", b"root-signature", [1, 2, 3, 4, 5, 6, 7, 8]);
+        let key = dxr_pso_cache_key(
+            b"shader-source",
+            b"shader-bytecode",
+            b"root-signature",
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            0x1234_5678,
+        );
         let encoded = encode_dxr_pso_cache(key, b"driver-pso").unwrap();
         assert_eq!(
             decode_dxr_pso_cache(key, &encoded),
@@ -2781,9 +3259,26 @@ mod dxr_pso_cache_tests {
 
     #[test]
     fn cached_pso_key_changes_with_shader_root_signature_or_adapter() {
-        let base = dxr_pso_cache_key(b"shader", b"root", [0; 8]);
-        assert_ne!(base, dxr_pso_cache_key(b"shader2", b"root", [0; 8]));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root2", [0; 8]));
-        assert_ne!(base, dxr_pso_cache_key(b"shader", b"root", [1; 8]));
+        let base = dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 1);
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source2", b"shader", b"root", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader2", b"root", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root2", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root", [1; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2)
+        );
     }
 }

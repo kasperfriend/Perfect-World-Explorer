@@ -37,7 +37,7 @@
 //!
 //! The 1.5.2 source is research only, never a porting target.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Native write sites and constants, kept for traceability.
 #[allow(dead_code)]
@@ -374,18 +374,68 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// A block-sized spatial cell grouping nearby class placements. Every entry
+/// retains its exact centre for the native per-placement distance test; the
+/// per-quality maximum radius lets the hot path reject distant cells up front.
+#[derive(Clone, Debug)]
+struct PlacementBlock {
+    min: [f32; 2],
+    max: [f32; 2],
+    entries: Vec<(usize, Class, [f32; 2])>,
+    max_radius: [f32; 6],
+    resident_count: usize,
+}
+
 /// The client's regional lifecycle, reproduced with the `+0x64` resident bits
-/// and the `threshold + half-extent` hysteresis at `0x424020`. Loads, evictions
-/// and distance-culls are counted so a test can prove that eviction happened.
+/// and the `threshold + half-extent` hysteresis at `0x424020`. Placements are
+/// grouped once into block-sized spatial cells so distant cells can be rejected
+/// before visiting every one of the world's ~138k class entries per selection.
 #[derive(Clone, Debug, Default)]
 pub struct RegionResidency {
     resident: HashSet<usize>,
+    blocks: Vec<PlacementBlock>,
+    placement_count: usize,
+    grid_size_bits: u32,
     pub loads: usize,
     pub evictions: usize,
     pub distance_culls: usize,
 }
 
 impl RegionResidency {
+    fn rebuild_blocks(&mut self, placements: &[Placement], block_size: f32) {
+        let mut by_cell: HashMap<(i32, i32), usize> = HashMap::new();
+        let mut blocks: Vec<PlacementBlock> = Vec::new();
+        for p in placements {
+            // Scene origins are aligned to the authored block grid (world width
+            // and length are integer multiples of block_size). Position-based
+            // placements therefore map to the same spatial cell as their owner.
+            let key = (
+                (p.center[0] / block_size).floor() as i32,
+                (p.center[1] / block_size).floor() as i32,
+            );
+            let block_index = *by_cell.entry(key).or_insert_with(|| {
+                let min = [key.0 as f32 * block_size, key.1 as f32 * block_size];
+                blocks.push(PlacementBlock {
+                    min,
+                    max: [min[0] + block_size, min[1] + block_size],
+                    entries: Vec::new(),
+                    max_radius: [0.0; 6],
+                    resident_count: 0,
+                });
+                blocks.len() - 1
+            });
+            let block = &mut blocks[block_index];
+            block.entries.push((p.index, p.class, p.center));
+            for (quality, radii) in PRESETS.iter().enumerate() {
+                block.max_radius[quality] = block.max_radius[quality].max(radii[p.class.index()]);
+            }
+        }
+        self.blocks = blocks;
+        self.placement_count = placements.len();
+        self.grid_size_bits = block_size.to_bits();
+        self.resident.clear();
+    }
+
     /// Select placements per native class for this eye.
     /// `margin` is the native `+0x10 * 0.5` half-extent (32.0 for a 64-unit
     /// block). The returned indices are passed to `Objects::load_ids`, whose
@@ -397,29 +447,80 @@ impl RegionResidency {
         quality: u8,
         margin: f32,
     ) -> Vec<usize> {
+        let block_size = (margin * 2.0).max(f32::EPSILON);
+        if self.placement_count != placements.len()
+            || self.grid_size_bits != block_size.to_bits()
+            || self.blocks.is_empty()
+        {
+            self.rebuild_blocks(placements, block_size);
+        }
         let q = (quality as usize).min(5);
         let mut selected = Vec::with_capacity(self.resident.len());
-        for p in placements {
-            // 0x424020 uses `0x951158 + 4*class` for each of the ten classes.
-            let threshold = PRESETS[q][p.class.index()];
-            let dx = eye[0] - p.center[0];
-            let dz = eye[1] - p.center[1];
-            let d_sq = dx * dx + dz * dz;
-            let was = self.resident.contains(&p.index);
-            let mut is_resident = was;
-            if !was && d_sq <= threshold * threshold {
-                self.resident.insert(p.index);
-                self.loads += 1;
-                is_resident = true;
-            } else if was && d_sq > (threshold + margin) * (threshold + margin) {
-                self.resident.remove(&p.index);
-                self.evictions += 1;
-                is_resident = false;
-            } else if !was {
-                self.distance_culls += 1;
+        for block in &mut self.blocks {
+            // Lower-bound distance from the eye to the block's XZ rectangle.
+            // If it exceeds the widest class radius, every placement in this
+            // cell is necessarily outside its load radius.
+            let dx = if eye[0] < block.min[0] {
+                block.min[0] - eye[0]
+            } else if eye[0] > block.max[0] {
+                eye[0] - block.max[0]
+            } else {
+                0.0
+            };
+            let dz = if eye[1] < block.min[1] {
+                block.min[1] - eye[1]
+            } else if eye[1] > block.max[1] {
+                eye[1] - block.max[1]
+            } else {
+                0.0
+            };
+            let min_distance_sq = dx * dx + dz * dz;
+            let max_radius = block.max_radius[q];
+            // If no entry in this cell is resident and even its closest point
+            // is beyond every class's load radius, skip all per-entry work.
+            if block.resident_count == 0 && min_distance_sq > max_radius * max_radius {
+                self.distance_culls += block.entries.len();
+                continue;
             }
-            if is_resident {
-                selected.push(p.index);
+            // A cell wholly beyond the widest eviction radius cannot retain
+            // any entry. Remove its resident IDs in one block pass without
+            // calculating an exact distance for every placement.
+            if block.resident_count != 0
+                && min_distance_sq > (max_radius + margin) * (max_radius + margin)
+            {
+                for &(index, _, _) in &block.entries {
+                    if self.resident.remove(&index) {
+                        self.evictions += 1;
+                    } else {
+                        self.distance_culls += 1;
+                    }
+                }
+                block.resident_count = 0;
+                continue;
+            }
+            for &(index, class, center) in &block.entries {
+                let threshold = PRESETS[q][class.index()];
+                let dx = eye[0] - center[0];
+                let dz = eye[1] - center[1];
+                let d_sq = dx * dx + dz * dz;
+                let was = self.resident.contains(&index);
+                let mut is_resident = was;
+                if !was && d_sq <= threshold * threshold {
+                    self.resident.insert(index);
+                    block.resident_count += 1;
+                    self.loads += 1;
+                    is_resident = true;
+                } else if was && d_sq > (threshold + margin) * (threshold + margin) {
+                    self.resident.remove(&index);
+                    block.resident_count = block.resident_count.saturating_sub(1);
+                    self.evictions += 1;
+                    is_resident = false;
+                } else if !was {
+                    self.distance_culls += 1;
+                }
+                if is_resident {
+                    selected.push(index);
+                }
             }
         }
         selected.sort_unstable();
@@ -433,6 +534,9 @@ impl RegionResidency {
     }
     pub fn reset(&mut self) {
         self.resident.clear();
+        self.blocks.clear();
+        self.placement_count = 0;
+        self.grid_size_bits = 0;
         self.loads = 0;
         self.evictions = 0;
         self.distance_culls = 0;
@@ -780,5 +884,84 @@ mod tests {
         // +0x46 / +0x47 are unauthored, so non-default contexts fail closed.
         assert!(!allows_with_context(Pass::Reflection, visible, level2));
         assert!(!allows_with_context(Pass::Refraction, visible, level2));
+    }
+    #[test]
+    fn block_rejection_matches_the_per_placement_reference() {
+        fn reference(
+            resident: &mut HashSet<usize>,
+            placements: &[Placement],
+            eye: [f32; 2],
+            quality: u8,
+            margin: f32,
+        ) -> (Vec<usize>, usize, usize) {
+            let mut selected = Vec::new();
+            let mut culled = 0;
+            let mut evicted = 0;
+            for p in placements {
+                let threshold = PRESETS[(quality as usize).min(5)][p.class.index()];
+                let dx = eye[0] - p.center[0];
+                let dz = eye[1] - p.center[1];
+                let d_sq = dx * dx + dz * dz;
+                let was = resident.contains(&p.index);
+                if !was && d_sq <= threshold * threshold {
+                    resident.insert(p.index);
+                } else if was && d_sq > (threshold + margin) * (threshold + margin) {
+                    resident.remove(&p.index);
+                    evicted += 1;
+                } else if !was {
+                    culled += 1;
+                }
+                if resident.contains(&p.index) {
+                    selected.push(p.index);
+                }
+            }
+            selected.sort_unstable();
+            (selected, culled, evicted)
+        }
+
+        let hidden = Visibility {
+            reflect: false,
+            refract: false,
+        };
+        let mut placements = Vec::new();
+        for block in 0..48 {
+            let center = [
+                (block % 8) as f32 * 64.0 - 256.0,
+                (block / 8) as f32 * 64.0 - 128.0,
+            ];
+            for (class_index, class) in Class::ALL.into_iter().enumerate() {
+                for duplicate in 0..(1 + block % 3) {
+                    placements.push(Placement {
+                        index: placements.len(),
+                        center: [
+                            center[0] + 4.0 + class_index as f32 * 2.0 + duplicate as f32,
+                            center[1] + 4.0 + duplicate as f32,
+                        ],
+                        visibility: hidden,
+                        class,
+                    });
+                }
+            }
+        }
+
+        let mut optimized = RegionResidency::default();
+        let mut reference_resident = HashSet::new();
+        for (eye, quality) in [
+            ([0.0, 0.0], 2),
+            ([128.0, 64.0], 4),
+            ([512.0, 192.0], 1),
+            ([64.0, 64.0], 5),
+            ([900.0, 900.0], 0),
+        ] {
+            let expected = reference(&mut reference_resident, &placements, eye, quality, 32.0);
+            let previous_culls = optimized.distance_culls;
+            let previous_evictions = optimized.evictions;
+            let actual = optimized.select(&placements, eye, quality, 32.0);
+            assert!(optimized.blocks.len() < placements.len());
+            assert_eq!(actual, expected.0);
+            assert_eq!(optimized.distance_culls - previous_culls, expected.1);
+            assert_eq!(optimized.evictions - previous_evictions, expected.2);
+            assert_eq!(optimized.resident_len(), reference_resident.len());
+        }
     }
 }

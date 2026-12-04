@@ -276,6 +276,8 @@ pub struct FrameGeneration {
     depth: NativeTexture2D,
     mv: NativeTexture2D,
     mv_pass: FsrMotionVectorPass,
+    /// Bound once per FG lifetime; the renderer recreates FG when render targets resize.
+    mv_bind_group: Option<wgpu::BindGroup>,
     prev_view_proj: Option<Mat4>,
     frame_index: u64,
     /// Draw the UI into the composition instead of a separate surface.
@@ -750,6 +752,7 @@ impl FrameGeneration {
             depth,
             mv,
             mv_pass,
+            mv_bind_group: None,
             prev_view_proj: None,
             frame_index: 0,
             ui_in_composition: std::env::var("PW_FSRFG_UI_COMPOSITION")
@@ -1012,10 +1015,6 @@ impl FrameGeneration {
             pad: 0,
         };
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
-            aspect: wgpu::TextureAspect::All,
-            ..Default::default()
-        });
         let mv_view = self
             .mv
             .texture
@@ -1024,28 +1023,42 @@ impl FrameGeneration {
             .depth
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("framegen motion vector bind group"),
-            layout: self.mv_pass.layout(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.mv_pass.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(object_mv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(object_coverage),
-                },
-            ],
-        });
+        // The input depth/object-motion views are renderer-owned targets. Their
+        // lifetime is bounded by the FG instance: gpu.rs drops/recreates FG
+        // whenever the render extent (and therefore these targets) changes.
+        // Keep the bind group instead of rebuilding it on every prepare call.
+        if self.mv_bind_group.is_none() {
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::All,
+                ..Default::default()
+            });
+            self.mv_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("framegen motion vector bind group"),
+                layout: self.mv_pass.layout(),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.mv_pass.params_buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(object_mv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(object_coverage),
+                    },
+                ],
+            }));
+        }
+        let bind_group = self
+            .mv_bind_group
+            .as_ref()
+            .expect("frame-generation motion-vector bind group initialized");
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1073,7 +1086,7 @@ impl FrameGeneration {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if !self.ui_in_composition {
@@ -1191,6 +1204,8 @@ impl FrameGeneration {
     /// this frame. It only matters on the legacy in-composition path, where the
     /// separate-surface registration is skipped entirely.
     pub fn finish(&mut self, ui_visible: bool, reset: bool) -> Result<(), String> {
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
+        let finish_started = timing_enabled.then(std::time::Instant::now);
         // Only the legacy in-composition path registers a UI resource for the
         // swapchain to blend; the default path hands FFX `HUDLessColor` and lets
         // it extract the UI from the presented frame instead.
@@ -1223,7 +1238,12 @@ impl FrameGeneration {
         let backbuffer: d3d12::Resource = unsafe { std::mem::transmute(raw_backbuffer) };
 
         // --- Native copy: composition -> backbuffer.
+        // The native ring can wait for a previous GPU frame before its command
+        // list is reusable; measure that separately from SDK dispatch and Present.
+        let ring_acquire_started = timing_enabled.then(std::time::Instant::now);
         let slot_index = self.ring.acquire("FSR FG")?;
+        let ring_acquire_ms =
+            ring_acquire_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
         let list = &mut self.ring.slot_mut(slot_index).list;
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(
@@ -1265,7 +1285,10 @@ impl FrameGeneration {
             barrier(&backbuffer, D3D12_STATE_COPY_DEST, D3D12_STATE_PRESENT),
         ];
         list.resource_barrier(&restore);
+        let ring_retire_started = timing_enabled.then(std::time::Instant::now);
         self.ring.retire(slot_index, &self.queue, "FSR FG")?;
+        let ring_retire_ms =
+            ring_retire_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
 
         // --- Legacy path only: register the UI so the swapchain blends it.
         let ui_resource = if ui_visible {
@@ -1371,23 +1394,68 @@ impl FrameGeneration {
             },
             frame_id: self.frame_index,
         };
-        let dispatch_started = std::time::Instant::now();
+        let dispatch_started = timing_enabled.then(std::time::Instant::now);
         let rc = unsafe { (self.loader.dispatch)(&mut self.fg_context, &mut dispatch.header) };
-        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
-        if dispatch_ms >= 5.0 {
-            crate::diag!(
-                TimingFrame,
-                "[FSR FG] SDK dispatch CPU {:.2} ms",
-                dispatch_ms
-            );
-        }
+        let dispatch_ms =
+            dispatch_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
         if rc != super::imp::FFX_API_RETURN_OK {
             drop(backbuffer);
             return Err(format!("ffxDispatch frame generation failed (0x{rc:x})"));
         }
 
         // --- Present through the proxy (frame pacing + interpolation).
+        // Keep the existing sync interval until a capture identifies the source:
+        // changing it blindly could break generated-frame pacing or cause tearing.
+        let present_started = timing_enabled.then(std::time::Instant::now);
         let hr = unsafe { (*sc).Present(1, 0) };
+        let present_ms =
+            present_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
+        let total_ms =
+            finish_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
+        let other_ms =
+            (total_ms - ring_acquire_ms - ring_retire_ms - dispatch_ms - present_ms).max(0.0);
+
+        // Emit one combined sample at most every 60 frames. This distinguishes a
+        // DXGI vsync wait from a native ring-fence stall or the SDK dispatch.
+        static PRESENT_FRAME_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static LAST_PHASE_LOG_FRAME: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(u64::MAX);
+        let present_frame = if timing_enabled {
+            PRESENT_FRAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
+        if timing_enabled
+            && (ring_acquire_ms >= 5.0
+                || ring_retire_ms >= 5.0
+                || dispatch_ms >= 5.0
+                || present_ms >= 5.0
+                || other_ms >= 5.0)
+        {
+            let last = LAST_PHASE_LOG_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            if (last == u64::MAX || present_frame.saturating_sub(last) >= 60)
+                && LAST_PHASE_LOG_FRAME
+                    .compare_exchange(
+                        last,
+                        present_frame,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                crate::diag!(
+                    TimingFrame,
+                    "[FSR FG] CPU {:.2} ms total: ring acquire {:.2}, ring retire/submit {:.2}, SDK dispatch {:.2}, DXGI Present {:.2}, other {:.2}",
+                    total_ms,
+                    ring_acquire_ms,
+                    ring_retire_ms,
+                    dispatch_ms,
+                    present_ms,
+                    other_ms
+                );
+            }
+        }
         if hr < 0 {
             super::diag(&format!("[FSR FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"));
         }
