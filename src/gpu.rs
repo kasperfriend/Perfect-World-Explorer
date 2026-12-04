@@ -12797,9 +12797,7 @@ pub fn preview(
                         &renderer.reflected_uniform,
                         &renderer.world_pages,
                         page,
-                        None,
-                    )
-                    .map_err(|error| format!("preview world GPU page upload failed: {error}"))?;
+                    );
                     renderer.world_pages.push(uploaded);
                 }
                 crate::world_objects::Message::CacheInvalid => {
