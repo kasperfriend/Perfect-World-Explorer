@@ -1005,7 +1005,7 @@ mod tests {
                 let id = if index == 38 { 1234u32 } else { 10001u32 };
                 record[..4].copy_from_slice(&id.to_le_bytes());
                 let model_offset = if index == 38 { 144 } else { 80 };
-                let model = if index == 38 { b"models/monster/test.ecm" } else { b"models/npc/test.ecm" };
+                let model: &[u8] = if index == 38 { b"models/monster/test.ecm" } else { b"models/npc/test.ecm" };
                 record[model_offset..model_offset + model.len()].copy_from_slice(model);
                 bytes.extend_from_slice(&record);
             }
