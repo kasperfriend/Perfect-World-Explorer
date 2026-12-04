@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn allocation_add_sub_balances {
+    fn allocation_add_sub_balances() {
         let before = COUNTERS[Category::Other as usize].load(Ordering::Relaxed);
         {
             let allocation = Allocation::new(Category::Other, 123_456);
