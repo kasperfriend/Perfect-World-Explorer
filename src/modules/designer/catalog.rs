@@ -1554,8 +1554,8 @@ const SECTION_SIZES: [Size; 131] = [
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::elements_config::{self, TestValue};
+    use super::*;
 
     #[test]
     fn another_elements_revision_is_named_by_its_own_version() {
@@ -1837,7 +1837,10 @@ mod tests {
             ("id_type", TestValue::Int(8781)),
             ("Name", TestValue::Text("Test mount")),
             ("file_model", TestValue::Text("models/test_mount.ecm")),
-            ("character_combo_id", TestValue::Int(i64::from(Class::Blademaster.bit()))),
+            (
+                "character_combo_id",
+                TestValue::Int(i64::from(Class::Blademaster.bit())),
+            ),
             ("level_max", TestValue::Int(50)),
             ("level_require", TestValue::Int(1)),
             ("speed_a", TestValue::Float(8.0)),
@@ -1862,25 +1865,27 @@ mod tests {
             ("time_max_max", TestValue::Float(40.0)),
             ("time_increase_per_element", TestValue::Float(0.5)),
             ("fly_mode", TestValue::Int(0)),
-            ("character_combo_id", TestValue::Int(i64::from(Class::Blademaster.bit()))),
+            (
+                "character_combo_id",
+                TestValue::Int(i64::from(Class::Blademaster.bit())),
+            ),
         ];
         if matches!(version, 127 | 190) {
             flight_values.push(("file_model2", TestValue::Text("models/test_flight_alt.ecm")));
         }
-        let flight = elements_config::synthetic_record(
-            version,
-            variant,
-            "FLYSWORD_ESSENCE",
-            &flight_values,
-        )
-        .unwrap();
+        let flight =
+            elements_config::synthetic_record(version, variant, "FLYSWORD_ESSENCE", &flight_values)
+                .unwrap();
 
         let class = elements_config::synthetic_record(
             version,
             variant,
             "CHARRACTER_CLASS_CONFIG",
             &[
-                ("character_class_id", TestValue::Int(Class::Blademaster.index() as i64)),
+                (
+                    "character_class_id",
+                    TestValue::Int(Class::Blademaster.index() as i64),
+                ),
                 ("walk_speed", TestValue::Float(1.25)),
                 ("run_speed", TestValue::Float(5.25)),
                 ("swim_speed", TestValue::Float(3.0)),
@@ -1960,18 +1965,23 @@ mod tests {
 
         let later = configured_mount_and_flight(127, "PW_1.5.2_v127", false);
         assert_eq!(later.mounts[0].sound_type, 2);
-        assert_eq!(later.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert_eq!(
+            later.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
         assert_eq!(later.speeds(Class::Blademaster).unwrap().run, 5.25);
     }
 
-    
     #[test]
     fn parses_latest_bundled_v190_catalogue_records() {
         let catalog = configured_mount_and_flight(190, "PW_1.5.6_v190", false);
         assert_eq!(catalog.mounts.len(), 1);
         assert_eq!(catalog.mounts[0].sound_type, 2);
         assert_eq!(catalog.flights.len(), 1);
-        assert_eq!(catalog.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert_eq!(
+            catalog.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
         assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
     }
 }

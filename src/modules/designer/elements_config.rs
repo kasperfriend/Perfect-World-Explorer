@@ -103,78 +103,101 @@ fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-        let parts: Vec<&str> = line.split('|').collect();
-        match parts.first().copied() {
-            Some("V") => {
-                if let Some(layout) = current.take() {
-                    finish_layout(layout, &mut layouts)?;
+            let parts: Vec<&str> = line.split('|').collect();
+            match parts.first().copied() {
+                Some("V") => {
+                    if let Some(layout) = current.take() {
+                        finish_layout(layout, &mut layouts)?;
+                    }
+                    if parts.len() != 5 {
+                        return Err(format!(
+                            "bad layout header at schema line {}",
+                            line_number + 1
+                        ));
+                    }
+                    if parse_number::<u32>(parts[1], line_number)? != version {
+                        continue;
+                    }
+                    current = Some(Layout {
+                        version,
+                        variant: parts[2].to_string(),
+                        conversation_index: parse_number(parts[3], line_number)?,
+                        table_count: parse_number(parts[4], line_number)?,
+                        tables: Vec::new(),
+                    });
                 }
-                if parts.len() != 5 {
-                    return Err(format!("bad layout header at schema line {}", line_number + 1));
+                Some("T") => {
+                    let Some(layout) = current.as_mut() else {
+                        continue;
+                    };
+                    if parts.len() != 8 || parts[2] != layout.variant {
+                        return Err(format!("bad table row at schema line {}", line_number + 1));
+                    }
+                    let kind = match parts[7] {
+                        "F" => TableKind::Fixed,
+                        "20" => TableKind::Special20,
+                        "100" => TableKind::Special100,
+                        "C" => TableKind::Conversation,
+                        other => {
+                            return Err(format!(
+                                "unknown table kind {other} at schema line {}",
+                                line_number + 1
+                            ))
+                        }
+                    };
+                    layout.tables.push(Table {
+                        index: parse_number(parts[3], line_number)?,
+                        name: parts[4].to_string(),
+                        skip_bytes: parse_number(parts[5], line_number)?,
+                        record_size: parse_number(parts[6], line_number)?,
+                        kind,
+                        fields: Vec::new(),
+                    });
                 }
-                if parse_number::<u32>(parts[1], line_number)? != version {
-                    continue;
+                Some("F") => {
+                    let Some(layout) = current.as_mut() else {
+                        continue;
+                    };
+                    if parts.len() != 8 || parts[2] != layout.variant {
+                        return Err(format!("bad field row at schema line {}", line_number + 1));
+                    }
+                    let index: usize = parse_number(parts[3], line_number)?;
+                    let table = layout
+                        .tables
+                        .iter_mut()
+                        .find(|table| table.index == index)
+                        .ok_or_else(|| {
+                            format!("field precedes table at schema line {}", line_number + 1)
+                        })?;
+                    let kind = match parts[7] {
+                        "I" => FieldKind::Int,
+                        "F" => FieldKind::Float,
+                        "W" => FieldKind::WString,
+                        "S" => FieldKind::GbkString,
+                        "B" => FieldKind::Bytes,
+                        other => {
+                            return Err(format!(
+                                "unknown field kind {other} at schema line {}",
+                                line_number + 1
+                            ))
+                        }
+                    };
+                    table.fields.push(Field {
+                        name: parts[4].to_string(),
+                        offset: parse_number(parts[5], line_number)?,
+                        size: parse_number(parts[6], line_number)?,
+                        kind,
+                    });
                 }
-                current = Some(Layout {
-                    version,
-                    variant: parts[2].to_string(),
-                    conversation_index: parse_number(parts[3], line_number)?,
-                    table_count: parse_number(parts[4], line_number)?,
-                    tables: Vec::new(),
-                });
+                Some(other) => {
+                    return Err(format!(
+                        "unknown schema row {other} at line {}",
+                        line_number + 1
+                    ))
+                }
+                None => {}
             }
-            Some("T") => {
-                let Some(layout) = current.as_mut() else {
-                    continue;
-                };
-                if parts.len() != 8 || parts[2] != layout.variant {
-                    return Err(format!("bad table row at schema line {}", line_number + 1));
-                }
-                let kind = match parts[7] {
-                    "F" => TableKind::Fixed,
-                    "20" => TableKind::Special20,
-                    "100" => TableKind::Special100,
-                    "C" => TableKind::Conversation,
-                    other => return Err(format!("unknown table kind {other} at schema line {}", line_number + 1)),
-                };
-                layout.tables.push(Table {
-                    index: parse_number(parts[3], line_number)?,
-                    name: parts[4].to_string(),
-                    skip_bytes: parse_number(parts[5], line_number)?,
-                    record_size: parse_number(parts[6], line_number)?,
-                    kind,
-                    fields: Vec::new(),
-                });
-            }
-            Some("F") => {
-                let Some(layout) = current.as_mut() else {
-                    continue;
-                };
-                if parts.len() != 8 || parts[2] != layout.variant {
-                    return Err(format!("bad field row at schema line {}", line_number + 1));
-                }
-                let index: usize = parse_number(parts[3], line_number)?;
-                let table = layout.tables.iter_mut().find(|table| table.index == index)
-                    .ok_or_else(|| format!("field precedes table at schema line {}", line_number + 1))?;
-                let kind = match parts[7] {
-                    "I" => FieldKind::Int,
-                    "F" => FieldKind::Float,
-                    "W" => FieldKind::WString,
-                    "S" => FieldKind::GbkString,
-                    "B" => FieldKind::Bytes,
-                    other => return Err(format!("unknown field kind {other} at schema line {}", line_number + 1)),
-                };
-                table.fields.push(Field {
-                    name: parts[4].to_string(),
-                    offset: parse_number(parts[5], line_number)?,
-                    size: parse_number(parts[6], line_number)?,
-                    kind,
-                });
-            }
-            Some(other) => return Err(format!("unknown schema row {other} at line {}", line_number + 1)),
-            None => {}
         }
-    }
 
         if let Some(layout) = current {
             finish_layout(layout, &mut layouts)?;
@@ -192,18 +215,31 @@ fn finish_layout(layout: Layout, layouts: &mut Vec<Layout>) -> Result<(), String
             layout.table_count
         ));
     }
-    if layout.tables.iter().enumerate().any(|(index, table)| table.index != index) {
-        return Err(format!("schema {} has non-sequential table indices", layout.variant));
+    if layout
+        .tables
+        .iter()
+        .enumerate()
+        .any(|(index, table)| table.index != index)
+    {
+        return Err(format!(
+            "schema {} has non-sequential table indices",
+            layout.variant
+        ));
     }
     if layout.conversation_index >= layout.table_count {
-        return Err(format!("schema {} has invalid conversation table index", layout.variant));
+        return Err(format!(
+            "schema {} has invalid conversation table index",
+            layout.variant
+        ));
     }
     layouts.push(layout);
     Ok(())
 }
 
 fn parse_number<T: std::str::FromStr>(value: &str, line: usize) -> Result<T, String> {
-    value.parse().map_err(|_| format!("invalid number {value:?} at schema line {}", line + 1))
+    value
+        .parse()
+        .map_err(|_| format!("invalid number {value:?} at schema line {}", line + 1))
 }
 
 fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, String> {
@@ -212,7 +248,10 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
     }
     let header = read_u32(bytes, 0)?;
     if header >> 16 != 0x3000 || header & 0xffff != layout.version {
-        return Err(format!("header 0x{header:08x} does not identify v{}", layout.version));
+        return Err(format!(
+            "header 0x{header:08x} does not identify v{}",
+            layout.version
+        ));
     }
 
     let mut offset = 4usize;
@@ -228,7 +267,10 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
                 let start = offset.checked_add(4).ok_or("table offset overflow")?;
                 if table.record_size == 0 {
                     if count != 0 {
-                        return Err(format!("table {} has records but a zero record size", table.index));
+                        return Err(format!(
+                            "table {} has records but a zero record size",
+                            table.index
+                        ));
                     }
                     offset = start;
                     continue;
@@ -263,9 +305,15 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
 fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
     let mut record = HashMap::with_capacity(table.fields.len());
     for field in &table.fields {
-        let end = field.offset.checked_add(field.size).ok_or("record field overflow")?;
+        let end = field
+            .offset
+            .checked_add(field.size)
+            .ok_or("record field overflow")?;
         let raw = bytes.get(field.offset..end).ok_or_else(|| {
-            format!("table {} field {} exceeds its record", table.name, field.name)
+            format!(
+                "table {} field {} exceeds its record",
+                table.name, field.name
+            )
         })?;
         let value = match field.kind {
             FieldKind::Int => {
@@ -273,7 +321,13 @@ fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
                     2 => i64::from(i16::from_le_bytes(raw.try_into().unwrap())),
                     4 => i64::from(i32::from_le_bytes(raw.try_into().unwrap())),
                     8 => i64::from_le_bytes(raw.try_into().unwrap()),
-                    _ => return Err(format!("unsupported integer width {} in {}", raw.len(), field.name)),
+                    _ => {
+                        return Err(format!(
+                            "unsupported integer width {} in {}",
+                            raw.len(),
+                            field.name
+                        ))
+                    }
                 };
                 FieldValue::Int(value)
             }
@@ -281,7 +335,13 @@ fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
                 let value = match raw.len() {
                     4 => f64::from(f32::from_le_bytes(raw.try_into().unwrap())),
                     8 => f64::from_le_bytes(raw.try_into().unwrap()),
-                    _ => return Err(format!("unsupported float width {} in {}", raw.len(), field.name)),
+                    _ => {
+                        return Err(format!(
+                            "unsupported float width {} in {}",
+                            raw.len(),
+                            field.name
+                        ))
+                    }
                 };
                 if !value.is_finite() {
                     return Err(format!("non-finite float in {}", field.name));
@@ -289,7 +349,8 @@ fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
                 FieldValue::Float(value)
             }
             FieldKind::WString => {
-                let units: Vec<u16> = raw.chunks_exact(2)
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .take_while(|unit| *unit != 0)
                     .collect();
@@ -307,17 +368,23 @@ fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
 }
 
 fn skip_conversation(bytes: &[u8], offset: usize) -> Result<usize, String> {
-    let haystack = bytes.get(offset..).ok_or("conversation offset exceeds file")?;
+    let haystack = bytes
+        .get(offset..)
+        .ok_or("conversation offset exceeds file")?;
     let patterns: [&[u8]; 2] = [b"facedata\\", b"facedata/"];
-    let marker = patterns.iter()
+    let marker = patterns
+        .iter()
         .filter_map(|pattern| {
-            haystack.windows(pattern.len())
+            haystack
+                .windows(pattern.len())
                 .position(|window| window.eq_ignore_ascii_case(pattern))
                 .map(|position| offset + position)
         })
         .min()
         .ok_or_else(|| "conversation terminator path facedata\\ was not found".to_string())?;
-    let end = marker.checked_sub(72).ok_or("conversation marker is before its next-table header")?;
+    let end = marker
+        .checked_sub(72)
+        .ok_or("conversation marker is before its next-table header")?;
     if end < offset {
         return Err("conversation marker is too close to the table start".to_string());
     }
@@ -325,7 +392,10 @@ fn skip_conversation(bytes: &[u8], offset: usize) -> Result<usize, String> {
 }
 
 fn skip_variable_block(bytes: &[u8], offset: usize, has_tail: bool) -> Result<usize, String> {
-    let length = read_u32(bytes, offset.checked_add(4).ok_or("variable block overflow")?)? as usize;
+    let length = read_u32(
+        bytes,
+        offset.checked_add(4).ok_or("variable block overflow")?,
+    )? as usize;
     let mut end = advance(bytes, offset, 1, 8)?;
     end = advance(bytes, end, length, 1)?;
     if has_tail {
@@ -335,25 +405,35 @@ fn skip_variable_block(bytes: &[u8], offset: usize, has_tail: bool) -> Result<us
 }
 
 fn nul_terminated(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len())]
+    &bytes[..bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len())]
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let end = offset.checked_add(4).ok_or("elements.data offset overflow")?;
-    let raw = bytes.get(offset..end).ok_or_else(|| format!("truncated elements.data at offset {offset}"))?;
+    let end = offset
+        .checked_add(4)
+        .ok_or("elements.data offset overflow")?;
+    let raw = bytes
+        .get(offset..end)
+        .ok_or_else(|| format!("truncated elements.data at offset {offset}"))?;
     Ok(u32::from_le_bytes(raw.try_into().unwrap()))
 }
 
 fn advance(bytes: &[u8], offset: usize, count: usize, size: usize) -> Result<usize, String> {
-    let end = count.checked_mul(size)
+    let end = count
+        .checked_mul(size)
         .and_then(|length| offset.checked_add(length))
         .ok_or("elements.data size overflow")?;
     if end > bytes.len() {
-        return Err(format!("elements.data extends to {end}, beyond {} bytes", bytes.len()));
+        return Err(format!(
+            "elements.data extends to {end}, beyond {} bytes",
+            bytes.len()
+        ));
     }
     Ok(end)
 }
-
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -375,21 +455,34 @@ pub(crate) fn synthetic_record(
         .into_iter()
         .find(|layout| layout.variant == variant)
         .ok_or_else(|| format!("missing synthetic layout {variant}"))?;
-    let table = layout.tables.iter()
+    let table = layout
+        .tables
+        .iter()
         .find(|table| table.name == table_name)
         .ok_or_else(|| format!("missing synthetic table {table_name}"))?;
     let mut record = vec![0; table.record_size];
     for (name, value) in values {
-        let field = table.fields.iter()
+        let field = table
+            .fields
+            .iter()
             .find(|field| field.name == *name)
             .ok_or_else(|| format!("missing synthetic field {table_name}.{name}"))?;
         let end = field.offset + field.size;
-        let target = record.get_mut(field.offset..end)
+        let target = record
+            .get_mut(field.offset..end)
             .ok_or_else(|| format!("synthetic field {table_name}.{name} exceeds record"))?;
         match (field.kind, value) {
             (FieldKind::Int, TestValue::Int(value)) => match target.len() {
-                2 => target.copy_from_slice(&i16::try_from(*value).map_err(|_| "int16 test value overflow")?.to_le_bytes()),
-                4 => target.copy_from_slice(&i32::try_from(*value).map_err(|_| "int32 test value overflow")?.to_le_bytes()),
+                2 => target.copy_from_slice(
+                    &i16::try_from(*value)
+                        .map_err(|_| "int16 test value overflow")?
+                        .to_le_bytes(),
+                ),
+                4 => target.copy_from_slice(
+                    &i32::try_from(*value)
+                        .map_err(|_| "int32 test value overflow")?
+                        .to_le_bytes(),
+                ),
                 8 => target.copy_from_slice(&value.to_le_bytes()),
                 _ => return Err(format!("unsupported integer test width {}", target.len())),
             },
@@ -401,7 +494,9 @@ pub(crate) fn synthetic_record(
             (FieldKind::WString, TestValue::Text(value)) => {
                 for (index, unit) in value.encode_utf16().enumerate() {
                     let start = index * 2;
-                    if start + 2 > target.len() { break; }
+                    if start + 2 > target.len() {
+                        break;
+                    }
                     target[start..start + 2].copy_from_slice(&unit.to_le_bytes());
                 }
             }
@@ -414,7 +509,11 @@ pub(crate) fn synthetic_record(
                 let count = value.len().min(target.len());
                 target[..count].copy_from_slice(&value[..count]);
             }
-            _ => return Err(format!("test value type does not match {table_name}.{name}")),
+            _ => {
+                return Err(format!(
+                    "test value type does not match {table_name}.{name}"
+                ))
+            }
         }
     }
     Ok(record)
@@ -456,14 +555,18 @@ fn synthetic_file_for_layout(
                 bytes.extend_from_slice(&0u32.to_le_bytes());
             }
             TableKind::Fixed => {
-                let supplied = records.iter()
+                let supplied = records
+                    .iter()
                     .find(|(name, _)| *name == table.name)
                     .map(|(_, rows)| rows.as_slice())
                     .unwrap_or(&[]);
                 let generated_marker;
                 let rows = if conversation_pending && supplied.is_empty() {
                     if table.skip_bytes != 0 || table.record_size < 77 {
-                        return Err("synthetic conversation fixture has an unexpected face-table layout".to_string());
+                        return Err(
+                            "synthetic conversation fixture has an unexpected face-table layout"
+                                .to_string(),
+                        );
                     }
                     let mut marker = vec![0; table.record_size];
                     marker[68..77].copy_from_slice(b"facedata\\");
@@ -474,10 +577,15 @@ fn synthetic_file_for_layout(
                 };
                 if conversation_pending {
                     if table.skip_bytes != 0
-                        || rows.first().and_then(|record| record.get(68..77))
+                        || rows
+                            .first()
+                            .and_then(|record| record.get(68..77))
                             .map_or(true, |bytes| !bytes.eq_ignore_ascii_case(b"facedata\\"))
                     {
-                        return Err("synthetic face record lacks the conversation face-path marker".to_string());
+                        return Err(
+                            "synthetic face record lacks the conversation face-path marker"
+                                .to_string(),
+                        );
                     }
                     conversation_pending = false;
                 }

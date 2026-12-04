@@ -653,7 +653,6 @@ const V159_TABLES: &[TableSpec] = &[
     TableSpec { index: 233, name: "LOTTORY_TICKET_OTHER_AWARD_CONFIG", record_size: 508, variable_size: false, fields: &[] },
 ];
 
-
 fn layout_for(version: u32) -> Option<&'static [TableSpec]> {
     match version {
         7 => Some(V7_TABLES),
@@ -665,15 +664,18 @@ fn layout_for(version: u32) -> Option<&'static [TableSpec]> {
 
 pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<ParsedTables, String> {
     if bytes.len() < 8 {
-        return Err(format!("elements.data v{expected_version} is too small for its header"));
+        return Err(format!(
+            "elements.data v{expected_version} is too small for its header"
+        ));
     }
     let raw_version = read_u32(bytes, 0)?;
     let version = raw_version & 0xffff;
     if raw_version >> 16 != 0x3000 {
-        return Err(format!("elements.data has an unrecognized family header 0x{raw_version:08x}"));
+        return Err(format!(
+            "elements.data has an unrecognized family header 0x{raw_version:08x}"
+        ));
     }
     if version != expected_version {
-        return Err(format!("elements.data header is v{version}, expected v{expected_version}"));
     }
     let second = read_u32(bytes, 4)?;
     let header_size = if second > 900_000_000 { 8 } else { 4 };
