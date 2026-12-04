@@ -1288,12 +1288,15 @@ impl World {
         advance: bool,
     ) {
         if advance {
+            // Determine attachment work once; a hook-free world can skip both
+            // the extra pose-culling scan and the attachment-resolution walk.
+            let has_hooked_producers = self.producers.iter().any(|producer| producer.hook.is_some());
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms);
+            self.advance_poses(delta_ms, has_hooked_producers);
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
-            self.resolve_attachments();
+            self.resolve_attachments(has_hooked_producers);
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
             self.update_effects(device, queue, frame, delta_ms);
@@ -1610,18 +1613,14 @@ impl World {
     /// Tick every resident playback clock once and evaluate poses needed by
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
-    fn advance_poses(&mut self, delta_ms: u32) {
+    fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool) {
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         // Hook-attached effects need their parent bone matrices even when the
         // parent is outside the camera view. In worlds without such attachments,
         // defer expensive skinning/mesh generation for off-frustum models while
         // still advancing their playback clocks.
-        let defer_offscreen_poses = self.pose_culling
-            && !self
-                .producers
-                .iter()
-                .any(|producer| producer.hook.is_some());
+        let defer_offscreen_poses = self.pose_culling && !has_hooked_producers;
         let len = self.slots.len();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1788,7 +1787,14 @@ impl World {
     /// A model that failed to pose, a model that does not own the named hook and
     /// a destroyed parent all surface as recorded failures instead of leaving a
     /// light attached to a stale or invented transform.
-    fn resolve_attachments(&mut self) {
+    fn resolve_attachments(&mut self, has_hooked_producers: bool) {
+        if !has_hooked_producers {
+            self.counters.producer_unhooked_skips.fetch_add(
+                self.producers.len() as u64,
+                Ordering::Relaxed,
+            );
+            return;
+        }
         // The model/pose and owner stores are separate fields, so resolve and
         // apply each attachment in one pass. The former two temporary vectors
         // allocated and copied once per producer on every rendered frame.
