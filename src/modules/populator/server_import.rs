@@ -483,10 +483,10 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
         let catalog = Catalog::parse_v27(bytes)
             .map_err(|e| format!("elements.data v27: {e}"))?;
         let mut models = HashMap::new();
-        for item in catalog.monsters() {
+        for item in &catalog.monsters {
             insert_server_template(&mut models, item.id, &item.model)?;
         }
-        for item in catalog.npcs() {
+        for item in &catalog.npcs {
             insert_server_template(&mut models, item.id, &item.model)?;
         }
         return Ok((version, models));
@@ -723,13 +723,8 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         root.display()
     ))?;
     let elements_bytes = fs::read(&elements_path).map_err(|e| format!("{}: {e}", elements_path.display()))?;
-    let elements_version = elements_bytes.get(..4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .ok_or_else(|| format!("{} has a truncated header", elements_path.display()))?;
-    let server_catalog = Catalog::parse_v27(&elements_bytes).map_err(|e| format!(
-        "{}: unsupported server elements.data layout (version {}): {e}",
-        elements_path.display(), elements_version
-    ))?;
+    let (elements_version, server_models) = parse_server_template_models(&elements_bytes)
+        .map_err(|e| format!("{}: {e}", elements_path.display()))?;
     let maps_found = discover_maps(root)?;
     let mut maps = Vec::with_capacity(maps_found.len());
     for (map_id, map_dir) in maps_found {
@@ -739,11 +734,7 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
             .map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
         parsed.elements_version = elements_version;
         for spawn in &mut parsed.spawns {
-            spawn.model_fingerprint = if spawn.template_id >= 10_000 {
-                server_catalog.npc(spawn.template_id).map(|item| model_fingerprint(&item.model)).unwrap_or(0)
-            } else {
-                server_catalog.monster(spawn.template_id).map(|item| model_fingerprint(&item.model)).unwrap_or(0)
-            };
+            spawn.model_fingerprint = server_models.get(&spawn.template_id).copied().unwrap_or(0);
         }
         let path_path = map_dir.join("path.sev");
         let routes = if path_path.exists() {
