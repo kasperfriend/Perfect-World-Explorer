@@ -77,7 +77,6 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
     fn u8(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
-    fn u16(&mut self) -> Result<u16, String> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
     fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
     fn u64(&mut self) -> Result<u64, String> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
@@ -422,12 +421,17 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         let mut current = Some(curve);
         let mut visited = HashSet::new();
         while let Some(part) = current {
-            if !visited.insert(part.id) { break; }
+            if !visited.insert(part.id) {
+                return Err(format!("path.sev contains a cyclic curve chain starting at {}", curve.id));
+            }
             sample_curve(part, &mut points);
             current = if part.next_global < 0 {
                 None
             } else {
-                by_global.get(&part.next_global).map(|index| &curves[*index])
+                let next = by_global.get(&part.next_global).ok_or_else(|| {
+                    format!("path.sev curve {} references missing next global id {}", part.id, part.next_global)
+                })?;
+                Some(&curves[*next])
             };
         }
         total_route_points = total_route_points.checked_add(points.len()).ok_or("route point count overflow")?;
