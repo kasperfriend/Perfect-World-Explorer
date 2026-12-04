@@ -3032,22 +3032,18 @@ impl Populator {
         };
         let eye = self.eye;
         let range = self.settings.name_distance;
-        let visible: Vec<bool> = self
-            .live
-            .iter()
-            .map(|live| {
-                let anchor = live.position + Vec3::Y * (live.head + NAME_LIFT);
-                if (anchor - eye).length() > range {
-                    return true;
-                }
-                if terrain_between(map, eye, anchor) {
-                    return false;
-                }
+        // `map` and `live` are disjoint fields, so update the
+        // visibility bit in place instead of allocating a temporary Vec<bool>
+        // and zipping it back over the same population every 250 ms.
+        for live in &mut self.live {
+            let anchor = live.position + Vec3::Y * (live.head + NAME_LIFT);
+            live.name_visible = if (anchor - eye).length() > range {
+                true
+            } else if terrain_between(map, eye, anchor) {
+                false
+            } else {
                 !floors.is_some_and(|floors| floors.sight_blocked(eye, anchor))
-            })
-            .collect();
-        for (live, visible) in self.live.iter_mut().zip(visible) {
-            live.name_visible = visible;
+            };
         }
     }
 
