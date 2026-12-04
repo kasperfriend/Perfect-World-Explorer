@@ -32,21 +32,26 @@ struct TableSpec {
     fields: &'static [FieldSpec],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FieldValue {
-    Int(i32),
-    Float(f32),
+    Int(i64),
+    Float(f64),
     Text(String),
+    Bytes(Vec<u8>),
 }
 
-pub(crate) type Record = HashMap<&'static str, FieldValue>;
+pub(crate) type Record = HashMap<String, FieldValue>;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ParsedTables {
-    tables: HashMap<&'static str, Vec<Record>>,
+    tables: HashMap<String, Vec<Record>>,
 }
 
 impl ParsedTables {
+    pub(crate) fn new(tables: HashMap<String, Vec<Record>>) -> Self {
+        Self { tables }
+    }
+
     pub(crate) fn get(&self, name: &str) -> &[Record] {
         self.tables.get(name).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -699,7 +704,7 @@ pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<Parsed
                 let begin = start + index * table.record_size;
                 records.push(decode_record(&bytes[begin..begin + table.record_size], table)?);
             }
-            tables.insert(table.name, records);
+            tables.insert(table.name.to_string(), records);
         }
         offset = end;
 
@@ -736,13 +741,13 @@ fn decode_record(bytes: &[u8], table: &TableSpec) -> Result<Record, String> {
         let value = match field.kind {
             FieldKind::Int32 => {
                 if raw.len() != 4 { return Err(format!("{} field {} is not a 32-bit integer", table.name, field.name)); }
-                FieldValue::Int(i32::from_le_bytes(raw.try_into().unwrap()))
+                FieldValue::Int(i64::from(i32::from_le_bytes(raw.try_into().unwrap())))
             }
             FieldKind::Float32 => {
                 if raw.len() != 4 { return Err(format!("{} field {} is not a 32-bit float", table.name, field.name)); }
                 let value = f32::from_le_bytes(raw.try_into().unwrap());
                 if !value.is_finite() { return Err(format!("{} field {} is not finite", table.name, field.name)); }
-                FieldValue::Float(value)
+                FieldValue::Float(f64::from(value))
             }
             FieldKind::WString => {
                 let units: Vec<u16> = raw.chunks_exact(2)
@@ -756,7 +761,7 @@ fn decode_record(bytes: &[u8], table: &TableSpec) -> Result<Record, String> {
                 FieldValue::Text(encoding_rs::GBK.decode(raw).0.into_owned())
             }
         };
-        record.insert(field.name, value);
+        record.insert(field.name.to_string(), value);
     }
     Ok(record)
 }
