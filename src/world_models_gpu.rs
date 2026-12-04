@@ -90,6 +90,13 @@ struct SlotPose {
     meshes: Vec<crate::model_asset::PosedMesh>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct DrawVisibilityKey {
+    bounds: Option<[f32; 4]>,
+    frustum: Option<[[f32; 4]; 6]>,
+    keep_unbounded: bool,
+}
+
 #[derive(Clone, Copy)]
 struct CachedPointLight {
     ambient: [f32; 4],
@@ -120,6 +127,12 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
+    /// Exact cull inputs; static views reuse both pose and draw visibility tests.
+    pose_frustum_key: Option<[[f32; 4]; 6]>,
+    pose_in_frustum: bool,
+    draw_visibility_key: Option<DrawVisibilityKey>,
+    in_resident_bounds: bool,
+    in_view_frustum: Option<bool>,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -653,6 +666,11 @@ impl World {
                 light_cache_night: 0,
                 light_cache_position: [0; 3],
                 light_cache: None,
+                pose_frustum_key: None,
+                pose_in_frustum: false,
+                draw_visibility_key: None,
+                in_resident_bounds: false,
+                in_view_frustum: None,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1671,13 +1689,22 @@ impl World {
                                     continue;
                                 }
                             };
-                            if defer_offscreen_poses
-                                && frustum.is_some_and(|planes| {
-                                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                                })
-                            {
-                                slot.pose_stale = true;
-                                continue;
+                            if defer_offscreen_poses {
+                                let outside_view = frustum.is_some_and(|planes| {
+                                    if slot.pose_frustum_key != Some(planes) {
+                                        slot.pose_frustum_key = Some(planes);
+                                        slot.pose_in_frustum = sphere_in_frustum(
+                                            &planes,
+                                            instance.placement.position,
+                                            128.0,
+                                        );
+                                    }
+                                    !slot.pose_in_frustum
+                                });
+                                if outside_view {
+                                    slot.pose_stale = true;
+                                    continue;
+                                }
                             }
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
@@ -1749,13 +1776,19 @@ impl World {
                     continue;
                 }
             };
-            if defer_offscreen_poses
-                && frustum.is_some_and(|planes| {
-                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                })
-            {
-                slot.pose_stale = true;
-                continue;
+            if defer_offscreen_poses {
+                let outside_view = frustum.is_some_and(|planes| {
+                    if slot.pose_frustum_key != Some(planes) {
+                        slot.pose_frustum_key = Some(planes);
+                        slot.pose_in_frustum =
+                            sphere_in_frustum(&planes, instance.placement.position, 128.0);
+                    }
+                    !slot.pose_in_frustum
+                });
+                if outside_view {
+                    slot.pose_stale = true;
+                    continue;
+                }
             }
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
@@ -1877,8 +1910,19 @@ impl World {
             counters,
             ..
         } = self;
+        let visibility_key = DrawVisibilityKey {
+            bounds,
+            frustum,
+            keep_unbounded,
+        };
         for (instance, slot) in assets.instances.iter().zip(slots.iter_mut()) {
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
+            if slot.draw_visibility_key != Some(visibility_key) {
+                slot.draw_visibility_key = Some(visibility_key);
+                slot.in_resident_bounds =
+                    cutoff_residency::contains(bounds, instance.placement.position);
+                slot.in_view_frustum = None;
+            }
+            if !slot.in_resident_bounds {
                 slot.visible = false;
                 if !keep_unbounded {
                     slot.draw = None;
@@ -1894,12 +1938,17 @@ impl World {
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Some(planes) = frustum {
-                if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
-                    slot.visible = false;
-                    counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
+            let in_frustum = if let Some(planes) = frustum {
+                *slot.in_view_frustum.get_or_insert_with(|| {
+                    sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                })
+            } else {
+                true
+            };
+            if !in_frustum {
+                slot.visible = false;
+                counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
             slot.visible = true;
             let asset = &assets.assets[instance.asset];
