@@ -3007,7 +3007,7 @@ mod tests {
         assert!(loop_body.contains("aperture.z - sun_sample_depth"));
         assert!(loop_body.contains("fog.shaft.w"));
         assert!(loop_body.contains("let shaft_u = (f32(step) + 0.5) / f32(steps);"));
-        assert!(loop_body.contains("let shaft_segment = path_length / f32(steps);"));
+        assert!(loop_body.contains("let ray_segment = path_length / f32(steps);"));
         assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
         assert!(!loop_body.contains("hash_noise(shaft_world"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
@@ -3019,7 +3019,7 @@ mod tests {
         assert!(shader.contains("let aperture = map_aperture(sun_map"));
         assert!(shader.contains("let aperture = map_aperture(moon_map"));
         assert!(shader.contains("return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);"));
-        assert!(shader.contains("const MAX_GOD_RAY_LENGTH: f32 = 128.0;"));
+        assert!(rust_source.contains("const MAX_GOD_RAY_LENGTH: f32 = 128.0;"));
         assert!(shader.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
