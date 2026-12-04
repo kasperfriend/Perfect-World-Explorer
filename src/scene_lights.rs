@@ -232,7 +232,11 @@ impl StaticGrid {
 
     fn update_dynamic_entries(&mut self, entries: &[(u64, DynamicLight)]) {
         if self.dynamic.len() == entries.len()
-            && self.dynamic.iter().zip(entries).all(|(current, (_, next))| current == next)
+            && self
+                .dynamic
+                .iter()
+                .zip(entries)
+                .all(|(current, (_, next))| current == next)
         {
             return;
         }
