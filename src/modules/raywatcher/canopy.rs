@@ -374,13 +374,18 @@ mod gpu {
         }
     }
 
-    fn cached_map_transform_changed(previous: Option<LightMapTransform>, current: LightMapTransform) -> bool {
-        previous.is_none_or(|old| shaft_map_transform_changed(
-            old.center.to_array(),
-            old.direction.to_array(),
-            current.center.to_array(),
-            current.direction.to_array(),
-        ))
+    fn cached_map_transform_changed(
+        previous: Option<LightMapTransform>,
+        current: LightMapTransform,
+    ) -> bool {
+        previous.is_none_or(|old| {
+            shaft_map_transform_changed(
+                old.center.to_array(),
+                old.direction.to_array(),
+                current.center.to_array(),
+                current.direction.to_array(),
+            )
+        })
     }
 
     struct Targets {
@@ -1328,8 +1333,14 @@ mod gpu {
                     force_map_refresh,
                     quality.sun_refresh_frames(),
                 );
-            let moon_refresh = cached_map_transform_changed(self.moon_map_transform, moon_candidate)
-                && should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
+            let moon_refresh =
+                cached_map_transform_changed(self.moon_map_transform, moon_candidate)
+                    && should_refresh_map(
+                        frame.frame,
+                        self.last_moon_refresh,
+                        force_map_refresh,
+                        2,
+                    );
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -2568,10 +2579,30 @@ mod tests {
     fn shaft_map_refresh_waits_for_meaningful_transform_changes() {
         let center = [0.0, 10.0, 0.0];
         let direction = [0.0, 1.0, 0.0];
-        assert!(!shaft_map_transform_changed(center, direction, [8.0, 10.0, 0.0], direction));
-        assert!(shaft_map_transform_changed(center, direction, [17.0, 10.0, 0.0], direction));
-        assert!(shaft_map_transform_changed(center, direction, center, [0.01, 0.99995, 0.0]));
-        assert!(shaft_map_transform_changed(center, direction, [f32::NAN, 0.0, 0.0], direction));
+        assert!(!shaft_map_transform_changed(
+            center,
+            direction,
+            [8.0, 10.0, 0.0],
+            direction
+        ));
+        assert!(shaft_map_transform_changed(
+            center,
+            direction,
+            [17.0, 10.0, 0.0],
+            direction
+        ));
+        assert!(shaft_map_transform_changed(
+            center,
+            direction,
+            center,
+            [0.01, 0.99995, 0.0]
+        ));
+        assert!(shaft_map_transform_changed(
+            center,
+            direction,
+            [f32::NAN, 0.0, 0.0],
+            direction
+        ));
     }
 
     #[test]
@@ -2773,12 +2804,10 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("if fog_history_enabled {"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("shaft_scatter += shaft_value.rgb * weight"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fog_value.rgb + shaft_value.rgb"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
-            "let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);"
-        ));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains(
-            "let radiance = (fog_scatter + shaft_scatter) / weight_sum;"
-        ));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER
+            .contains("let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER
+            .contains("let radiance = (fog_scatter + shaft_scatter) / weight_sum;"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(radiance, fog_opacity)"));
         assert!(source.contains("entry_point: \"fs\""));
         assert!(source.contains("composite_pipeline"));
@@ -2909,7 +2938,9 @@ mod tests {
         assert!(shader.contains("max_distance = min(max_distance, max(top_crossing, 0.0));"));
         assert!(shader.contains("start_distance = max(start_distance, max(top_crossing, 0.0));"));
         assert!(shader.contains("let adaptive_steps = u32(ceil(path_length / 128.0));"));
-        assert!(shader.contains("let steps = min(max(adaptive_steps, 6u), max(fog.quality.y, 1u));"));
+        assert!(
+            shader.contains("let steps = min(max(adaptive_steps, 6u), max(fog.quality.y, 1u));")
+        );
         let temporal_start = shader
             .split("fn temporal_fog(")
             .nth(1)
