@@ -1074,15 +1074,25 @@ fn spot_height(
         .unwrap_or(terrain)
 }
 
+fn resolved_spawn_height(
+    spawn: &Spawn,
+    anchor: [f32; 2],
+    terrain: f32,
+    floors: Option<&dyn FloorSource>,
+    enabled: bool,
+) -> f32 {
+    let height = spot_height(spawn.height, anchor, terrain, floors, enabled);
+    let height = if spawn.clamp_height_to_terrain { height.max(terrain) } else { height };
+    height + spawn.height_offset
+}
+
 fn stand_height(
     spawn: &Spawn,
     terrain: f32,
     floors: Option<&dyn FloorSource>,
     enabled: bool,
 ) -> f32 {
-    let height = spot_height(spawn.height, spawn.anchor, terrain, floors, enabled);
-    let height = if spawn.clamp_height_to_terrain { height.max(terrain) } else { height };
-    height + spawn.height_offset
+    resolved_spawn_height(spawn, spawn.anchor, terrain, floors, enabled)
 }
 
 /// Where one placement ends up, and what had to be done to get it there.
@@ -1117,7 +1127,7 @@ fn resolve_placement(
 ) -> Placement {
     let anchor = spawn.anchor;
     let terrain = map.ground(anchor[0], anchor[1]);
-    let height = spot_height(spawn.height, anchor, terrain, floors, stand_on_objects);
+    let height = resolved_spawn_height(spawn, anchor, terrain, floors, stand_on_objects);
     let mut placement = Placement {
         position: Vec3::new(anchor[0], height, anchor[1]),
         on_floor: spawn.height.is_none() && height > terrain + 0.5,
@@ -1135,7 +1145,7 @@ fn resolve_placement(
     // ground under it than half inside the wall, but only when that ground is
     // within reach: a bridge deck is never traded for the river bed.
     if spawn.height.is_none() && (placement.position.y - terrain).abs() <= WALL_RING_LIFT {
-        let ground = Vec3::new(anchor[0], terrain, anchor[1]);
+        let ground = Vec3::new(anchor[0], terrain + spawn.height_offset, anchor[1]);
         if !floors.solid_at(ground, WALL_PROBE) {
             return Placement {
                 position: ground,
@@ -1151,8 +1161,8 @@ fn resolve_placement(
             let x = anchor[0] + angle.cos() * ring;
             let z = anchor[1] + angle.sin() * ring;
             let terrain = map.ground(x, z);
-            let height = spot_height(
-                spawn.height,
+            let height = resolved_spawn_height(
+                spawn,
                 [x, z],
                 terrain,
                 Some(floors),
