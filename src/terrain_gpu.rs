@@ -1233,53 +1233,56 @@ impl TerrainGpu {
             .as_ref()
             .map(|shared| std::sync::Arc::clone(&shared.layout))
             .unwrap_or_else(|| {
-            label: Some("terrain material layout"),
-            entries: &[
-                buf(
-                    0,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                buf(
-                    1,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                texture(2),
-                texture(8),
-                texture(9),
-                texture(10),
-                texture(11),
-                texture(12),
-                texture(13),
-                texture(14),
-                texture(15),
-                texture(16),
-                sam(3),
-                texture(4),
-                sam(5),
-                buf(
-                    6,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    7,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    17,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    18,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-            ]
-            }))
+                std::sync::Arc::new(device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("terrain material layout"),
+                        entries: &[
+                            buf(
+                                0,
+                                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            buf(
+                                1,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            texture(2),
+                            texture(8),
+                            texture(9),
+                            texture(10),
+                            texture(11),
+                            texture(12),
+                            texture(13),
+                            texture(14),
+                            texture(15),
+                            texture(16),
+                            sam(3),
+                            texture(4),
+                            sam(5),
+                            buf(
+                                6,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                7,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                17,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                18,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                        ],
+                    },
+                ))
             });
         let lighttex = std::sync::Arc::new(lighttex);
         let mut tracked_textures = native_textures;
