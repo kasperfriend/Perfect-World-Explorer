@@ -753,22 +753,21 @@ pub(super) fn starter_design(
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
+    let mut design = assets.default_design(class, gender)?;
     let (weapon, armor) = starter_loadout(class);
-    let weapon_record = assets
-        .catalog
-        .weapon(weapon)
-        .ok_or_else(|| format!("starter weapon {weapon} is absent from elements.data"))?;
+    let Some(weapon_record) = assets.catalog.weapon(weapon) else {
+        // Older/newer elements.data layouts can still supply the actual model,
+        // face and default INI assets. Do not fabricate item IDs when the
+        // corresponding item table could not be decoded.
+        return Ok(design);
+    };
     if weapon_record.item_level != 0
         || weapon_record.required_level != 1
         || weapon_record.class_mask & class.bit() == 0
     {
-        return Err(format!(
-            "starter weapon {weapon} is not an allowed level-1, item-level-0 weapon for {}",
-            class.name()
-        ));
+        return Ok(design);
     }
 
-    let mut design = assets.default_design(class, gender)?;
     design.equipment.weapon = weapon;
     design.equipment.fashion_mode = false;
     for (slot, id) in [
@@ -780,20 +779,15 @@ pub(super) fn starter_design(
     .into_iter()
     .zip(armor)
     {
-        let item = assets
-            .catalog
-            .armor_item(id)
-            .ok_or_else(|| format!("starter armor {id} is absent from elements.data"))?;
+        let Some(item) = assets.catalog.armor_item(id) else {
+            return Ok(CharacterDesign::new(class, gender));
+        };
         if item.slot != slot
             || item.required_level != 1
             || item.item_level != 0
             || item.class_mask & class.bit() == 0
         {
-            return Err(format!(
-                "starter armor {id} is not allowed level-1 {} armor for {}",
-                slot.name(),
-                class.name()
-            ));
+            return Ok(CharacterDesign::new(class, gender));
         }
         design.equipment.set_armor(slot, id);
         design.equipment.set_native_default_armor(slot, false);
