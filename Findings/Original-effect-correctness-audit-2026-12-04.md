@@ -79,8 +79,9 @@ The current player consumes the average-generation fields, so they are removed f
 
 ## Validation status
 
-- Static source review: performed on the listed effect modules on `main`, with the runtime fix applied on this branch.
+- Static source review: performed on the listed effect modules on `main`, with the runtime fixes applied on this branch.
 - Prior retail corpus counts: reused from the dated findings listed above; not regenerated in this environment.
-- Rust build/tests: not run in this environment; a local checkout and Rust toolchain are unavailable. A regression test now pins the view-position wiring and matrix arithmetic, but it still needs CI execution.
-- Original-client side-by-side captures: not run.
-- Runtime changes in this audit: `ShakeCam` is wired from Walker and active world GFX owners through the shared camera view transform, including ray-tracing eye and camera-relative render consumers; root `2DRender` forces the GFX quad/model depth-test state off. A world-owner regression covers an active root contributing a non-zero shake. Other unresolved field semantics remain unchanged.
+- CI: workflow run `47323081545` passed both Linux and Windows jobs on this branch. Linux passed the viewer unit tests, formatting, cross-version matrix checks, GFX light audit, production shader regressions, software-Vulkan checks, headless effect-preview smoke test, and terrain per-view GPU check. Windows passed the standalone viewer build, synthetic audio decoding and world-audio selection tests, survey-tool build, portable staging, and package audit.
+- Local build: not run because this environment has no local checkout or Rust toolchain; the CI builds above are the build validation.
+- Original-client side-by-side captures: not run. The matching 1.4.2 client assets were not accessible through the connected file source in this environment.
+- Runtime changes in this audit: `ShakeCam` is wired from Walker and active world GFX owners through the shared camera view transform, including ray-tracing eye and camera-relative render consumers. Inactive or failed world owners no longer leave a stale shake offset behind. Root `2DRender` forces GFX quad/model depth testing off in the animated player. Regression coverage pins these behaviours. Other unresolved field semantics remain unchanged.
