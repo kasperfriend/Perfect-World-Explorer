@@ -7091,52 +7091,55 @@ impl Renderer {
                 0.,
             ],
         );
-        let fog_window_cap = crate::terrain_cutoff::fog_cap(
-            frame.bounds,
-            camera.pos.to_array(),
-            w as f32 / h.max(1) as f32,
-        );
-        let fog_fit_expected = camera.active_fog().enabled
-            && camera.underwater_depth <= 0.
-            && fog_window_cap.is_some();
-        let fog_fit_changed = (frame.active_fog_range[0] - camera.active_fog().start).abs() > 0.01
-            || (frame.active_fog_range[1] - camera.active_fog().end).abs() > 0.01;
-        // Sample the exact camera-space depth the terrain shader evaluates at a
-        // 3x3 grid over the resident window, plus the camera's XZ position. The
-        // two Y planes bracket the common camera-to-ground offset without
-        // requiring any environment variable or visual diagnostic mode.
-        let fog_probe_eye = fog_depth_probe(
-            matrix,
-            frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y,
-            frame.active_fog_range,
-        );
-        let fog_probe_eye_minus_160 = fog_depth_probe(
-            matrix,
-            frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y - 160.,
-            frame.active_fog_range,
-        );
-        // A focused capture for the long-standing outdoor-fog regression. Keep
-        // the authored source, camera-selected result and bytes sent to the
-        // terrain shader in one timestamped record so they can be compared
-        // without guessing which stage changed the values.
-        crate::diag!(
-            FogCheck,
-            "camera=({:.3},{:.3},{:.3}) yaw={:.6} pitch={:.6} far={:.3} viewport={}x{} underwater_depth={:.3} atmospheric_fog={} air_authored=(start={:.3},end={:.3},color={:?},density={:.6}) underwater_authored=(start={:.3},end={:.3},color={:?},density={:.6}) active_camera=(enabled={},start={:.3},end={:.3},color={:?}) frame_fog_range={:?} frame_active_fog_range={:?} frame_fog_color={:?} frame_active_fog_color={:?} gpu_uniform_fog_range={:?} gpu_uniform_fog_color={:?} main_pass_fogged={} matrix_cols={:?} daylight={:.4} terrain_cutoff={} fog_window_cap={:?} fog_fit_expected={} fog_fit_changed={} fog_depth_probe_eye={:?} fog_depth_probe_eye_minus_160={:?} bounds={:?} terrain_runs={} far_terrain_runs={} spans={} water_batches={} use_post={} water_reflections={} bloom={} sharpen={} reset_history={} depth_contract=terrain_fs_uses_camera_matrix_world_position_depth",
-            camera.pos.x, camera.pos.y, camera.pos.z, camera.yaw, camera.pitch,
-            camera.far, w, h, camera.underwater_depth, camera.atmospheric_fog,
-            camera.air_fog.start, camera.air_fog.end, camera.air_fog.color, camera.air_fog.density,
-            camera.underwater_fog.start, camera.underwater_fog.end, camera.underwater_fog.color, camera.underwater_fog.density,
-            camera.active_fog().enabled, camera.active_fog().start, camera.active_fog().end, camera.active_fog().color,
-            frame.fog_range, frame.active_fog_range, frame.fog_color, frame.active_fog_color,
-            normal.fog_range, normal.fog_color, camera.active_fog().enabled, matrix.to_cols_array(),
-            daylight, self.detail.terrain_cutoff, fog_window_cap, fog_fit_expected, fog_fit_changed, fog_probe_eye, fog_probe_eye_minus_160, frame.bounds, terrain_run_count, far_terrain_run_count, span_count,
-            self.water_batches.len(), use_post, camera.water_reflections, camera.bloom,
-            camera.sharpen, reset_history
-        );
+        // The two 10-point depth probes are debug-only; do not run them on normal frames.
+        if crate::diagnostics::enabled(crate::diagnostics::Channel::FogCheck) {
+            let fog_window_cap = crate::terrain_cutoff::fog_cap(
+                frame.bounds,
+                camera.pos.to_array(),
+                w as f32 / h.max(1) as f32,
+            );
+            let fog_fit_expected = camera.active_fog().enabled
+                && camera.underwater_depth <= 0.
+                && fog_window_cap.is_some();
+            let fog_fit_changed = (frame.active_fog_range[0] - camera.active_fog().start).abs() > 0.01
+                || (frame.active_fog_range[1] - camera.active_fog().end).abs() > 0.01;
+            // Sample the exact camera-space depth the terrain shader evaluates at a
+            // 3x3 grid over the resident window, plus the camera's XZ position. The
+            // two Y planes bracket the common camera-to-ground offset without
+            // requiring any environment variable or visual diagnostic mode.
+            let fog_probe_eye = fog_depth_probe(
+                matrix,
+                frame.bounds,
+                camera.pos.to_array(),
+                camera.pos.y,
+                frame.active_fog_range,
+            );
+            let fog_probe_eye_minus_160 = fog_depth_probe(
+                matrix,
+                frame.bounds,
+                camera.pos.to_array(),
+                camera.pos.y - 160.,
+                frame.active_fog_range,
+            );
+            // A focused capture for the long-standing outdoor-fog regression. Keep
+            // the authored source, camera-selected result and bytes sent to the
+            // terrain shader in one timestamped record so they can be compared
+            // without guessing which stage changed the values.
+            crate::diag!(
+                FogCheck,
+                "camera=({:.3},{:.3},{:.3}) yaw={:.6} pitch={:.6} far={:.3} viewport={}x{} underwater_depth={:.3} atmospheric_fog={} air_authored=(start={:.3},end={:.3},color={:?},density={:.6}) underwater_authored=(start={:.3},end={:.3},color={:?},density={:.6}) active_camera=(enabled={},start={:.3},end={:.3},color={:?}) frame_fog_range={:?} frame_active_fog_range={:?} frame_fog_color={:?} frame_active_fog_color={:?} gpu_uniform_fog_range={:?} gpu_uniform_fog_color={:?} main_pass_fogged={} matrix_cols={:?} daylight={:.4} terrain_cutoff={} fog_window_cap={:?} fog_fit_expected={} fog_fit_changed={} fog_depth_probe_eye={:?} fog_depth_probe_eye_minus_160={:?} bounds={:?} terrain_runs={} far_terrain_runs={} spans={} water_batches={} use_post={} water_reflections={} bloom={} sharpen={} reset_history={} depth_contract=terrain_fs_uses_camera_matrix_world_position_depth",
+                camera.pos.x, camera.pos.y, camera.pos.z, camera.yaw, camera.pitch,
+                camera.far, w, h, camera.underwater_depth, camera.atmospheric_fog,
+                camera.air_fog.start, camera.air_fog.end, camera.air_fog.color, camera.air_fog.density,
+                camera.underwater_fog.start, camera.underwater_fog.end, camera.underwater_fog.color, camera.underwater_fog.density,
+                camera.active_fog().enabled, camera.active_fog().start, camera.active_fog().end, camera.active_fog().color,
+                frame.fog_range, frame.active_fog_range, frame.fog_color, frame.active_fog_color,
+                normal.fog_range, normal.fog_color, camera.active_fog().enabled, matrix.to_cols_array(),
+                daylight, self.detail.terrain_cutoff, fog_window_cap, fog_fit_expected, fog_fit_changed, fog_probe_eye, fog_probe_eye_minus_160, frame.bounds, terrain_run_count, far_terrain_run_count, span_count,
+                self.water_batches.len(), use_post, camera.water_reflections, camera.bloom,
+                camera.sharpen, reset_history
+            );
+        }
 
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&normal));
@@ -8215,9 +8218,7 @@ fn normal_input_allowed(window_focused: bool, menu_open: bool, loading: bool) ->
     window_focused && !menu_open && !loading
 }
 
-/// Keep the event loop responsive while avoiding full scene renders for a
-/// window that cannot currently be seen. None means this platform cannot
-/// report minimized state, so it retains the normal rendering cadence.
+/// Display metadata changes rarely; avoid querying the OS on every rendered frame.
 const MONITOR_INFO_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn should_render_window(is_minimized: Option<bool>) -> bool {
@@ -8239,6 +8240,22 @@ fn background_redraw_allowed(
         last_background_redraw
             .is_none_or(|last| now.saturating_duration_since(last) >= interval)
     })
+}
+
+
+/// Background worker polling cadence when the window is not focused or is
+/// minimized. Full remains unthrottled for a visible, unfocused window.
+fn background_poll_interval(
+    window_focused: bool,
+    minimized: bool,
+    activity: BackgroundActivity,
+) -> Option<std::time::Duration> {
+    if window_focused && !minimized {
+        return None;
+    }
+    activity
+        .interval()
+        .or_else(|| minimized.then_some(std::time::Duration::from_millis(16)))
 }
 
 #[cfg(test)]
@@ -8289,6 +8306,26 @@ mod background_activity_tests {
             Some(start),
             start + Duration::from_millis(1),
         ));
+    }
+
+    #[test]
+    fn background_polling_respects_mode_and_keeps_full_minimized_maintenance_alive() {
+        assert_eq!(
+            background_poll_interval(true, false, BackgroundActivity::Full),
+            None
+        );
+        assert_eq!(
+            background_poll_interval(false, false, BackgroundActivity::Reduced),
+            Some(Duration::from_nanos(66_666_667))
+        );
+        assert_eq!(
+            background_poll_interval(false, false, BackgroundActivity::Minimal),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            background_poll_interval(true, true, BackgroundActivity::Full),
+            Some(Duration::from_millis(16))
+        );
     }
 }
 
@@ -12728,15 +12765,25 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                         }
                     }
                 }
-                if should_render_window(window.is_minimized()) {
+                let minimized = !should_render_window(window.is_minimized());
+                if let Some(interval) = background_poll_interval(
+                    window_focused,
+                    minimized,
+                    settings.background_activity,
+                ) {
+                    let now = Instant::now();
+                    let deadline = next_background_tick.get_or_insert(now);
+                    if now >= *deadline {
+                        if !minimized {
+                            window.request_redraw();
+                        }
+                        *deadline = now + interval;
+                    }
+                    target.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(*deadline));
+                } else {
+                    next_background_tick = None;
                     target.set_control_flow(winit::event_loop::ControlFlow::Wait);
                     window.request_redraw();
-                } else {
-                    // Keep background channel/worker maintenance alive without
-                    // recording and presenting invisible world frames.
-                    target.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                        Instant::now() + MINIMIZED_POLL_INTERVAL,
-                    ));
                 }
             }
             _ => {}
