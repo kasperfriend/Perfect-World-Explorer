@@ -683,16 +683,22 @@ pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<Parsed
     let second = read_u32(bytes, 4)?;
     let header_size = if second > 900_000_000 { 8 } else { 4 };
     if (version == 7 && header_size != 4) || (version != 7 && header_size != 8) {
-        return Err(format!("elements.data v{version} has an unexpected header size {header_size}"));
+        return Err(format!(
+            "elements.data v{version} has an unexpected header size {header_size}"
+        ));
     }
-    let layout = layout_for(version).ok_or_else(|| format!("no Walker table layout for elements.data v{version}"))?;
+    let layout = layout_for(version)
+        .ok_or_else(|| format!("no Walker table layout for elements.data v{version}"))?;
     let mut offset = header_size;
     let mut tables = HashMap::new();
 
     for table in layout {
         if table.variable_size {
             if table.name != "TALK_PROC" {
-                return Err(format!("unhandled variable table {} at index {}", table.name, table.index));
+                return Err(format!(
+                    "unhandled variable table {} at index {}",
+                    table.name, table.index
+                ));
             }
             offset = skip_talk_proc(bytes, offset)?;
             continue;
@@ -701,13 +707,18 @@ pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<Parsed
             return Err(format!("table {} has no fixed record size", table.name));
         }
         let count = read_u32(bytes, offset)? as usize;
-        let start = offset.checked_add(4).ok_or("elements.data offset overflow")?;
+        let start = offset
+            .checked_add(4)
+            .ok_or("elements.data offset overflow")?;
         let end = advance(bytes, start, count, table.record_size)?;
         if !table.fields.is_empty() {
             let mut records = Vec::with_capacity(count);
             for index in 0..count {
                 let begin = start + index * table.record_size;
-                records.push(decode_record(&bytes[begin..begin + table.record_size], table)?);
+                records.push(decode_record(
+                    &bytes[begin..begin + table.record_size],
+                    table,
+                )?);
             }
             tables.insert(table.name.to_string(), records);
         }
@@ -739,23 +750,42 @@ pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<Parsed
 fn decode_record(bytes: &[u8], table: &TableSpec) -> Result<Record, String> {
     let mut record = HashMap::with_capacity(table.fields.len());
     for field in table.fields {
-        let end = field.offset.checked_add(field.size).ok_or("record field overflow")?;
+        let end = field
+            .offset
+            .checked_add(field.size)
+            .ok_or("record field overflow")?;
         let raw = bytes.get(field.offset..end).ok_or_else(|| {
-            format!("{} field {} exceeds its {}-byte record", table.name, field.name, table.record_size)
+            format!(
+                "{} field {} exceeds its {}-byte record",
+                table.name, field.name, table.record_size
+            )
         })?;
         let value = match field.kind {
             FieldKind::Int32 => {
-                if raw.len() != 4 { return Err(format!("{} field {} is not a 32-bit integer", table.name, field.name)); }
+                if raw.len() != 4 {
+                    return Err(format!(
+                        "{} field {} is not a 32-bit integer",
+                        table.name, field.name
+                    ));
+                }
                 FieldValue::Int(i64::from(i32::from_le_bytes(raw.try_into().unwrap())))
             }
             FieldKind::Float32 => {
-                if raw.len() != 4 { return Err(format!("{} field {} is not a 32-bit float", table.name, field.name)); }
+                if raw.len() != 4 {
+                    return Err(format!(
+                        "{} field {} is not a 32-bit float",
+                        table.name, field.name
+                    ));
+                }
                 let value = f32::from_le_bytes(raw.try_into().unwrap());
-                if !value.is_finite() { return Err(format!("{} field {} is not finite", table.name, field.name)); }
+                if !value.is_finite() {
+                    return Err(format!("{} field {} is not finite", table.name, field.name));
+                }
                 FieldValue::Float(f64::from(value))
             }
             FieldKind::WString => {
-                let units: Vec<u16> = raw.chunks_exact(2)
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .take_while(|unit| *unit != 0)
                     .collect();
@@ -772,32 +802,55 @@ fn decode_record(bytes: &[u8], table: &TableSpec) -> Result<Record, String> {
 }
 
 fn nul_terminated(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len())]
+    &bytes[..bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len())]
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let raw = bytes.get(offset..offset.checked_add(4).ok_or("elements.data offset overflow")?)
+    let raw = bytes
+        .get(
+            offset
+                ..offset
+                    .checked_add(4)
+                    .ok_or("elements.data offset overflow")?,
+        )
         .ok_or_else(|| format!("truncated elements.data at offset {offset}"))?;
     Ok(u32::from_le_bytes(raw.try_into().unwrap()))
 }
 
 fn advance(bytes: &[u8], offset: usize, count: usize, size: usize) -> Result<usize, String> {
-    let end = count.checked_mul(size)
+    let end = count
+        .checked_mul(size)
         .and_then(|length| offset.checked_add(length))
         .ok_or("elements.data table size overflow")?;
     if end > bytes.len() {
-        return Err(format!("elements.data table extends to {end}, beyond {} bytes", bytes.len()));
+        return Err(format!(
+            "elements.data table extends to {end}, beyond {} bytes",
+            bytes.len()
+        ));
     }
     Ok(end)
 }
 
-fn skip_control_block(bytes: &[u8], offset: usize, expected_tag: u32, has_timestamp: bool) -> Result<usize, String> {
+fn skip_control_block(
+    bytes: &[u8],
+    offset: usize,
+    expected_tag: u32,
+    has_timestamp: bool,
+) -> Result<usize, String> {
     let tag = read_u32(bytes, offset)?;
     if tag != expected_tag {
         return Err(format!("unexpected elements.data control tag 0x{tag:08x} at {offset}, expected 0x{expected_tag:08x}"));
     }
     let length = read_u32(bytes, offset + 4)? as usize;
-    let mut end = advance(bytes, offset.checked_add(8).ok_or("control block overflow")?, length, 1)?;
+    let mut end = advance(
+        bytes,
+        offset.checked_add(8).ok_or("control block overflow")?,
+        length,
+        1,
+    )?;
     if has_timestamp {
         end = advance(bytes, end, 1, 4)?;
     }
@@ -837,13 +890,19 @@ pub(crate) fn synthetic_file(version: u32, records: &[(&str, Vec<Vec<u8>>)]) -> 
             bytes.extend_from_slice(&0u32.to_le_bytes());
             continue;
         }
-        let table_records = records.iter()
+        let table_records = records
+            .iter()
             .find(|(name, _)| *name == table.name)
             .map(|(_, rows)| rows.as_slice())
             .unwrap_or(&[]);
         bytes.extend_from_slice(&(table_records.len() as u32).to_le_bytes());
         for record in table_records {
-            assert_eq!(record.len(), table.record_size, "test record size for {}", table.name);
+            assert_eq!(
+                record.len(),
+                table.record_size,
+                "test record size for {}",
+                table.name
+            );
             bytes.extend_from_slice(record);
         }
         if version != 7 && table.name == "ARMORRUNE_ESSENCE" {
@@ -880,6 +939,8 @@ mod tests {
         bytes[0..4].copy_from_slice(&0x2000_009cu32.to_le_bytes());
         assert!(parse_tables(&bytes, 156).unwrap_err().contains("family"));
         let bytes = synthetic_file(156, &[]);
-        assert!(parse_tables(&bytes, 159).unwrap_err().contains("expected v159"));
+        assert!(parse_tables(&bytes, 159)
+            .unwrap_err()
+            .contains("expected v159"));
     }
 }
