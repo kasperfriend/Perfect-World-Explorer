@@ -1,0 +1,491 @@
+//! One-time importer for server-authored Perfect World population data.
+//!
+//! Server release labels are deliberately separate from the npcgen binary
+//! version. The user supplies the release label (for example "1.4.2"); this
+//! parser independently validates npcgen.data versions 5 through 11.
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+const MAX_AREAS: usize = 2_000_000;
+const MAX_GENERATORS_PER_AREA: usize = 100_000;
+const MAX_OUTPUT_SPAWNS: usize = 2_000_000;
+const DATA_MAGIC: &[u8; 8] = b"PWEPOP01";
+
+#[derive(Clone, Debug)]
+pub struct ImportedSpawn {
+    pub template_id: u32,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub area_center: [f32; 3],
+    pub area_extents: [f32; 3],
+    pub area_type: i32,
+    pub group_type: i32,
+    pub area_index: u32,
+    pub generator_index: u32,
+    pub respawn_seconds: i32,
+    pub dead_seconds: i32,
+    pub aggressive: u32,
+    pub path_id: i32,
+    pub path_loop: i32,
+    pub path_runs: bool,
+    pub ground_offset: f32,
+    pub water_offset: f32,
+    pub respawn_lower: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MapImport {
+    pub map_id: String,
+    pub npcgen_version: u32,
+    pub areas: usize,
+    pub generators: usize,
+    pub inactive_areas: usize,
+    pub spawns: Vec<ImportedSpawn>,
+    pub missing_paths: Vec<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportReport {
+    pub release_label: String,
+    pub config_root: PathBuf,
+    pub maps: Vec<MapImport>,
+    pub output_dir: PathBuf,
+}
+
+#[derive(Debug)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, pos: 0 } }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).ok_or("npcgen offset overflow")?;
+        let value = self.bytes.get(self.pos..end)
+            .ok_or_else(|| format!("truncated binary data at byte {}", self.pos))?;
+        self.pos = end;
+        Ok(value)
+    }
+    fn u8(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
+    fn u16(&mut self) -> Result<u16, String> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn f32(&mut self) -> Result<f32, String> { Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn vec3(&mut self) -> Result<[f32; 3], String> { Ok([self.f32()?, self.f32()?, self.f32()?]) }
+    fn skip(&mut self, n: usize) -> Result<(), String> { self.take(n).map(|_| ()) }
+    fn remaining(&self) -> usize { self.bytes.len().saturating_sub(self.pos) }
+}
+
+#[derive(Clone)]
+struct PendingGenerator {
+    template_id: u32, count: u32, refresh: i32, aggressive: u32,
+    water_offset: f32, ground_offset: f32, path_id: i32,
+    loop_type: i32, speed_flag: i32, dead_time: i32, refresh_lower: i32,
+}
+struct PendingArea {
+    area_type: i32, position: [f32; 3], direction: [f32; 3], extents: [f32; 3],
+    group_type: i32, init: bool, controller: i32, generators: Vec<PendingGenerator>,
+}
+
+fn checked_count(value: i32, what: &str, limit: usize) -> Result<usize, String> {
+    if value < 0 || value as usize > limit {
+        return Err(format!("invalid {what} count {value}"));
+    }
+    Ok(value as usize)
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+fn position_in_area(center: [f32; 3], ext: [f32; 3], seed: u64) -> [f32; 3] {
+    if ext.iter().all(|v| v.abs() < 1e-3) { return center; }
+    let unit = |v: u64| ((mix(v) >> 40) as f32) / 16_777_216.0;
+    let x = unit(seed);
+    let y = unit(seed ^ 0x5A5A_5A5A_5A5A_5A5A);
+    let z = unit(seed ^ 0xA5A5_A5A5_A5A5_A5A5);
+    [
+        center[0] + (x - 0.5) * ext[0],
+        center[1] + (y - 0.5) * ext[1],
+        center[2] + (z - 0.5) * ext[2],
+    ]
+}
+
+/// Parse the complete file, including resources, dynamic objects and
+/// controllers, before publishing any placements. This avoids interpreting
+/// later sections at the wrong offsets when an older format omits fields.
+pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
+    let mut r = Reader::new(bytes);
+    let version = r.u32()?;
+    if !(5..=11).contains(&version) {
+        return Err(format!("unsupported npcgen.data format version {version} (supported: 5–11)"));
+    }
+    let ai_count = checked_count(r.i32()?, "AI area", MAX_AREAS)?;
+    let resource_count = checked_count(r.i32()?, "resource area", MAX_AREAS)?;
+    let dynamic_count = if version >= 6 { checked_count(r.i32()?, "dynamic object", MAX_AREAS)? } else { 0 };
+    let controller_count = if version >= 7 { checked_count(r.i32()?, "controller", MAX_AREAS)? } else { 0 };
+
+    let mut areas = Vec::with_capacity(ai_count);
+    let mut total_generators = 0usize;
+    for area_index in 0..ai_count {
+        let area_type = r.i32()?;
+        let count = checked_count(r.i32()?, "generator in area", MAX_GENERATORS_PER_AREA)?;
+        total_generators = total_generators.checked_add(count).ok_or("generator count overflow")?;
+        let position = r.vec3()?;
+        let direction = r.vec3()?;
+        let extents = r.vec3()?;
+        let _npc_type = r.i32()?;
+        let group_type = r.i32()?;
+        let init = r.u8()? != 0;
+        let _auto_revive = r.u8()? != 0;
+        let _valid_once = r.u8()? != 0;
+        let _generator_id = r.u32()?;
+        let controller = if version >= 7 {
+            let id = r.i32()?;
+            let _life_time = r.i32()?;
+            let _max_num = r.i32()?;
+            id
+        } else { 0 };
+
+        let mut generators = Vec::with_capacity(count);
+        for _ in 0..count {
+            let template_id = r.u32()?;
+            let count = r.u32()?;
+            let refresh = r.i32()?;
+            let _died_times = r.u32()?;
+            let aggressive = r.u32()?;
+            let water_offset = r.f32()?;
+            let ground_offset = r.f32()?;
+            r.skip(16)?; // faction ids and faction booleans
+            let path_id = r.i32()?;
+            let loop_type = r.i32()?;
+            let speed_flag = r.i32()?;
+            let dead_time = r.i32()?;
+            let refresh_lower = if version >= 11 { r.i32()? } else { 0 };
+            if template_id != 0 {
+                generators.push(PendingGenerator {
+                    template_id, count, refresh, aggressive, water_offset, ground_offset,
+                    path_id, loop_type, speed_flag, dead_time, refresh_lower,
+                });
+            }
+        }
+        if !position.iter().chain(direction.iter()).chain(extents.iter()).all(|v| v.is_finite()) {
+            return Err(format!("AI area {area_index} contains non-finite coordinates"));
+        }
+        areas.push(PendingArea { area_type, position, direction, extents, group_type, init, controller, generators });
+    }
+
+    // Resource areas are parsed and consumed even though Populator currently
+    // renders NPC/monster templates only. Their format differs at v6 and v7.
+    for _ in 0..resource_count {
+        r.skip(20)?; // position and X/Z extents
+        let count = checked_count(r.i32()?, "resource generator", MAX_GENERATORS_PER_AREA)?;
+        r.skip(7)?; // init, auto-revive, valid-once, generator id
+        if version >= 6 { r.skip(3)?; } // compressed direction and radius
+        if version >= 7 { r.skip(8)?; } // controller id and max count
+        r.skip(count.checked_mul(20).ok_or("resource generator size overflow")?)?;
+    }
+
+    // Dynamic object record: v5 has no section; v6-8: 19 B, v9: 23 B,
+    // v10-11: 24 B. The compressed direction is deliberately not decoded as
+    // a yaw; treating its bytes as an angle would create incorrect rotation.
+    let dyn_stride = if version >= 10 { 24 } else if version >= 9 { 23 } else { 19 };
+    r.skip(dynamic_count.checked_mul(dyn_stride).ok_or("dynamic object size overflow")?)?;
+
+    let mut controller_active = HashMap::with_capacity(controller_count);
+    for _ in 0..controller_count {
+        let id = r.u32()?;
+        let _controller_id = r.i32()?;
+        r.skip(128)?;
+        let active = r.u8()? != 0;
+        let stride = if version >= 8 { 199 } else { 195 };
+        let already = 4 + 4 + 128 + 1;
+        r.skip(stride - already)?;
+        controller_active.insert(id, active);
+    }
+    if r.remaining() != 0 {
+        return Err(format!("npcgen.data v{version} has {} unexplained trailing bytes", r.remaining()));
+    }
+
+    let mut output = MapImport {
+        map_id: map_id.to_string(), npcgen_version: version, areas: ai_count,
+        generators: total_generators, ..Default::default()
+    };
+    for (area_index, area) in areas.into_iter().enumerate() {
+        let active = area.controller == 0
+            || controller_active.get(&(area.controller as u32)).copied().unwrap_or(true);
+        if !area.init || !active {
+            if !active { output.inactive_areas += 1; }
+            continue;
+        }
+        for (generator_index, generator) in area.generators.into_iter().enumerate() {
+            let count = if matches!(area.group_type, 1 | 2) && generator_index == 0 {
+                generator.count.min(1)
+            } else { generator.count };
+            let new_len = output.spawns.len().checked_add(count as usize).ok_or("spawn count overflow")?;
+            if new_len > MAX_OUTPUT_SPAWNS {
+                return Err(format!("map {map_id} exceeds the safe {MAX_OUTPUT_SPAWNS} spawn import limit"));
+            }
+            for instance in 0..count {
+                let seed = ((area_index as u64) << 32) ^ ((generator_index as u64) << 16) ^ instance as u64;
+                let mut position = position_in_area(area.position, area.extents, seed);
+                // Ground areas get their final height from the target client's
+                // terrain at runtime; box areas retain their sampled Y.
+                if area.area_type != 1 { position[1] = area.position[1]; }
+                position[1] += generator.ground_offset;
+                output.spawns.push(ImportedSpawn {
+                    template_id: generator.template_id, position, direction: area.direction,
+                    area_center: area.position, area_extents: area.extents,
+                    area_type: area.area_type, group_type: area.group_type,
+                    area_index: area_index as u32, generator_index: generator_index as u32,
+                    respawn_seconds: generator.refresh, dead_seconds: generator.dead_time,
+                    aggressive: generator.aggressive, path_id: generator.path_id,
+                    path_loop: generator.loop_type, path_runs: generator.speed_flag == 1,
+                    ground_offset: generator.ground_offset, water_offset: generator.water_offset,
+                    respawn_lower: generator.refresh_lower,
+                });
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Read and structurally validate the matching path.sev. The current runtime
+/// keeps route identifiers on the converted records; route playback is only
+/// enabled when a path table can be decoded without missing references.
+pub fn path_ids(bytes: &[u8]) -> Result<HashSet<i32>, String> {
+    if bytes.is_empty() { return Ok(HashSet::new()); }
+    let mut r = Reader::new(bytes);
+    let version = r.i32()?;
+    if !(0..=1).contains(&version) { return Err(format!("unsupported path.sev version {version}")); }
+    let curves = checked_count(r.i32()?, "path curve", MAX_AREAS)?;
+    let mut ids = HashSet::with_capacity(curves);
+    for _ in 0..curves {
+        let curve_version = r.u32()?;
+        let id = r.i32()?;
+        if curve_version >= 2 { r.skip(8)?; }
+        let points = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
+        r.skip(points.checked_mul(24).ok_or("path point size overflow")?)?;
+        let segments = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
+        r.skip(segments.checked_mul(44).ok_or("path segment size overflow")?)?;
+        if !ids.insert(id) { return Err(format!("path.sev contains duplicate curve id {id}")); }
+    }
+    if r.remaining() != 0 { return Err(format!("path.sev has {} trailing bytes", r.remaining())); }
+    Ok(ids)
+}
+
+fn safe_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() || label.len() > 40
+        || !label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+    {
+        return Err("release label must be 1–40 characters using letters, digits, spaces, '.', '-' or '_'".into());
+    }
+    Ok(label.to_string())
+}
+fn slug(label: &str) -> String {
+    label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
+}
+fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut maps = Vec::new();
+    let entries = fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let candidate = entry.path().join("npcgen.data");
+        if candidate.is_file() {
+            let id = entry.file_name().to_string_lossy().to_string();
+            maps.push((id, entry.path()));
+        }
+    }
+    maps.sort_by(|a,b| a.0.cmp(&b.0));
+    if maps.is_empty() {
+        // Some distributions pass config/<realm>/ as the selected root.
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+            let nested = entry.path().join("config");
+            if nested.is_dir() { maps.extend(discover_maps(&nested)?); }
+        }
+    }
+    if maps.is_empty() {
+        return Err(format!("no map folders containing npcgen.data were found under {}", root.display()));
+    }
+    Ok(maps)
+}
+
+/// Import all map-local npcgen.data files from a server config root. Every
+/// map is validated before any output is replaced, so a malformed dungeon
+/// cannot leave a half-imported release behind.
+pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Result<ImportReport, String> {
+    let label = safe_label(release_label)?;
+    let maps_found = discover_maps(root)?;
+    let mut maps = Vec::with_capacity(maps_found.len());
+    for (map_id, map_dir) in maps_found {
+        let npcgen_path = map_dir.join("npcgen.data");
+        let bytes = fs::read(&npcgen_path).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
+        let mut parsed = parse_npcgen(&bytes, &map_id)
+            .map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
+        let path_path = map_dir.join("path.sev");
+        if path_path.exists() {
+            let path_bytes = fs::read(&path_path).map_err(|e| format!("{}: {e}", path_path.display()))?;
+            let ids = path_ids(&path_bytes).map_err(|e| format!("{}: {e}", path_path.display()))?;
+            let mut missing = HashSet::new();
+            for spawn in &parsed.spawns {
+                if spawn.path_id >= 0 && !ids.contains(&spawn.path_id) { missing.insert(spawn.path_id); }
+            }
+            parsed.missing_paths = missing.into_iter().collect();
+            parsed.missing_paths.sort_unstable();
+        } else {
+            let mut missing = HashSet::new();
+            for spawn in &parsed.spawns { if spawn.path_id >= 0 { missing.insert(spawn.path_id); } }
+            parsed.missing_paths = missing.into_iter().collect();
+            parsed.missing_paths.sort_unstable();
+        }
+        maps.push(parsed);
+    }
+
+    let destination = output_root.join(slug(&label));
+    let staging = output_root.join(format!(".{}-importing", slug(&label)));
+    if staging.exists() { fs::remove_dir_all(&staging).map_err(|e| e.to_string())?; }
+    fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let write_result = (|| -> Result<(), String> {
+        for map in &maps {
+            let dir = staging.join(&map.map_id);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            write_map(&dir.join("placements.pwp"), map)?;
+            let mut metadata = format!(
+                "release={}\nnpcgen_format={}\nareas={}\ngenerators={}\nspawns={}\ninactive_areas={}\nmissing_paths={}\n",
+                label, map.npcgen_version, map.areas, map.generators, map.spawns.len(),
+                map.inactive_areas, map.missing_paths.len()
+            );
+            for id in &map.missing_paths { metadata.push_str(&format!("missing_path={id}\n")); }
+            fs::write(dir.join("metadata.txt"), metadata).map_err(|e| e.to_string())?;
+        }
+        fs::write(staging.join("release.txt"), format!("release={label}\nmaps={}\n", maps.len()))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if destination.exists() { fs::remove_dir_all(&destination).map_err(|e| e.to_string())?; }
+    fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))?;
+    Ok(ImportReport { release_label: label, config_root: root.to_path_buf(), maps, output_dir: destination })
+}
+
+fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(16 + map.spawns.len() * 88);
+    bytes.extend_from_slice(DATA_MAGIC);
+    bytes.extend_from_slice(&map.npcgen_version.to_le_bytes());
+    bytes.extend_from_slice(&(map.spawns.len() as u64).to_le_bytes());
+    for s in &map.spawns {
+        bytes.extend_from_slice(&s.template_id.to_le_bytes());
+        for value in s.position.iter().chain(s.direction.iter()).chain(s.area_center.iter()).chain(s.area_extents.iter()) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&s.area_type.to_le_bytes());
+        bytes.extend_from_slice(&s.group_type.to_le_bytes());
+        bytes.extend_from_slice(&s.area_index.to_le_bytes());
+        bytes.extend_from_slice(&s.generator_index.to_le_bytes());
+        bytes.extend_from_slice(&s.respawn_seconds.to_le_bytes());
+        bytes.extend_from_slice(&s.dead_seconds.to_le_bytes());
+        bytes.extend_from_slice(&s.aggressive.to_le_bytes());
+        bytes.extend_from_slice(&s.path_id.to_le_bytes());
+        bytes.extend_from_slice(&s.path_loop.to_le_bytes());
+        bytes.push(u8::from(s.path_runs));
+        bytes.extend_from_slice(&s.ground_offset.to_le_bytes());
+        bytes.extend_from_slice(&s.water_offset.to_le_bytes());
+        bytes.extend_from_slice(&s.respawn_lower.to_le_bytes());
+    }
+    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Read a converted map file. Exact length checks reject truncated, corrupt,
+/// or incompatible files rather than shifting subsequent fields.
+pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>), String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut r = Reader::new(&bytes);
+    if r.take(8)? != DATA_MAGIC { return Err(format!("{} is not a Populator placement file", path.display())); }
+    let version = r.u32()?;
+    let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
+    if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
+    const RECORD_SIZE: usize = 4 + 12*4 + 4*2 + 4*6 + 1 + 4*3;
+    let expected = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
+    if expected != bytes.len() { return Err(format!("{} has {} bytes; expected {expected}", path.display(), bytes.len())); }
+    let mut spawns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let template_id = r.u32()?;
+        let position = r.vec3()?;
+        let direction = r.vec3()?;
+        let area_center = r.vec3()?;
+        let area_extents = r.vec3()?;
+        let area_type = r.i32()?;
+        let group_type = r.i32()?;
+        let area_index = r.u32()?;
+        let generator_index = r.u32()?;
+        let respawn_seconds = r.i32()?;
+        let dead_seconds = r.i32()?;
+        let aggressive = r.u32()?;
+        let path_id = r.i32()?;
+        let path_loop = r.i32()?;
+        let path_runs = r.u8()? != 0;
+        let ground_offset = r.f32()?;
+        let water_offset = r.f32()?;
+        let respawn_lower = r.i32()?;
+        if template_id == 0 || !position.iter().chain(direction.iter()).chain(area_center.iter()).chain(area_extents.iter()).all(|v| v.is_finite()) {
+            return Err(format!("{} contains an invalid placement record", path.display()));
+        }
+        spawns.push(ImportedSpawn { template_id, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
+    }
+    if r.remaining() != 0 { return Err(format!("{} has trailing data", path.display())); }
+    Ok((version, spawns))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn empty_npcgen(version: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&version.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        if version >= 6 { b.extend_from_slice(&0i32.to_le_bytes()); }
+        if version >= 7 { b.extend_from_slice(&0i32.to_le_bytes()); }
+        b
+    }
+    #[test]
+    fn accepts_all_supported_npcgen_headers_without_confusing_release_version() {
+        for version in 5..=11 {
+            let parsed = parse_npcgen(&empty_npcgen(version), "world").unwrap();
+            assert_eq!(parsed.npcgen_version, version);
+            assert!(parsed.spawns.is_empty());
+        }
+    }
+    #[test]
+    fn rejects_unknown_versions_and_trailing_bytes() {
+        assert!(parse_npcgen(&empty_npcgen(12), "world").is_err());
+        let mut bytes = empty_npcgen(7);
+        bytes.push(0);
+        assert!(parse_npcgen(&bytes, "world").is_err());
+    }
+    #[test]
+    fn positions_are_stable_and_spread_inside_extents() {
+        let center = [100., 20., -50.];
+        let ext = [20., 10., 40.];
+        let a = position_in_area(center, ext, 123);
+        assert_eq!(a, position_in_area(center, ext, 123));
+        assert!((90.0..=110.0).contains(&a[0]));
+        assert!((15.0..=25.0).contains(&a[1]));
+        assert!((-70.0..=-30.0).contains(&a[2]));
+    }
+}
