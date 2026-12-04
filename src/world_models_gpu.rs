@@ -383,10 +383,7 @@ impl TexturePool {
         Some((texture, alpha))
     }
 
-    fn owns(
-        &self,
-        texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
-    ) -> bool {
+    fn owns(&self, texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>) -> bool {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1047,7 +1044,9 @@ impl World {
             // beyond both caches indicate a live draw (or another live world).
             let mut local_refs = HashMap::<usize, usize>::new();
             for (texture, _) in self.textures.values() {
-                *local_refs.entry(std::sync::Arc::as_ptr(texture) as usize).or_default() += 1;
+                *local_refs
+                    .entry(std::sync::Arc::as_ptr(texture) as usize)
+                    .or_default() += 1;
             }
             let content_textures = std::sync::Arc::clone(&self.content_textures);
             self.textures.retain(|_, (texture, _)| {
