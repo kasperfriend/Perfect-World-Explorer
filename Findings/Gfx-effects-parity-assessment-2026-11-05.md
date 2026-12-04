@@ -876,6 +876,9 @@ sibling stay unbound in the viewer: an emitter that should follow a sprite is
 spawned at its own origin instead, which is the largest remaining behavioural
 difference and the one most likely to be visible.
 
+**Superseded by the later animated-player implementation in this repository.** `Player::new` now resolves `BindEle` after all sibling elements are constructed, and the runtime uses the target's stored placement for the follower basis. It also stops the follower when the target ends. Tests cover bound placement, an absent target, target completion and mutual bindings; the corpus test `corpus_bind_names_resolve` asserts 968 authored names and 967 resolved siblings (one absent target). The attach-direction uncertainty above is a dated reverse-engineering limitation, not a remaining viewer defect. The earlier 772/196 figures are retained as the corpus measurement recorded by this report, not as current implementation coverage.
+
+
 Two traps worth recording for the next dig. The parser's format strings live in
 `.data` and are reached through arrays of pointers, so a key's string has **no
 direct cross-reference** — find the array by scanning the image for words equal
