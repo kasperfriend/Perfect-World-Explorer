@@ -1880,7 +1880,7 @@ mod tests {
             variant,
             "CHARRACTER_CLASS_CONFIG",
             &[
-                ("character_class_id", TestValue::Int(i64::from(Class::Blademaster.index()))),
+                ("character_class_id", TestValue::Int(Class::Blademaster.index() as i64)),
                 ("walk_speed", TestValue::Float(1.25)),
                 ("run_speed", TestValue::Float(5.25)),
                 ("swim_speed", TestValue::Float(3.0)),
