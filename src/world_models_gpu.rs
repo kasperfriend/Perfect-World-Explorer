@@ -90,6 +90,8 @@ struct SlotPose {
 
 struct Slot {
     draw: Option<Draw>,
+    /// Changes when an alpha-bound-bearing Draw is installed or replaced.
+    draw_generation: u64,
     failed: bool,
     transform: Result<glam::Mat4, String>,
     /// Last evaluated pose, reused by every pass of the same frame.
@@ -509,6 +511,11 @@ pub struct World {
     frustum: Option<[[f32; 4]; 6]>,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
     scratch_failures: Vec<(usize, String)>,
+    /// Exact inputs that determine alpha ordering; retained so a static view
+    /// does not repeat the insertion-sort walk across every alpha mesh.
+    alpha_key: Vec<u64>,
+    alpha_key_cached: Vec<u64>,
+    alpha_cached_missing_bounds: usize,
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
@@ -615,6 +622,7 @@ impl World {
             .iter()
             .map(|i| Slot {
                 draw: None,
+                draw_generation: 0,
                 failed: false,
                 transform: crate::world_models::transform(&i.placement),
                 posed: None,
@@ -662,6 +670,9 @@ impl World {
             frustum: None,
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
+            alpha_key: Vec::new(),
+            alpha_key_cached: Vec::new(),
+            alpha_cached_missing_bounds: 0,
             pose_culling: false,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
@@ -1893,32 +1904,61 @@ impl World {
     /// priority weights of the original insertion routine were not recovered, so
     /// they stay zero and the comparison falls through to distance.
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
+        self.alpha_key.clear();
+        self.alpha_key.extend(eye.map(f32::to_bits).map(u64::from));
+        let mut invisible = 0usize;
+        let mut unready = 0usize;
+        for (slot_index, entry) in self.slots.iter().enumerate() {
+            self.alpha_key.push(slot_index as u64);
+            self.alpha_key.push(u64::from(entry.visible));
+            self.alpha_key.push(entry.draw_generation);
+            self.alpha_key.push(u64::from(entry.draw.is_some()));
+            match &entry.transform {
+                Ok(transform) => {
+                    self.alpha_key.push(1);
+                    self.alpha_key.extend(
+                        transform.to_cols_array().into_iter().map(|value| u64::from(value.to_bits())),
+                    );
+                }
+                Err(_) => self.alpha_key.push(0),
+            }
+            if !entry.visible {
+                invisible += 1;
+            } else if entry.draw.is_none() || entry.transform.is_err() {
+                unready += 1;
+            }
+        }
+        self.counters
+            .alpha_invisible_skips
+            .fetch_add(invisible, Ordering::Relaxed);
+        self.counters
+            .alpha_unready_skips
+            .fetch_add(unready, Ordering::Relaxed);
+
+        if self.alpha_key == self.alpha_key_cached {
+            self.counters.alpha_missing_bounds_skips.fetch_add(
+                self.alpha_cached_missing_bounds,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
+        let mut missing_bounds = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             if !entry.visible {
-                self.counters
-                    .alpha_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let Some(draw) = &entry.draw else {
-                self.counters
-                    .alpha_unready_skips
-                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             let Ok(transform) = &entry.transform else {
-                self.counters
-                    .alpha_unready_skips
-                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             for &mesh in draw.alpha_meshes() {
                 let Some((min, max)) = draw.mesh_bounds(mesh) else {
-                    self.counters
-                        .alpha_missing_bounds_skips
-                        .fetch_add(1, Ordering::Relaxed);
+                    missing_bounds += 1;
                     continue;
                 };
                 match model_queue::alpha_corner_distance(
@@ -1962,6 +2002,17 @@ impl World {
                 entry.draw = None;
             }
             self.alpha.retain(|candidate| candidate.slot != *slot);
+        }
+        self.alpha_cached_missing_bounds = missing_bounds;
+        self.counters
+            .alpha_missing_bounds_skips
+            .fetch_add(missing_bounds, Ordering::Relaxed);
+        if self.scratch_failures.is_empty() {
+            std::mem::swap(&mut self.alpha_key, &mut self.alpha_key_cached);
+        } else {
+            // A failed slot was removed during this pass; rebuild against the
+            // updated slot state on the next call instead of caching stale input.
+            self.alpha_key_cached.clear();
         }
     }
     /// Include dependency failures in the UI; never count a skipped asset ready.
@@ -2278,6 +2329,7 @@ fn draw_one(
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
+    slot.draw_generation = slot.draw_generation.wrapping_add(1);
     Ok(())
 }
 
