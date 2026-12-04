@@ -658,14 +658,19 @@ impl Catalog {
         self.monsters.iter().find(|item| item.id == id)
     }
     pub fn speeds(&self, class: Class) -> Option<ClassSpeeds> {
-        Some(self.class_speeds.get(&class).copied().unwrap_or(ClassSpeeds {
-            // ponytail: clients without a decoded speed table use conservative
-            // common movement defaults until their native table is understood.
-            walk: 1.5,
-            run: 5.5,
-            swim: 3.0,
-            fly: 5.0,
-        }))
+        Some(
+            self.class_speeds
+                .get(&class)
+                .copied()
+                .unwrap_or(ClassSpeeds {
+                    // ponytail: clients without a decoded speed table use conservative
+                    // common movement defaults until their native table is understood.
+                    walk: 1.5,
+                    run: 5.5,
+                    swim: 3.0,
+                    fly: 5.0,
+                }),
+        )
     }
     pub fn flight_options(&self, class: Class) -> Vec<&FlightItem> {
         let mut items: Vec<_> = self
@@ -1260,7 +1265,10 @@ mod tests {
             (Class::Stormbringer, 11, "月仙男"),
         ] {
             assert_eq!(class.index(), index);
-            assert_eq!(class.default_ini(Gender::Male), format!("userdata/character/character{index}0.ini"));
+            assert_eq!(
+                class.default_ini(Gender::Male),
+                format!("userdata/character/character{index}0.ini")
+            );
             assert_eq!(
                 class.body_model(Gender::Male),
                 format!("models/players/形象/{folder}/躯干/{folder}.ecm")
