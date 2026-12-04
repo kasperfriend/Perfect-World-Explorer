@@ -1867,12 +1867,11 @@ impl Player {
             })
     }
 
-    /// Restart the clock, which is what the client does when a looping root runs
-    /// out and starts again. Everything an element has accumulated survives —
-    /// live particles, ribbon history, the noise a fractal strip is half way
-    /// through — except the state `ResetLoopEnd` clears; see `reset_at_loop_end`,
-    /// which also records what is still unresolved about the three other classes
-    /// that override the same client hook.
+    /// Restart the whole root clock. Runtime state survives unless the element's
+    /// `ResetLoopEnd` hook explicitly clears it: element-152 trail history and
+    /// eligible base-class texture animation are rewound; live particles and
+    /// ribbon history are retained. The class-specific overrides that remain
+    /// unresolved are documented beside `reset_at_loop_end`.
     pub fn reset(&mut self) {
         self.time = 0.;
         self.finished = false;
@@ -12640,10 +12639,7 @@ mod tests {
                 .replace("TimeSpan: -1", "TimeSpan: 100")
                 .replace(
                     "TexInterval: 50",
-                    &format!(
-                        "TexInterval: 50\r\nResetLoopEnd: {}",
-                        reset as u8
-                    ),
+                    &format!("TexInterval: 50\\r\\nResetLoopEnd: {}", reset as u8),
                 );
             let mut player = build(&(header37(1) + &source));
             step(&mut player, 60.);
@@ -12675,13 +12671,31 @@ mod tests {
         let mut common = Common::default();
         common.tex_row = 2;
         common.tex_col = 2;
-        assert!(!base_texture_animation_rewinds(&element_with_common(100, common.clone())));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            100,
+            common.clone()
+        )));
         common.reset_loop_end = true;
-        assert!(base_texture_animation_rewinds(&element_with_common(100, common.clone())));
-        assert!(base_texture_animation_rewinds(&element_with_common(152, common.clone())));
-        assert!(!base_texture_animation_rewinds(&element_with_common(110, common.clone())));
-        assert!(!base_texture_animation_rewinds(&element_with_common(120, common.clone())));
-        assert!(!base_texture_animation_rewinds(&element_with_common(200, common.clone())));
+        assert!(base_texture_animation_rewinds(&element_with_common(
+            100,
+            common.clone()
+        )));
+        assert!(base_texture_animation_rewinds(&element_with_common(
+            152,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            110,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            120,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            200,
+            common.clone()
+        )));
 
         common.tex_row = 1;
         common.tex_col = 1;
