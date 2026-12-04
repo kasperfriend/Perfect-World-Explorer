@@ -193,11 +193,6 @@ struct O { @builtin(position) pos:vec4<f32>, @location(0) world:vec3<f32>, @loca
  return vec4<f32>(1.,1.,1.,clamp((e.params.x-i.world.y)*e.params.y,0.,1.));
 }
 "#;
-/// Water views are sampled by normalized UVs from the full-resolution surface.
-pub(crate) fn half_resolution_extent(width: u32, height: u32) -> (u32, u32) {
-    (width.max(1).div_ceil(2), height.max(1).div_ceil(2))
-}
-
 struct Targets {
     reflection: crate::mem_stats::TrackedGpuTexture,
     refraction: crate::mem_stats::TrackedGpuTexture,
@@ -208,9 +203,6 @@ struct Targets {
     width: u32,
     height: u32,
     bind: wgpu::BindGroup,
-    /// Uses the scene view for both water color slots so it can be bound while
-    /// the refraction texture itself is the downsample render attachment.
-    downsample_bind: wgpu::BindGroup,
 }
 /// The largest `|x|` or `|z|` a decoded texel of the water normal map holds,
 /// where a decoded component is `texel * 2 - 1`.
@@ -238,21 +230,193 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
     extent.clamp(0., 1.)
 }
 
+const WATER_NORMAL_POOL_BUDGET: u64 = 128 * 1024 * 1024;
+
+struct WaterNormalPoolEntry {
+    texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    bytes: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct WaterNormalPoolState {
+    entries: std::collections::HashMap<[u8; 32], WaterNormalPoolEntry>,
+    lru: std::collections::BTreeSet<(u64, [u8; 32])>,
+    bytes: u64,
+    clock: u64,
+}
+
+#[derive(Default)]
+pub struct WaterNormalPool {
+    state: std::sync::Mutex<WaterNormalPoolState>,
+}
+
+fn normal_texture_key(frames: &[Vec<image::RgbaImage>]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"PWE-water-normal-array-v1");
+    digest.update((frames.len() as u64).to_le_bytes());
+    for levels in frames {
+        digest.update((levels.len() as u64).to_le_bytes());
+        for image in levels {
+            let (width, height) = image.dimensions();
+            digest.update(width.to_le_bytes());
+            digest.update(height.to_le_bytes());
+            digest.update(image.as_raw());
+        }
+    }
+    digest.finalize().into()
+}
+
+impl WaterNormalPool {
+    fn get(&self, key: &[u8; 32]) -> Option<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        let (previous, texture) = {
+            let entry = state.entries.get(key)?;
+            (entry.last_used, std::sync::Arc::clone(&entry.texture))
+        };
+        state.lru.remove(&(previous, *key));
+        if let Some(entry) = state.entries.get_mut(key) {
+            entry.last_used = clock;
+        }
+        state.lru.insert((clock, *key));
+        Some(texture)
+    }
+
+    fn get_or_create(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frames: &[Vec<image::RgbaImage>],
+    ) -> std::sync::Arc<crate::mem_stats::TrackedGpuTexture> {
+        let key = normal_texture_key(frames);
+        if let Some(texture) = self.get(&key) {
+            return texture;
+        }
+
+        let (width, height) = frames[0][0].dimensions();
+        let texture = std::sync::Arc::new(crate::mem_stats::TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("client water normals"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: frames.len() as u32,
+                },
+                mip_level_count: frames[0].len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+            crate::mem_stats::Category::ModelTexture,
+        ));
+        for (layer, levels) in frames.iter().enumerate() {
+            for (mip_level, image) in levels.iter().enumerate() {
+                let (mip_width, mip_height) = image.dimensions();
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &texture,
+                        mip_level: mip_level as u32,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    image.as_raw(),
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mip_width * 4),
+                        rows_per_image: Some(mip_height),
+                    },
+                    wgpu::Extent3d {
+                        width: mip_width,
+                        height: mip_height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        let size = texture.size();
+        let bytes = crate::mem_stats::texture_allocation_bytes(
+            texture.format(),
+            size.width,
+            size.height,
+            size.depth_or_array_layers,
+            texture.mip_level_count(),
+            texture.sample_count(),
+        );
+        if bytes == 0 || bytes > WATER_NORMAL_POOL_BUDGET {
+            return texture;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.entries.get(&key) {
+            return std::sync::Arc::clone(&entry.texture);
+        }
+        while state.bytes.saturating_add(bytes) > WATER_NORMAL_POOL_BUDGET {
+            let Some((last_used, oldest)) = state.lru.iter().next().copied() else {
+                break;
+            };
+            state.lru.remove(&(last_used, oldest));
+            if let Some(entry) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(entry.bytes);
+            }
+        }
+        state.clock = state.clock.wrapping_add(1);
+        let last_used = state.clock;
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.lru.insert((last_used, key));
+        state.entries.insert(
+            key,
+            WaterNormalPoolEntry {
+                texture: std::sync::Arc::clone(&texture),
+                bytes,
+                last_used,
+            },
+        );
+        texture
+    }
+}
+
+pub struct WaterGpuShared {
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    screen_sampler: std::sync::Arc<wgpu::Sampler>,
+    tile_sampler: std::sync::Arc<wgpu::Sampler>,
+    water_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    blit_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    edge_layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    edge_near: std::sync::Arc<wgpu::RenderPipeline>,
+    edge_far: std::sync::Arc<wgpu::RenderPipeline>,
+    normal_pool: std::sync::Arc<WaterNormalPool>,
+}
+
 pub struct WaterGpu {
-    layout: wgpu::BindGroupLayout,
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
-    last_uniform: std::cell::Cell<Option<WaterUniform>>,
-    normal: crate::mem_stats::TrackedGpuTexture,
-    screen_sampler: wgpu::Sampler,
-    tile_sampler: wgpu::Sampler,
+    normal: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    screen_sampler: std::sync::Arc<wgpu::Sampler>,
+    tile_sampler: std::sync::Arc<wgpu::Sampler>,
     targets: Targets,
-    water_pipeline: wgpu::RenderPipeline,
-    blit_pipeline: wgpu::RenderPipeline,
+    water_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    blit_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     edge_uniform: crate::mem_stats::TrackedGpuBuffer,
-    last_edge_uniform: std::cell::Cell<Option<EdgeUniform>>,
     edge_bind: wgpu::BindGroup,
-    edge_near: wgpu::RenderPipeline,
-    edge_far: wgpu::RenderPipeline,
+    edge_near: std::sync::Arc<wgpu::RenderPipeline>,
+    edge_far: std::sync::Arc<wgpu::RenderPipeline>,
+    shared: std::sync::Arc<WaterGpuShared>,
     format: wgpu::TextureFormat,
     /// Largest `|x|` or `|z|` in the loaded normal map, decoded as the shader
     /// decodes it. The scissor for the reflection and refraction renders is sized
@@ -317,6 +481,19 @@ impl WaterGpu {
         frames: &[Vec<image::RgbaImage>],
         has_water: bool,
     ) -> Self {
+        Self::new_for_map_with_shared(device, queue, format, w, h, frames, has_water, None)
+    }
+
+    pub fn new_for_map_with_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        frames: &[Vec<image::RgbaImage>],
+        has_water: bool,
+        shared: Option<std::sync::Arc<WaterGpuShared>>,
+    ) -> Self {
         let (tw, th) = if has_water { (w, h) } else { (1, 1) };
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -335,56 +512,16 @@ impl WaterGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        // A renderer created before the shared device resources exist gets
+        // its own empty pool. Subsequent maps clone the shared pool explicitly.
+        let normal_pool = match shared.as_ref() {
+            Some(shared) => std::sync::Arc::clone(&shared.normal_pool),
+            None => std::sync::Arc::new(WaterNormalPool::default()),
+        };
         let normal = if has_water {
-            let (nw, nh) = frames[0][0].dimensions();
-            let normal = crate::mem_stats::TrackedGpuTexture::estimated(
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("client water normals"),
-                    size: wgpu::Extent3d {
-                        width: nw,
-                        height: nh,
-                        depth_or_array_layers: frames.len() as u32,
-                    },
-                    mip_level_count: frames[0].len() as u32,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                }),
-                crate::mem_stats::Category::ModelTexture,
-            );
-            for (i, levels) in frames.iter().enumerate() {
-                for (level, img) in levels.iter().enumerate() {
-                    let (mw, mh) = img.dimensions();
-                    queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture: &normal,
-                            mip_level: level as u32,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: i as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        img.as_raw(),
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(mw * 4),
-                            rows_per_image: Some(mh),
-                        },
-                        wgpu::Extent3d {
-                            width: mw,
-                            height: mh,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            }
-            normal
+            normal_pool.get_or_create(device, queue, frames)
         } else {
-            crate::mem_stats::TrackedGpuTexture::estimated(
+            std::sync::Arc::new(crate::mem_stats::TrackedGpuTexture::estimated(
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("client water normals (dry map dummy)"),
                     size: wgpu::Extent3d {
@@ -400,177 +537,280 @@ impl WaterGpu {
                     view_formats: &[],
                 }),
                 crate::mem_stats::Category::ModelTexture,
+            ))
+        };
+        let screen_sampler = if let Some(shared) = shared.as_ref() {
+            std::sync::Arc::clone(&shared.screen_sampler)
+        } else {
+            std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }))
+        };
+        let tile_sampler = if let Some(shared) = shared.as_ref() {
+            std::sync::Arc::clone(&shared.tile_sampler)
+        } else {
+            std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }))
+        };
+        let layout = if let Some(shared) = shared.as_ref() {
+            std::sync::Arc::clone(&shared.layout)
+        } else {
+            std::sync::Arc::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("water bindings"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 8,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2Array,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 6,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 7,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                    ],
+                }),
             )
         };
-        let screen_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("water bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let (water_pipeline, blit_pipeline, edge_layout, edge_near, edge_far) = if let Some(
+            shared,
+        ) =
+            shared.as_ref()
+        {
+            (
+                std::sync::Arc::clone(&shared.water_pipeline),
+                std::sync::Arc::clone(&shared.blit_pipeline),
+                std::sync::Arc::clone(&shared.edge_layout),
+                std::sync::Arc::clone(&shared.edge_near),
+                std::sync::Arc::clone(&shared.edge_far),
+            )
+        } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("experimental water"),
+                source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water pipeline layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
+            let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water shading"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "water_vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "water_fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water background"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "blit_vs",
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "blit_fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+            });
+            // The water edge alpha layout/pipelines are format-independent.
+            let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("water edge layout"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                },
+            ));
+            let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("client water edge shader"),
+                source: wgpu::ShaderSource::Wgsl(EDGE_SHADER.into()),
+            });
+            let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("water edge pipeline layout"),
+                bind_group_layouts: &[&edge_layout],
+                push_constant_ranges: &[],
+            });
+            let make_edge = |stride, entry| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("terrain water edge alpha"),
+                    layout: Some(&edge_pl),
+                    vertex: wgpu::VertexState {
+                        module: &edge_shader,
+                        entry_point: entry,
+                        buffers: &[wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            }],
+                        }],
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    fragment: Some(wgpu::FragmentState {
+                        module: &edge_shader,
+                        entry_point: "fs",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALPHA,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("experimental water"),
-            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("water pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
-        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("water shading"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "water_vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "water_fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("water background"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "blit_vs",
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "blit_fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-        });
-        // The client renders water_edge_vs/ps into only the refraction
-        // target's alpha channel, preserving the previously rendered RGB.
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: false,
+                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview: None,
+                })
+            };
+            let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
+            let edge_far = make_edge(16, "far_vs");
+            (
+                std::sync::Arc::new(water_pipeline),
+                std::sync::Arc::new(blit_pipeline),
+                edge_layout,
+                std::sync::Arc::new(edge_near),
+                std::sync::Arc::new(edge_far),
+            )
+        };
+        // Edge uniforms/bind groups are map-specific even though the binding
+        // layout and pipelines are shared at device lifetime.
         let edge_uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("water edge uniforms"),
@@ -583,19 +823,6 @@ impl WaterGpu {
             }),
             crate::mem_stats::Category::Other,
         );
-        let edge_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("water edge layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
         let edge_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water edge bind"),
             layout: &edge_layout,
@@ -604,58 +831,6 @@ impl WaterGpu {
                 resource: edge_uniform.as_entire_binding(),
             }],
         });
-        let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("client water edge shader"),
-            source: wgpu::ShaderSource::Wgsl(EDGE_SHADER.into()),
-        });
-        let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("water edge pipeline layout"),
-            bind_group_layouts: &[&edge_layout],
-            push_constant_ranges: &[],
-        });
-        let make_edge = |stride, entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("terrain water edge alpha"),
-                layout: Some(&edge_pl),
-                vertex: wgpu::VertexState {
-                    module: &edge_shader,
-                    entry_point: entry,
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: stride,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 0,
-                            shader_location: 0,
-                        }],
-                    }],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &edge_shader,
-                    entry_point: "fs",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALPHA,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-            })
-        };
-        let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
-        let edge_far = make_edge(16, "far_vs");
         let reflections_enabled = true;
         let targets = Self::targets(
             device,
@@ -669,10 +844,22 @@ impl WaterGpu {
             &screen_sampler,
             &tile_sampler,
         );
+        let shared = shared.unwrap_or_else(|| {
+            std::sync::Arc::new(WaterGpuShared {
+                layout: std::sync::Arc::clone(&layout),
+                screen_sampler: std::sync::Arc::clone(&screen_sampler),
+                tile_sampler: std::sync::Arc::clone(&tile_sampler),
+                water_pipeline: std::sync::Arc::clone(&water_pipeline),
+                blit_pipeline: std::sync::Arc::clone(&blit_pipeline),
+                edge_layout: std::sync::Arc::clone(&edge_layout),
+                edge_near: std::sync::Arc::clone(&edge_near),
+                edge_far: std::sync::Arc::clone(&edge_far),
+                normal_pool: std::sync::Arc::clone(&normal_pool),
+            })
+        });
         Self {
             layout,
             uniform,
-            last_uniform: std::cell::Cell::new(None),
             normal,
             screen_sampler,
             tile_sampler,
@@ -680,7 +867,6 @@ impl WaterGpu {
             water_pipeline,
             blit_pipeline,
             edge_uniform,
-            last_edge_uniform: std::cell::Cell::new(None),
             edge_bind,
             edge_near,
             edge_far,
@@ -688,8 +874,14 @@ impl WaterGpu {
             normal_extent: normal_extent(frames),
             has_water,
             reflections_enabled,
+            shared,
         }
     }
+
+    pub fn shared_pipelines(&self) -> std::sync::Arc<WaterGpuShared> {
+        std::sync::Arc::clone(&self.shared)
+    }
+
     fn targets(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -702,19 +894,12 @@ impl WaterGpu {
         screen: &wgpu::Sampler,
         tile: &wgpu::Sampler,
     ) -> Targets {
-        let (half_w, half_h) = half_resolution_extent(w, h);
-        let (rw, rh) = if reflections {
-            (half_w, half_h)
-        } else {
-            (1, 1)
-        };
+        let (rw, rh) = if reflections { (w, h) } else { (1, 1) };
         let reflection = color(device, format, rw, rh);
-        let refraction = color(device, format, half_w, half_h);
+        let refraction = color(device, format, w, h);
         let scene = color(device, format, w, h);
-        // Refraction also uses this depth attachment, even when the optional
-        // reflection texture is 1x1. Keep the shared depth target half-sized.
         let reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
-            super::gpu::depth(device, half_w, half_h),
+            super::gpu::depth(device, rw, rh),
             crate::mem_stats::Category::RenderTarget,
         );
         let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(
@@ -766,50 +951,6 @@ impl WaterGpu {
         let reflect_view = reflection.create_view(&raw_view);
         let refract_view = refraction.create_view(&raw_view);
         let scene_view = scene.create_view(&raw_view);
-        let downsample_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("water scene downsample"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                // The blit shader samples only scene_color; binding the scene
-                // here instead of the refraction target avoids attachment aliasing.
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(screen),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(tile),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&sample_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&terrain_depth_view),
-                },
-            ],
-        });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
             layout,
@@ -862,7 +1003,6 @@ impl WaterGpu {
             width: w.max(1),
             height: h.max(1),
             bind,
-            downsample_bind,
         }
     }
     /// See [`normal_extent`]. Bounded to `0..1`.
@@ -870,9 +1010,9 @@ impl WaterGpu {
         self.normal_extent
     }
 
-    /// Toggle the optional half-resolution reflection color target.
-    /// When disabled on a water map, allocates only the reflection color at 1x1;
-    /// the shared half-resolution depth target remains for refraction rendering.
+    /// Toggle full-resolution water reflection color + depth targets.
+    /// When disabled on a water map, allocates `reflection` and `reflect_depth`
+    /// at `1x1` instead of `(w, h)`, reallocating lazily if re-enabled.
     pub fn set_reflections(&mut self, device: &wgpu::Device, w: u32, h: u32, enabled: bool) {
         if self.reflections_enabled == enabled {
             return;
@@ -881,11 +1021,12 @@ impl WaterGpu {
         if !self.has_water {
             return;
         }
-        let (half_w, half_h) = half_resolution_extent(w, h);
-        let (rw, rh) = if enabled { (half_w, half_h) } else { (1, 1) };
+        let (rw, rh) = if enabled { (w, h) } else { (1, 1) };
         self.targets.reflection = color(device, self.format, rw, rh);
-        // reflect_depth is shared with refraction, so it remains half-sized
-        // when the optional mirror texture is disabled.
+        self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
+            super::gpu::depth(device, rw, rh),
+            crate::mem_stats::Category::RenderTarget,
+        );
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
             ..Default::default()
@@ -993,27 +1134,26 @@ impl WaterGpu {
                 ..Default::default()
             })
     }
-    /// Downsample the full-resolution scene into the half-resolution refraction
-    /// target on frames that do not render a separate per-plane refraction pass.
     pub fn copy_scene_to_refraction(&self, e: &mut wgpu::CommandEncoder) {
-        let target = self.refraction();
-        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("downsample scene for water refraction"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(&self.blit_pipeline);
-        pass.set_bind_group(0, &self.targets.downsample_bind, &[]);
-        pass.draw(0..3, 0..1);
+        e.copy_texture_to_texture(
+            wgpu::ImageCopyTexture {
+                texture: &self.targets.scene,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyTexture {
+                texture: &self.targets.refraction,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.targets.width,
+                height: self.targets.height,
+                depth_or_array_layers: 1,
+            },
+        );
     }
     pub fn reflection(&self) -> wgpu::TextureView {
         self.targets.reflection.create_view(&Default::default())
@@ -1031,15 +1171,7 @@ impl WaterGpu {
     pub fn update(&self, queue: &wgpu::Queue, u: &WaterUniform) {
         let mut value = *u;
         value.animation[2] = if self.format.is_srgb() { 1. } else { 0. };
-        if self
-            .last_uniform
-            .get()
-            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(&value))
-        {
-            return;
-        }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&value));
-        self.last_uniform.set(Some(value));
     }
     pub fn copy_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
         e.copy_texture_to_texture(
@@ -1129,14 +1261,7 @@ impl WaterGpu {
             bounds,
             params: [plane, 1. / 0.66, 0., 0.],
         };
-        if !self
-            .last_edge_uniform
-            .get()
-            .is_some_and(|previous| bytemuck::bytes_of(&previous) == bytemuck::bytes_of(&params))
-        {
-            queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
-            self.last_edge_uniform.set(Some(params));
-        }
+        queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
         let target = self.refraction();
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1228,19 +1353,28 @@ impl WaterGpu {
 
 #[cfg(test)]
 mod animation_tests {
-    use super::{cell_base_uv, normal_offset_angle, normal_phase, refraction_fog_range};
+    use super::{
+        cell_base_uv, normal_offset_angle, normal_phase, normal_texture_key, refraction_fog_range,
+    };
+    #[test]
+    fn normal_array_cache_key_is_deterministic_and_covers_every_mip() {
+        let base = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 4]));
+        let mip = image::RgbaImage::from_pixel(2, 2, image::Rgba([5, 6, 7, 8]));
+        let frames = vec![
+            vec![base.clone(), mip.clone()],
+            vec![base.clone(), mip.clone()],
+        ];
+        assert_eq!(normal_texture_key(&frames), normal_texture_key(&frames));
+
+        let mut changed = frames.clone();
+        changed[1][1].put_pixel(0, 0, image::Rgba([9, 6, 7, 8]));
+        assert_ne!(normal_texture_key(&frames), normal_texture_key(&changed));
+    }
+
     /// The scissor that makes a reflection or refraction render cheap is sized
     /// from this number, so it has to be the decoded-component maximum the shader
     /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
     /// every frame and every mip.
-    #[test]
-    fn water_view_targets_use_ceil_half_resolution() {
-        assert_eq!(super::half_resolution_extent(3440, 1369), (1720, 685));
-        assert_eq!(super::half_resolution_extent(3441, 1368), (1721, 684));
-        assert_eq!(super::half_resolution_extent(1, 1), (1, 1));
-        assert_eq!(super::half_resolution_extent(0, 0), (1, 1));
-    }
-
     #[test]
     fn the_normal_extent_is_the_widest_component_the_shader_can_sample() {
         use image::RgbaImage;

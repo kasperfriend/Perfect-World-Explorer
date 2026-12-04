@@ -2,6 +2,163 @@
 //! removed for terrain (the terrain shader reads RGB only), while preserving
 //! every decoded RGB value in its four-colour block palette.
 
+/// One reusable 64 MiB upload buffer for terrain texture copies. Rows are
+/// padded to wgpu's 256-byte copy alignment, and batches are submitted before
+/// the fixed staging budget would be exceeded.
+pub struct TextureStager {
+    buffer: crate::mem_stats::TrackedGpuBuffer,
+    capacity: u64,
+    offset: u64,
+    /// Reused CPU row-padding storage; Queue::write_buffer copies it before
+    /// returning, so the same allocation can stage the next upload immediately.
+    scratch: Vec<u8>,
+    encoder: Option<wgpu::CommandEncoder>,
+}
+
+impl TextureStager {
+    pub const CAPACITY: u64 = 64 * 1024 * 1024;
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("persistent terrain texture staging buffer"),
+                    size: Self::CAPACITY,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            ),
+            capacity: Self::CAPACITY,
+            offset: 0,
+            scratch: Vec::new(),
+            encoder: None,
+        }
+    }
+
+    /// Stage one tightly-packed payload and encode its texture copy. Row and
+    /// row-count arguments are in texel-block units for compressed formats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        data: &[u8],
+        bytes_per_row: usize,
+        rows_per_image: usize,
+        mip_level: u32,
+        origin: wgpu::Origin3d,
+        extent: wgpu::Extent3d,
+    ) -> Result<(), String> {
+        if bytes_per_row == 0 || rows_per_image == 0 || extent.depth_or_array_layers == 0 {
+            return Err("invalid terrain texture staging layout".into());
+        }
+        let depth = extent.depth_or_array_layers as usize;
+        let source_layer = bytes_per_row
+            .checked_mul(rows_per_image)
+            .ok_or("terrain texture source row layout overflow")?;
+        let source_size = source_layer
+            .checked_mul(depth)
+            .ok_or("terrain texture source size overflow")?;
+        if data.len() != source_size {
+            return Err(format!(
+                "terrain texture source length mismatch: expected {source_size}, got {}",
+                data.len()
+            ));
+        }
+
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded_row = bytes_per_row
+            .checked_add(alignment - 1)
+            .ok_or("terrain texture row alignment overflow")?
+            / alignment
+            * alignment;
+        let padded_layer = padded_row
+            .checked_mul(rows_per_image)
+            .ok_or("terrain texture padded layer overflow")?;
+        let padded_size = padded_layer
+            .checked_mul(depth)
+            .ok_or("terrain texture padded size overflow")?;
+        if padded_size as u64 > self.capacity {
+            return Err(format!(
+                "one terrain texture copy needs {:.1} MiB; staging limit is {:.1} MiB",
+                padded_size as f64 / (1024. * 1024.),
+                self.capacity as f64 / (1024. * 1024.)
+            ));
+        }
+        if self.offset + padded_size as u64 > self.capacity {
+            self.flush(device, queue);
+        }
+
+        // Reuse the staging allocation without clearing bytes that the
+        // payload immediately overwrites. Only row padding must be initialized
+        // because wgpu copies the full 256-byte-aligned row pitch.
+        self.scratch.resize(padded_size, 0);
+        for layer in 0..depth {
+            for row in 0..rows_per_image {
+                let source = layer * source_layer + row * bytes_per_row;
+                let destination = layer * padded_layer + row * padded_row;
+                let row_end = destination + bytes_per_row;
+                let padded_end = destination + padded_row;
+                self.scratch[destination..row_end]
+                    .copy_from_slice(&data[source..source + bytes_per_row]);
+                self.scratch[row_end..padded_end].fill(0);
+            }
+        }
+        let offset = self.offset;
+        queue.write_buffer(&self.buffer, offset, &self.scratch);
+        let encoder = self.encoder.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("terrain texture upload batch"),
+            })
+        });
+        encoder.copy_buffer_to_texture(
+            wgpu::ImageCopyBuffer {
+                buffer: &self.buffer,
+                layout: wgpu::ImageDataLayout {
+                    offset,
+                    bytes_per_row: Some(
+                        u32::try_from(padded_row)
+                            .map_err(|_| "terrain padded row exceeds wgpu limits")?,
+                    ),
+                    rows_per_image: Some(
+                        u32::try_from(rows_per_image)
+                            .map_err(|_| "terrain rows per image exceeds wgpu limits")?,
+                    ),
+                },
+            },
+            wgpu::ImageCopyTexture {
+                texture,
+                mip_level,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            extent,
+        );
+        self.offset += padded_size as u64;
+        Ok(())
+    }
+
+    /// Submit one staging batch. This deliberately does not poll or wait:
+    /// a later batch may immediately reuse the same buffer, and queue ordering
+    /// keeps its writes behind the submitted copies.
+    pub fn flush(&mut self, _device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Some(encoder) = self.encoder.take() {
+            queue.submit(Some(encoder.finish()));
+            self.offset = 0;
+        }
+    }
+
+    /// Finish a complete upload set. Batches may have been submitted by write
+    /// as the 64 MiB staging budget filled; perform the only blocking poll after
+    /// the final batch, never between those batches.
+    pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.flush(device, queue);
+        device.poll(wgpu::Maintain::Wait);
+    }
+}
+
 /// Viewer colour layers tile without mirrored 2x2 motifs. Masks/lightmaps
 /// deliberately use a separate clamped sampler; authored mips stay intact.
 pub fn color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
@@ -132,7 +289,9 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn upload(
+    device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stager: &mut TextureStager,
     texture: &wgpu::Texture,
     source: &[u8],
     index: u32,
@@ -162,22 +321,18 @@ pub fn upload(
         let mip_bytes = payload
             .get(offset..end)
             .ok_or_else(|| format!("truncated terrain upload mip level {mip}"))?;
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture,
-                mip_level: mip,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: index,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+        stager.write(
+            device,
+            queue,
+            texture,
             mip_bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(row as u32),
-                rows_per_image: Some(blocks_y),
+            row,
+            blocks_y as usize,
+            mip,
+            wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: index,
             },
             wgpu::Extent3d {
                 // BC copies use physical block extents even for 2x2/1x1 mips.
@@ -185,7 +340,7 @@ pub fn upload(
                 height: blocks_y * 4,
                 depth_or_array_layers: 1,
             },
-        );
+        )?;
         offset = end;
     }
     Ok(())

@@ -578,7 +578,7 @@ fn main() {
     }
     let playback = model_playback::Playback::new(&asset, None).unwrap();
     let scene_assets = world_models::Assets {
-        assets: vec![asset],
+        assets: vec![asset.into()],
         instances: vec![world_models::Instance {
             placement: scene::SceneModel {
                 export_id: 1,

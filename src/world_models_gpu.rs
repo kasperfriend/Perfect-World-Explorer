@@ -10,15 +10,12 @@ use crate::{
     scene_lights::{DynamicLight, LightPublications, SceneLights, StaticGrid},
     world_models::Assets,
 };
+use sha2::Digest;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     path::Path,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Barrier, Mutex,
-    },
-    thread::JoinHandle,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 #[path = "terrain_cutoff.rs"]
 mod cutoff_residency;
@@ -28,13 +25,6 @@ const MODEL_EVENT_IDENTITY: u64 = 1 << 40;
 /// On-demand catalogue spawns. Scene effects take the low identities and model
 /// events take `1 << 40`, so a gallery spawn cannot collide with either.
 const CATALOG_EFFECT_IDENTITY: u64 = 3 << 40;
-/// Maximum first-time receiving-model draws initialized across all views in a frame.
-const MAX_NEW_MODEL_DRAWS_PER_FRAME: usize = 4;
-/// Small batches let workers balance models with different mesh/rig costs.
-const POSE_WORK_CHUNK: usize = 4;
-const MAX_MODEL_TEXTURE_UPLOADS_PER_FRAME: usize = 8;
-const MAX_MODEL_TEXTURE_UPLOAD_BYTES_PER_FRAME: u64 = 16 * 1024 * 1024;
-const MAX_READY_MODEL_TEXTURES: usize = 8;
 
 /// One light-producing owner installed from the scene or from a model event.
 struct Producer {
@@ -90,68 +80,17 @@ struct HookBinding {
     local: glam::Mat4,
 }
 
-/// This frame's evaluated skeleton pose and GPU pose records for one slot.
-/// Secondary views reuse the same palette so reflection/refraction never
-/// advance playback, re-sample a hook or repeat vertex skinning.
+/// This frame's pose and deformed meshes for one slot. Secondary views reuse
+/// it so reflection/refraction never advance playback or re-sample a hook.
 struct SlotPose {
     sample: Option<(usize, f32)>,
     pose: crate::skeleton_pose::Pose,
     meshes: Vec<crate::model_asset::PosedMesh>,
-    /// Exact posed world-space bounds cached once for static-model batching.
-    world_bounds: Option<([f32; 3], [f32; 3])>,
-}
-
-/// Conservative spatial group for broad-phase model frustum culling.
-/// The exact per-model sphere test remains authoritative after a cell passes.
-struct ModelCell {
-    min: [f32; 3],
-    max: [f32; 3],
-    slots: Vec<usize>,
-}
-
-/// Exact view inputs for the frame-local visibility cache. Each render view
-/// owns a distinct visible-slot result; an identical refraction frustum may
-/// reuse the immutable result without sharing the mutable active draw list.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct ModelVisibilityKey {
-    planes: [u32; 24],
-    has_frustum: bool,
-    bounds: [u32; 4],
-    has_bounds: bool,
-    keep_unbounded: bool,
-}
-
-fn model_visibility_key(
-    frustum: Option<[[f32; 4]; 6]>,
-    bounds: Option<[f32; 4]>,
-    keep_unbounded: bool,
-) -> ModelVisibilityKey {
-    let mut planes = [0; 24];
-    if let Some(frustum) = frustum {
-        for (destination, source) in planes.iter_mut().zip(frustum.iter().flatten()) {
-            *destination = source.to_bits();
-        }
-    }
-    let mut bounds_bits = [0; 4];
-    if let Some(bounds) = bounds {
-        for (destination, source) in bounds_bits.iter_mut().zip(bounds) {
-            *destination = source.to_bits();
-        }
-    }
-    ModelVisibilityKey {
-        planes,
-        has_frustum: frustum.is_some(),
-        bounds: bounds_bits,
-        has_bounds: bounds.is_some(),
-        keep_unbounded,
-    }
 }
 
 struct Slot {
     draw: Option<Draw>,
     failed: bool,
-    /// Prevents another first-time creation attempt in a secondary view this frame.
-    draw_attempt_frame: u64,
     transform: Result<glam::Mat4, String>,
     /// Last evaluated pose, reused by every pass of the same frame.
     posed: Option<Result<SlotPose, String>>,
@@ -160,14 +99,7 @@ struct Slot {
     /// next visible frame must rebuild its pose even if its sampled time repeats.
     pose_stale: bool,
     vertex_fog: Option<f32>,
-    /// Cache the point-light lookup across this frame's main/reflection/refraction views.
-    light_cache_revision: u64,
-    light_cache_night: u32,
-    light_cache_valid: bool,
-    light_cache: Option<crate::scene_lights::SceneLight>,
     visible: bool,
-    /// A later member of an adjacent opaque static-model instance batch.
-    instanced_member: bool,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -214,7 +146,6 @@ pub struct WorldModelStatus {
     pub draw_outside_bounds_skips: usize,
     pub draw_failed_skips: usize,
     pub draw_frustum_culls: usize,
-    pub draw_frustum_cell_culls: usize,
     pub draw_errors: usize,
     pub draw_invisible_skips: usize,
     pub alpha_invisible_skips: usize,
@@ -255,7 +186,6 @@ impl WorldModelStatus {
             + self.draw_outside_bounds_skips
             + self.draw_failed_skips
             + self.draw_frustum_culls
-            + self.draw_frustum_cell_culls
             + self.draw_invisible_skips
             + self.alpha_invisible_skips
             + self.alpha_unready_skips
@@ -304,463 +234,12 @@ struct AtomicWorldCounters {
     draw_outside_bounds_skips: AtomicUsize,
     draw_failed_skips: AtomicUsize,
     draw_frustum_culls: AtomicUsize,
-    draw_frustum_cell_culls: AtomicUsize,
     draw_errors: AtomicUsize,
     draw_invisible_skips: AtomicUsize,
     alpha_invisible_skips: AtomicUsize,
     alpha_unready_skips: AtomicUsize,
     alpha_missing_bounds_skips: AtomicUsize,
     alpha_errors: AtomicUsize,
-}
-
-type TextureReadFn = Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>;
-
-#[derive(Default)]
-struct TextureReaders {
-    readers: Vec<TextureReadFn>,
-}
-
-impl TextureReaders {
-    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        let mut missing = None;
-        for reader in &mut self.readers {
-            match reader(path) {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) if error.starts_with("missing model texture:") => missing = Some(error),
-                Err(error) => return Err(error),
-            }
-        }
-        Err(missing.unwrap_or_else(|| format!("missing model texture: {path}")))
-    }
-}
-
-struct AsyncTextureReader {
-    requests: Option<mpsc::SyncSender<String>>,
-    results: Option<
-        mpsc::Receiver<(
-            String,
-            Result<crate::model_texture_gpu::DecodedTexture, String>,
-        )>,
-    >,
-    pending: HashSet<String>,
-    ready: HashMap<String, Result<crate::model_texture_gpu::DecodedTexture, String>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-/// Owns archive texture readers and a persistent CPU decoder. Synthetic readers
-/// remain synchronous for deterministic offscreen GPU tests.
-struct TextureLoader {
-    readers: Arc<Mutex<TextureReaders>>,
-    async_reader: Option<AsyncTextureReader>,
-    supports_bc: bool,
-    max_texture_dimension: u32,
-}
-
-impl TextureLoader {
-    fn new(
-        device: &wgpu::Device,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
-        asynchronous: bool,
-    ) -> Self {
-        let readers = Arc::new(Mutex::new(TextureReaders {
-            readers: vec![Box::new(read)],
-        }));
-        let supports_bc = device
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let max_texture_dimension = device.limits().max_texture_dimension_2d;
-        let async_reader = if asynchronous {
-            let (request_tx, request_rx) = mpsc::sync_channel::<String>(4);
-            let (result_tx, result_rx) = mpsc::sync_channel::<(
-                String,
-                Result<crate::model_texture_gpu::DecodedTexture, String>,
-            )>(2);
-            let worker_readers = readers.clone();
-            let handle = std::thread::Builder::new()
-                .name("pw-model-texture-loader".into())
-                .spawn(move || {
-                    while let Ok(path) = request_rx.recv() {
-                        let bytes = match worker_readers.lock() {
-                            Ok(mut readers) => readers.read(&path),
-                            Err(_) => Err("model texture reader lock was poisoned".into()),
-                        };
-                        let decoded = match bytes {
-                            Ok(bytes) => crate::model_texture_gpu::decode_for_gpu(
-                                &bytes,
-                                crate::model_texture_gpu::UploadMode::Auto,
-                                supports_bc,
-                                max_texture_dimension,
-                            )
-                            .map_err(|error| format!("model texture decode: {error}")),
-                            Err(error) if error.starts_with("missing model texture:") => Err(error),
-                            Err(error) => Err(format!("retryable texture read: {error}")),
-                        };
-                        if result_tx.send((path, decoded)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            match handle {
-                Ok(handle) => Some(AsyncTextureReader {
-                    requests: Some(request_tx),
-                    results: Some(result_rx),
-                    pending: HashSet::new(),
-                    ready: HashMap::new(),
-                    handle: Some(handle),
-                }),
-                Err(error) => {
-                    eprintln!(
-                        "could not start model texture decoder; using synchronous loads: {error}"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Self {
-            readers,
-            async_reader,
-            supports_bc,
-            max_texture_dimension,
-        }
-    }
-
-    fn prepend_reader(&mut self, reader: TextureReadFn) -> Result<(), String> {
-        self.readers
-            .lock()
-            .map_err(|_| "model texture reader lock was poisoned".to_string())?
-            .readers
-            .insert(0, reader);
-        Ok(())
-    }
-
-    fn read_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
-        self.readers
-            .lock()
-            .map_err(|_| "model texture reader lock was poisoned".to_string())?
-            .read(path)
-    }
-
-    fn poll(&mut self) {
-        let Some(async_reader) = self.async_reader.as_mut() else {
-            return;
-        };
-        let Some(results) = async_reader.results.as_ref() else {
-            return;
-        };
-        while async_reader.ready.len() < MAX_READY_MODEL_TEXTURES {
-            match results.try_recv() {
-                Ok((path, result)) => {
-                    async_reader.pending.remove(&path);
-                    async_reader.ready.insert(path, result);
-                }
-                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
-            }
-        }
-    }
-
-    fn read_decoded(
-        &mut self,
-        path: &str,
-    ) -> Result<crate::model_texture_gpu::DecodedTexture, String> {
-        self.poll();
-        if let Some(async_reader) = self.async_reader.as_mut() {
-            if let Some(result) = async_reader.ready.remove(path) {
-                return result;
-            }
-            if !async_reader.pending.contains(path) {
-                let Some(requests) = async_reader.requests.as_ref() else {
-                    return Err("model texture worker is unavailable".into());
-                };
-                match requests.try_send(path.to_owned()) {
-                    Ok(()) => {
-                        async_reader.pending.insert(path.to_owned());
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        return Err("retryable texture read: decoder queue is full".into());
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        return Err("model texture decoder stopped unexpectedly".into());
-                    }
-                }
-            }
-            return Err("retryable texture read: decode pending".into());
-        }
-        let bytes = self.read_bytes(path).map_err(|error| {
-            if error.starts_with("missing model texture:") {
-                error
-            } else {
-                format!("retryable texture read: {error}")
-            }
-        })?;
-        crate::model_texture_gpu::decode_for_gpu(
-            &bytes,
-            crate::model_texture_gpu::UploadMode::Auto,
-            self.supports_bc,
-            self.max_texture_dimension,
-        )
-        .map_err(|error| format!("model texture decode: {error}"))
-    }
-
-    fn put_back(&mut self, path: &str, decoded: crate::model_texture_gpu::DecodedTexture) {
-        if let Some(async_reader) = self.async_reader.as_mut() {
-            async_reader.ready.insert(path.to_owned(), Ok(decoded));
-        }
-    }
-}
-
-impl Drop for TextureLoader {
-    fn drop(&mut self) {
-        if let Some(async_reader) = self.async_reader.as_mut() {
-            drop(async_reader.results.take());
-            drop(async_reader.requests.take());
-            if let Some(handle) = async_reader.handle.take() {
-                drop(handle.join());
-            }
-        }
-    }
-}
-
-/// Borrowed per-frame pose inputs. Mutable arrays are addressed only at disjoint
-/// model indices and remain alive until every worker reaches the completion barrier.
-struct PoseWork<'a> {
-    assets: &'a [crate::model_asset::ModelAsset],
-    instances: *mut crate::world_models::Instance,
-    slots: *mut Slot,
-    counters: &'a AtomicWorldCounters,
-    bounds: Option<[f32; 4]>,
-    frustum: Option<[[f32; 4]; 6]>,
-    defer_offscreen_poses: bool,
-    delta_ms: u32,
-    eye: [f32; 3],
-    frame_index: u64,
-}
-
-type PoseTask = unsafe fn(usize, usize);
-
-struct PosePoolJob {
-    context: usize,
-    len: usize,
-    next: AtomicUsize,
-    panicked: AtomicBool,
-    done: Barrier,
-    run: PoseTask,
-}
-
-struct PoseWorker {
-    sender: mpsc::Sender<Option<Arc<PosePoolJob>>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-/// Fixed workers live for a world's lifetime. Workers and the render thread
-/// claim small ranges from one atomic cursor, balancing uneven model costs.
-struct PoseWorkerPool {
-    workers: Vec<PoseWorker>,
-}
-
-impl PoseWorkerPool {
-    fn new(worker_count: usize) -> Self {
-        let mut workers = Vec::with_capacity(worker_count);
-        for worker_index in 0..worker_count {
-            let (sender, receiver) = mpsc::channel::<Option<Arc<PosePoolJob>>>();
-            let handle = std::thread::Builder::new()
-                .name(format!("pw-model-pose-{worker_index}"))
-                .spawn(move || {
-                    while let Ok(message) = receiver.recv() {
-                        let Some(job) = message else { break };
-                        let result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-                                let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
-                                if first >= job.len {
-                                    break;
-                                }
-                                for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
-                                    unsafe { (job.run)(job.context, index) };
-                                }
-                            }));
-                        if result.is_err() {
-                            job.panicked.store(true, Ordering::Relaxed);
-                        }
-                        job.done.wait();
-                    }
-                });
-            let handle = match handle {
-                Ok(handle) => handle,
-                Err(error) => {
-                    eprintln!(
-                        "could not start world-model pose worker; using {} workers: {error}",
-                        workers.len()
-                    );
-                    break;
-                }
-            };
-            workers.push(PoseWorker {
-                sender,
-                handle: Some(handle),
-            });
-        }
-        Self { workers }
-    }
-
-    fn worker_count(&self) -> usize {
-        self.workers.len()
-    }
-
-    fn run(&self, context: usize, len: usize, run: PoseTask) {
-        if self.workers.is_empty() {
-            for index in 0..len {
-                unsafe { run(context, index) };
-            }
-            return;
-        }
-        let job = Arc::new(PosePoolJob {
-            context,
-            len,
-            next: AtomicUsize::new(0),
-            panicked: AtomicBool::new(false),
-            done: Barrier::new(self.workers.len() + 1),
-            run,
-        });
-        for worker in &self.workers {
-            worker
-                .sender
-                .send(Some(job.clone()))
-                .expect("persistent world-model pose worker stopped unexpectedly");
-        }
-        // The render thread participates in the same queue. The barrier ensures
-        // all workers have stopped borrowing the stack-owned PoseWork on return.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-            let first = job.next.fetch_add(POSE_WORK_CHUNK, Ordering::Relaxed);
-            if first >= job.len {
-                break;
-            }
-            for index in first..(first + POSE_WORK_CHUNK).min(job.len) {
-                unsafe { (job.run)(job.context, index) };
-            }
-        }));
-        if result.is_err() {
-            job.panicked.store(true, Ordering::Relaxed);
-        }
-        job.done.wait();
-        assert!(
-            !job.panicked.load(Ordering::Relaxed),
-            "world-model pose worker panicked"
-        );
-    }
-}
-
-impl Default for PoseWorkerPool {
-    fn default() -> Self {
-        Self {
-            workers: Vec::new(),
-        }
-    }
-}
-
-impl Drop for PoseWorkerPool {
-    fn drop(&mut self) {
-        for worker in &self.workers {
-            drop(worker.sender.send(None));
-        }
-        for worker in &mut self.workers {
-            if let Some(handle) = worker.handle.take() {
-                drop(handle.join());
-            }
-        }
-    }
-}
-
-fn evaluate_pose_index(work: &PoseWork<'_>, index: usize) {
-    // SAFETY: atomic range claiming gives each index to exactly one participant.
-    // The caller waits for the pool barrier before either backing Vec can move.
-    let instance = unsafe { &mut *work.instances.add(index) };
-    let slot = unsafe { &mut *work.slots.add(index) };
-    if !cutoff_residency::contains(work.bounds, instance.placement.position) {
-        work.counters
-            .pose_outside_bounds_skips
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    if slot.failed {
-        work.counters
-            .pose_failed_skips
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let asset = &work.assets[instance.asset];
-    let sample = match instance.playback.as_mut() {
-        Ok(clock) => {
-            if work.delta_ms != 0 {
-                if let Err(error) = clock.tick(work.delta_ms) {
-                    work.counters
-                        .pose_playback_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    slot.posed = Some(Err(error));
-                    return;
-                }
-            }
-            clock.sample()
-        }
-        Err(error) => {
-            work.counters
-                .pose_playback_errors
-                .fetch_add(1, Ordering::Relaxed);
-            slot.posed = Some(Err(error.clone()));
-            return;
-        }
-    };
-    if work.defer_offscreen_poses
-        && work
-            .frustum
-            .is_some_and(|planes| !sphere_in_frustum(&planes, instance.placement.position, 128.0))
-    {
-        slot.pose_stale = true;
-        return;
-    }
-    if work.defer_offscreen_poses
-        && matches!(&slot.posed, Some(Ok(_)))
-        && !slot.pose_stale
-        && pose_update_deferred(instance.placement.position, work.eye, work.frame_index)
-    {
-        return;
-    }
-    if !slot.pose_stale && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample) {
-        work.counters
-            .pose_unchanged_skips
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let result = (|| -> Result<SlotPose, String> {
-        let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-        let pose = match sample {
-            Some((action, time)) => asset.action_pose(action, time, transform)?,
-            None => asset.bind_pose(transform)?,
-        };
-        let meshes = asset.gpu_meshes_from_pose(&pose)?;
-        // Compute conservative bind-pose bounds from the source AABBs and posed
-        // matrices; no deformed vertex data is read back from the GPU.
-        let world_bounds = if sample.is_none() {
-            gpu_pose_bounds(asset, &pose)
-        } else {
-            None
-        };
-        Ok(SlotPose {
-            sample,
-            pose,
-            meshes,
-            world_bounds,
-        })
-    })();
-    slot.geometry_dirty = true;
-    slot.pose_stale = false;
-    slot.posed = Some(result);
-}
-
-unsafe fn run_pose_task(context: usize, index: usize) {
-    // advance_poses keeps this stack context valid until every worker reaches the barrier.
-    let work = unsafe { &*(context as *const PoseWork<'_>) };
-    evaluate_pose_index(work, index);
 }
 
 fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
@@ -785,22 +264,192 @@ fn extract_refused_versions(messages: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
+/// Reuses the open models.pck directory and file handles between maps in the
+/// same client installation. The Package is mutex-protected because its read
+/// API is mutable; the archive remains open until the renderer's shared pool is
+/// dropped or a different client archive identity is requested.
+struct ModelArchive {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    package: std::sync::Mutex<crate::pck::Package>,
+    entries: HashMap<String, crate::pck::Entry>,
+}
+
+impl ModelArchive {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let entry = self
+            .entries
+            .get(path)
+            .ok_or_else(|| format!("missing model texture: {path}"))?;
+        self.package
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read(entry)
+    }
+}
+
+#[derive(Default)]
+pub struct ModelArchivePool {
+    current: std::sync::Mutex<Option<std::sync::Arc<ModelArchive>>>,
+}
+
+impl ModelArchivePool {
+    fn open(&self, element: &Path) -> Result<std::sync::Arc<ModelArchive>, String> {
+        let path = element.join("models.pck");
+        let path = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        let len = metadata.len();
+        let modified = metadata.modified().ok();
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(archive) = current.as_ref() {
+            if archive.path == path && archive.len == len && archive.modified == modified {
+                return Ok(std::sync::Arc::clone(archive));
+            }
+        }
+        let mut package = crate::pck::Package::open(&path)?;
+        let entries = package
+            .directory()?
+            .into_iter()
+            .map(|entry| (crate::ecmodel::normalize(&entry.name), entry))
+            .collect();
+        let archive = std::sync::Arc::new(ModelArchive {
+            path,
+            len,
+            modified,
+            package: std::sync::Mutex::new(package),
+            entries,
+        });
+        *current = Some(std::sync::Arc::clone(&archive));
+        Ok(archive)
+    }
+}
+
+/// Device-scoped, bounded GPU texture residency. Strong references keep a
+/// recently used texture available after the old World is dropped, so the next
+/// map can reuse it instead of uploading identical model texture bytes again.
+const MODEL_TEXTURE_POOL_BUDGET: u64 = 256 * 1024 * 1024;
+
+struct TexturePoolEntry {
+    texture: std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+    alpha: bool,
+    bytes: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct TexturePoolState {
+    entries: HashMap<[u8; 32], TexturePoolEntry>,
+    lru: BTreeSet<(u64, [u8; 32])>,
+    bytes: u64,
+    clock: u64,
+}
+
+#[derive(Default)]
+pub struct TexturePool {
+    state: std::sync::Mutex<TexturePoolState>,
+}
+
+impl TexturePool {
+    fn get(
+        &self,
+        digest: &[u8; 32],
+    ) -> Option<(
+        std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+        bool,
+    )> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        let (previous, texture, alpha) = {
+            let entry = state.entries.get(digest)?;
+            (
+                entry.last_used,
+                std::sync::Arc::clone(&entry.texture),
+                entry.alpha,
+            )
+        };
+        state.lru.remove(&(previous, *digest));
+        if let Some(entry) = state.entries.get_mut(digest) {
+            entry.last_used = clock;
+        }
+        state.lru.insert((clock, *digest));
+        Some((texture, alpha))
+    }
+
+    fn owns(&self, texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .any(|entry| std::sync::Arc::ptr_eq(&entry.texture, texture))
+    }
+
+    fn insert(
+        &self,
+        digest: [u8; 32],
+        texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+        alpha: bool,
+    ) {
+        let size = texture.size();
+        let bytes = (size.width as u64)
+            .saturating_mul(size.height as u64)
+            .saturating_mul(size.depth_or_array_layers as u64)
+            .saturating_mul(4);
+        if bytes == 0 || bytes > MODEL_TEXTURE_POOL_BUDGET {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = state.entries.get(&digest).map(|entry| entry.last_used) {
+            state.lru.remove(&(previous, digest));
+            state.clock = state.clock.wrapping_add(1);
+            let clock = state.clock;
+            if let Some(entry) = state.entries.get_mut(&digest) {
+                entry.last_used = clock;
+            }
+            state.lru.insert((clock, digest));
+            return;
+        }
+        while state.bytes.saturating_add(bytes) > MODEL_TEXTURE_POOL_BUDGET {
+            let Some((last_used, oldest)) = state.lru.iter().next().copied() else {
+                break;
+            };
+            state.lru.remove(&(last_used, oldest));
+            if let Some(entry) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(entry.bytes);
+            }
+        }
+        state.clock = state.clock.wrapping_add(1);
+        let last_used = state.clock;
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.lru.insert((last_used, digest));
+        state.entries.insert(
+            digest,
+            TexturePoolEntry {
+                texture: std::sync::Arc::clone(texture),
+                alpha,
+                bytes,
+                last_used,
+            },
+        );
+    }
+}
+
 pub struct World {
     assets: Assets,
     keep_unbounded: bool,
     slots: Vec<Slot>,
-    /// Dense draw list rebuilt with the current view's culling result.
-    /// Secondary passes iterate only visible slots instead of rescanning every
-    /// resident.
-    visible_slots: Vec<usize>,
-    /// Stable spatial groups used to reject entire model clusters per view.
-    model_cells: Vec<ModelCell>,
-    /// Reused candidate indices; sorted to preserve the source instance order.
-    candidate_slots: Vec<usize>,
-    /// Immutable per-frustum culling results retained for this frame only.
-    /// The active draw list remains separate and is rebuilt for each pass.
-    visibility_cache: HashMap<ModelVisibilityKey, std::sync::Arc<Vec<usize>>>,
-    texture_loader: TextureLoader,
+    read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
     textures: HashMap<
         String,
         (
@@ -808,9 +457,10 @@ pub struct World {
             bool,
         ),
     >,
+    /// Bounded device-scoped content pool lets different archive paths and
+    /// maps share an identical GPU texture without unbounded residency.
+    content_textures: std::sync::Arc<TexturePool>,
     receivers: crate::model_draw_gpu::ReceiverCache,
-    /// Reused staging allocations for retained vertex/uniform uploads.
-    upload_belt: wgpu::util::StagingBelt,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
     grid: StaticGrid,
@@ -825,7 +475,7 @@ pub struct World {
     /// this module is also compiled into binaries whose crate root has no
     /// `navigation` (the shipped survey tools), and the query is all the effect
     /// pass needs anyway.
-    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32>>>,
+    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
     producers: Vec<Producer>,
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
@@ -862,13 +512,6 @@ pub struct World {
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
-    /// Main-view frame number used to stagger distant skeletal pose evaluation.
-    pose_frame_index: u64,
-    pose_pool: PoseWorkerPool,
-    /// Count first-time draw constructions shared by the frame's main/water views.
-    model_creations_this_frame: usize,
-    model_texture_uploads_this_frame: usize,
-    model_texture_upload_bytes_this_frame: u64,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -880,43 +523,72 @@ impl World {
         assets: Assets,
         element: &Path,
     ) -> Result<Self, String> {
-        let mut pack = crate::pck::Package::open(&element.join("models.pck"))?;
-        let entries: HashMap<String, crate::pck::Entry> = pack
-            .directory()?
-            .into_iter()
-            .map(|e| (crate::ecmodel::normalize(&e.name), e))
-            .collect();
-        Self::with_async_reader(device, format, assets, move |path| {
-            let entry = entries
-                .get(path)
-                .ok_or_else(|| format!("missing model texture: {path}"))?;
-            pack.read(entry)
-        })
+        Self::new_with_resources(
+            device,
+            format,
+            assets,
+            element,
+            std::sync::Arc::new(TexturePool::default()),
+            std::sync::Arc::new(ModelArchivePool::default()),
+        )
     }
+
+    pub fn new_with_texture_pool(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        element: &Path,
+        content_textures: std::sync::Arc<TexturePool>,
+    ) -> Result<Self, String> {
+        Self::new_with_resources(
+            device,
+            format,
+            assets,
+            element,
+            content_textures,
+            std::sync::Arc::new(ModelArchivePool::default()),
+        )
+    }
+
+    pub fn new_with_resources(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        assets: Assets,
+        element: &Path,
+        content_textures: std::sync::Arc<TexturePool>,
+        archive_pool: std::sync::Arc<ModelArchivePool>,
+    ) -> Result<Self, String> {
+        let archive = archive_pool.open(element)?;
+        Self::with_reader_and_texture_pool(
+            device,
+            format,
+            assets,
+            move |path| archive.read(path),
+            content_textures,
+        )
+    }
+
     pub fn with_reader(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         assets: Assets,
         read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
     ) -> Result<Self, String> {
-        Self::with_reader_mode(device, format, assets, read, false)
+        Self::with_reader_and_texture_pool(
+            device,
+            format,
+            assets,
+            read,
+            std::sync::Arc::new(TexturePool::default()),
+        )
     }
 
-    fn with_async_reader(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        assets: Assets,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
-    ) -> Result<Self, String> {
-        Self::with_reader_mode(device, format, assets, read, true)
-    }
-
-    fn with_reader_mode(
+    fn with_reader_and_texture_pool(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         mut assets: Assets,
         read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
-        asynchronous: bool,
+        content_textures: std::sync::Arc<TexturePool>,
     ) -> Result<Self, String> {
         if assets
             .instances
@@ -938,30 +610,18 @@ impl World {
                 clock.tick(initial)?;
             }
         }
-        let model_cells = build_model_cells(&assets.instances);
-        let pose_pool = if assets.instances.len() >= 64 {
-            PoseWorkerPool::new(pose_worker_count().saturating_sub(1))
-        } else {
-            PoseWorkerPool::default()
-        };
         let slots = assets
             .instances
             .iter()
             .map(|i| Slot {
                 draw: None,
                 failed: false,
-                draw_attempt_frame: u64::MAX,
                 transform: crate::world_models::transform(&i.placement),
                 posed: None,
                 geometry_dirty: true,
                 pose_stale: false,
                 vertex_fog: None,
-                light_cache_revision: u64::MAX,
-                light_cache_night: 0,
-                light_cache_valid: false,
-                light_cache: None,
                 visible: true,
-                instanced_member: false,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -977,14 +637,10 @@ impl World {
             assets,
             keep_unbounded: false,
             slots,
-            visible_slots: Vec::new(),
-            model_cells,
-            candidate_slots: Vec::new(),
-            visibility_cache: HashMap::new(),
-            texture_loader: TextureLoader::new(device, read, asynchronous),
+            read: Box::new(read),
             textures: HashMap::new(),
+            content_textures,
             receivers: Default::default(),
-            upload_belt: wgpu::util::StagingBelt::new(1024 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
@@ -1007,11 +663,6 @@ impl World {
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             pose_culling: false,
-            pose_frame_index: 0,
-            pose_pool,
-            model_creations_this_frame: 0,
-            model_texture_uploads_this_frame: 0,
-            model_texture_upload_bytes_this_frame: 0,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -1029,11 +680,6 @@ impl World {
             Err(format!("no model archive attached: {path}"))
         })
         .expect("an empty world model set cannot be invalid")
-    }
-    /// Recycle staging allocations after the renderer has submitted every
-    /// command buffer that references them.
-    pub fn recall_uploads(&mut self) {
-        self.upload_belt.recall();
     }
     pub fn set_keep_unbounded(&mut self, keep: bool) {
         self.keep_unbounded = keep;
@@ -1102,11 +748,14 @@ impl World {
         // still resolves.
         let gfx_entries = entries.clone();
         let mut gfx_pack = pack;
-        self.texture_loader
-            .prepend_reader(Box::new(move |path: &str| match gfx_entries.get(path) {
-                Some(entry) => crate::pck::read_entry(&mut gfx_pack, entry),
-                None => Err(format!("missing model texture: {path}")),
-            }))?;
+        let mut previous = std::mem::replace(
+            &mut self.read,
+            Box::new(move |path: &str| Err(format!("unset reader: {path}"))),
+        );
+        self.read = Box::new(move |path: &str| match gfx_entries.get(path) {
+            Some(entry) => crate::pck::read_entry(&mut gfx_pack, entry),
+            None => previous(path),
+        });
         // Root text is a separate handle so a root load and a texture load can
         // never interleave their file positions.
         let root_entries = entries.clone();
@@ -1149,7 +798,7 @@ impl World {
     /// Attach an arbitrary root reader (diagnostics and GPU regressions).
     pub fn attach_gfx_reader(
         &mut self,
-        read: impl FnMut(&str) -> Result<String, String> + 'static,
+        read: impl FnMut(&str) -> Result<String, String> + Send + 'static,
     ) {
         self.owners.set_reader(read);
     }
@@ -1389,10 +1038,23 @@ impl World {
             }
         }
         if bounds.is_some() {
-            // Draw-owned Arcs pin active/shared textures; do not keep every
-            // texture and pipeline ever visited after its last draw is evicted.
-            self.textures
-                .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
+            // A texture may have one strong reference in the device-scoped
+            // content pool as well as one for every path in this world's cache.
+            // Count those cache-owned references separately: only references
+            // beyond both caches indicate a live draw (or another live world).
+            let mut local_refs = HashMap::<usize, usize>::new();
+            for (texture, _) in self.textures.values() {
+                *local_refs
+                    .entry(std::sync::Arc::as_ptr(texture) as usize)
+                    .or_default() += 1;
+            }
+            let content_textures = std::sync::Arc::clone(&self.content_textures);
+            self.textures.retain(|_, (texture, _)| {
+                let pointer = std::sync::Arc::as_ptr(texture) as usize;
+                let local = local_refs.get(&pointer).copied().unwrap_or(1);
+                let shared_pool = if content_textures.owns(texture) { 1 } else { 0 };
+                std::sync::Arc::strong_count(texture) > local + shared_pool
+            });
             self.receivers.trim_unreferenced();
         }
     }
@@ -1588,47 +1250,9 @@ impl World {
         delta_ms: u32,
         advance: bool,
     ) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("world model update and upload"),
-        });
-        self.update_pass_with_encoder(
-            device,
-            queue,
-            &mut encoder,
-            frame,
-            center,
-            lights,
-            night,
-            delta_ms,
-            advance,
-        );
-        queue.submit(Some(encoder.finish()));
-        self.upload_belt.recall();
-    }
-    /// Renderer-owned variant: upload copies are appended to the view's command
-    /// encoder and therefore share its submission with the render pass.
-    pub fn update_pass_with_encoder(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: Frame,
-        center: [f32; 3],
-        lights: &SceneLights,
-        night: f32,
-        delta_ms: u32,
-        advance: bool,
-    ) {
         if advance {
-            self.model_creations_this_frame = 0;
-            self.model_texture_uploads_this_frame = 0;
-            self.model_texture_upload_bytes_this_frame = 0;
-            // Visibility outputs are valid for one scene frame only. Keep them
-            // across that frame's reflection/refraction passes, then discard them
-            // before poses, residency and scene-light publications advance.
-            self.visibility_cache.clear();
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, center);
+            self.advance_poses(delta_ms);
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -1643,7 +1267,7 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, encoder, frame, night);
+        self.draw_models(device, queue, frame, night);
         if advance {
             self.rebuild_alpha_order(center);
         }
@@ -1667,7 +1291,7 @@ impl World {
     /// the first frame.
     pub fn set_terrain<F>(&mut self, height: F)
     where
-        F: Fn(f32, f32) -> Option<f32> + 'static,
+        F: Fn(f32, f32) -> Option<f32> + Send + 'static,
     {
         let broken = std::cell::Cell::new(false);
         self.terrain = Some(Box::new(move |x: f32, z: f32| {
@@ -1766,7 +1390,7 @@ impl World {
         let Self {
             effects,
             effect_quads,
-            texture_loader,
+            read,
             format,
             reported,
             counters,
@@ -1835,7 +1459,7 @@ impl World {
             frame.clip_plane,
             [view.position.x, view.position.y, view.position.z, 0.],
             Some(light),
-            &mut |path| texture_loader.read_bytes(path),
+            &mut **read,
         ) {
             counters
                 .effect_runtime_errors
@@ -1947,34 +1571,180 @@ impl World {
     }
 
     /// Tick every resident playback clock once and evaluate poses needed by
-    /// the current view. Dynamic small batches balance models with uneven costs.
-    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
-        self.pose_frame_index = self.pose_frame_index.wrapping_add(1);
+    /// the current view. Main-only frames can defer off-frustum skinning; hook
+    /// parents and secondary-view frames retain full pose evaluation.
+    fn advance_poses(&mut self, delta_ms: u32) {
+        let bounds = self.resident_bounds;
+        let frustum = self.frustum;
+        // Hook-attached effects need their parent bone matrices even when the
+        // parent is outside the camera view. In worlds without such attachments,
+        // defer expensive skinning/mesh generation for off-frustum models while
+        // still advancing their playback clocks.
         let defer_offscreen_poses = self.pose_culling
             && !self
                 .producers
                 .iter()
                 .any(|producer| producer.hook.is_some());
         let len = self.slots.len();
-        let work = PoseWork {
-            assets: &self.assets.assets,
-            instances: self.assets.instances.as_mut_ptr(),
-            slots: self.slots.as_mut_ptr(),
-            counters: &self.counters,
-            bounds: self.resident_bounds,
-            frustum: self.frustum,
-            defer_offscreen_poses,
-            delta_ms,
-            eye,
-            frame_index: self.pose_frame_index,
-        };
-        if len >= 64 && self.pose_pool.worker_count() > 0 {
-            let context = &work as *const PoseWork<'_> as usize;
-            self.pose_pool.run(context, len, run_pose_task);
-        } else {
-            for index in 0..len {
-                evaluate_pose_index(&work, index);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        if len >= 64 && threads > 1 {
+            let assets = &self.assets.assets;
+            let counters = &self.counters;
+            let chunk_size = (len + threads - 1) / threads;
+            std::thread::scope(|s| {
+                for (inst_chunk, slot_chunk) in self
+                    .assets
+                    .instances
+                    .chunks_mut(chunk_size)
+                    .zip(self.slots.chunks_mut(chunk_size))
+                {
+                    s.spawn(move || {
+                        for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
+                            if !cutoff_residency::contains(bounds, instance.placement.position) {
+                                counters
+                                    .pose_outside_bounds_skips
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            if slot.failed {
+                                counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let asset = &assets[instance.asset];
+                            let sample = match instance.playback.as_mut() {
+                                Ok(clock) => {
+                                    if delta_ms != 0 {
+                                        if let Err(e) = clock.tick(delta_ms) {
+                                            counters
+                                                .pose_playback_errors
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            slot.posed = Some(Err(e));
+                                            continue;
+                                        }
+                                    }
+                                    clock.sample()
+                                }
+                                Err(e) => {
+                                    counters
+                                        .pose_playback_errors
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    slot.posed = Some(Err(e.clone()));
+                                    continue;
+                                }
+                            };
+                            if defer_offscreen_poses
+                                && frustum.is_some_and(|planes| {
+                                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                                })
+                            {
+                                slot.pose_stale = true;
+                                continue;
+                            }
+                            if !slot.pose_stale {
+                                if let Some(Ok(previous)) = &slot.posed {
+                                    if previous.sample == sample {
+                                        counters
+                                            .pose_unchanged_skips
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let result = (|| -> Result<SlotPose, String> {
+                                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+                                let pose = match sample {
+                                    Some((action, time)) => {
+                                        asset.action_pose(action, time, transform)?
+                                    }
+                                    None => asset.bind_pose(transform)?,
+                                };
+                                let meshes = asset.meshes_from_pose(&pose)?;
+                                Ok(SlotPose {
+                                    sample,
+                                    pose,
+                                    meshes,
+                                })
+                            })();
+                            slot.geometry_dirty = true;
+                            slot.pose_stale = false;
+                            slot.posed = Some(result);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+
+        for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
+            if !cutoff_residency::contains(bounds, instance.placement.position) {
+                self.counters
+                    .pose_outside_bounds_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
             }
+            if slot.failed {
+                self.counters
+                    .pose_failed_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let asset = &self.assets.assets[instance.asset];
+            let sample = match instance.playback.as_mut() {
+                Ok(clock) => {
+                    if delta_ms != 0 {
+                        if let Err(e) = clock.tick(delta_ms) {
+                            self.counters
+                                .pose_playback_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            slot.posed = Some(Err(e));
+                            continue;
+                        }
+                    }
+                    clock.sample()
+                }
+                Err(e) => {
+                    self.counters
+                        .pose_playback_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    slot.posed = Some(Err(e.clone()));
+                    continue;
+                }
+            };
+            if defer_offscreen_poses
+                && frustum.is_some_and(|planes| {
+                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                })
+            {
+                slot.pose_stale = true;
+                continue;
+            }
+            if !slot.pose_stale
+                && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
+            {
+                self.counters
+                    .pose_unchanged_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let result = (|| -> Result<SlotPose, String> {
+                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+                let pose = match sample {
+                    Some((action, time)) => asset.action_pose(action, time, transform)?,
+                    None => asset.bind_pose(transform)?,
+                };
+                let meshes = asset.meshes_from_pose(&pose)?;
+                Ok(SlotPose {
+                    sample,
+                    pose,
+                    meshes,
+                })
+            })();
+            slot.geometry_dirty = true;
+            slot.pose_stale = false;
+            slot.posed = Some(result);
         }
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
@@ -2045,42 +1815,19 @@ impl World {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         frame: Frame,
         night: f32,
     ) {
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
-        let frame_index = self.pose_frame_index;
         let keep_unbounded = self.keep_unbounded;
-        let visibility_key = model_visibility_key(frustum, bounds, keep_unbounded);
-        let cached_visibility = self.visibility_cache.get(&visibility_key).cloned();
-
-        // Retire only the previous pass's active list. This avoids clearing and
-        // resetting every resident slot when another water plane reuses a view.
-        for &slot_index in &self.visible_slots {
-            let slot = &mut self.slots[slot_index];
-            slot.visible = false;
-            slot.instanced_member = false;
-            if let Some(draw) = &slot.draw {
-                draw.reset_instance_count();
-            }
-        }
-
         let Self {
             assets,
             slots,
-            visible_slots,
-            model_cells,
-            candidate_slots,
-            visibility_cache,
-            texture_loader,
+            read,
             textures,
+            content_textures,
             receivers,
-            model_creations_this_frame,
-            model_texture_uploads_this_frame,
-            model_texture_upload_bytes_this_frame,
-            upload_belt,
             sampler,
             format,
             grid,
@@ -2088,112 +1835,32 @@ impl World {
             counters,
             ..
         } = self;
-        let mut upload =
-            crate::model_receiver_gpu::UploadContext::new(device, encoder, upload_belt);
-        visible_slots.clear();
-        candidate_slots.clear();
-
-        if cached_visibility.is_none() {
-            for cell in model_cells.iter() {
-                if frustum.is_some_and(|planes| !aabb_in_frustum(&planes, cell.min, cell.max)) {
-                    // Preserve per-instance residency/failure effects on a cache
-                    // miss even when the conservative cell rejects the group.
-                    let mut culled = 0usize;
-                    for &slot_index in &cell.slots {
-                        let instance = &assets.instances[slot_index];
-                        let slot = &mut slots[slot_index];
-                        if !cutoff_residency::contains(bounds, instance.placement.position) {
-                            slot.visible = false;
-                            if !keep_unbounded {
-                                slot.draw = None;
-                                slot.posed = None;
-                            }
-                            counters
-                                .draw_outside_bounds_skips
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if slot.failed {
-                            slot.visible = false;
-                            counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            slot.visible = false;
-                            culled += 1;
-                        }
-                    }
-                    counters
-                        .draw_frustum_cell_culls
-                        .fetch_add(culled, Ordering::Relaxed);
-                    continue;
+        for (instance, slot) in assets.instances.iter().zip(slots.iter_mut()) {
+            if !cutoff_residency::contains(bounds, instance.placement.position) {
+                slot.visible = false;
+                if !keep_unbounded {
+                    slot.draw = None;
+                    slot.posed = None;
                 }
-                candidate_slots.extend_from_slice(&cell.slots);
+                counters
+                    .draw_outside_bounds_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            // Cells are spatially ordered; restore original placement order so
-            // texture residency, diagnostics and alpha tie-breaks stay deterministic.
-            candidate_slots.sort_unstable();
-        }
-
-        // The broad-phase cell and exact sphere tests run once for each unique
-        // view frustum. A later refraction plane with identical inputs reuses
-        // these survivors, but still performs its own view-dependent draw update.
-        let candidates: &[usize] = match cached_visibility.as_ref() {
-            Some(cached) => cached.as_slice(),
-            None => candidate_slots.as_slice(),
-        };
-        for slot_index in candidates.iter().copied() {
-            let instance = &assets.instances[slot_index];
-            let slot = &mut slots[slot_index];
-            if cached_visibility.is_none() {
-                if !cutoff_residency::contains(bounds, instance.placement.position) {
-                    slot.visible = false;
-                    if !keep_unbounded {
-                        slot.draw = None;
-                        slot.posed = None;
-                    }
-                    counters
-                        .draw_outside_bounds_skips
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if slot.failed {
-                    slot.visible = false;
-                    counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if let Some(planes) = frustum {
-                    if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
-                        slot.visible = false;
-                        counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-            } else if slot.failed {
+            if slot.failed {
                 slot.visible = false;
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            slot.visible = true;
-            visible_slots.push(slot_index);
-        }
-
-        if cached_visibility.is_none() {
-            visibility_cache.insert(visibility_key, std::sync::Arc::new(visible_slots.clone()));
-        }
-
-        // Culling is finished before any draw preparation. Keeping this second
-        // walk also means a failed asset is removed from later cached passes
-        // without invalidating the geometric visibility result.
-        for slot_index in visible_slots.iter().copied() {
-            let instance = &assets.instances[slot_index];
-            let slot = &mut slots[slot_index];
-            let asset = &assets.assets[instance.asset];
-            if slot.draw.is_none() {
-                if slot.draw_attempt_frame == frame_index
-                    || *model_creations_this_frame >= MAX_NEW_MODEL_DRAWS_PER_FRAME
-                {
+            if let Some(planes) = frustum {
+                if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
+                    slot.visible = false;
+                    counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                slot.draw_attempt_frame = frame_index;
-                *model_creations_this_frame += 1;
             }
+            slot.visible = true;
+            let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
                 queue,
@@ -2203,134 +1870,23 @@ impl World {
                 asset,
                 slot,
                 grid,
-                &mut upload,
                 sampler,
                 *format,
-                texture_loader,
+                read,
                 textures,
-                model_texture_uploads_this_frame,
-                model_texture_upload_bytes_this_frame,
+                content_textures.as_ref(),
                 receivers,
             );
             if let Err(e) = outcome {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
-                if !is_retryable_texture_error(&e) {
-                    reported.push(format!(
-                        "world model {} ({}): {e}",
-                        instance.placement.export_id, instance.placement.path
-                    ));
-                    slot.failed = true;
-                }
-                // Transient archive errors remain eligible for the next frame.
+                reported.push(format!(
+                    "world model {} ({}): {e}",
+                    instance.placement.export_id, instance.placement.path
+                ));
+                slot.failed = true;
                 slot.draw = None;
             }
         }
-        // Only combine adjacent placements of the same static asset. This
-        // preserves the authored opaque submission order; animated, lit-by-
-        // point-light, blended and alpha-queue models retain individual draws.
-        let mut cursor = 0usize;
-        while cursor < visible_slots.len() {
-            let leader_index = visible_slots[cursor];
-            let leader_instance = &assets.instances[leader_index];
-            let leader_slot = &slots[leader_index];
-            if !instancing_eligible(leader_instance, leader_slot) {
-                cursor += 1;
-                continue;
-            }
-            let asset_index = leader_instance.asset;
-            let fog = leader_slot.vertex_fog;
-            let Some(base) = leader_slot.transform.as_ref().ok().copied() else {
-                cursor += 1;
-                continue;
-            };
-            let base_bounds = match leader_slot
-                .posed
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .and_then(|posed| posed.world_bounds)
-            {
-                Some(bounds) => bounds,
-                None => {
-                    cursor += 1;
-                    continue;
-                }
-            };
-            let mut batch_bounds = vec![base_bounds];
-            let end_limit = (cursor + crate::model_receiver_gpu::InstanceData::CAPACITY)
-                .min(visible_slots.len());
-            let mut end = cursor + 1;
-            while end < end_limit {
-                let member_index = visible_slots[end];
-                let member_instance = &assets.instances[member_index];
-                let member_slot = &slots[member_index];
-                if member_instance.asset != asset_index
-                    || member_slot.vertex_fog != fog
-                    || !instancing_eligible(member_instance, member_slot)
-                {
-                    break;
-                }
-                let Some(member_bounds) = member_slot
-                    .posed
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok())
-                    .and_then(|posed| posed.world_bounds)
-                else {
-                    break;
-                };
-                // Require disjoint conservative world AABBs before batching.
-                // Together with placement-ordered instance indices this avoids
-                // changing the authored opaque order or merging overlapping
-                // placements that could have equal-depth fragments.
-                if batch_bounds
-                    .iter()
-                    .any(|bounds| !world_bounds_disjoint(*bounds, member_bounds))
-                {
-                    break;
-                }
-                batch_bounds.push(member_bounds);
-                end += 1;
-            }
-            if end - cursor < 2 {
-                cursor += 1;
-                continue;
-            }
-            let inverse = base.inverse();
-            if !inverse.is_finite() {
-                cursor += 1;
-                continue;
-            }
-            let mut instances = Vec::with_capacity(end - cursor);
-            let mut valid = true;
-            for &member_index in &visible_slots[cursor..end] {
-                let Some(model) = slots[member_index].transform.as_ref().ok().copied() else {
-                    valid = false;
-                    break;
-                };
-                match crate::model_receiver_gpu::InstanceData::from_model(model * inverse) {
-                    Ok(instance) => instances.push(instance),
-                    Err(_) => {
-                        valid = false;
-                        break;
-                    }
-                }
-            }
-            if valid {
-                let installed = slots[leader_index]
-                    .draw
-                    .as_ref()
-                    .is_some_and(|draw| draw.set_instances_staged(&mut upload, &instances).is_ok());
-                if installed {
-                    for &member_index in &visible_slots[cursor + 1..end] {
-                        slots[member_index].instanced_member = true;
-                    }
-                    cursor = end;
-                    continue;
-                }
-            }
-            cursor += 1;
-        }
-        drop(upload);
-        upload_belt.finish();
     }
     /// Retail alpha insertion walk over this frame's alpha meshes. Ordering uses
     /// the eight transformed initial-AABB-corner distance; the per-mesh
@@ -2339,10 +1895,13 @@ impl World {
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
-        // Reuse the dense list produced by draw_models; alpha ordering
-        // needs only visible models and no longer scans every resident slot.
-        for &slot in &self.visible_slots {
-            let entry = &self.slots[slot];
+        for (slot, entry) in self.slots.iter().enumerate() {
+            if !entry.visible {
+                self.counters
+                    .alpha_invisible_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let Some(draw) = &entry.draw else {
                 self.counters
                     .alpha_unready_skips
@@ -2418,9 +1977,6 @@ impl World {
     }
 
     pub fn detailed_status(&self) -> WorldModelStatus {
-        if std::env::var_os("PW_MODEL_DIAGNOSTICS").is_none() {
-            return WorldModelStatus::default();
-        }
         let selected = self.slots.iter().filter(|s| s.visible).count();
         let drawn = self
             .slots
@@ -2482,10 +2038,6 @@ impl World {
                 .load(Ordering::Relaxed),
             draw_failed_skips: self.counters.draw_failed_skips.load(Ordering::Relaxed),
             draw_frustum_culls: self.counters.draw_frustum_culls.load(Ordering::Relaxed),
-            draw_frustum_cell_culls: self
-                .counters
-                .draw_frustum_cell_culls
-                .load(Ordering::Relaxed),
             draw_errors: self.counters.draw_errors.load(Ordering::Relaxed),
             draw_invisible_skips: self.counters.draw_invisible_skips.load(Ordering::Relaxed),
             alpha_invisible_skips: self.counters.alpha_invisible_skips.load(Ordering::Relaxed),
@@ -2508,44 +2060,20 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        // `draw_models` already performed bounds/frustum/failure checks and
-        // rebuilt this dense list for the current view. Avoid walking every
-        // resident slot again in each colour pass.
-        let mut last_opaque_receiver = None;
-        for &slot_index in &self.visible_slots {
-            let slot = &self.slots[slot_index];
-            if slot.instanced_member {
-                continue;
-            }
-            if let Some(draw) = slot.draw.as_ref() {
-                if draw.instance_count() > 1 {
-                    draw.draw_opaque_instanced(pass);
-                    last_opaque_receiver = None;
-                } else {
-                    let receiver = draw.opaque_receiver_key();
-                    draw.draw_opaque_with_pipeline(pass, last_opaque_receiver != Some(receiver));
-                    last_opaque_receiver = Some(receiver);
-                }
-            }
-        }
-        let mut last_alpha_receiver = None;
-        for candidate in &self.alpha {
-            let slot = &self.slots[candidate.slot];
+        for slot in &self.slots {
             if !slot.visible {
                 self.counters
-                    .alpha_invisible_skips
+                    .draw_invisible_skips
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Some(draw) = slot.draw.as_ref() {
-                if let Some(receiver) = draw.alpha_receiver_key() {
-                    draw.draw_alpha_mesh_with_pipeline(
-                        pass,
-                        candidate.mesh,
-                        last_alpha_receiver != Some(receiver),
-                    );
-                    last_alpha_receiver = Some(receiver);
-                }
+            if let Some(draw) = &slot.draw {
+                draw.draw_opaque(pass);
+            }
+        }
+        for candidate in &self.alpha {
+            if let Some(Some(draw)) = self.slots.get(candidate.slot).map(|s| &s.draw) {
+                draw.draw_alpha_mesh(pass, candidate.mesh);
             }
         }
         // Blended effect quads last, after the opaque models and the alpha meshes,
@@ -2588,9 +2116,6 @@ impl World {
     /// visibly different problems. These counters separate them without
     /// inventing geometry.
     pub fn alpha_status(&self) -> AlphaStatus {
-        if std::env::var_os("PW_MODEL_DIAGNOSTICS").is_none() {
-            return AlphaStatus::default();
-        }
         let mut status = AlphaStatus {
             ordered: self.alpha.len(),
             slots: self.slots.len(),
@@ -2604,6 +2129,9 @@ impl World {
                 status.failed += 1;
             }
             let Some(draw) = &entry.draw else {
+                self.counters
+                    .alpha_unready_skips
+                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             for &mesh in draw.alpha_meshes() {
@@ -2615,58 +2143,6 @@ impl World {
         }
         status
     }
-}
-
-const MODEL_CULL_CELL_SIZE: f32 = 256.0;
-const MODEL_CULL_RADIUS: f32 = 128.0;
-
-fn build_model_cells(instances: &[crate::world_models::Instance]) -> Vec<ModelCell> {
-    let mut lookup = HashMap::<(i32, i32), usize>::new();
-    let mut cells = Vec::<ModelCell>::new();
-    for (slot, instance) in instances.iter().enumerate() {
-        let p = instance.placement.position;
-        let key = (
-            (p[0] / MODEL_CULL_CELL_SIZE).floor() as i32,
-            (p[2] / MODEL_CULL_CELL_SIZE).floor() as i32,
-        );
-        let index = *lookup.entry(key).or_insert_with(|| {
-            cells.push(ModelCell {
-                min: p,
-                max: p,
-                slots: Vec::new(),
-            });
-            cells.len() - 1
-        });
-        let cell = &mut cells[index];
-        for axis in 0..3 {
-            cell.min[axis] = cell.min[axis].min(p[axis]);
-            cell.max[axis] = cell.max[axis].max(p[axis]);
-        }
-        cell.slots.push(slot);
-    }
-    // Match the exact per-instance sphere culling with a conservative AABB
-    // superset. A cell is rejected only when even this expanded box is outside.
-    for cell in &mut cells {
-        for axis in 0..3 {
-            cell.min[axis] -= MODEL_CULL_RADIUS;
-            cell.max[axis] += MODEL_CULL_RADIUS;
-        }
-    }
-    cells
-}
-
-fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
-    for &[a, b, c, d] in planes {
-        let p = [
-            if a >= 0.0 { max[0] } else { min[0] },
-            if b >= 0.0 { max[1] } else { min[1] },
-            if c >= 0.0 { max[2] } else { min[2] },
-        ];
-        if a * p[0] + b * p[1] + c * p[2] + d < 0.0 {
-            return false;
-        }
-    }
-    true
 }
 
 fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
@@ -2689,41 +2165,6 @@ fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
     planes
 }
 
-/// Distance-tiered pose cadence for visible, unattached world models.
-/// Playback clocks still advance every frame; only expensive skeleton/mesh
-/// evaluation is staggered. Thresholds are intentionally conservative so
-/// nearby and hook-dependent models retain full-rate animation.
-fn is_retryable_texture_error(error: &str) -> bool {
-    // Draw::with_textures includes the attempted archive path before the
-    // loader's error, so the retry marker is not necessarily at byte zero.
-    error.contains("retryable texture read:")
-}
-
-fn pose_worker_count() -> usize {
-    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THREADS.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16)
-    })
-}
-
-fn pose_update_deferred(position: [f32; 3], eye: [f32; 3], frame_index: u64) -> bool {
-    let dx = position[0] - eye[0];
-    let dy = position[1] - eye[1];
-    let dz = position[2] - eye[2];
-    let distance_sq = dx * dx + dy * dy + dz * dz;
-    let interval = if distance_sq >= 600.0 * 600.0 {
-        4
-    } else if distance_sq >= 300.0 * 300.0 {
-        2
-    } else {
-        1
-    };
-    interval > 1 && frame_index % interval != 0
-}
-
 fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> bool {
     for &[a, b, c, d] in planes {
         // Planes are normalized by set_frustum; the hot loop is just a dot
@@ -2733,130 +2174,6 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
         }
     }
     true
-}
-
-fn gpu_pose_bounds(
-    asset: &crate::model_asset::ModelAsset,
-    pose: &crate::skeleton_pose::Pose,
-) -> Option<([f32; 3], [f32; 3])> {
-    let mut world_min = glam::Vec3::splat(f32::INFINITY);
-    let mut world_max = glam::Vec3::splat(f32::NEG_INFINITY);
-    let mut found = false;
-
-    for skin in &asset.skins {
-        let palette = match crate::skeleton_pose::palette(&skin.data, &asset.skeleton, pose) {
-            Ok(palette) => palette,
-            Err(error) => {
-                eprintln!("GPU pose bounds unavailable for {}: {error}", skin.path);
-                return None;
-            }
-        };
-        for mesh in &skin.data.meshes {
-            let rigid = match mesh.rigid_bone {
-                Some(bone) => match crate::skeleton_pose::rigid_matrix(pose, bone) {
-                    Ok(matrix) => Some(matrix),
-                    Err(error) => {
-                        eprintln!(
-                            "GPU rigid pose bounds unavailable for {} mesh {}: {error}",
-                            skin.path, mesh.name
-                        );
-                        return None;
-                    }
-                },
-                None => None,
-            };
-            let mut min = glam::Vec3::splat(f32::INFINITY);
-            let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
-
-            for vertex in &mesh.vertices {
-                if rigid.is_none() && crate::model_asset::has_nonfinite_weights(vertex) {
-                    continue;
-                }
-                if rigid.is_none() {
-                    let implicit = 1.0 - vertex.weights[0] - vertex.weights[1] - vertex.weights[2];
-                    // The union of per-bone transformed AABBs contains every
-                    // weighted point when the four native weights are convex.
-                    if !implicit.is_finite()
-                        || implicit < 0.0
-                        || vertex.weights[..3].iter().any(|w| *w < 0.0 || *w > 1.0)
-                    {
-                        return None;
-                    }
-                }
-                let position = glam::Vec3::from_array(vertex.position);
-                if !position.is_finite() {
-                    return None;
-                }
-                min = min.min(position);
-                max = max.max(position);
-            }
-
-            if !min.is_finite() || !max.is_finite() {
-                continue;
-            }
-
-            if let Some(matrix) = rigid {
-                if !matrix.is_finite() {
-                    return None;
-                }
-                for x in [min.x, max.x] {
-                    for y in [min.y, max.y] {
-                        for z in [min.z, max.z] {
-                            let point = matrix.transform_point3(glam::Vec3::new(x, y, z));
-                            if !point.is_finite() {
-                                return None;
-                            }
-                            world_min = world_min.min(point);
-                            world_max = world_max.max(point);
-                            found = true;
-                        }
-                    }
-                }
-            } else {
-                for matrix in &palette {
-                    if !matrix.is_finite() {
-                        return None;
-                    }
-                    for x in [min.x, max.x] {
-                        for y in [min.y, max.y] {
-                            for z in [min.z, max.z] {
-                                let point = matrix.transform_point3(glam::Vec3::new(x, y, z));
-                                if !point.is_finite() {
-                                    return None;
-                                }
-                                world_min = world_min.min(point);
-                                world_max = world_max.max(point);
-                                found = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    found.then_some((world_min.to_array(), world_max.to_array()))
-}
-fn world_bounds_disjoint(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
-    (0..3).any(|axis| a.1[axis] + 1.0e-3 < b.0[axis] || b.1[axis] + 1.0e-3 < a.0[axis])
-}
-
-fn instancing_eligible(instance: &crate::world_models::Instance, slot: &Slot) -> bool {
-    if instance.action.is_some()
-        || instance.playback.is_err()
-        || !slot.light_cache_valid
-        || slot.light_cache.is_some()
-        || !slot.transform.as_ref().is_ok_and(|matrix| {
-            let determinant = matrix.determinant();
-            matrix.is_finite() && determinant.is_finite() && determinant.abs() > 1.0e-8
-        })
-    {
-        return false;
-    }
-    let Some(Ok(posed)) = &slot.posed else {
-        return false;
-    };
-    posed.sample.is_none() && slot.draw.as_ref().is_some_and(Draw::supports_instancing)
 }
 
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
@@ -2872,10 +2189,9 @@ fn draw_one(
     asset: &crate::model_asset::ModelAsset,
     slot: &mut Slot,
     grid: &StaticGrid,
-    upload: &mut crate::model_receiver_gpu::UploadContext<'_>,
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
-    texture_loader: &mut TextureLoader,
+    read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
     textures: &mut HashMap<
         String,
         (
@@ -2883,8 +2199,7 @@ fn draw_one(
             bool,
         ),
     >,
-    texture_upload_count: &mut usize,
-    texture_upload_bytes: &mut u64,
+    content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
@@ -2893,18 +2208,7 @@ fn draw_one(
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let revision = grid.revision();
-    let night_bits = night.to_bits();
-    if !slot.light_cache_valid
-        || slot.light_cache_revision != revision
-        || slot.light_cache_night != night_bits
-    {
-        slot.light_cache = grid.query(position, night);
-        slot.light_cache_revision = revision;
-        slot.light_cache_night = night_bits;
-        slot.light_cache_valid = true;
-    }
-    let point = slot.light_cache.clone();
+    let point = grid.query(position, night);
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
@@ -2923,15 +2227,15 @@ fn draw_one(
     }
     if let Some(draw) = &mut slot.draw {
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            draw.update_posed_staged(upload, asset, &posed.meshes, f)?;
+            draw.update_posed(queue, asset, &posed.meshes, f)?;
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else {
-            draw.update_constants_staged(upload, asset, f)?;
+            draw.update_constants(queue, asset, f)?;
         }
         return Ok(());
     }
-    let mut created = Draw::with_textures(
+    let created = Draw::with_textures(
         device,
         queue,
         format,
@@ -2949,26 +2253,28 @@ fn draw_one(
             if let Some(texture) = textures.get(path) {
                 return Ok(texture.clone());
             }
-            let decoded = texture_loader.read_decoded(path)?;
-            let bytes = decoded.gpu_bytes();
-            if *texture_upload_count >= MAX_MODEL_TEXTURE_UPLOADS_PER_FRAME
-                || (*texture_upload_count > 0
-                    && texture_upload_bytes.saturating_add(bytes)
-                        > MAX_MODEL_TEXTURE_UPLOAD_BYTES_PER_FRAME)
-            {
-                texture_loader.put_back(path, decoded);
-                return Err("retryable texture read: GPU upload budget reached".into());
+            let data = read(path)?;
+            // Exact source bytes imply the same GPU format, mip contents and
+            // alpha metadata. Share an existing allocation across alias paths
+            // rather than uploading an identical texture a second time. The
+            // device pool is bounded and owns its own reference for map reuse.
+            let digest: [u8; 32] = sha2::Sha256::digest(&data).into();
+            if let Some((texture, alpha)) = content_textures.get(&digest) {
+                textures.insert(path.into(), (texture.clone(), alpha));
+                return Ok((texture, alpha));
             }
-            let (texture, alpha) =
-                crate::model_texture_gpu::upload_decoded(device, queue, decoded)?;
-            *texture_upload_count += 1;
-            *texture_upload_bytes = texture_upload_bytes.saturating_add(bytes);
+            let (texture, alpha) = crate::model_texture_gpu::upload_with_alpha(
+                device,
+                queue,
+                &data,
+                crate::model_texture_gpu::UploadMode::Auto,
+            )?;
             let texture = std::sync::Arc::new(texture);
+            content_textures.insert(digest, &texture, alpha);
             textures.insert(path.into(), (texture.clone(), alpha));
             Ok((texture, alpha))
         },
     )?;
-    created.update_posed_staged(upload, asset, &posed.meshes, f)?;
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
@@ -2995,103 +2301,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn path_prefixed_transient_texture_failures_remain_retryable() {
-        assert!(is_retryable_texture_error(
-            "textures\u{2f}tree.dds: retryable texture read: temporary I/O failure"
-        ));
-        assert!(!is_retryable_texture_error(
-            "textures/tree.dds: missing model texture: textures/tree.dds"
-        ));
-    }
-
-    unsafe fn count_pose_index(context: usize, index: usize) {
-        let counts = unsafe { &*(context as *const Vec<std::sync::atomic::AtomicUsize>) };
-        counts[index].fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn persistent_pose_workers_claim_each_index_once_across_frames() {
-        let counts = (0..129)
-            .map(|_| std::sync::atomic::AtomicUsize::new(0))
-            .collect::<Vec<_>>();
-        let pool = PoseWorkerPool::new(3);
-        let context = &counts as *const _ as usize;
-        for _ in 0..3 {
-            for count in &counts {
-                count.store(0, Ordering::Relaxed);
-            }
-            pool.run(context, counts.len(), count_pose_index);
-            assert!(counts
-                .iter()
-                .all(|count| count.load(Ordering::Relaxed) == 1));
-        }
-    }
-
-    #[test]
-    fn model_visibility_cache_key_distinguishes_each_view_input() {
-        let planes = [
-            [1.0, 0.0, 0.0, 1.0],
-            [-1.0, 0.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 1.0],
-            [0.0, -1.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0, 1.0],
-            [0.0, 0.0, -1.0, 1.0],
-        ];
-        let bounds = Some([-100.0, 100.0, -200.0, 200.0]);
-        let main = model_visibility_key(Some(planes), bounds, false);
-        assert_eq!(main, model_visibility_key(Some(planes), bounds, false));
-
-        let mut reflected_planes = planes;
-        reflected_planes[0][3] += 0.25;
-        assert_ne!(
-            main,
-            model_visibility_key(Some(reflected_planes), bounds, false),
-            "reflection frusta must keep their own visibility output"
-        );
-        assert_ne!(
-            main,
-            model_visibility_key(Some(planes), Some([-90.0, 100.0, -200.0, 200.0]), false),
-            "resident bounds are part of the cache key"
-        );
-        assert_ne!(
-            main,
-            model_visibility_key(Some(planes), bounds, true),
-            "unbounded residency policy changes culling side effects"
-        );
-        assert_ne!(
-            main,
-            model_visibility_key(None, bounds, false),
-            "an uncullled view cannot reuse a frustum-cull result"
-        );
-    }
-
-    #[test]
-    fn conservative_model_cell_frustum_rejects_only_outside_boxes() {
-        let planes = [
-            [1.0, 0.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0, 10.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, -1.0, 0.0, 10.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, -1.0, 10.0],
-        ];
-        assert!(aabb_in_frustum(&planes, [1.0; 3], [2.0; 3]));
-        assert!(!aabb_in_frustum(
-            &planes,
-            [-4.0, 1.0, 1.0],
-            [-2.0, 2.0, 2.0]
-        ));
-        // Touching a plane remains visible, matching the sphere test's >= boundary.
-        assert!(aabb_in_frustum(&planes, [0.0, 1.0, 1.0], [1.0, 2.0, 2.0]));
-    }
-
-    #[test]
-    fn distant_pose_cadence_keeps_near_models_full_rate() {
-        assert!(!pose_update_deferred([299.0, 0.0, 0.0], [0.0; 3], 1));
-        assert!(pose_update_deferred([300.0, 0.0, 0.0], [0.0; 3], 1));
-        assert!(!pose_update_deferred([300.0, 0.0, 0.0], [0.0; 3], 2));
-        assert!(pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 2));
-        assert!(!pose_update_deferred([600.0, 0.0, 0.0], [0.0; 3], 4));
+    fn texture_digest_aliases_only_identical_source_bytes() {
+        let dds = b"DDS \x01\x02\x03";
+        let alias = b"DDS \x01\x02\x03";
+        let distinct = b"DDS \x01\x02\x04";
+        let digest = |bytes: &[u8]| -> [u8; 32] { sha2::Sha256::digest(bytes).into() };
+        assert_eq!(digest(dds), digest(alias));
+        assert_ne!(digest(dds), digest(distinct));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 /// Decoded hot-set budget in bytes when `PW_TERRAIN_RAM_MIB` is unset.
@@ -22,11 +22,70 @@ use std::{
 /// environment override still accepts 1..256 MiB.
 const DEFAULT_BUDGET: usize = 16 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+type VerifiedPagesStamp = (u64, u64, u32, [u8; 32]);
+static VERIFIED_PAGES: OnceLock<Mutex<HashMap<PathBuf, VerifiedPagesStamp>>> = OnceLock::new();
+
+fn metadata_modified(metadata: &fs::Metadata) -> Result<std::time::Duration, std::io::Error> {
+    metadata.modified().and_then(|time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)
+    })
+}
+
+fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<VerifiedPagesStamp> {
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!(
+                "[TerrainCache] cannot read {} metadata; disabling page-stamp shortcut: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let modified = match metadata_modified(&metadata) {
+        Ok(modified) => modified,
+        Err(error) => {
+            eprintln!(
+                "[TerrainCache] cannot read {} modification time; disabling page-stamp shortcut: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    Some((
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+        *digest,
+    ))
+}
+fn pages_verified_this_session(path: &Path, file: &File, digest: &[u8; 32]) -> bool {
+    let Some(stamp) = verified_pages_stamp(path, file, digest) else {
+        return false;
+    };
+    VERIFIED_PAGES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map(|verified| verified.get(path) == Some(&stamp))
+        .unwrap_or(false)
+}
+fn remember_verified_pages(path: &Path, file: &File, digest: &[u8; 32]) {
+    if let Some(stamp) = verified_pages_stamp(path, file, digest) {
+        if let Ok(mut verified) = VERIFIED_PAGES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            verified.insert(path.to_path_buf(), stamp);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Record {
     offset: u64,
     size: usize,
-    hash: [u8; 32],
+    crc32: u32,
 }
 struct Page {
     heights: Vec<f32>,
@@ -54,7 +113,8 @@ impl Resident {
 }
 struct Entry {
     page: Arc<Page>,
-    used: u64,
+    previous: Option<usize>,
+    next: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -67,11 +127,98 @@ pub struct Stats {
 }
 struct Hot {
     pages: HashMap<usize, Entry>,
-    clock: u64,
+    oldest: Option<usize>,
+    newest: Option<usize>,
     stats: Stats,
 }
+impl Hot {
+    fn touch(&mut self, id: usize) {
+        if self.newest == Some(id) {
+            return;
+        }
+        let Some((previous, next)) = self.pages.get(&id).map(|e| (e.previous, e.next)) else {
+            return;
+        };
+        if let Some(p) = previous {
+            self.pages.get_mut(&p).unwrap().next = next;
+        } else {
+            self.oldest = next;
+        }
+        if let Some(n) = next {
+            self.pages.get_mut(&n).unwrap().previous = previous;
+        }
+        let tail = self.newest;
+        let e = self.pages.get_mut(&id).unwrap();
+        e.previous = tail;
+        e.next = None;
+        if let Some(tail) = tail {
+            self.pages.get_mut(&tail).unwrap().next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
+        self.newest = Some(id);
+    }
+    fn insert_mru(&mut self, id: usize, page: Arc<Page>) {
+        let previous = self.newest;
+        self.pages.insert(
+            id,
+            Entry {
+                page,
+                previous,
+                next: None,
+            },
+        );
+        if let Some(p) = previous {
+            self.pages.get_mut(&p).unwrap().next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
+        self.newest = Some(id);
+    }
+    fn pop_lru(&mut self) -> Option<Entry> {
+        let id = self.oldest?;
+        let entry = self.pages.remove(&id)?;
+        self.oldest = entry.next;
+        if let Some(n) = self.oldest {
+            self.pages.get_mut(&n).unwrap().previous = None;
+        } else {
+            self.newest = None;
+        }
+        Some(entry)
+    }
+}
+#[cfg(unix)]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let count = file.seek_read(&mut buffer[filled..], offset + filled as u64)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected end of terrain page data",
+            ));
+        }
+        filled += count;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(buffer)
+}
+
 struct Disk {
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
     side: usize,
     records: Vec<Record>,
@@ -147,6 +294,8 @@ impl Heights {
         if let Data::Disk(d) = &self.0.data {
             let mut d = d.lock().unwrap();
             d.hot.pages.clear();
+            d.hot.oldest = None;
+            d.hot.newest = None;
             d.hot.stats.resident_bytes = 0;
         }
     }
@@ -186,52 +335,69 @@ impl Reader {
         let Data::Disk(disk) = &self.store.data else {
             return Err("memory fixture has no disk pages".into());
         };
-        let mut d = disk
-            .lock()
-            .map_err(|_| "terrain page cache lock poisoned")?;
-        d.hot.clock += 1;
-        let clock = d.hot.clock;
-        if let Some(entry) = d.hot.pages.get_mut(&id) {
-            entry.used = clock;
-            let page = Arc::clone(&entry.page);
-            self.current = Some((id, page));
-            return Ok(local);
-        }
-        let record = d.records[id].clone();
+
+        // Keep the shared lock to the cache lookup and metadata snapshot only.
+        // Positional file reads and decompression are independent per page and
+        // can safely run concurrently for different terrain meshing workers.
+        let (file, path, record, side, cached) = {
+            let mut d = disk
+                .lock()
+                .map_err(|_| "terrain page cache lock poisoned")?;
+            if let Some(entry) = d.hot.pages.get(&id) {
+                let page = Arc::clone(&entry.page);
+                d.hot.touch(id);
+                self.current = Some((id, page));
+                return Ok(local);
+            }
+            (
+                Arc::clone(&d.file),
+                d.path.clone(),
+                d.records[id].clone(),
+                d.side,
+                d.hot.pages.contains_key(&id),
+            )
+        };
+        debug_assert!(!cached);
         let mut packed = vec![0; record.size];
-        d.file
-            .seek(SeekFrom::Start(record.offset))
-            .and_then(|_| d.file.read_exact(&mut packed))
-            .map_err(|e| format!("terrain cache {}: {e}", d.path.display()))?;
-        let cells = d.side * d.side;
+        read_exact_at(&file, record.offset, &mut packed)
+            .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
+        let cells = side * side;
         let mut bytes = Vec::with_capacity(cells * 7);
         ZlibDecoder::new(&packed[..])
             .take((cells * 7 + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("terrain cache block {id}: {e}; restart to rebuild cache"))?;
-        if bytes.len() != cells * 7 || <[u8; 32]>::from(Sha256::digest(&bytes)) != record.hash {
+            .map_err(|error| {
+                format!("terrain cache block {id}: {error}; restart to rebuild cache")
+            })?;
+        if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
             ));
         }
-        let page = Arc::new(decode(&bytes, d.side));
+        let page = Arc::new(decode(bytes, side));
         let size = page.bytes();
-        while d.hot.stats.resident_bytes + size > d.hot.stats.budget_bytes
+
+        // Another worker may have decoded this same page while this one was
+        // outside the lock. Prefer its resident copy and only account one LRU
+        // entry, otherwise publish our decoded page under the same key.
+        let mut d = disk
+            .lock()
+            .map_err(|_| "terrain page cache lock poisoned")?;
+        if let Some(entry) = d.hot.pages.get(&id) {
+            let page = Arc::clone(&entry.page);
+            d.hot.touch(id);
+            self.current = Some((id, page));
+            return Ok(local);
+        }
+        while d.hot.stats.resident_bytes.saturating_add(size) > d.hot.stats.budget_bytes
             && !d.hot.pages.is_empty()
         {
-            let victim = *d.hot.pages.iter().min_by_key(|(_, e)| e.used).unwrap().0;
-            let removed = d.hot.pages.remove(&victim).unwrap();
+            let removed = d.hot.pop_lru().unwrap();
             d.hot.stats.resident_bytes -= removed.page.bytes();
             d.hot.stats.evictions += 1;
         }
         if size <= d.hot.stats.budget_bytes {
-            d.hot.pages.insert(
-                id,
-                Entry {
-                    page: Arc::clone(&page),
-                    used: clock,
-                },
-            );
+            d.hot.insert_mru(id, Arc::clone(&page));
             d.hot.stats.resident_bytes += size;
             d.hot.stats.peak_bytes = d.hot.stats.peak_bytes.max(d.hot.stats.resident_bytes);
         }
@@ -310,9 +476,21 @@ fn encode(heights: &[f32], normals: &[[i8; 3]], side: usize) -> Vec<u8> {
     }
     out
 }
-fn decode(bytes: &[u8], side: usize) -> Page {
+/// IEEE CRC-32 used for per-page corruption detection. SHA-256 remains the
+/// durable source/cache identity; CRC keeps the hot page-read path inexpensive.
+fn page_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn decode(mut raw: Vec<u8>, side: usize) -> Page {
     let cells = side * side;
-    let mut raw = bytes.to_vec();
     for plane in 0..7 {
         for y in 0..side {
             let mut previous = 0;
@@ -340,14 +518,14 @@ fn decode(bytes: &[u8], side: usize) -> Page {
     }
     Page { heights, normals }
 }
-/// Pre-compressed and hashed terrain cache block produced on worker threads
+/// Pre-compressed terrain cache block with a fast integrity tag, produced on worker threads
 /// so the sequential writer never blocks on single-threaded zlib/SHA-256.
 pub struct EncodedBlock {
     packed: Vec<u8>,
-    hash: [u8; 32],
+    crc32: u32,
 }
 
-/// Pure per-block XOR plane encoding + SHA-256 + fast zlib compression.
+/// Pure per-block XOR plane encoding + CRC32 integrity tag + fast zlib compression.
 /// Safe to invoke across worker threads before ordered sequential writes.
 pub fn encode_block(
     heights: &[f32],
@@ -358,11 +536,11 @@ pub fn encode_block(
         return Err("invalid terrain cache block".into());
     }
     let raw = encode(heights, normals, side);
-    let hash = Sha256::digest(&raw).into();
+    let crc32 = page_crc32(&raw);
     let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
     encoder.write_all(&raw).map_err(|e| e.to_string())?;
     let packed = encoder.finish().map_err(|e| e.to_string())?;
-    Ok(EncodedBlock { packed, hash })
+    Ok(EncodedBlock { packed, crc32 })
 }
 
 pub struct Builder {
@@ -562,7 +740,7 @@ impl Builder {
         self.records[id] = Some(Record {
             offset,
             size: encoded.packed.len(),
-            hash: encoded.hash,
+            crc32: encoded.crc32,
         });
         Ok(())
     }
@@ -700,13 +878,14 @@ impl Builder {
             width: self.width,
             side: self.side,
             data: Data::Disk(Mutex::new(Disk {
-                file,
+                file: Arc::new(file),
                 path: self.path.clone(),
                 side: self.side,
                 records,
                 hot: Hot {
                     pages: HashMap::new(),
-                    clock: 0,
+                    oldest: None,
+                    newest: None,
                     stats: Stats {
                         budget_bytes: budget,
                         ..Stats::default()
@@ -734,7 +913,7 @@ impl Drop for Builder {
 /// Magic of the warm-start index that sits beside a pages object.
 const MANIFEST_MAGIC: &[u8; 8] = b"PWTIDX01";
 /// Index layout version. A bump invalidates old indexes (pages are rebuilt).
-const MANIFEST_VERSION: u64 = 1;
+const MANIFEST_VERSION: u64 = 2;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -762,16 +941,93 @@ fn safe_name(name: &str) -> bool {
 /// cached grid. Reading the sources is one sequential pass; it replaces the
 /// per-block zlib decode, XOR plane encode, SHA-256 and write of a cold build.
 pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<String, String> {
+    source_identity_with_stamp_dir(header, dir, names, dir)
+}
+
+/// Calculate source identity while storing the metadata stamp beside the
+/// terrain cache index. The full content identity remains the index key.
+pub fn source_identity_with_stamp_dir(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    stamp_dir: &Path,
+) -> Result<String, String> {
+    source_identity_with_cancel_and_stamp_dir(header, dir, names, stamp_dir, || false)
+}
+
+/// Cancellation-aware identity calculation; the compatibility wrapper keeps
+/// its stamp beside the source, while map load/prefetch stores it beside the index.
+pub fn source_identity_with_cancel(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    source_identity_with_cancel_and_stamp_dir(header, dir, names, dir, cancelled)
+}
+
+/// Full cancellation-aware source identity with its stamp in the cache-index directory.
+pub fn source_identity_with_cancel_and_stamp_dir(
+    header: &[u8],
+    dir: &Path,
+    names: &[String],
+    stamp_dir: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
+    }
+    let map_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut stamp_hash = Sha256::new();
+    stamp_hash.update(b"PWTSRC-STAMP-01");
+    stamp_hash.update(Sha256::digest(header));
+    stamp_hash.update(map_dir.to_string_lossy().as_bytes());
+    let mut metadata_ok = true;
+    for name in names {
+        if cancelled() {
+            return Err("terrain prefetch superseded".into());
+        }
+        let path = dir.join(format!("{name}.t2bk"));
+        let metadata = fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+        stamp_hash.update((name.len() as u64).to_le_bytes());
+        stamp_hash.update(name.as_bytes());
+        stamp_hash.update(metadata.len().to_le_bytes());
+        match metadata_modified(&metadata) {
+            Ok(modified) => {
+                stamp_hash.update(modified.as_secs().to_le_bytes());
+                stamp_hash.update(modified.subsec_nanos().to_le_bytes());
+            }
+            Err(error) => {
+                eprintln!(
+                    "[TerrainCache] {name} modification time unavailable; skipping source-stamp reuse: {error}"
+                );
+                metadata_ok = false;
+            }
+        }
+    }
+    let stamp_signature = stamp_hash.finalize();
+    let stamp_id = hex(stamp_signature.as_slice());
+    let stamp_path = stamp_dir.join(format!("{stamp_id}.stamp"));
+    if metadata_ok {
+        if let Ok(stamp) = fs::read(&stamp_path) {
+            if stamp.len() == 96 && stamp[..32] == stamp_signature[..] {
+                return Ok(String::from_utf8_lossy(&stamp[32..]).into_owned());
+            }
+        }
+    }
+
+    // Only a cold or invalidated stamp pays for reading and hashing every source
+    // block. The full digest remains the durable cache identity.
     let mut hash = Sha256::new();
     hash.update(b"PWTSRC01");
     hash.update((header.len() as u64).to_le_bytes());
     hash.update(header);
-    // The same TRN2/T2BK corpus can be copied into two instance folders. Those
-    // are separate coordinate spaces, so their warm caches must not collide.
     hash.update(b"PWTMAPDIR");
-    let map_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     hash.update(map_dir.to_string_lossy().as_bytes());
     for name in names {
+        if cancelled() {
+            return Err("terrain prefetch superseded".into());
+        }
         let bytes =
             fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
         hash.update((name.len() as u64).to_le_bytes());
@@ -779,7 +1035,50 @@ pub fn source_identity(header: &[u8], dir: &Path, names: &[String]) -> Result<St
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
     }
-    Ok(hex(hash.finalize().as_slice()))
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
+    }
+    let identity = hex(hash.finalize().as_slice());
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
+    }
+    if metadata_ok {
+        let mut stamp = Vec::with_capacity(96);
+        stamp.extend_from_slice(stamp_signature.as_slice());
+        stamp.extend_from_slice(identity.as_bytes());
+        match fs::create_dir_all(stamp_dir) {
+            Ok(()) => {
+                let temp = stamp_dir.join(format!(
+                    "{stamp_id}-{}.stamp.tmp",
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let write_result = (|| -> std::io::Result<()> {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp)?;
+                    file.write_all(&stamp)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&temp, &stamp_path)
+                })();
+                if let Err(error) = write_result {
+                    let _ = fs::remove_file(&temp);
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        eprintln!(
+                            "[TerrainStore] publishing source identity stamp {} failed: {error}",
+                            stamp_path.display()
+                        );
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "[TerrainStore] creating source identity stamp directory {} failed: {error}",
+                stamp_dir.display()
+            ),
+        }
+    }
+    Ok(identity)
 }
 
 fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
@@ -847,17 +1146,16 @@ fn parse_manifest(bytes: &[u8], width: usize, height: usize, side: usize) -> Opt
     for _ in 0..expected {
         let offset = take_u64(body, &mut pos)?;
         let size = take_u64(body, &mut pos)?;
-        let hash_end = pos.checked_add(32)?;
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(body.get(pos..hash_end)?);
-        pos = hash_end;
+        let crc_end = pos.checked_add(4)?;
+        let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);
+        pos = crc_end;
         if size == 0 || size > usize::MAX as u64 {
             return None;
         }
         records.push(Record {
             offset,
             size: size as usize,
-            hash,
+            crc32,
         });
     }
     if pos != body.len() {
@@ -880,7 +1178,7 @@ fn write_manifest(
         return Err("invalid terrain cache names".into());
     }
     let mut out = Vec::with_capacity(
-        MANIFEST_MAGIC.len() + 44 + pages_name.len() + pages_digest.len() + records.len() * 48,
+        MANIFEST_MAGIC.len() + 44 + pages_name.len() + pages_digest.len() + records.len() * 20,
     );
     out.extend_from_slice(MANIFEST_MAGIC);
     out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
@@ -899,7 +1197,7 @@ fn write_manifest(
     for record in records {
         out.extend_from_slice(&record.offset.to_le_bytes());
         out.extend_from_slice(&(record.size as u64).to_le_bytes());
-        out.extend_from_slice(&record.hash);
+        out.extend_from_slice(&record.crc32.to_le_bytes());
     }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(digest.as_slice());
@@ -1004,26 +1302,30 @@ pub fn restore(
             ));
         }
     };
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 65536];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(error) => {
-                return Err(format!(
-                    "reading terrain cache page data {}: {error}",
-                    pages_path.display()
-                ));
+    let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
+    if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(error) => {
+                    return Err(format!(
+                        "reading terrain cache page data {}: {error}",
+                        pages_path.display()
+                    ));
+                }
             }
         }
-    }
-    if hasher.finalize().as_slice() != pages_digest.as_slice() {
-        eprintln!(
-            "Terrain cache {} failed its content check; rebuilding from the client",
-            pages_path.display()
-        );
-        return Ok(None);
+        if hasher.finalize().as_slice() != pages_digest.as_slice() {
+            eprintln!(
+                "Terrain cache {} failed its content check; rebuilding from the client",
+                pages_path.display()
+            );
+            return Ok(None);
+        }
+        remember_verified_pages(&pages_path, &file, &pages_digest);
     }
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if records.iter().any(|record| {
@@ -1047,13 +1349,14 @@ pub fn restore(
         width,
         side,
         data: Data::Disk(Mutex::new(Disk {
-            file,
+            file: Arc::new(file),
             path: pages_path,
             side,
             records,
             hot: Hot {
                 pages: HashMap::new(),
-                clock: 0,
+                oldest: None,
+                newest: None,
                 stats: Stats {
                     budget_bytes: budget,
                     ..Stats::default()
@@ -1122,6 +1425,84 @@ mod tests {
         b.finish(budget).unwrap()
     }
     #[test]
+    fn intrusive_lru_keeps_the_same_oldest_first_eviction_order() {
+        let page = |id: usize| {
+            Arc::new(Page {
+                heights: vec![id as f32],
+                normals: vec![[0, 127, 0]],
+            })
+        };
+        let mut hot = Hot {
+            pages: HashMap::new(),
+            oldest: None,
+            newest: None,
+            stats: Stats::default(),
+        };
+        hot.insert_mru(1, page(1));
+        hot.insert_mru(2, page(2));
+        hot.insert_mru(3, page(3));
+        hot.touch(1);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 2.0);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 3.0);
+        assert_eq!(hot.pop_lru().unwrap().page.heights[0], 1.0);
+        assert!(hot.pop_lru().is_none());
+        assert_eq!(hot.oldest, None);
+        assert_eq!(hot.newest, None);
+    }
+
+    #[test]
+    fn verified_page_stamp_is_reused_only_while_file_metadata_and_digest_match() {
+        let dir = Temp::new();
+        let path = dir.0.join("terrain.pages");
+        fs::write(&path, b"first page payload").unwrap();
+        let digest = [7u8; 32];
+        let file = File::open(&path).unwrap();
+        assert!(!pages_verified_this_session(&path, &file, &digest));
+        remember_verified_pages(&path, &file, &digest);
+        assert!(pages_verified_this_session(&path, &file, &digest));
+        assert!(!pages_verified_this_session(&path, &file, &[8u8; 32]));
+        drop(file);
+        fs::write(&path, b"a different and longer page payload").unwrap();
+        let changed = File::open(&path).unwrap();
+        assert!(!pages_verified_this_session(&path, &changed, &digest));
+    }
+
+    #[test]
+    fn page_crc32_matches_ieee_vector_and_detects_corruption() {
+        assert_eq!(page_crc32(b"123456789"), 0xcbf4_3926);
+        let original = b"terrain page bytes";
+        let expected = page_crc32(original);
+        let mut damaged = original.to_vec();
+        damaged[3] ^= 0x80;
+        assert_ne!(page_crc32(&damaged), expected);
+    }
+
+    #[test]
+    fn preencoded_block_writes_match_the_normal_paged_builder_path() {
+        let dir = Temp::new();
+        let mut builder = Builder::new(&dir.0, 32, 24, 4).unwrap();
+        // Match the production fast path: workers may finish out of order,
+        // but the writer receives their encoded pages and records them by
+        // their original grid coordinates.
+        for bx in (0..8).rev() {
+            for by in 0..6 {
+                let mut heights = Vec::new();
+                let mut normals = Vec::new();
+                for y in 0..4 {
+                    for x in 0..4 {
+                        heights.push(height(bx * 4 + x, by * 4 + y));
+                        normals.push(normal(bx * 4 + x, by * 4 + y));
+                    }
+                }
+                let encoded = encode_block(&heights, &normals, 4).unwrap();
+                builder.write_encoded_block(bx, by, encoded).unwrap();
+            }
+        }
+        let (heights, normals) = builder.finish(224).unwrap();
+        assert_grid(&heights, &normals);
+    }
+
+    #[test]
     fn codec_preserves_all_float_and_signed_normal_bits() {
         let bits = [
             0, 0x80000000, 0x7fc12345, 0x7f800000, 0xff800000, 0x3f800001, 0x00000001, 0xffffffff,
@@ -1130,13 +1511,58 @@ mod tests {
             .map(|i| f32::from_bits(bits[i % bits.len()]))
             .collect();
         let n: Vec<_> = (0..16).map(|i| [i as i8 - 8, -128, 127]).collect();
-        let p = decode(&encode(&h, &n, 4), 4);
+        let p = decode(encode(&h, &n, 4), 4);
         assert_eq!(
             p.heights.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
             h.iter().map(|f| f.to_bits()).collect::<Vec<_>>()
         );
         assert_eq!(p.normals, n);
     }
+    #[test]
+    fn source_identity_cancellation_returns_before_touching_map_files() {
+        let dir = Temp::new();
+        let error =
+            source_identity_with_cancel(b"header", &dir.0, &["not-present".to_string()], || true)
+                .unwrap_err();
+        assert_eq!(error, "terrain prefetch superseded");
+    }
+
+    #[test]
+    fn cancelled_source_hash_leaves_no_partial_stamp_or_temporary_file() {
+        let dir = Temp::new();
+        fs::write(dir.0.join("first.t2bk"), b"first terrain block").unwrap();
+        fs::write(dir.0.join("second.t2bk"), b"second terrain block").unwrap();
+        let probes = std::cell::Cell::new(0usize);
+        let cancelled = || {
+            let probe = probes.get();
+            probes.set(probe + 1);
+            // Let the identity metadata pass complete, hash the first member,
+            // then cancel before reading the second member.
+            probe >= 4
+        };
+        let error = source_identity_with_cancel(
+            b"terrain header",
+            &dir.0,
+            &["first".to_string(), "second".to_string()],
+            cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error, "terrain prefetch superseded");
+
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "first.t2bk"));
+        assert!(names.iter().any(|name| name == "second.t2bk"));
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.ends_with(".stamp") && !name.ends_with(".tmp")),
+            "cancelled prefetch left derived files behind: {names:?}"
+        );
+    }
+
     #[test]
     fn source_identity_separates_identical_bytes_in_different_map_folders() {
         let a = Temp::new();
@@ -1415,6 +1841,21 @@ mod tests {
         let one = source_identity(header, &sub, &names).unwrap();
         assert_eq!(one.len(), 64, "sha-256 as hex");
         assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            source_identity(header, &sub, &names).unwrap(),
+            one,
+            "an unchanged metadata stamp must reuse the full source identity"
+        );
+        assert!(
+            fs::read_dir(&sub).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
+            }),
+            "the fast identity stamp must be persisted beside the source"
+        );
         write(b"second payload");
         let two = source_identity(header, &sub, &names).unwrap();
         assert_ne!(one, two, "the subterrain bytes must change the identity");
@@ -1432,6 +1873,117 @@ mod tests {
             one
         );
         assert!(source_identity(header, &sub, &["missing".to_string()]).is_err());
+    }
+
+    #[test]
+    fn source_identity_stamp_is_stored_next_to_the_cache_index() {
+        let source = Temp::new();
+        let cache = Temp::new();
+        let header = b"world.trn2 header";
+        fs::write(source.0.join("a.t2bk"), b"terrain payload").unwrap();
+        let names = vec!["a".to_string()];
+
+        let identity = source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap();
+        assert_eq!(identity.len(), 64);
+        assert!(
+            cache.0.read_dir().unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
+            }),
+            "the stamp must live beside the cache index"
+        );
+        assert!(
+            !source.0.read_dir().unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
+            }),
+            "production identity stamps must not be written beside client terrain files"
+        );
+        assert_eq!(
+            source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap(),
+            identity
+        );
+    }
+
+    #[test]
+    fn serial_and_parallel_synthetic_grid_builds_write_byte_identical_cache_files() {
+        fn build(root: &Path, parallel: bool) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut blocks = Vec::new();
+            for by in 0..2 {
+                for bx in 0..2 {
+                    let mut heights = Vec::with_capacity(16);
+                    let mut normals = Vec::with_capacity(16);
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            heights.push(height(bx * 4 + x, by * 4 + y));
+                            normals.push(normal(bx * 4 + x, by * 4 + y));
+                        }
+                    }
+                    blocks.push((bx, by, heights, normals));
+                }
+            }
+
+            let mut builder = Builder::new(root, 8, 8, 4)
+                .unwrap()
+                .with_identity("serial-parallel-parity");
+            if parallel {
+                // Encode independent blocks concurrently, then commit them in
+                // row-major order so the on-disk page stream is deterministic.
+                let encoded = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = blocks
+                        .iter()
+                        .map(|(bx, by, heights, normals)| {
+                            let (bx, by) = (*bx, *by);
+                            (
+                                bx,
+                                by,
+                                scope.spawn(move || encode_block(heights, normals, 4)),
+                            )
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .map(|(bx, by, job)| {
+                            let encoded = job.join().expect("terrain encoder worker panicked")?;
+                            Ok((bx, by, encoded))
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .unwrap();
+                for (bx, by, encoded) in encoded {
+                    builder.write_encoded_block(bx, by, encoded).unwrap();
+                }
+            } else {
+                for (bx, by, heights, normals) in &blocks {
+                    builder.block(*bx, *by, heights, normals).unwrap();
+                }
+            }
+
+            let (heights, normals) = builder.finish(1024).unwrap();
+            drop(heights);
+            drop(normals);
+            let mut files: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    (
+                        path.file_name().unwrap().to_os_string(),
+                        fs::read(path).unwrap(),
+                    )
+                })
+                .collect();
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+            files
+        }
+
+        let serial = Temp::new();
+        let parallel = Temp::new();
+        assert_eq!(build(&serial.0, false), build(&parallel.0, true));
     }
 
     #[test]
