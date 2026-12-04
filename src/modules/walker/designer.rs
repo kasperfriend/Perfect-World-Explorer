@@ -54,14 +54,16 @@ impl Designer {
     ) -> Result<CharacterDesign, String> {
         if !self.initialized {
             let available = Self::available_characters(assets);
-            let (class, gender) = available.first().copied().ok_or_else(|| {
-                "the loaded client has no complete supported Walker body/head/face set".to_owned()
-            })?;
-            if !available.contains(&(self.design.class, self.design.gender)) {
-                self.design = starter_design(assets, class, gender)?;
-            } else {
-                self.design = starter_design(assets, self.design.class, self.design.gender)?;
-            }
+            let (class, gender) = available
+                .iter()
+                .copied()
+                .find(|choice| *choice == (self.design.class, self.design.gender))
+                .or_else(|| available.first().copied())
+                .ok_or_else(|| {
+                    "the loaded client has no complete supported Walker body/head/face set"
+                        .to_owned()
+                })?;
+            self.design = starter_design(assets, class, gender)?;
             self.initialized = true;
             self.status = "Authentic level-one preview equipment equipped.".into();
             self.status_error = false;
@@ -129,6 +131,14 @@ impl Designer {
         );
 
         let mut class = self.design.class;
+        let mut gender = self.design.gender;
+        if !available.contains(&(class, gender)) {
+            (class, gender) = available
+                .iter()
+                .copied()
+                .find(|(candidate, _)| *candidate == class)
+                .unwrap_or(available[0]);
+        }
         egui::ComboBox::from_label("Profession")
             .selected_text(class.name())
             .show_ui(ui, |ui| {
@@ -138,7 +148,6 @@ impl Designer {
                     }
                 }
             });
-        let mut gender = self.design.gender;
         egui::ComboBox::from_label("Gender")
             .selected_text(gender.name())
             .show_ui(ui, |ui| {
@@ -149,10 +158,8 @@ impl Designer {
                 }
             });
         if !available.contains(&(class, gender)) {
-            gender = available
-                .iter()
-                .find_map(|(candidate, gender)| (*candidate == class).then_some(*gender))
-                .unwrap_or(available[0].1);
+            gender = available[0].1;
+            class = available[0].0;
         }
         let mut rebuild = if class != self.design.class || gender != self.design.gender {
             self.load_default(assets, class, gender)
