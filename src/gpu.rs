@@ -4072,7 +4072,7 @@ impl Renderer {
             camera.tree_wind_strength,
             camera.client_tree_wind_preview,
         );
-        let tree_bounds = [camera.pos.x, camera.pos.z, tree_blend, elapsed];
+        let tree_bounds = [camera.view_position().x, camera.view_position().z, tree_blend, elapsed];
         let (region_ambient, region_diffuse, mut region_direction) = camera.region_uniform();
         if self.raywatcher_overrides.suppress_baked_shadows {
             region_direction = [
@@ -4118,7 +4118,7 @@ impl Renderer {
         let fog_window_cap = if camera.underwater_depth <= 0. {
             crate::terrain_cutoff::fog_cap(
                 bounds,
-                camera.pos.to_array(),
+                camera.view_position().to_array(),
                 w as f32 / h.max(1) as f32,
             )
         } else {
@@ -4509,7 +4509,7 @@ impl Renderer {
         let light = camera.regional_light.or(self.retained_regional_light);
         let resident_bounds = self.resident_bounds();
         if let Some(models) = &mut self.models {
-            models.set_view_center(camera.pos.x, camera.pos.z, world_radius);
+            models.set_view_center(camera.view_position().x, camera.view_position().z, world_radius);
             models.set_resident_bounds(resident_bounds);
             models.set_effects_enabled(camera.world_effects);
             models.set_effect_distance(camera.effect_distance);
@@ -4542,7 +4542,7 @@ impl Renderer {
                 &self.queue,
                 encoder,
                 frame,
-                camera.pos.to_array(),
+                camera.view_position().to_array(),
                 &self.model_lights,
                 crate::environment::night_factor(camera.time_of_day),
                 delta,
@@ -5328,7 +5328,7 @@ impl Renderer {
         }
         if self.raywatcher_harvest.needs_frustum_rebuild(
             config,
-            camera.pos,
+            camera.view_position(),
             view_distance,
             0,
             content_hash,
@@ -5417,7 +5417,7 @@ impl Renderer {
 
             self.raywatcher_harvest.start_background_frustum_build(
                 config,
-                camera.pos,
+                camera.view_position(),
                 view_forward,
                 matrix,
                 view_distance,
@@ -5867,7 +5867,7 @@ impl Renderer {
             return;
         }
         if params.frame == 0 {
-            let probe_world = camera.pos + camera.direction() * 25.0;
+            let probe_world = camera.view_position() + camera.direction() * 25.0;
             let err = crate::modules::raywatcher::frame::depth_unprojection_error(
                 matrix,
                 params.inv_view_projection,
@@ -5895,7 +5895,7 @@ impl Renderer {
                 destination.format(),
                 sky_frame,
                 sky_sets,
-                camera.pos,
+                camera.view_position(),
                 camera.cloud_detail,
                 crate::environment::daylight(camera.time_of_day),
                 camera.active_fog(),
@@ -5938,15 +5938,15 @@ impl Renderer {
                         continue;
                     }
                     let max_d = params.far + radius;
-                    let dx = l.position[0] - camera.pos.x;
+                    let dx = l.position[0] - camera.view_position().x;
                     if dx.abs() > max_d {
                         continue;
                     }
-                    let dz = l.position[2] - camera.pos.z;
+                    let dz = l.position[2] - camera.view_position().z;
                     if dz.abs() > max_d {
                         continue;
                     }
-                    let dy = l.position[1] - camera.pos.y;
+                    let dy = l.position[1] - camera.view_position().y;
                     let dist_sq = dx * dx + dy * dy + dz * dz;
                     if dist_sq > max_d * max_d {
                         continue;
@@ -5984,15 +5984,15 @@ impl Renderer {
                             continue;
                         }
                         let max_d = params.far + radius;
-                        let dx = dl.position[0] - camera.pos.x;
+                        let dx = dl.position[0] - camera.view_position().x;
                         if dx.abs() > max_d {
                             continue;
                         }
-                        let dz = dl.position[2] - camera.pos.z;
+                        let dz = dl.position[2] - camera.view_position().z;
                         if dz.abs() > max_d {
                             continue;
                         }
-                        let dy = dl.position[1] - camera.pos.y;
+                        let dy = dl.position[1] - camera.view_position().y;
                         let dist_sq = dx * dx + dy * dy + dz * dz;
                         if dist_sq > max_d * max_d {
                             continue;
@@ -6089,8 +6089,8 @@ impl Renderer {
                                     (c, ext, q.color, mesh.texture.as_str(), em)
                                 } else {
                                     let p0 = glam::Vec3::from_array(q.positions[0]);
-                                    if (p0.x - camera.pos.x).abs() > max_eff_d
-                                        || (p0.z - camera.pos.z).abs() > max_eff_d
+                                    if (p0.x - camera.view_position().x).abs() > max_eff_d
+                                        || (p0.z - camera.view_position().z).abs() > max_eff_d
                                     {
                                         continue;
                                     }
@@ -6117,7 +6117,7 @@ impl Renderer {
                             if !center.is_finite() {
                                 continue;
                             }
-                            if center.distance_squared(camera.pos) > max_eff_d_sq {
+                            if center.distance_squared(camera.view_position()) > max_eff_d_sq {
                                 continue;
                             }
                             let is_mesh = q.mesh.is_some();
@@ -6237,7 +6237,7 @@ impl Renderer {
                             }
                             c.miss_frames < 10
                                 && c.intensity >= 0.08
-                                && c.pos.distance_squared(camera.pos) <= prune_d_sq
+                                && c.pos.distance_squared(camera.view_position()) <= prune_d_sq
                         });
                         let mut eff_lights: Vec<(
                             f32,
@@ -6246,7 +6246,7 @@ impl Renderer {
                             .raywatcher_eff_light_cache
                             .values()
                             .filter_map(|c| {
-                                let dist_sq = c.pos.distance_squared(camera.pos);
+                                let dist_sq = c.pos.distance_squared(camera.view_position());
                                 let max_d = params.far + c.radius;
                                 if dist_sq > max_d * max_d {
                                     return None;
@@ -6304,7 +6304,7 @@ impl Renderer {
         }
         if self.modules.populator_active() {
             self.modules.populator_rt_triangles(
-                camera.pos,
+                camera.view_position(),
                 &mut self.raywatcher_dyn_rt_verts,
                 16_384,
             );
@@ -6438,6 +6438,7 @@ impl Renderer {
     ) {
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
+        let render_eye = camera.view_position();
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
@@ -6546,7 +6547,7 @@ impl Renderer {
         );
         let fog_window_cap = crate::terrain_cutoff::fog_cap(
             frame.bounds,
-            camera.pos.to_array(),
+            render_eye.to_array(),
             w as f32 / h.max(1) as f32,
         );
         let fog_fit_expected = camera.active_fog().enabled
@@ -6561,15 +6562,15 @@ impl Renderer {
         let fog_probe_eye = fog_depth_probe(
             matrix,
             frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y,
+            render_eye.to_array(),
+            render_eye.y,
             frame.active_fog_range,
         );
         let fog_probe_eye_minus_160 = fog_depth_probe(
             matrix,
             frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y - 160.,
+            render_eye.to_array(),
+            render_eye.y - 160.,
             frame.active_fog_range,
         );
         // A focused capture for the long-standing outdoor-fog regression. Keep
@@ -6579,7 +6580,7 @@ impl Renderer {
         crate::diag!(
             FogCheck,
             "camera=({:.3},{:.3},{:.3}) yaw={:.6} pitch={:.6} far={:.3} viewport={}x{} underwater_depth={:.3} atmospheric_fog={} air_authored=(start={:.3},end={:.3},color={:?},density={:.6}) underwater_authored=(start={:.3},end={:.3},color={:?},density={:.6}) active_camera=(enabled={},start={:.3},end={:.3},color={:?}) frame_fog_range={:?} frame_active_fog_range={:?} frame_fog_color={:?} frame_active_fog_color={:?} gpu_uniform_fog_range={:?} gpu_uniform_fog_color={:?} main_pass_fogged={} matrix_cols={:?} daylight={:.4} terrain_cutoff={} fog_window_cap={:?} fog_fit_expected={} fog_fit_changed={} fog_depth_probe_eye={:?} fog_depth_probe_eye_minus_160={:?} bounds={:?} terrain_runs={} far_terrain_runs={} spans={} water_batches={} use_post={} water_reflections={} bloom={} sharpen={} reset_history={} depth_contract=terrain_fs_uses_camera_matrix_world_position_depth",
-            camera.pos.x, camera.pos.y, camera.pos.z, camera.yaw, camera.pitch,
+            render_eye.x, render_eye.y, render_eye.z, camera.yaw, camera.pitch,
             camera.far, w, h, camera.underwater_depth, camera.atmospheric_fog,
             camera.air_fog.start, camera.air_fog.end, camera.air_fog.color, camera.air_fog.density,
             camera.underwater_fog.start, camera.underwater_fog.end, camera.underwater_fog.color, camera.underwater_fog.density,
@@ -6602,7 +6603,7 @@ impl Renderer {
             &crate::water_gpu::WaterUniform {
                 matrix: matrix.to_cols_array_2d(),
                 inverse_matrix: matrix.inverse().to_cols_array_2d(),
-                eye_time: [camera.pos.x, camera.pos.y, camera.pos.z, frame.elapsed],
+                eye_time: [render_eye.x, render_eye.y, render_eye.z, frame.elapsed],
                 size: [
                     w as f32,
                     h as f32,
@@ -6651,7 +6652,7 @@ impl Renderer {
         self.far_trees.update_resident_lods(
             &self.queue,
             &mut e,
-            camera.pos.to_array(),
+            render_eye.to_array(),
             self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees),
             resident_bounds,
         );
@@ -6779,7 +6780,7 @@ impl Renderer {
             (w, h),
             unjittered_vp,
             matrix,
-            camera.pos,
+            render_eye,
             camera.yaw,
             camera.pitch,
             camera.active_fog(),
@@ -6847,8 +6848,8 @@ impl Renderer {
         // The reflection texture is reused only after its previous water draw is
         // submitted. Each distinct height gets its own mirror and clip plane.
         visible.sort_by(|a, b| {
-            b.distance_squared(camera.pos)
-                .total_cmp(&a.distance_squared(camera.pos))
+            b.distance_squared(render_eye)
+                .total_cmp(&a.distance_squared(render_eye))
         });
         if water_debug() {
             static LOG_ONCE: std::sync::Once = std::sync::Once::new();
@@ -6893,7 +6894,7 @@ impl Renderer {
                     scene_target_raw,
                     &scene_depth,
                     matrix,
-                    camera.pos,
+                    render_eye,
                     1. - daylight,
                     frame.elapsed,
                     self.resident_bounds(),
@@ -6980,13 +6981,13 @@ impl Renderer {
             // Queue only the terrain blocks sampled by this water plane. The
             // water edge pass and both refraction branches consume these runs.
             self.queue_water_main_runs(matrix, (w, h), refraction_scissor);
-            if camera.pos.y > plane {
+            if render_eye.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
                 // distances start just beyond the eye-to-plane height and
                 // extend by 55% of the configured underwater fog end.
                 let fog_range = crate::water_gpu::refraction_fog_range(
-                    camera.pos.y,
+                    render_eye.y,
                     plane,
                     camera.underwater_fog.end,
                 );
@@ -7127,7 +7128,7 @@ impl Renderer {
                     (w, h),
                     unjittered_vp,
                     matrix,
-                    camera.pos,
+                    render_eye,
                     camera.yaw,
                     camera.pitch,
                     above_fog,
@@ -7204,7 +7205,7 @@ impl Renderer {
                 // so the original front-face winding applies again.
                 clip: [
                     plane,
-                    if camera.pos.y >= plane { 1. } else { -1. },
+                    if render_eye.y >= plane { 1. } else { -1. },
                     0.,
                     if camera.model_backface_culling {
                         0.
@@ -7220,9 +7221,9 @@ impl Renderer {
                 region_diffuse: frame.region_diffuse,
                 region_direction: frame.region_direction,
                 grass_eye: [
-                    camera.pos.x,
-                    camera.pos.y,
-                    camera.pos.z,
+                    render_eye.x,
+                    render_eye.y,
+                    render_eye.z,
                     if camera.grass_distance_fade { 1. } else { 0. },
                 ],
                 grass_wind: frame.grass_wind,
@@ -7288,7 +7289,7 @@ impl Renderer {
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
-                camera.pos,
+                render_eye,
                 camera.yaw,
                 -camera.pitch,
                 camera.active_fog(),
@@ -7344,7 +7345,7 @@ impl Renderer {
                 scene_target_raw,
                 &scene_depth,
                 matrix,
-                camera.pos,
+                render_eye,
                 1. - daylight,
                 frame.elapsed,
                 self.resident_bounds(),
@@ -8154,7 +8155,7 @@ fn receiving_model_frame_with(
         point_position: [0.; 3],
         attenuation: [0., 0.4, 0.],
         eye_direction: uniform.direction[..3].try_into().unwrap(),
-        eye_position: camera.pos.to_array(),
+        eye_position: camera.view_position().to_array(),
         directional_specular: [light.specular[0], light.specular[1], light.specular[2], 1.],
         specular_variant: true,
         vertex_fog: crate::fog_matrix::MODEL_VERTEX_FOG,
@@ -10000,14 +10001,14 @@ pub fn run(
                     camera.terrain_day_night=crate::terrain_shading::viewer_day_night_factor(
                         crate::environment::daylight(camera.time_of_day));
                     camera.model_backface_culling=settings.model_backface_culling;
-                    camera.underwater_depth=water_depth(&water_areas,camera.pos);
+                    camera.underwater_depth=water_depth(&water_areas,camera.view_position());
                     let region_tick = renderer.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let region_delta = crate::environment::frame_ms(region_tick.saturating_sub(region_tick_ms));
                     region_tick_ms = region_tick;
                     camera.logic_delta_ms = region_delta;
-                    let legacy_fog=fog_transition.update_ms(&environments,camera.pos.to_array(),camera.time_of_day,region_delta);
+                    let legacy_fog=fog_transition.update_ms(&environments,camera.view_position().to_array(),camera.time_of_day,region_delta);
                     let streamed_fog=match (streamed_transition.as_mut(),regional_streaming.as_mut()) {
-                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.pos.to_array(),camera.time_of_day,region_delta)),
+                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.view_position().to_array(),camera.time_of_day,region_delta)),
                         _=>None,
                     };
                     if settings.streamed_regions && streamed_fog.is_some() {
@@ -10389,7 +10390,7 @@ pub fn run(
                                     camera_jumped,
                                     jitter,
                                     camera.lens(),
-                                    camera.pos.to_array(),
+                                    camera.view_position().to_array(),
                                     d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
                                     [-yaw_c, 0.0, -yaw_s],
                                     d.to_array(),
@@ -10419,7 +10420,7 @@ pub fn run(
                                     &unjittered_vp,
                                     camera_jumped,
                                     camera.lens(),
-                                    camera.pos.to_array(),
+                                    camera.view_position().to_array(),
                                     d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
                                     [-yaw_c, 0.0, -yaw_s],
                                     d.to_array(),
