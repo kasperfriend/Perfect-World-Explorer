@@ -333,7 +333,7 @@ impl Population {
                         points.extend(reverse);
                     }
                     if points.len() >= 2 {
-                        let looping = matches!(record.path_loop, 1 | 2);
+                        let looping = record.path_loop != 0;
                         let waypoints = points.into_iter().map(|position| Waypoint {
                             position,
                             wait: 0.0,
