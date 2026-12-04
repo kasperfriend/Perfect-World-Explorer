@@ -1539,7 +1539,11 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
     // A fresh back buffer holds undefined pixels and a window target has no
     // memory at all, so both have to be composed in full; only a reused buffer
     // can keep the rest of the last frame.
-    let (mut band_top, mut band_bottom) = if offscreen && !fresh_surface {
+    // WM_SIZE invalidates the full client area. Between resize messages the
+    // existing window surface is retained, so a 40 ms progress-bar repaint
+    // should touch only its dirty band even while the image worker is running.
+    let can_reuse_surface = (offscreen || resizing) && !fresh_surface;
+    let (band_top, band_bottom) = if can_reuse_surface {
         (update_top, update_bottom)
     } else {
         (0, height as i32)
@@ -1554,13 +1558,6 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
     let mut guard = lock_loading_state();
     match guard.as_mut().and_then(|state| state.as_mut()) {
         Some(state) => {
-            // Re-fitting the archive image on every WM_SIZE/paint makes a drag
-            // spend most of its time cropping and allocating full-screen buffers.
-            // Stretch the last finished frame until the debounced refit completes.
-            if state.art.as_ref().is_some_and(|art| !art.matches(width, height)) {
-                band_top = 0;
-                band_bottom = height as i32;
-            }
             match state.art.as_ref() {
                 Some(art) => {
                     paint_loading_art_band(target, art, band_top, band_bottom, width, height)
