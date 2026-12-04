@@ -2916,7 +2916,9 @@ mod tests {
         ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
-        assert!(shader.contains("neighborhood_visibility = static_visibility.y * dynamic_visibility.y"));
+        assert!(
+            shader.contains("neighborhood_visibility = static_visibility.y * dynamic_visibility.y")
+        );
         assert!(shader.contains("if fog.shaft.z > 0.5"));
         assert!(shader.contains("let direction = shaft.light_dir.xyz;"));
         assert!(!shader.contains("normalize(shaft.light_dir.xyz)"));
