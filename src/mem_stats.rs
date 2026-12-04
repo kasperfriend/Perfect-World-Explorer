@@ -311,8 +311,11 @@ impl ProcessCpuSampler {
         };
         let total = ticks(&kernel).saturating_add(ticks(&user));
         let now = std::time::Instant::now();
-        let previous_total = self.last_cpu_100ns.replace(total)?;
-        let previous_at = self.last_sample.replace(now)?;
+        let previous_total = self.last_cpu_100ns.replace(total);
+        let previous_at = self.last_sample.replace(now);
+        let (Some(previous_total), Some(previous_at)) = (previous_total, previous_at) else {
+            return None;
+        };
         process_cpu_sample(
             total.saturating_sub(previous_total),
             now.duration_since(previous_at),
