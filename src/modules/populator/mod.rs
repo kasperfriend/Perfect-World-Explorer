@@ -3453,6 +3453,14 @@ impl Populator {
         let placement_root = server_import::placement_store_root();
         if let Ok(versions) = server_import::available_releases(&placement_root) {
             self.available_placement_versions = versions;
+            if !self.placement_version.is_empty()
+                && !self.available_placement_versions.iter().any(|version| version == &self.placement_version)
+            {
+                self.placement_version.clear();
+                let _ = server_import::save_selected_release(&placement_root, "");
+                self.reload_pending = true;
+                self.server_import_status = Some("The previously selected placement release is no longer installed; using client placements only.".into());
+            }
         }
         let selected_label = if self.placement_version.is_empty() {
             "Client placements only"
@@ -3506,13 +3514,25 @@ impl Populator {
                         self.server_import_status = Some(format!("Import succeeded, but selection could not be saved: {error}"));
                     }
                     self.reload_pending = true;
-                    self.server_import_status = Some(format!(
-                        "Imported {} maps for {}: {} placements. Output: {}",
+                    let imported_spawns = report.maps.iter().map(|map| map.spawns.len()).sum::<usize>();
+                    let imported_routes = report.maps.iter().map(|map| map.routes.len()).sum::<usize>();
+                    let unresolved_server_templates = report.maps.iter()
+                        .flat_map(|map| map.spawns.iter())
+                        .filter(|spawn| spawn.model_fingerprint == 0)
+                        .count();
+                    let summary = format!(
+                        "Imported {} maps for {}: {} placements, {} patrol routes, {} server templates missing from server elements.data. Output: {}",
                         report.maps.len(),
                         report.release_label,
-                        report.maps.iter().map(|map| map.spawns.len()).sum::<usize>(),
+                        imported_spawns,
+                        imported_routes,
+                        unresolved_server_templates,
                         report.output_dir.display()
-                    ));
+                    );
+                    self.server_import_status = Some(match server_import::save_selected_release(&placement_root, &self.placement_version) {
+                        Ok(()) => summary,
+                        Err(error) => format!("{summary} Selection could not be saved: {error}"),
+                    });
                 }
                 Err(error) => self.server_import_status = Some(format!("Import failed: {error}")),
             }
