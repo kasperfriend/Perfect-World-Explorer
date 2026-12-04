@@ -151,21 +151,18 @@ struct Uniform {
     time: [f32; 4],
     celestial: [f32; 4],
     celestial2: [f32; 4],
-    /// `rgb` the pass background the open band blends with, `w` the sun's own
-    /// half extent in NDC-height units (the flare chain is sized from it).
+    /// `rgb` the pass background the open band blends with; `w` is reserved.
     background: [f32; 4],
     tint: [f32; 4],
     /// `x` committed set, `y` incoming set, `z` incoming weight, `w` hour. The
     /// set crossfade of `sky_transition` rides here (P5.07): both indices name
     /// one whole three-texture set in the same array.
     sets: [f32; 4],
-    /// `xy` the sunshine art's bright-core lookup offset,
-    /// `zw` the sun's screen position in NDC for the lens-flare chain.
+    /// `xy` the sunshine art's bright-core lookup offset; `zw` are reserved.
     glow_center: [f32; 4],
     moon_glow: [f32; 4],
-    /// `xy` the stage-0 roof texture-matrix translation, `z` the NDC height
-    /// of one pixel (`2 / height`, used for flare sprites), and `w` the
-    /// viewer's roof texture-matrix scale.
+    /// `xy` the stage-0 roof texture-matrix translation; `w` is its scale.
+    /// `z` is reserved.
     sky: [f32; 4],
 }
 
@@ -540,8 +537,8 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
  let night=clamp(p.sets.w,0.0,1.0);
  // The sky backdrop fills the lower hemisphere with the horizon fog, but
  // celestial sprites are overlays and must not be composited below the
- // geometric horizon. Clip the discs, their halos/shine and every flare ghost
- // against the same world-space horizon used by the sky skirt.
+ // geometric horizon. Clip the discs and their shine/halo textures against
+ // the same world-space horizon used by the sky skirt.
  if d.y > 0.0 {
   color=celestial(color,d,p.celestial,9,11,night);
   color=celestial(color,d,p.celestial2,10,12,night);
@@ -581,79 +578,6 @@ pub const SKY_DRIFT_RATE: f32 = 0.003;
 
 /// The vertical field of view `update` builds its projection with.
 pub(crate) const FOV_DEGREES: f32 = 70.;
-
-/// The sun's own half extent in NDC-height units.
-///
-/// The recovered template is a 20-unit quad 100 units away
-/// (`sky_celestial::SUN_HALF_EXTENT` = 10, and the shader's `SUN_HALF`), so its
-/// half angle is `atan(10/100)`. Projected through a vertical `fov_degrees`
-/// field of view that is `0.1 / tan(fov/2)` — 0.143 NDC at 70 degrees, i.e.
-/// 7.1 % of the screen half-height. The flare chain is sized from this instead
-/// of a hard-coded screen size, so it tracks the disc.
-fn sun_ndc_half(fov_degrees: f32) -> f32 {
-    (10.0 / 100.0) / (fov_degrees.to_radians() * 0.5).tan()
-}
-
-/// Where the flare chain hangs, and how strongly it is drawn.
-///
-/// Returns the point the sun's quad is *emitted* from in NDC plus the weight.
-/// `update` runs it through `flare_anchor` before writing `glow_center.zw`,
-/// because the disc hangs below that point; the weight goes into
-/// `celestial.w` unchanged. The direction is the
-/// same `(cos az cos el, sin el, sin az cos el)` the shader rebuilds from
-/// `celestial.yz`, projected with the matrices the sky pass already uses.
-///
-/// A reflected view is mirrored against the water plane and must not draw the
-/// chain, and a disc that is not being drawn — below the horizon, faded out, or
-/// behind the camera — has no weight either. The elevation test is the one
-/// `0x4b4035` applies before it submits the disc itself: a sun under the
-/// horizon submits nothing, so nothing of its chain may be drawn.
-///
-/// Returns the sun's screen position and its authored visibility fade.
-/// The native 54-point mask and off-screen accumulation target are not
-/// reproduced yet, so the viewer does not pretend that this is depth-occluded.
-/// Keep this weight independent from the scene-depth path until the native mask
-/// geometry and pass ordering can be recovered.
-fn flare_lanes(projection: Mat4, view: Mat4, sun: [f32; 4], reflected: bool) -> ([f32; 2], f32) {
-    let (elevation, azimuth) = (sun[1], sun[2]);
-    let direction = Vec3::new(
-        azimuth.cos() * elevation.cos(),
-        elevation.sin(),
-        azimuth.sin() * elevation.cos(),
-    );
-    // Point 100 units along the sun's own direction, so the projection's
-    // near/far planes behave exactly as they do for the disc quad.
-    let clip = projection * view * (direction * 100.).extend(1.);
-    if reflected
-        || sun[0] <= 0.0
-        || elevation <= crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS
-        || clip.w <= 1e-6
-    {
-        return ([0., 0.], 0.);
-    }
-    let ndc = [clip.x / clip.w, clip.y / clip.w];
-    let fade = sun[0].clamp(0., 1.);
-    // Occlusion is still a separate native pass and is intentionally omitted.
-    let weight = fade;
-    (ndc, weight)
-}
-
-/// Where the flare chain must anchor on screen, in NDC.
-///
-/// `flare_lanes` projects the point the sun's quad is *emitted* from. The
-/// recovered template starts at `y == 0` and runs down to `-2 * half`, so the
-/// painted disc — and the middle of the flare chain that belongs on it — hangs
-/// `half` below that point, swelled by the recovered `1 + 2 * n` night strength
-/// exactly as `celestial` swells the quad. This is the same shift `celestial`
-/// applies to its `uv`, in screen space: NDC `y` grows upward while the quad's
-/// `plane.y` grows downward, so the centre is *lower* on screen than the
-/// projected point. Without it the whole chain reads as sitting a disc-radius
-/// above the sun.
-fn flare_anchor(projected: [f32; 2], half: f32, night: f32) -> [f32; 2] {
-    // The recovered `1 + 2 * n` swell, the same one `celestial` applies.
-    let swell = 1. + 2. * night.clamp(0., 1.);
-    [projected[0], projected[1] - half * swell]
-}
 
 impl SkyGpu {
     pub fn new(
@@ -1063,17 +987,12 @@ impl SkyGpu {
     ) {
         let inv_h = 1.0 / h.max(1) as f32;
         let aspect = w as f32 * inv_h;
-        let sun_half = sun_ndc_half(FOV_DEGREES);
         let view = Mat4::look_to_rh(Vec3::ZERO, direction, Vec3::Y);
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
             * Mat4::perspective_rh(FOV_DEGREES.to_radians(), aspect, 1., 16000.);
         // Reflect every world-space camera ray about the water plane. Mirroring
         // only the forward vector loses the inverted vertical screen basis.
         let inv = sky_inverse(projection, view, reflected);
-        let (flare_ndc, flare_weight) = flare_lanes(projection, view, frame.sun, reflected);
-        // The chain hangs on the painted disc's centre, which is one half-extent
-        // below the point the quad is emitted from (two halves at full night).
-        let flare_ndc = flare_anchor(flare_ndc, sun_half, frame.night_weight);
         let uniform = Uniform {
             inv: inv.to_cols_array_2d(),
             time: [
@@ -1082,23 +1001,19 @@ impl SkyGpu {
                 if frame.fog_enabled { 1. } else { 0. },
                 frame.disc_brightness.clamp(0., 1.),
             ],
-            // `.w` is the sun's flare weight, not the shine strength the
-            // recovered ramp replaces.
-            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], flare_weight],
+            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], 0.],
             celestial2: frame.moon,
             background: [
                 frame.background[0],
                 frame.background[1],
                 frame.background[2],
-                sun_half,
+                0.,
             ],
             tint: [
                 frame.tint[0],
                 frame.tint[1],
                 frame.tint[2],
-                // The screen aspect the flare chain needs to keep its sprites
-                // round in NDC, where x and y span different angles.
-                aspect,
+                1.0,
             ],
             // `sets.w` carries the night strength into `celestial` (the sun's
             // `1 + 2 * n` swell and the recovered shine ramp).
@@ -1106,8 +1021,8 @@ impl SkyGpu {
             glow_center: [
                 self.glow_center[0],
                 self.glow_center[1],
-                flare_ndc[0],
-                flare_ndc[1],
+                0.,
+                0.,
             ],
             moon_glow: [
                 self.moon_halo_offset[0],
@@ -1118,7 +1033,7 @@ impl SkyGpu {
             sky: [
                 frame.drift[0],
                 frame.drift[1],
-                2. / h.max(1) as f32,
+                0.,
                 SKY_DRIFT_SCALE,
             ],
         };
@@ -1179,8 +1094,7 @@ impl SkyGpu {
         sets: (i32, i32, f32),
     ) {
         let inv = sky_inverse(projection, view, false);
-        let (flare_ndc, flare_weight) = flare_lanes(projection, view, frame.sun, false);
-        let flare_ndc = flare_anchor(flare_ndc, sun_ndc_half(90.0), frame.night_weight);
+        let _ = h;
         let uniform = Uniform {
             inv: inv.to_cols_array_2d(),
             time: [
@@ -1189,21 +1103,21 @@ impl SkyGpu {
                 if frame.fog_enabled { 1. } else { 0. },
                 frame.disc_brightness.clamp(0., 1.),
             ],
-            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], flare_weight],
+            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], 0.],
             celestial2: frame.moon,
             background: [
                 frame.background[0],
                 frame.background[1],
                 frame.background[2],
-                sun_ndc_half(90.0),
+                0.,
             ],
             tint: [frame.tint[0], frame.tint[1], frame.tint[2], 1.0],
             sets: [sets.0 as f32, sets.1 as f32, sets.2, frame.night_weight],
             glow_center: [
                 self.glow_center[0],
                 self.glow_center[1],
-                flare_ndc[0],
-                flare_ndc[1],
+                0.,
+                0.,
             ],
             moon_glow: [
                 self.moon_halo_offset[0],
@@ -1214,7 +1128,7 @@ impl SkyGpu {
             sky: [
                 frame.drift[0],
                 frame.drift[1],
-                2. / h.max(1) as f32,
+                0.,
                 SKY_DRIFT_SCALE,
             ],
         };
@@ -1492,8 +1406,8 @@ mod reflection_tests {
         assert!(SHADER.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(SHADER.contains("p.moon_glow.z>0.5"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
-        assert!(SHADER.contains("flare_chain("));
-        assert!(SHADER.contains("textureSampleLevel(skies,smp,sunflare_uv,ring,0.)"));
+        assert!(!SHADER.contains("flare_chain("));
+        assert!(!SHADER.contains("sunflare_uv"));
     }
 
     #[test]
@@ -1553,11 +1467,12 @@ mod reflection_tests {
     }
 
     #[test]
-    fn unsupported_off_axis_lens_flare_ghosts_are_not_rendered() {
+    fn lens_flare_rendering_is_disabled_until_native_projection_is_recovered() {
         assert!(!SHADER.contains("flare_offset"));
         assert!(!SHADER.contains("flare_size"));
         assert!(!SHADER.contains("for(var i:i32=0;i<15;i=i+1)"));
-        assert!(!SHADER.contains("flare_chain"));
+        assert!(!SHADER.contains("flare_chain("));
+        assert!(!SHADER.contains("sunflare_uv"));
     }
 
     #[test]
@@ -1623,105 +1538,6 @@ mod reflection_tests {
             assert!((reference - moved).length() < 1e-6);
         }
     }
-    #[test]
-    fn the_flare_chain_hangs_where_the_sun_projects() {
-        let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(70f32.to_radians(), 16. / 9., 1., 16000.);
-        let (el, az) = (0.4f32, -0.5f32);
-        let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
-        let view = Mat4::look_to_rh(Vec3::ZERO, sun_dir, Vec3::Y);
-        let sun = [1., el, az, 0.];
-        let (ndc, weight) = super::flare_lanes(projection, view, sun, false);
-        assert_eq!(weight, 1.);
-        assert!(
-            ndc[0].abs() < 1e-3 && ndc[1].abs() < 1e-3,
-            "a camera pointed at the sun puts it at the screen centre: {ndc:?}"
-        );
-        // A reflected view must not draw the chain, and neither must a disc the
-        // visibility fade has already removed.
-        assert_eq!(super::flare_lanes(projection, view, sun, true).1, 0.);
-        assert_eq!(
-            super::flare_lanes(projection, view, [0., el, az, 0.], false).1,
-            0.
-        );
-        // Behind the camera there is no screen position to hang anything on.
-        let away = Mat4::look_to_rh(Vec3::ZERO, -sun_dir, Vec3::Y);
-        assert_eq!(super::flare_lanes(projection, away, sun, false).1, 0.);
-        // A partial fade carries through as the chain's weight.
-        let faded = super::flare_lanes(projection, view, [0.5, el, az, 0.], false);
-        assert_eq!(faded.1, 0.5);
-        assert!((faded.0[0] - ndc[0]).abs() < 1e-6);
-        // The upper rim can still graze the horizon while the disc centre is
-        // already below it. Neither sunshine nor the flare chain should remain.
-        let below_centre = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS - 0.001;
-        assert_eq!(
-            super::flare_lanes(projection, view, [1., below_centre, az, 0.], false).1,
-            0.
-        );
-        // A fully set Sun must also remain off, even at full fade.
-        for below in [-0.001, -0.4] {
-            assert_eq!(
-                super::flare_lanes(projection, view, [1., below, az, 0.], false).1,
-                0.,
-                "the chain must stop the moment the disc does"
-            );
-        }
-    }
-
-    #[test]
-    fn the_flare_chain_anchors_on_the_painted_disc() {
-        // The quad is emitted `direction * 100` away, and its template runs
-        // `y 0..-2 * half`, so the painted disc hangs `sun_ndc_half` below that
-        // point. The chain has to follow the paint, not the emission point —
-        // the "flare sits a bit above the sun" report.
-        let half = super::sun_ndc_half(super::FOV_DEGREES);
-        let projected = [0.25, 0.5];
-        let anchor = super::flare_anchor(projected, half, 0.);
-        assert_eq!(anchor[0], projected[0]);
-        assert!(
-            (anchor[1] - (projected[1] - half)).abs() < 1e-6,
-            "{anchor:?}"
-        );
-        assert!(
-            anchor[1] < projected[1],
-            "the disc centre is lower on screen than the projected point"
-        );
-        // The night swell grows the quad to three halves, and the centre drops
-        // with it, exactly as `celestial` swells the disc.
-        let swelled = super::flare_anchor(projected, half, 1.);
-        assert!((swelled[1] - (projected[1] - 3. * half)).abs() < 1e-6);
-        // Half-night sits between the two, and out-of-range strengths clamp.
-        let half_night = super::flare_anchor(projected, half, 0.5);
-        assert!((half_night[1] - (projected[1] - 2. * half)).abs() < 1e-6);
-        assert_eq!(super::flare_anchor(projected, half, -1.), anchor);
-        assert_eq!(super::flare_anchor(projected, half, 9.), swelled);
-        // A camera pointed at the sun projects it to the middle of the screen,
-        // so the chain hangs one half extent *below* the middle — inside the
-        // disc, not on its top edge.
-        let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(70f32.to_radians(), 16. / 9., 1., 16000.);
-        let (el, az) = (0.4f32, -0.5f32);
-        let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
-        let view = Mat4::look_to_rh(Vec3::ZERO, sun_dir, Vec3::Y);
-        let (ndc, weight) = super::flare_lanes(projection, view, [1., el, az, 0.], false);
-        assert_eq!(weight, 1.);
-        let anchor = super::flare_anchor(ndc, half, 0.);
-        assert!(anchor[0].abs() < 1e-3, "{anchor:?}");
-        assert!((anchor[1] + half).abs() < 1e-3, "{anchor:?}");
-    }
-
-    #[test]
-    fn the_flare_chain_is_sized_from_the_recovered_sun_quad() {
-        // 10 units at distance 100 is 5.71 degrees; through a 70-degree
-        // projection that is 0.1 / tan(35) of the screen half-height.
-        let half = super::sun_ndc_half(super::FOV_DEGREES);
-        assert!((half - 0.142_83).abs() < 1e-4, "{half}");
-        assert!((half - 0.1 / (35f32.to_radians()).tan()).abs() < 1e-6);
-        // A narrower field of view magnifies it, a wider one shrinks it.
-        assert!(super::sun_ndc_half(20.) > half);
-        assert!(super::sun_ndc_half(120.) < half);
-    }
-
     #[test]
     fn the_ceiling_runs_through_the_recovered_texture_matrix() {
         // `0x7995e0` puts 8.0 in the descriptor's scale slot and `0x42a98d`

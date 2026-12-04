@@ -4250,12 +4250,11 @@ impl Renderer {
                             out.push_str(" + sunflare/flares ghosts at 0.4 cover");
                             out.push_str(" (sprite placement unrecovered)");
                         } else {
-                            out.push_str(" (sunflare/flares missing)");
+                            out.push_str(" (lens-flare sprites disabled: native projection/occlusion not reproduced)");
                         }
                     } else {
-                        // The moon has no halo quad: retail draws its halo from the
-                        // flare chain, which this build only does for the sun, and a
-                        // concentric quad landed off the painted disc.
+                        // The viewer suppresses the separate moon flare-chain halo
+                        // until the original screen-space projection is reproduced.
                         out.push_str(" (no halo quad; retail takes it from the flare chain)");
                     }
                 }
