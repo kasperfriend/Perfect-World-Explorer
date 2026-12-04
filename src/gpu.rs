@@ -13083,8 +13083,7 @@ mod world_stream_tests {
 
         let unchanged = match_local_page_cache(&first_sources, &uploaded_gpu_keys);
         assert_eq!(unchanged, [Some(0xa1), Some(0xa2), Some(0xa3)]);
-        let second_update_packer_calls =
-            unchanged.iter().filter(|entry| entry.is_none()).count();
+        let second_update_packer_calls = unchanged.iter().filter(|entry| entry.is_none()).count();
         assert_eq!(second_update_packer_calls, 0);
     }
 

@@ -83,7 +83,10 @@ impl TerrainTextureArrayPool {
         &self,
         key: TerrainTextureArrayKey,
     ) -> Option<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = state.entries.iter().position(|entry| {
             entry.key == key && std::sync::Arc::strong_count(&entry.texture) == 1
         })?;
@@ -98,16 +101,26 @@ impl TerrainTextureArrayPool {
         texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
     ) {
         let bytes = crate::mem_stats::texture_allocation_bytes(
-            key.format, key.width, key.height, key.layers, key.mip_levels, 1,
+            key.format,
+            key.width,
+            key.height,
+            key.layers,
+            key.mip_levels,
+            1,
         );
         if bytes == 0 || bytes > Self::MAX_BYTES {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.bytes.saturating_add(bytes) > Self::MAX_BYTES {
-            let Some(index) = state.entries.iter().position(|entry| {
-                std::sync::Arc::strong_count(&entry.texture) == 1
-            }) else {
+            let Some(index) = state
+                .entries
+                .iter()
+                .position(|entry| std::sync::Arc::strong_count(&entry.texture) == 1)
+            else {
                 return;
             };
             if let Some(oldest) = state.entries.remove(index) {
@@ -115,12 +128,19 @@ impl TerrainTextureArrayPool {
             }
         }
         state.bytes = state.bytes.saturating_add(bytes);
-        state.entries.push_back(TerrainTextureArrayEntry { key, texture, bytes });
+        state.entries.push_back(TerrainTextureArrayEntry {
+            key,
+            texture,
+            bytes,
+        });
     }
 
     #[cfg(test)]
     fn retained_bytes(&self) -> u64 {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes
     }
 }
 
@@ -350,8 +370,8 @@ impl TerrainBlockArena {
         crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("persistent terrain block vertex arena"),
-                size: (slots * TERRAIN_BLOCK_VERTEX_CAPACITY
-                    * std::mem::size_of::<Vertex>()) as u64,
+                size: (slots * TERRAIN_BLOCK_VERTEX_CAPACITY * std::mem::size_of::<Vertex>())
+                    as u64,
                 usage: wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
@@ -466,8 +486,7 @@ impl TerrainBlockArena {
                     .ok_or("terrain block arena slot allocator exhausted")?,
             };
 
-            let needs_upload =
-                existing.map_or(true, |(_, previous)| previous != block.fingerprint);
+            let needs_upload = existing.map_or(true, |(_, previous)| previous != block.fingerprint);
             if needs_upload {
                 let vertex_slot = slot * TERRAIN_BLOCK_VERTEX_CAPACITY;
                 let index_slot = slot * TERRAIN_BLOCK_INDEX_CAPACITY;
@@ -1154,15 +1173,17 @@ impl TerrainGpu {
         let mask_sampler = shared_pipelines
             .as_ref()
             .map(|shared| std::sync::Arc::clone(&shared.mask_sampler))
-            .unwrap_or_else(|| std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            anisotropy_clamp: 1,
-            ..Default::default()
-        })));
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::FilterMode::Nearest,
+                    anisotropy_clamp: 1,
+                    ..Default::default()
+                }))
+            });
         // Share the exact terrain day/night lightmap texture with grass.  The
         // client's grassrender.txt modulates grass by these two maps, not a
         // separate procedural directional light.
@@ -1170,24 +1191,25 @@ impl TerrainGpu {
             .as_ref()
             .map(|shared| std::sync::Arc::clone(&shared.grass_light_layout))
             .unwrap_or_else(|| {
-                std::sync::Arc::new(
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("grass terrain lightmap layout"),
-                entries: &[
-                    buf(
-                        0,
-                        wgpu::ShaderStages::FRAGMENT,
-                        wgpu::BufferBindingType::Uniform,
-                    ),
-                    texture(1),
-                    sam(2),
-                    buf(
-                        3,
-                        wgpu::ShaderStages::FRAGMENT,
-                        wgpu::BufferBindingType::Storage { read_only: true },
-                    ),
-                ],
-            }))
+                std::sync::Arc::new(device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("grass terrain lightmap layout"),
+                        entries: &[
+                            buf(
+                                0,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            texture(1),
+                            sam(2),
+                            buf(
+                                3,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                        ],
+                    },
+                ))
             });
         let availability = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1211,8 +1233,6 @@ impl TerrainGpu {
             .as_ref()
             .map(|shared| std::sync::Arc::clone(&shared.layout))
             .unwrap_or_else(|| {
-                std::sync::Arc::new(
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain material layout"),
             entries: &[
                 buf(

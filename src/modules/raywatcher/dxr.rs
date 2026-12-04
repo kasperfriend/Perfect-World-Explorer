@@ -65,7 +65,6 @@ fn decode_pipeline_library(
     Some(&bytes[PIPELINE_LIBRARY_HEADER_BYTES..])
 }
 
-
 fn dxr_pso_cache_key(
     shader_source: &[u8],
     shader_bytecode: &[u8],
@@ -339,8 +338,7 @@ mod imp {
             );
             return;
         }
-        static NEXT_TEMP: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp = path.with_file_name(format!(
             "dxr-pso-{key:016x}-{}-{}.tmp",
             std::process::id(),
@@ -365,10 +363,7 @@ mod imp {
         }
     }
 
-    fn load_pipeline_library_blob(
-        adapter_luid: [u8; 8],
-        driver_version: u64,
-    ) -> Option<Vec<u8>> {
+    fn load_pipeline_library_blob(adapter_luid: [u8; 8], driver_version: u64) -> Option<Vec<u8>> {
         let path = pipeline_library_path();
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -413,12 +408,18 @@ mod imp {
 
     fn atomic_replace_file(temp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
-        use winapi::um::winbase::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
+        use winapi::um::winbase::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
-        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let to: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let from: Vec<u16> = temp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let result = unsafe {
             MoveFileExW(
                 from.as_ptr(),
@@ -433,13 +434,8 @@ mod imp {
         }
     }
 
-    fn store_pipeline_library_blob(
-        adapter_luid: [u8; 8],
-        driver_version: u64,
-        payload: &[u8],
-    ) {
-        let Some(encoded) =
-            super::encode_pipeline_library(adapter_luid, driver_version, payload)
+    fn store_pipeline_library_blob(adapter_luid: [u8; 8], driver_version: u64, payload: &[u8]) {
+        let Some(encoded) = super::encode_pipeline_library(adapter_luid, driver_version, payload)
         else {
             eprintln!(
                 "[Raywatcher] serialized D3D12 pipeline library exceeded the cache size limit"
@@ -458,8 +454,7 @@ mod imp {
             return;
         }
 
-        static NEXT_TEMP: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp = path.with_file_name(format!(
             "pipeline_library-{}-{}.tmp",
             std::process::id(),
@@ -507,10 +502,10 @@ mod imp {
     /// Return DXGI's driver-version integer for the adapter backing this D3D12
     /// device. A missing version disables persistent blob reuse rather than
     /// allowing one driver build to consume another build's opaque PSO.
-    unsafe fn dxgi_driver_version(
-        target: winapi::shared::ntdef::LUID,
-    ) -> Option<u64> {
-        use winapi::shared::dxgi::{CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory};
+    unsafe fn dxgi_driver_version(target: winapi::shared::ntdef::LUID) -> Option<u64> {
+        use winapi::shared::dxgi::{
+            CreateDXGIFactory, IDXGIAdapter, IDXGIFactory, IID_IDXGIFactory,
+        };
 
         let mut factory: *mut IDXGIFactory = null_mut();
         let hr = CreateDXGIFactory(
@@ -831,7 +826,9 @@ mod imp {
         let Some(raw_device) = raw_device else {
             return (
                 false,
-                Some("DXR requires the wgpu Direct3D 12 backend; Software mode runs instead".into()),
+                Some(
+                    "DXR requires the wgpu Direct3D 12 backend; Software mode runs instead".into(),
+                ),
             );
         };
         let mut opts5 = D3d12Options5::default();
@@ -1315,7 +1312,10 @@ mod imp {
             let (raw_device, raw_queue) = unsafe {
                 device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
                     hal_device.map(|hal_device| {
-                        (hal_device.raw_device().clone(), hal_device.raw_queue().clone())
+                        (
+                            hal_device.raw_device().clone(),
+                            hal_device.raw_queue().clone(),
+                        )
                     })
                 })
             }
@@ -1740,10 +1740,8 @@ mod imp {
                             && serialized_size <= super::PIPELINE_LIBRARY_MAX_BYTES
                         {
                             let mut serialized = vec![0u8; serialized_size];
-                            let serialize_hr = (*library).Serialize(
-                                serialized.as_mut_ptr() as *mut c_void,
-                                serialized_size,
-                            );
+                            let serialize_hr = (*library)
+                                .Serialize(serialized.as_mut_ptr() as *mut c_void, serialized_size);
                             if serialize_hr >= 0 {
                                 store_pipeline_library_blob(
                                     adapter_luid_bytes,
@@ -3217,8 +3215,8 @@ mod dxr_pso_cache_tests {
     #[test]
     fn pipeline_library_envelope_binds_blob_to_adapter_and_driver() {
         let luid = [1, 2, 3, 4, 5, 6, 7, 8];
-        let encoded = super::encode_pipeline_library(luid, 0x1234, b"serialized d3d12 library")
-            .unwrap();
+        let encoded =
+            super::encode_pipeline_library(luid, 0x1234, b"serialized d3d12 library").unwrap();
         assert_eq!(
             super::decode_pipeline_library(luid, 0x1234, &encoded),
             Some(&b"serialized d3d12 library"[..])
@@ -3262,10 +3260,25 @@ mod dxr_pso_cache_tests {
     #[test]
     fn cached_pso_key_changes_with_shader_root_signature_or_adapter() {
         let base = dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 1);
-        assert_ne!(base, dxr_pso_cache_key(b"source2", b"shader", b"root", [0; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader2", b"root", [0; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root2", [0; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root", [1; 8], 1));
-        assert_ne!(base, dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2));
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source2", b"shader", b"root", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader2", b"root", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root2", [0; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root", [1; 8], 1)
+        );
+        assert_ne!(
+            base,
+            dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2)
+        );
     }
 }
