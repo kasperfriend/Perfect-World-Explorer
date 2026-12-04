@@ -591,22 +591,15 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  // recovered template hangs `half` below the point it is emitted from.
  let sun=p.glow_center.zw;
  // Native `0x4b6270` (`add ebx,0xc0` per sprite, `cmp ebp,0x3c` for 15) reads
- // the metric with `fild [esp+0x5c]` — an integer height from the host block
- // `arg1+0x14` (`0x4360a0` → `0x4b6270` → `0x7855c0` chain). The builder stores
- // it as `size[i] * height` in pixels, so NDC placement needs `px = 2/h`.
- // The dump shows `offset` and `size` tables at `0x190..0x208`; the largest
- // ghost at `860` pixels is intentionally far but still on-screen for a
- // sun near the horizon. Two recent viewer revisions swung between
- // `half=size`/`offset=2*px` and `half=2*size`/`offset=px` (factor-2). The
- // screenshot the user sent after the second revision reads as “bigger but
- // pinned close” — the 2× sprites with half the spread cluster into a blob —
- // so this build keeps the larger (2*size) sprites but restores the wider
- // spread (2*px) until the full `0x4b4290` fill is re-implemented. The
- // direction stays the `0x450b30` line through the screen centre.
- // `sun` and `ndc` are in NDC (-1..1). Offsets/sizes are in *pixels*,
- // metric = viewport height `h = 2/px`. Work in pixels so the line
- // sun→centre and the sprite extents are aspect-correct; the old
- // `s=aspect*sun` double-counted aspect and made the chain rotate oddly.
+ // one integer viewport metric and stores each sprite's size as
+ // `size[i] * metric`. The exact host metric dword is not yet identified, so
+ // this implementation provisionally uses viewport height `h`. Each signed
+ // `flare_offset(i)` is already a pixel distance and is applied once, without
+ // another factor of two. The recovered view-direction input to `0x450b30`
+ // is also not yet pinned; `dir_pix` currently uses the line from the sun to
+ // screen centre. All screen-space work below is done in pixels so non-square
+ // viewports keep that provisional line direction aspect-correct.
+ // `sun` and `ndc` are in NDC (-1..1).
  let px=p.skyrot.z;
  let h=2.0/px;
  let vp_w=h*aspect;
