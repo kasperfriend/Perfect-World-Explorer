@@ -16,7 +16,7 @@ use crate::{
     model_texture_gpu,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Frame {
     pub blend_enabled: bool,
     pub matrix: [[f32; 4]; 4],
@@ -240,6 +240,8 @@ pub struct Draw {
     instance_count: std::cell::Cell<u32>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
+    /// Exact Frame key per view ring slot; immutable Draw materials need no rebuild on a hit.
+    last_frames: std::cell::RefCell<[Option<Frame>; raster::VIEW_UNIFORM_SLOTS]>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
     scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
     // Keep authored textures alive and share repeated per-skin texture slots.
@@ -577,6 +579,7 @@ impl Draw {
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
             instance_count: std::cell::Cell::new(1),
             constant_scratch: std::cell::RefCell::new(Vec::new()),
+            last_frames: std::cell::RefCell::new([None; raster::VIEW_UNIFORM_SLOTS]),
             scratch_vertices: std::cell::RefCell::new(Vec::new()),
             textures,
         })
@@ -642,6 +645,7 @@ impl Draw {
                 gpu.binding.update_slot(queue, &constants[index], slot)?;
             }
         }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     /// Upload a pose whose topology has not changed since this draw was built.
@@ -743,6 +747,7 @@ impl Draw {
             gpu.binding.update_slot(queue, params, slot)?;
             params_index += 1;
         }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     /// World-owned immutable topology: pass changes only require constants,
@@ -759,6 +764,9 @@ impl Draw {
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        if self.last_frames.borrow()[slot] == Some(frame) {
+            return Ok(());
+        }
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -790,6 +798,7 @@ impl Draw {
         for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
             mesh.binding.update_slot(queue, params, slot)?;
         }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
 
@@ -881,6 +890,7 @@ impl Draw {
             gpu.binding.update_staged_slot(upload, params, slot)?;
             params_index += 1;
         }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     pub fn update_constants_staged(
@@ -895,6 +905,9 @@ impl Draw {
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        if self.last_frames.borrow()[slot] == Some(frame) {
+            return Ok(());
+        }
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
@@ -926,6 +939,7 @@ impl Draw {
         for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
             mesh.binding.update_staged_slot(upload, params, slot)?;
         }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
 
