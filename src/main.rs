@@ -5092,8 +5092,9 @@ fn main() {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             // A handoff child does not own the top-level host;
                             // the original renderer continues to pump it.
-                            if (!host_child && !windows_setup::pump_host_messages())
-                                || !windows_setup::host_window_exists(host_window)
+                            if viewer_mode
+                                && ((!host_child && !windows_setup::pump_host_messages())
+                                    || !windows_setup::host_window_exists(host_window))
                             {
                                 // The user closed the host. Detach the worker and
                                 // let process shutdown terminate it; never block
