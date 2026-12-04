@@ -840,7 +840,11 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
                 SetWindowLongW(hwnd, -20, saved_ex_style);
                 SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
                 SetWindowPlacement(hwnd, &placement);
-                let _ = fs::remove_file(&path);
+                if let Err(error) = fs::remove_file(&path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("[HostWindow] could not remove saved placement {}: {error}", path.display());
+                    }
+                }
             } else {
                 // No snapshot is expected only for an externally supplied host
                 // window. Give it a conventional, usable windowed rectangle.
@@ -1987,7 +1991,12 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             0
         }
         0x0002 => {
-            let _ = fs::remove_file(host_placement_path(hwnd as usize));
+            let path = host_placement_path(hwnd as usize);
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[HostWindow] could not remove saved placement {}: {error}", path.display());
+                }
+            }
             PostQuitMessage(0);
             0
         }
