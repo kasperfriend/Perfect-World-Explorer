@@ -2824,6 +2824,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terrain_block_culling_shader_parses_and_validates_as_wgsl() {
+        let module = naga::front::wgsl::parse_str(TERRAIN_CULL_SHADER)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(TERRAIN_CULL_SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("terrain block culling WGSL must validate");
+    }
+
+    #[test]
     fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
         let instance = wgpu::Instance::default();
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
