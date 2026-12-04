@@ -321,14 +321,14 @@ fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
         out.push(current);
         if moving {
             elapsed += 1000 % total;
-            while elapsed >= segment_start + segment_duration {
+            while elapsed >= segment_start.saturating_add(segment_duration) {
                 if segment + 1 >= curve.segments.len() {
-                    elapsed = segment_start + segment_duration;
+                    elapsed = segment_start.saturating_add(segment_duration);
                     moving = false;
                     break;
                 }
                 segment += 1;
-                segment_start += segment_duration;
+                segment_start = segment_start.saturating_add(segment_duration);
                 segment_duration = duration(segment);
             }
         }
@@ -389,6 +389,7 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         .filter(|(_, curve)| curve.global > 0)
         .map(|(index, curve)| (curve.global, index)).collect();
     let mut routes = HashMap::new();
+    let mut total_route_points = 0usize;
     for curve in &curves {
         let mut points = Vec::new();
         let mut current = Some(curve);
@@ -401,6 +402,10 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
             } else {
                 by_global.get(&part.next_global).map(|index| &curves[*index])
             };
+        }
+        total_route_points = total_route_points.checked_add(points.len()).ok_or("route point count overflow")?;
+        if total_route_points > MAX_OUTPUT_SPAWNS {
+            return Err(format!("path.sev expands beyond the safe {MAX_OUTPUT_SPAWNS} sampled route-point limit"));
         }
         routes.insert(curve.id, points);
     }
