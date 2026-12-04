@@ -10362,6 +10362,13 @@ pub fn run(
                     let addon_camera = renderer.modules.update(dt, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
                     fsr_framegen_stage_diag(framegen.as_ref(), "add-on update completed");
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
+                    // Walker advances its GFX player during the previous render; apply
+                    // that result to this frame's view without mutating the base camera.
+                    let world_shake = renderer
+                        .models
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |world| world.camera_shake());
+                    camera.shake_offset = renderer.modules.camera_shake() + world_shake;
                     fsr_framegen_stage_diag(framegen.as_ref(), "walker audio update completed");
                     if input_allowed && addon_camera.is_some() {
                         camera.pos = addon_camera.unwrap();
