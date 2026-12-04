@@ -358,12 +358,12 @@ pub struct Manager {
     /// status line showing `0 loaded` next to a large pending count can simply
     /// mean the queue is still being drained one root per frame.
     frames: u64,
-    read: Option<Box<dyn FnMut(&str) -> Result<String, String>>>,
+    read: Option<Box<dyn FnMut(&str) -> Result<String, String> + Send>>,
     /// Binary reader for effect-archive model files (`.SMD`, `.BON`, `.SKI`).
     /// Element 160 names models from the same archive the roots come from, so a
     /// host that can read GFX text can read these bytes too; without a reader
     /// the model elements simply stay undrawn, as they were before.
-    read_model: Option<Box<dyn FnMut(&str) -> Result<Vec<u8>, String>>>,
+    read_model: Option<Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>>,
     /// Whether the animated effect graph is built and drawn. On by default; a
     /// host wires it to a world setting. Lights are published either way.
     effects: bool,
@@ -563,11 +563,14 @@ impl Manager {
 
     /// Text reader for GFX roots. The caller owns archive I/O and GBK decoding;
     /// this module never guesses an encoding or a container format.
-    pub fn set_reader(&mut self, read: impl FnMut(&str) -> Result<String, String> + 'static) {
+    pub fn set_reader(
+        &mut self,
+        read: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+    ) {
         self.read = Some(Box::new(read));
     }
 
-    pub fn with_reader(read: impl FnMut(&str) -> Result<String, String> + 'static) -> Self {
+    pub fn with_reader(read: impl FnMut(&str) -> Result<String, String> + Send + 'static) -> Self {
         let mut manager = Self::new();
         manager.set_reader(read);
         manager
@@ -578,7 +581,7 @@ impl Manager {
     /// its own folder; those are bytes, not text, so they need their own reader.
     pub fn set_model_reader(
         &mut self,
-        read: impl FnMut(&str) -> Result<Vec<u8>, String> + 'static,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String> + Send + 'static,
     ) {
         self.read_model = Some(Box::new(read));
     }
@@ -2026,12 +2029,12 @@ mod tests {
     /// per-frame stall while the queue drained.
     #[test]
     fn a_root_is_read_once_for_both_of_its_halves() {
-        let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut manager = Manager::with_reader({
             let reads = reads.clone();
             move |requested: &str| {
                 if requested == "gfx/scene/torch.gfx" {
-                    reads.set(reads.get() + 1);
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(torch_file())
                 } else {
                     Err("missing GFX root".into())
@@ -2046,7 +2049,7 @@ mod tests {
         assert_eq!(manager.status().emitters, 1, "the light half decoded");
         assert_eq!(manager.status().players, 1, "the graph was built");
         assert_eq!(
-            reads.get(),
+            reads.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "the root text is decoded once, not once per half"
         );
@@ -2055,7 +2058,7 @@ mod tests {
             .insert(request_path(2, true, "gfx/scene/torch.gfx"))
             .unwrap();
         manager.update(16, &mut publications);
-        assert_eq!(reads.get(), 2);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// The world hands an effect its scale through the GFX node, not through the

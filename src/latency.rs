@@ -1,4 +1,4 @@
-//! Settings → Graphics → **Latency**: `VSync` vs `XeLL`.
+//! Settings → Graphics → **Latency**: `Auto`, `VSync`, `XeLL`, and proxy-swapchain `VRR`.
 //!
 //! This module owns the *standalone* XeLL session — the one the viewer creates
 //! when the user picks `Latency = XeLL` and XeSS Frame Generation is not
@@ -18,9 +18,11 @@
 //!   the end of rendering up with the display's refresh while keeping the wait
 //!   as short as the measured frame time allows.
 //!
-//! Neither replaces vsync: Intel requires a sync interval of 1 while low-latency
-//! mode is on, which is why `LatencyMode::vsync` and `LatencyMode::xell` both
-//! present with [`wgpu::PresentMode::Fifo`] and only the pacing differs.
+//! Neither replaces VSync: Intel requires a sync interval of 1 while low-latency
+//! mode is on, which is why the ordinary wgpu surface stays
+//! [`wgpu::PresentMode::Fifo`] for `VSync` and `XeLL`. The separate `VRR`
+//! selector is not implemented here: it is applied only to the DXGI proxy
+//! swapchains owned by the FSR and XeSS frame-generation integrations.
 //!
 //! ## What the integration must do every frame
 //!

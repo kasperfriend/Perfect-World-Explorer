@@ -40,7 +40,7 @@ use glam::{Mat4, Vec3};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::Arc as Rc,
 };
 
 /// The client's shipped quality preset reserves a seven-block terrain window,
@@ -4215,7 +4215,7 @@ mod tests {
             spawn: 0,
             position: Vec3::new(4., 0., 7.),
             yaw: 0.,
-            asset: std::rc::Rc::new(asset),
+            asset: std::sync::Arc::new(asset),
             action: Some(0),
             playback: None,
             clip: Some(Clip {

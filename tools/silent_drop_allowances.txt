@@ -1,3 +1,4 @@
+# Optional asset-cache identity failures only disable cache reuse; archive loading remains authoritative.
 # Explicit justifications for sites the static audit cannot prove safe.
 #
 # Keep this list small. Runtime I/O and message delivery errors must be
@@ -8,6 +9,10 @@
 
 
 src/grass_random.rs:144 probe a terrain patch with no active grass cells emits no instances; the iterator advances to the next patch
-
-
-
+src/objects.rs probe absent archive path disables only optional parsed-model caching code: let canonical = path.canonicalize().ok()?;
+src/objects.rs probe unavailable archive metadata disables only optional parsed-model caching code: let metadata = std::fs::metadata(&part).ok()?;
+src/objects.rs probe unavailable filesystem timestamp disables only optional parsed-model caching code: let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+src/objects.rs probe modified timestamp unavailable disables only cache-key generation code: .ok()?
+src/objects.rs probe pre-epoch timestamp disables only cache-key generation code code: .ok()?;
+# Timestamp lookup failures only disable cross-map cache identity; no asset read is skipped.
+# Cache audit allowances describe expected cache misses, not skipped world assets.

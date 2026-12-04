@@ -168,6 +168,13 @@ mod fg_stub {
     pub struct XessFrameGeneration;
 
     impl XessFrameGeneration {
+        pub fn uses_vrr(&self) -> bool {
+            false
+        }
+        pub fn requested_vrr(&self) -> bool {
+            false
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             _device: &wgpu::Device,
@@ -179,6 +186,7 @@ mod fg_stub {
             _surface_format: wgpu::TextureFormat,
             _ui_format: wgpu::TextureFormat,
             _interpolated_frames: u32,
+            _prefer_tearing: bool,
         ) -> Result<XessFrameGeneration, String> {
             Err(
                 "XeSS Frame Generation is only supported on Windows with a DX12 backend"

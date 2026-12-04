@@ -213,6 +213,17 @@ mod fg_stub {
     pub struct FrameGeneration;
 
     impl FrameGeneration {
+        pub fn uses_vrr(&self) -> bool {
+            false
+        }
+        pub fn requested_vrr(&self) -> bool {
+            false
+        }
+
+        /// The non-Windows stub never creates an FSR context, so there is no
+        /// active session to stop or log.
+        pub(crate) fn log_stop_reason(&mut self, _reason: &str) {}
+
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             _device: &wgpu::Device,
@@ -223,8 +234,15 @@ mod fg_stub {
             _display_extent: (u32, u32),
             _surface_format: wgpu::TextureFormat,
             _ui_format: wgpu::TextureFormat,
+            _prefer_tearing: bool,
         ) -> Result<FrameGeneration, String> {
             Err("FSR Frame Generation is only supported on Windows with a DX12 backend".to_string())
+        }
+
+        /// The unsupported-platform stub never creates a frame-generation
+        /// session, so the per-frame configuration hook is a harmless no-op.
+        pub fn configure_for_frame(&mut self, _enabled: bool) -> Result<(), String> {
+            Ok(())
         }
 
         /// Mirrors the Windows queue wait; the unsupported-platform stub never runs.
