@@ -4,5 +4,6 @@ pub mod assembly;
 pub mod assets;
 pub mod catalog;
 pub mod controls;
+mod elements_layout;
 pub mod customize;
 pub mod face;
