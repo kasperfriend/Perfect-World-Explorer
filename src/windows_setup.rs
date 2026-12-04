@@ -2473,7 +2473,7 @@ fn restore_host_loading_placement(handle: usize) {
     } else {
         // An externally supplied host has no launcher placement to restore.
         unsafe {
-            SetWindowLongW(hwnd, -16, HOST_WINDOWED_STYLE | 0x1000_0000);
+            SetWindowLongW(hwnd, -16, (HOST_WINDOWED_STYLE | 0x1000_0000) as i32);
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
