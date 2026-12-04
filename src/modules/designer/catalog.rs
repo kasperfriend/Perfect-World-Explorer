@@ -1949,4 +1949,16 @@ mod tests {
         assert_eq!(catalog.fashion.len(), 1);
         assert_eq!(catalog.fashion[0].dye_count, 0);
     }
+
+    #[test]
+    fn parses_regional_v29_and_v127_client_catalogs() {
+        let rus = configured_mount_and_flight(29, "PW_1.4.2_v29", false);
+        assert_eq!(rus.mounts[0].name, "Test mount");
+        assert_eq!(rus.flights[0].normal_speed, (1.0, 1.5));
+
+        let later = configured_mount_and_flight(127, "PW_1.5.2_v127", false);
+        assert_eq!(later.mounts[0].sound_type, 2);
+        assert_eq!(later.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert_eq!(later.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
 }
