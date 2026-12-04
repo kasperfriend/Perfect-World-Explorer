@@ -448,8 +448,11 @@ fn safe_label(label: &str) -> Result<String, String> {
     Ok(label.to_string())
 }
 fn slug(label: &str) -> String {
-    label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
+    label.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
 }
 /// Writable per-user storage for imported datasets and the selected release.
 pub fn placement_store_root() -> PathBuf {
