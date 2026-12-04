@@ -27,7 +27,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -89,7 +89,7 @@ pub struct ResidencyStats {
     pub budget_bytes: u64,
 }
 struct CacheEntry {
-    tex: Texture,
+    tex: Arc<Texture>,
     last_used: u64,
     bytes: usize,
 }
@@ -110,6 +110,9 @@ pub struct TextureCache {
     /// names next to the hash makes an eviction cost one lookup plus its own
     /// aliases, and the resolved set of names is identical.
     aliases: HashMap<u64, Vec<String>>,
+    /// Ordered `(last_used, content_hash)` keys make eviction O(log n) rather
+    /// than rescanning the entire decoded-texture corpus for every victim.
+    lru: BTreeSet<(u64, u64)>,
     pub stats: ResidencyStats,
 }
 impl TextureCache {
@@ -121,6 +124,7 @@ impl TextureCache {
             by_name: HashMap::new(),
             by_hash: HashMap::new(),
             aliases: HashMap::new(),
+            lru: BTreeSet::new(),
             stats: ResidencyStats {
                 budget_bytes: budget_bytes as u64,
                 ..Default::default()
@@ -142,13 +146,15 @@ impl TextureCache {
     }
     pub fn get(&self, name: &str) -> Option<&Texture> {
         let hash = self.by_name.get(name)?;
-        Some(&self.by_hash.get(hash)?.tex)
+        Some(self.by_hash.get(hash)?.tex.as_ref())
     }
     /// Marks a reference as used by the current batch (pins its content).
     pub fn touch(&mut self, name: &str) {
         if let Some(&hash) = self.by_name.get(name) {
             if let Some(entry) = self.by_hash.get_mut(&hash) {
+                self.lru.remove(&(entry.last_used, hash));
                 entry.last_used = self.clock;
+                self.lru.insert((entry.last_used, hash));
             }
         }
     }
@@ -157,6 +163,13 @@ impl TextureCache {
     /// recorded (deduplication). Evicts unpinned LRU entries afterwards
     /// until the byte budget holds again.
     pub fn store(&mut self, name: String, tex: Texture) {
+        self.store_shared(name, Arc::new(tex));
+    }
+    pub fn get_shared(&self, name: &str) -> Option<Arc<Texture>> {
+        let hash = self.by_name.get(name)?;
+        Some(Arc::clone(&self.by_hash.get(hash)?.tex))
+    }
+    pub fn store_shared(&mut self, name: String, tex: Arc<Texture>) {
         let bytes = tex.rgba.len() + tex.width * tex.height / 1024;
         let hash = content_hash(&tex);
         if self.by_hash.contains_key(&hash) {
@@ -176,6 +189,7 @@ impl TextureCache {
                 bytes,
             },
         );
+        self.lru.insert((self.clock, hash));
         self.aliases.entry(hash).or_default().push(name.clone());
         self.by_name.insert(name, hash);
         self.stats.resident_bytes += bytes as u64;
@@ -187,18 +201,19 @@ impl TextureCache {
     }
     fn touch_internal(&mut self, hash: u64) {
         if let Some(entry) = self.by_hash.get_mut(&hash) {
+            self.lru.remove(&(entry.last_used, hash));
             entry.last_used = self.clock;
+            self.lru.insert((entry.last_used, hash));
         }
     }
     fn evict_unpinned(&mut self) {
         while self.stats.resident_bytes > self.budget as u64 {
             let victim = self
-                .by_hash
+                .lru
                 .iter()
-                .filter(|(_, e)| e.last_used < self.clock)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(&h, _)| h);
-            let Some(hash) = victim else {
+                .find(|(last_used, _)| *last_used < self.clock)
+                .copied();
+            let Some((last_used, hash)) = victim else {
                 // Counted once per batch, not once per over-budget store.
                 if self.over_budget_clock != self.clock {
                     self.stats.pinned_over_budget += 1;
@@ -206,6 +221,7 @@ impl TextureCache {
                 }
                 return;
             };
+            self.lru.remove(&(last_used, hash));
             let entry = self.by_hash.remove(&hash).unwrap();
             match self.aliases.remove(&hash) {
                 Some(names) => {
@@ -224,6 +240,32 @@ impl TextureCache {
         }
     }
 }
+
+/// Decoded scenery textures shared between map-specific Objects instances.
+const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 192 * 1024 * 1024;
+static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>> =
+    std::sync::OnceLock::new();
+
+fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
+    let cache = GLOBAL_TEXTURE_CACHE.get()?;
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.begin_batch();
+    cache.touch(key);
+    cache.get_shared(key)
+}
+
+fn global_texture_insert(key: String, texture: Arc<Texture>) {
+    let cache = GLOBAL_TEXTURE_CACHE
+        .get_or_init(|| std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET)));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.begin_batch();
+    cache.store_shared(key, texture);
+}
+
 /// One register row for a texture reference the client could not have
 /// loaded either, or that this renderer refuses by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,18 +274,187 @@ pub struct UnresolvedTexture {
     pub kind: String,
     pub detail: String,
 }
+
+/// Process-wide bounded cache of immutable parsed scenery BMDs. A map change
+/// can reuse the same client-wide models without rereading or reparsing them.
+const PARSED_MODEL_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+struct ParsedModelEntry {
+    model: Arc<bmd::Model>,
+    bytes: usize,
+    last_used: u64,
+}
+struct ParsedModelCache {
+    entries: HashMap<String, ParsedModelEntry>,
+    lru: BTreeSet<(u64, String)>,
+    bytes: usize,
+    clock: u64,
+}
+static PARSED_MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<ParsedModelCache>> =
+    std::sync::OnceLock::new();
+
+fn model_cache_namespace(path: &Path) -> Option<String> {
+    let canonical = path.canonicalize().ok()?;
+    let mut paths = vec![canonical.clone()];
+    // Include every split continuation; changes to a .pkx part invalidate keys.
+    if canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pck"))
+    {
+        let stem = canonical.file_stem()?.to_os_string();
+        let parent = canonical.parent()?;
+        for index in 0.. {
+            let mut name = stem.clone();
+            name.push(if index == 0 {
+                ".pkx".to_string()
+            } else {
+                format!(".pkx{index}")
+            });
+            let part = parent.join(name);
+            if !part.exists() {
+                break;
+            }
+            paths.push(part);
+        }
+    }
+    let mut stamp = String::new();
+    for part in paths {
+        let metadata = std::fs::metadata(&part).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        use std::fmt::Write as _;
+        write!(
+            &mut stamp,
+            "{}:{}:{}:{}:{};",
+            part.to_string_lossy(),
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            metadata.is_file() as u8
+        )
+        .expect("writing a cache namespace to String cannot fail");
+    }
+    Some(stamp)
+}
+
+fn parsed_model_size(model: &bmd::Model) -> usize {
+    let mut bytes = std::mem::size_of::<bmd::Model>();
+    bytes = bytes.saturating_add(
+        model
+            .lossy_gbk_diagnostics
+            .iter()
+            .map(String::capacity)
+            .sum::<usize>(),
+    );
+    for mesh in &model.meshes {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<bmd::Mesh>())
+            .saturating_add(mesh.name.capacity())
+            .saturating_add(mesh.texture.capacity())
+            .saturating_add(
+                mesh.vertices
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<bmd::Vertex>()),
+            )
+            .saturating_add(
+                mesh.indices
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
+    }
+    for brush in &model.collision {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<bmd::CollisionBrush>())
+            .saturating_add(
+                brush
+                    .sides
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<bmd::BrushSide>()),
+            );
+    }
+    bytes
+}
+
+fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
+    let cache = PARSED_MODEL_CACHE.get()?;
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    let (previous, model) = {
+        let entry = cache.entries.get(key)?;
+        (entry.last_used, Arc::clone(&entry.model))
+    };
+    cache.lru.remove(&(previous, key.to_string()));
+    if let Some(entry) = cache.entries.get_mut(key) {
+        entry.last_used = clock;
+    }
+    cache.lru.insert((clock, key.to_string()));
+    Some(model)
+}
+
+fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
+    let bytes = parsed_model_size(&model);
+    if bytes == 0 || bytes > PARSED_MODEL_CACHE_BUDGET {
+        return;
+    }
+    let cache = PARSED_MODEL_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ParsedModelCache {
+            entries: HashMap::new(),
+            lru: BTreeSet::new(),
+            bytes: 0,
+            clock: 0,
+        })
+    });
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
+        let Some((last_used, oldest)) = cache.lru.iter().next().cloned() else {
+            break;
+        };
+        cache.lru.remove(&(last_used, oldest.clone()));
+        if let Some(entry) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+        }
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let last_used = cache.clock;
+    cache.bytes = cache.bytes.saturating_add(bytes);
+    cache.lru.insert((last_used, key.clone()));
+    cache.entries.insert(
+        key,
+        ParsedModelEntry {
+            model,
+            bytes,
+            last_used,
+        },
+    );
+}
+
 pub struct Objects {
     pub ornaments: Arc<[Ornament]>,
+    /// Source stamp shared by all map loads using the same scenery archive.
+    /// It prevents stale parsed models from surviving a client patch.
+    model_cache_namespace: Option<String>,
+    texture_cache_namespace: Option<String>,
     /// Canonical in-memory keys built once instead of formatting and lowercasing
     /// the same placement path on every streamed batch.
     model_names: Vec<String>,
-    models: HashMap<String, bmd::Model>,
+    models: HashMap<String, Arc<bmd::Model>>,
     cache: TextureCache,
     resolver: TextureResolver,
     /// Scenery archives are optional: an instance map can still show terrain,
     /// water, trees and the models it does have when one package is absent.
-    litfile: Option<SceneryArchive>,
-    texfile: Option<SceneryArchive>,
+    litfile: Option<Arc<SceneryArchive>>,
+    texfile: Option<Arc<SceneryArchive>>,
     lit_archive_error: Option<String>,
     tex_archive_error: Option<String>,
     lit_archive_entries: usize,
@@ -303,7 +514,14 @@ pub fn unbounded_textures() -> bool {
 fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
     let mut package = pck::Package::open(path)?;
     match package.directory() {
-        Ok(entries) => return Ok(SceneryArchive::Retail { package, entries }),
+        Ok(entries) => {
+            let parts = package.part_list();
+            return Ok(SceneryArchive::Retail {
+                package,
+                entries,
+                parts,
+            });
+        }
         Err(retail) => {
             // `angelica_pck::directory` positions the file itself, but state the
             // precondition rather than inherit the cursor the failed retail read
@@ -317,7 +535,12 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
                         "Scenery archive {} is an Angelica package (retail read said: {retail})",
                         path.display()
                     );
-                    Ok(SceneryArchive::Angelica { package, entries })
+                    let parts = package.part_list();
+                    Ok(SceneryArchive::Angelica {
+                        package,
+                        entries,
+                        parts,
+                    })
                 }
                 Err(angelica) => Err(format!(
                     "{}: neither container; retail: {retail}; Angelica: {angelica}",
@@ -328,6 +551,38 @@ fn open_scenery_package(path: &Path) -> Result<SceneryArchive, String> {
     }
 }
 
+/// Process-wide weak pool of open scenery packages. Map swaps commonly reopen
+/// the same client-wide PCKs; retaining a weak reference avoids repeating the
+/// directory walk and split-file handle setup while the previous map is alive.
+static SCENERY_ARCHIVE_POOL: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, std::sync::Weak<SceneryArchive>>>,
+> = std::sync::OnceLock::new();
+
+fn open_cached_scenery_package(path: &Path) -> Result<Arc<SceneryArchive>, String> {
+    let Some(key) = model_cache_namespace(path) else {
+        return open_scenery_package(path).map(Arc::new);
+    };
+    let pool = SCENERY_ARCHIVE_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let mut pool = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(archive) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(archive);
+        }
+        pool.retain(|_, archive| archive.strong_count() > 0);
+    }
+    let opened = Arc::new(open_scenery_package(path)?);
+    let mut pool = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(archive) = pool.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(archive);
+    }
+    pool.insert(key, Arc::downgrade(&opened));
+    Ok(opened)
+}
+
 /// A scenery archive, in whichever container the client shipped it.
 ///
 /// Only the *directory* differs between the two: entries carry absolute file
@@ -336,10 +591,12 @@ enum SceneryArchive {
     Retail {
         package: pck::Package,
         entries: Vec<pck::Entry>,
+        parts: Vec<(std::fs::File, u64)>,
     },
     Angelica {
         package: pck::Package,
         entries: Vec<pck::Entry>,
+        parts: Vec<(std::fs::File, u64)>,
     },
 }
 
@@ -362,19 +619,25 @@ impl SceneryArchive {
             Self::Retail { entries, .. } | Self::Angelica { entries, .. } => entries,
         }
     }
+
+    fn parts(&self) -> &[(std::fs::File, u64)] {
+        match self {
+            Self::Retail { parts, .. } | Self::Angelica { parts, .. } => parts,
+        }
+    }
 }
 
 fn open_optional_archive(
     path: &Path,
 ) -> (
-    Option<SceneryArchive>,
+    Option<Arc<SceneryArchive>>,
     HashMap<String, pck::Entry>,
     Option<String>,
 ) {
     // A package cut at `MAX_FILE_PACKAGE` keeps the rest of itself in the `.pkx`
     // of the same stem; opening only the `.pck` rejected `litmodels.pck` outright
     // in the 1.5.2 client and left every scenery model unavailable.
-    let archive = match open_scenery_package(path) {
+    let archive = match open_cached_scenery_package(path) {
         Ok(archive) => archive,
         Err(reason) => {
             eprintln!("Optional scenery archive unavailable: {reason}");
@@ -429,6 +692,31 @@ enum PendingTexture {
     },
 }
 
+/// Keep scenery workers below the machine-wide CPU count by default. Terrain
+/// decoding and stitching have their own persistent pools; letting each asset
+/// batch spawn one thread per logical CPU at the same time caused avoidable
+/// oversubscription during world startup. Advanced users can tune this per host.
+fn asset_worker_count(tasks: usize) -> usize {
+    if tasks == 0 {
+        return 0;
+    }
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let configured = std::env::var("PW_ASSET_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|value| value.clamp(1, 16))
+        .unwrap_or(available.min(8).max(1));
+    #[cfg(windows)]
+    let configured = if pck::direct_storage::compiled_in() {
+        configured.min(4)
+    } else {
+        configured
+    };
+    configured.min(tasks).max(1)
+}
+
 fn decode_texture_bytes(key: &str, data: &[u8]) -> Result<Texture, String> {
     let decoded = if key.ends_with(".tga") {
         image::load_from_memory_with_format(data, image::ImageFormat::Tga)
@@ -462,8 +750,13 @@ impl Objects {
         {
             return Err("scenery placements from multiple map namespaces were mixed".into());
         }
-        let (litfile, litentries, lit_archive_error) =
-            open_optional_archive(&element.join("litmodels.pck"));
+        let lit_path = element.join("litmodels.pck");
+        let lit_model_cache_namespace = model_cache_namespace(&lit_path);
+        let lit_stamp = model_cache_namespace(&lit_path);
+        let building_stamp = model_cache_namespace(&element.join("building.pck"));
+        let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
+            .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));
+        let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
         let (texfile, texentries, tex_archive_error) =
             open_optional_archive(&element.join("building.pck"));
         let lit_archive_entries = litentries.len();
@@ -493,6 +786,8 @@ impl Objects {
         );
         Ok(Self {
             ornaments,
+            model_cache_namespace: lit_model_cache_namespace,
+            texture_cache_namespace,
             model_names,
             models: HashMap::new(),
             cache: TextureCache::new(tex_budget_bytes()),
@@ -587,21 +882,27 @@ impl Objects {
             }
             missing_models.clear();
         }
+        // A map transition often revisits the same client-wide BMD assets.
+        // Reuse parsed, immutable models across Objects instances before issuing
+        // any archive reads. The cache key includes all split-package part stamps
+        // and the exact entry extent, so patched clients cannot receive stale data.
+        if let Some(namespace) = self.model_cache_namespace.as_deref() {
+            missing_models.retain(|(_, name, _entry)| {
+                let key = format!("{namespace}|{name}");
+                if let Some(model) = parsed_model_cache_get(&key) {
+                    self.models.insert(name.clone(), model);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if !missing_models.is_empty() {
             // Keep several archive ranges per worker so DirectStorage can
             // submit a real batch instead of paying one queue submit/wait
             // per model. Four workers still parse independent BMDs
             // concurrently.
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            #[cfg(windows)]
-            let workers = if pck::direct_storage::compiled_in() {
-                workers.min(4)
-            } else {
-                workers
-            };
-            let workers = workers.min(missing_models.len());
+            let workers = asset_worker_count(missing_models.len());
             let chunk_size = (missing_models.len() + workers - 1) / workers;
             let parsed: Vec<Vec<(usize, String, Result<bmd::Model, String>)>> = {
                 let litfile = self
@@ -611,8 +912,8 @@ impl Objects {
                 // Every piece of the package, so a model stored past the first
                 // continuation still reads. A batch is shared by reference and
                 // the reads are positioned, so the threads do not interfere.
-                let parts = litfile.package().part_list();
-                let layout = litfile.package().layout().clone();
+                let parts = litfile.parts();
+                let layout = litfile.package().layout();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = missing_models
                         .chunks(chunk_size)
@@ -620,8 +921,8 @@ impl Objects {
                             // Borrowed for the whole scope: each batch is read
                             // by reference, so no worker takes ownership of the
                             // piece list.
-                            let parts = &parts;
-                            let layout = &layout;
+                            let parts = parts;
+                            let layout = layout;
                             s.spawn(move || {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for batch in chunk.chunks(16) {
@@ -658,6 +959,11 @@ impl Objects {
                 for (_, name, result) in batch {
                     match result {
                         Ok(model) => {
+                            let model = Arc::new(model);
+                            if let Some(namespace) = self.model_cache_namespace.as_deref() {
+                                let key = format!("{namespace}|{name}");
+                                parsed_model_cache_insert(key, Arc::clone(&model));
+                            }
                             self.models.insert(name, model);
                         }
                         Err(error) => self.skip_model(&name, &error),
@@ -749,20 +1055,18 @@ impl Objects {
                 }
             }
 
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            #[cfg(windows)]
-            let workers = if pck::direct_storage::compiled_in() {
-                workers.min(4)
-            } else {
-                workers
-            };
-            let workers = workers.min(jobs.len());
+            let workers = asset_worker_count(jobs.len());
             let chunk_size = (jobs.len() + workers - 1) / workers;
             let decoded: Vec<Vec<(String, Result<Texture, String>)>> = {
-                let litfile = self.litfile.as_ref();
-                let texfile = self.texfile.as_ref();
+                // Clone archive part handles once per asset batch, not once per
+                // 16-texture sub-batch in every worker. PCK payload reads are
+                // positional, so workers can safely share these handles.
+                let lit_parts = self.litfile.as_ref().map(|archive| archive.parts());
+                let tex_parts = self.texfile.as_ref().map(|archive| archive.parts());
+                let lit_layout = self.litfile.as_ref().map(|file| file.package().layout());
+                let tex_layout = self.texfile.as_ref().map(|file| file.package().layout());
+                let lit_available = lit_parts.is_some();
+                let tex_available = tex_parts.is_some();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
@@ -774,8 +1078,12 @@ impl Objects {
                                     let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                     for job in jobs_batch {
                                         if let ResolvedJob::Archive { key, mount, entry } = job {
-                                            let file = if *mount == 0 { litfile } else { texfile };
-                                            if file.is_none() {
+                                            let available = if *mount == 0 {
+                                                lit_available
+                                            } else {
+                                                tex_available
+                                            };
+                                            if !available {
                                                 let archive = if *mount == 0 {
                                                     "litmodels.pck"
                                                 } else {
@@ -794,23 +1102,26 @@ impl Objects {
                                             }
                                         }
                                     }
-                                    for (file, archive_jobs) in
-                                        [(litfile, lit_jobs), (texfile, tex_jobs)]
+                                    for (mount, archive_jobs) in
+                                        [(0usize, lit_jobs), (1usize, tex_jobs)]
                                     {
-                                        let Some(file) = file else { continue };
                                         if archive_jobs.is_empty() {
                                             continue;
                                         }
+                                        let (parts, layout) = if mount == 0 {
+                                            (lit_parts.as_ref(), lit_layout.as_ref())
+                                        } else {
+                                            (tex_parts.as_ref(), tex_layout.as_ref())
+                                        };
+                                        let (Some(parts), Some(layout)) = (parts, layout) else {
+                                            continue;
+                                        };
                                         let read = {
                                             let entries: Vec<&pck::Entry> = archive_jobs
                                                 .iter()
                                                 .map(|(_, entry)| entry)
                                                 .collect();
-                                            pck::read_entries_in(
-                                                &file.package().part_list(),
-                                                file.package().layout(),
-                                                &entries,
-                                            )
+                                            pck::read_entries_in(parts, layout, &entries)
                                         };
                                         match read {
                                             Ok(bytes) => {
@@ -862,7 +1173,11 @@ impl Objects {
                 for (key, res) in batch {
                     match res {
                         Ok(texture) => {
-                            self.cache.store(key, texture);
+                            let texture = Arc::new(texture);
+                            if let Some(global_key) = self.global_texture_key(&key) {
+                                global_texture_insert(global_key, Arc::clone(&texture));
+                            }
+                            self.cache.store_shared(key, texture);
                         }
                         Err(err) => {
                             self.register(
@@ -905,6 +1220,13 @@ impl Objects {
     fn resolve_texture_job(&mut self, raw: &str) -> Option<PendingTexture> {
         let resolution = self.resolver.resolve(raw);
         let key = normalize(raw);
+        if !self.cache.contains(&key) {
+            if let Some(global_key) = self.global_texture_key(&key) {
+                if let Some(texture) = global_texture_get(&global_key) {
+                    self.cache.store_shared(key.clone(), texture);
+                }
+            }
+        }
         match resolution {
             Resolution::Trivial => None,
             Resolution::ShaderRegistry { key: registry_key } => {
@@ -1009,6 +1331,19 @@ impl Objects {
             }
         }
     }
+    fn global_texture_key(&mut self, key: &str) -> Option<String> {
+        let namespace = self.texture_cache_namespace.as_deref()?;
+        match self.resolver.resolve(key) {
+            Resolution::Archive { mount, key } => {
+                Some(format!("{namespace}|archive:{mount}|{key}"))
+            }
+            Resolution::Disk { path } => {
+                let stamp = model_cache_namespace(&path)?;
+                Some(format!("{namespace}|disk:{stamp}"))
+            }
+            _ => None,
+        }
+    }
     fn load_from_archive(&mut self, mount: usize, key: &str) -> Result<(), String> {
         let data = if mount == 0 {
             let entry = self
@@ -1066,6 +1401,7 @@ impl Objects {
     pub fn get(&self, idx: usize) -> Option<&bmd::Model> {
         self.models
             .get(&litmodel_key(&self.ornaments.get(idx)?.path))
+            .map(Arc::as_ref)
     }
     /// How the ornament set resolved: models that can draw, names this client
     /// cannot resolve, and the first few reasons.

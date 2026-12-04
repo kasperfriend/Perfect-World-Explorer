@@ -1,6 +1,7 @@
 //! GPU terrain: original material layers and masks, plus a persistent world LOD mesh.
 use crate::{gpu::Vertex, Terrain};
 use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 const MASK_PAGE: usize = 4096;
 const TEX: usize = 512;
@@ -45,28 +46,270 @@ struct MaskEncoding {
     row_stride: usize,
 }
 
+/// Device-lifetime cache of terrain texture arrays. Reuse is exact on
+/// format, dimensions, layer count and mip count; an entry is handed out only
+/// after the previous renderer has released its final strong reference.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct TerrainTextureArrayKey {
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mip_levels: u32,
+}
+
+struct TerrainTextureArrayEntry {
+    key: TerrainTextureArrayKey,
+    texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct TerrainTextureArrayPoolState {
+    entries: std::collections::VecDeque<TerrainTextureArrayEntry>,
+    bytes: u64,
+}
+
+/// Bounded free-list shared by every map renderer on one wgpu device.
+#[derive(Default)]
+pub struct TerrainTextureArrayPool {
+    state: std::sync::Mutex<TerrainTextureArrayPoolState>,
+}
+
+impl TerrainTextureArrayPool {
+    const MAX_BYTES: u64 = 384 * 1024 * 1024;
+
+    fn take(
+        &self,
+        key: TerrainTextureArrayKey,
+    ) -> Option<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = state.entries.iter().position(|entry| {
+            entry.key == key && std::sync::Arc::strong_count(&entry.texture) == 1
+        })?;
+        let entry = state.entries.remove(index)?;
+        state.bytes = state.bytes.saturating_sub(entry.bytes);
+        Some(entry.texture)
+    }
+
+    fn recycle(
+        &self,
+        key: TerrainTextureArrayKey,
+        texture: std::sync::Arc<crate::mem_stats::TrackedGpuTexture>,
+    ) {
+        let bytes = crate::mem_stats::texture_allocation_bytes(
+            key.format,
+            key.width,
+            key.height,
+            key.layers,
+            key.mip_levels,
+            1,
+        );
+        if bytes == 0 || bytes > Self::MAX_BYTES {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.bytes.saturating_add(bytes) > Self::MAX_BYTES {
+            let Some(index) = state
+                .entries
+                .iter()
+                .position(|entry| std::sync::Arc::strong_count(&entry.texture) == 1)
+            else {
+                return;
+            };
+            if let Some(oldest) = state.entries.remove(index) {
+                state.bytes = state.bytes.saturating_sub(oldest.bytes);
+            }
+        }
+        state.bytes = state.bytes.saturating_add(bytes);
+        state.entries.push_back(TerrainTextureArrayEntry {
+            key,
+            texture,
+            bytes,
+        });
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bytes
+    }
+}
+
+fn terrain_texture_array(
+    device: &wgpu::Device,
+    pool: &TerrainTextureArrayPool,
+    label: &'static str,
+    key: TerrainTextureArrayKey,
+) -> std::sync::Arc<crate::mem_stats::TrackedGpuTexture> {
+    if let Some(texture) = pool.take(key) {
+        return texture;
+    }
+    std::sync::Arc::new(crate::mem_stats::TrackedGpuTexture::estimated(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: key.width,
+                height: key.height,
+                depth_or_array_layers: key.layers,
+            },
+            mip_level_count: key.mip_levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: key.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::Other,
+    ))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainCullSpan {
+    min: [f32; 4],
+    max: [f32; 4],
+    // index_count, first_index, base_vertex bits, reserved
+    draw: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainCullUniform {
+    matrix: [[f32; 4]; 4],
+    // span count and reserved words
+    params: [u32; 4],
+}
+
+const TERRAIN_CULL_SHADER: &str = r#"
+struct Span {
+    min: vec4<f32>,
+    max: vec4<f32>,
+    draw: vec4<u32>,
+};
+struct Draw {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+struct View {
+    matrix: mat4x4<f32>,
+    params: vec4<u32>,
+};
+struct Counter { value: atomic<u32> };
+@group(0) @binding(0) var<storage, read> spans: array<Span>;
+@group(0) @binding(1) var<uniform> view: View;
+@group(0) @binding(2) var<storage, read_write> draws: array<Draw>;
+@group(0) @binding(3) var<storage, read_write> counter: Counter;
+
+fn plane_visible(plane: vec4<f32>, minimum: vec3<f32>, maximum: vec3<f32>) -> bool {
+    let positive = select(minimum, maximum, plane.xyz >= vec3<f32>(0.0));
+    return dot(plane.xyz, positive) + plane.w >= 0.0;
+}
+
+fn aabb_visible(minimum: vec3<f32>, maximum: vec3<f32>) -> bool {
+    let r0 = vec4<f32>(view.matrix[0].x, view.matrix[1].x, view.matrix[2].x, view.matrix[3].x);
+    let r1 = vec4<f32>(view.matrix[0].y, view.matrix[1].y, view.matrix[2].y, view.matrix[3].y);
+    let r2 = vec4<f32>(view.matrix[0].z, view.matrix[1].z, view.matrix[2].z, view.matrix[3].z);
+    let r3 = vec4<f32>(view.matrix[0].w, view.matrix[1].w, view.matrix[2].w, view.matrix[3].w);
+
+    // Keep the six plane tests explicit. WGSL/Naga 0.19 rejects dynamic
+    // indexing of this local value array even though every element is known.
+    return plane_visible(r3 + r0, minimum, maximum)
+        && plane_visible(r3 - r0, minimum, maximum)
+        && plane_visible(r3 + r1, minimum, maximum)
+        && plane_visible(r3 - r1, minimum, maximum)
+        && plane_visible(r2, minimum, maximum)
+        && plane_visible(r3 - r2, minimum, maximum);
+}
+
+@compute @workgroup_size(64)
+fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x == 0u {
+        atomicStore(&counter.value, 0u);
+    }
+    if id.x < view.params.x {
+        draws[id.x] = Draw(0u, 0u, 0u, 0, 0u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= view.params.x {
+        return;
+    }
+    let span = spans[id.x];
+    if span.draw.x == 0u || !aabb_visible(span.min.xyz, span.max.xyz) {
+        return;
+    }
+    let draw_index = atomicAdd(&counter.value, 1u);
+    if draw_index < view.params.x {
+        draws[draw_index] = Draw(
+            span.draw.x,
+            1u,
+            span.draw.y,
+            bitcast<i32>(span.draw.z),
+            0u
+        );
+    }
+}
+"#;
+
+/// Immutable device-lifetime terrain layouts, pipelines and texture-array pool.
+pub struct TerrainGpuShared {
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    mask_sampler: std::sync::Arc<wgpu::Sampler>,
+    texture_array_pool: std::sync::Arc<TerrainTextureArrayPool>,
+    cull_layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    cull_clear_pipeline: std::sync::Arc<wgpu::ComputePipeline>,
+    cull_pipeline: std::sync::Arc<wgpu::ComputePipeline>,
+}
+
 pub struct TerrainGpu {
-    pipeline: wgpu::RenderPipeline,
-    far_pipeline: wgpu::RenderPipeline,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    far_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    shared: std::sync::Arc<TerrainGpuShared>,
     bind: wgpu::BindGroup,
     reflect_bind: wgpu::BindGroup,
     far: Option<FarGpu>,
+    near_arena: TerrainBlockArena,
     resources: MaterialBindings,
     tex_map: Vec<u32>,
     mask_bytes: usize,
-    pub grass_light_layout: wgpu::BindGroupLayout,
+    pub grass_light_layout: std::sync::Arc<wgpu::BindGroupLayout>,
     pub grass_light_bind: wgpu::BindGroup,
     /// One indirect record per visible run, for the near and the far mesh. The
     /// runs change every view, so they are rewritten in `prepare_runs` and then
     /// drawn as a single call each.
     near_args: crate::mem_stats::TrackedGpuBuffer,
     far_args: crate::mem_stats::TrackedGpuBuffer,
+    stager: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
     _availability: crate::mem_stats::TrackedGpuBuffer,
     near_capacity: u32,
     far_capacity: u32,
     near_records: u32,
     far_records: u32,
     multi_draw: bool,
+    gpu_culled_near: bool,
+    near_cull_spans: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_counter: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_capacity: u32,
+    cull_span_scratch: Vec<TerrainCullSpan>,
     scratch_records: Vec<crate::indirect_args::DrawIndexedArgs>,
     last_near_runs: Vec<(u32, u32)>,
     last_far_runs: Vec<(u32, u32)>,
@@ -81,6 +324,216 @@ pub type FarMesh = (
     Vec<u32>,
     Vec<crate::terrain_residency::Span>,
 );
+
+/// Fixed-size per-block geometry slots. A camera-window crossing keeps every
+/// unchanged block in its existing slot; only entering/remeshed blocks upload.
+/// Indices stay block-local. Each indirect command supplies the slot's base
+/// vertex, so unchanged blocks retain their exact geometry without rewriting
+/// indices to world-arena addresses.
+const TERRAIN_BLOCK_VERTEX_CAPACITY: usize =
+    (crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1);
+const TERRAIN_BLOCK_INDEX_CAPACITY: usize =
+    crate::terrain_lod::CELLS * crate::terrain_lod::CELLS * 6;
+const TERRAIN_ARENA_INITIAL_SLOTS: usize = 128;
+const TERRAIN_ARENA_MAX_SLOTS: usize = 625;
+
+struct TerrainArenaEntry {
+    slot: usize,
+    fingerprint: u64,
+}
+
+struct TerrainBlockArena {
+    vertex: crate::mem_stats::TrackedGpuBuffer,
+    index: crate::mem_stats::TrackedGpuBuffer,
+    capacity: usize,
+    free_slots: Vec<usize>,
+    resident: std::collections::HashMap<(usize, usize), TerrainArenaEntry>,
+}
+
+impl TerrainBlockArena {
+    fn new(device: &wgpu::Device, capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, TERRAIN_ARENA_MAX_SLOTS);
+        let vertex = Self::vertex_buffer(device, capacity);
+        let index = Self::index_buffer(device, capacity);
+        Self {
+            vertex,
+            index,
+            capacity,
+            free_slots: (0..capacity).rev().collect(),
+            resident: std::collections::HashMap::new(),
+        }
+    }
+
+    fn vertex_buffer(device: &wgpu::Device, slots: usize) -> crate::mem_stats::TrackedGpuBuffer {
+        crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("persistent terrain block vertex arena"),
+                size: (slots * TERRAIN_BLOCK_VERTEX_CAPACITY * std::mem::size_of::<Vertex>())
+                    as u64,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        )
+    }
+
+    fn index_buffer(device: &wgpu::Device, slots: usize) -> crate::mem_stats::TrackedGpuBuffer {
+        crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("persistent terrain block index arena"),
+                size: (slots * TERRAIN_BLOCK_INDEX_CAPACITY * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        )
+    }
+
+    fn grow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        required: usize,
+    ) -> Result<(), String> {
+        if required <= self.capacity {
+            return Ok(());
+        }
+        if required > TERRAIN_ARENA_MAX_SLOTS {
+            return Err(format!(
+                "terrain window requires {required} GPU block slots; maximum is {TERRAIN_ARENA_MAX_SLOTS}"
+            ));
+        }
+        let doubled = self.capacity.saturating_mul(2).max(1);
+        let new_capacity = doubled.max(required).min(TERRAIN_ARENA_MAX_SLOTS);
+        let vertex = Self::vertex_buffer(device, new_capacity);
+        let index = Self::index_buffer(device, new_capacity);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("grow persistent terrain block arena"),
+        });
+        encoder.copy_buffer_to_buffer(&self.vertex, 0, &vertex, 0, self.vertex.size());
+        encoder.copy_buffer_to_buffer(&self.index, 0, &index, 0, self.index.size());
+        queue.submit(Some(encoder.finish()));
+        self.vertex = vertex;
+        self.index = index;
+        self.free_slots.extend((self.capacity..new_capacity).rev());
+        self.capacity = new_capacity;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        blocks: &[crate::terrain_residency::BlockSnapshot],
+    ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
+        let live: std::collections::HashSet<_> = blocks.iter().map(|block| block.block).collect();
+        let removed: Vec<_> = self
+            .resident
+            .keys()
+            .filter(|key| !live.contains(key))
+            .copied()
+            .collect();
+        for key in removed {
+            if let Some(entry) = self.resident.remove(&key) {
+                self.free_slots.push(entry.slot);
+            }
+        }
+
+        self.grow(device, queue, live.len())?;
+        let mut kept = 0usize;
+        let mut uploaded = 0usize;
+        let mut spans = Vec::with_capacity(blocks.len());
+
+        for block in blocks {
+            let vertex_count = block.vertices.len();
+            let index_count = block.indices.len();
+            if vertex_count > TERRAIN_BLOCK_VERTEX_CAPACITY
+                || index_count > TERRAIN_BLOCK_INDEX_CAPACITY
+            {
+                return Err(format!(
+                    "terrain block {:?} exceeds its fixed GPU slot ({} vertices, {} indices)",
+                    block.block, vertex_count, index_count
+                ));
+            }
+            // The maximum local index was validated from this immutable block
+            // once at insertion; do not walk every index on unchanged updates.
+            if block.max_index as usize >= vertex_count {
+                return Err(format!(
+                    "terrain block {:?} contains an out-of-range local index",
+                    block.block
+                ));
+            }
+
+            let existing = self
+                .resident
+                .get(&block.block)
+                .map(|entry| (entry.slot, entry.fingerprint));
+            let slot = match existing {
+                Some((slot, previous)) if previous == block.fingerprint => {
+                    kept += 1;
+                    slot
+                }
+                Some((slot, _)) => slot,
+                None => self
+                    .free_slots
+                    .pop()
+                    .ok_or("terrain block arena slot allocator exhausted")?,
+            };
+
+            let needs_upload = existing.map_or(true, |(_, previous)| previous != block.fingerprint);
+            if needs_upload {
+                let vertex_slot = slot * TERRAIN_BLOCK_VERTEX_CAPACITY;
+                let index_slot = slot * TERRAIN_BLOCK_INDEX_CAPACITY;
+                if !block.vertices.is_empty() {
+                    queue.write_buffer(
+                        &self.vertex,
+                        (vertex_slot * std::mem::size_of::<Vertex>()) as u64,
+                        bytemuck::cast_slice(block.vertices.as_ref()),
+                    );
+                }
+                if !block.indices.is_empty() {
+                    // Preserve the block's local index values. The draw command
+                    // adds vertex_slot through DrawIndexedIndirectArgs::base_vertex.
+                    queue.write_buffer(
+                        &self.index,
+                        (index_slot * std::mem::size_of::<u32>()) as u64,
+                        bytemuck::cast_slice(block.indices.as_ref()),
+                    );
+                }
+                self.resident.insert(
+                    block.block,
+                    TerrainArenaEntry {
+                        slot,
+                        fingerprint: block.fingerprint,
+                    },
+                );
+                uploaded += 1;
+            }
+
+            spans.push(crate::terrain_residency::Span {
+                block: block.block,
+                start: (slot * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: index_count as u32,
+                vertex_start: (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
+                vertex_count: vertex_count as u32,
+                bounds: block.bounds,
+            });
+        }
+        Ok((kept, uploaded, spans))
+    }
+    fn mesh(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        (
+            &self.vertex,
+            &self.index,
+            (self.capacity * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+        )
+    }
+}
+
 struct FarGpu {
     vertex: crate::mem_stats::TrackedGpuBuffer,
     index: crate::mem_stats::TrackedGpuBuffer,
@@ -114,16 +567,16 @@ impl FarGpu {
 // Only immutable shared textures/settings survive a mask-window transition.
 // Old bind groups are replaced, so they cannot pin the old whole-world atlas.
 struct MaterialBindings {
-    layout: wgpu::BindGroupLayout,
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
     settings: crate::mem_stats::TrackedGpuBuffer,
-    _textures: Vec<crate::mem_stats::TrackedGpuTexture>,
+    _textures: Vec<std::sync::Arc<crate::mem_stats::TrackedGpuTexture>>,
     tv: wgpu::TextureView,
     small_view: wgpu::TextureView,
     full_view: wgpu::TextureView,
     native_views: Vec<wgpu::TextureView>,
     light_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    mask_sampler: wgpu::Sampler,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    mask_sampler: std::sync::Arc<wgpu::Sampler>,
 }
 struct MaskResources {
     texture: crate::mem_stats::TrackedGpuTexture,
@@ -358,6 +811,11 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
 }
 "#;
 impl TerrainGpu {
+    /// Clone the map-independent layouts/pipelines for the next map renderer.
+    pub fn shared_pipelines(&self) -> std::sync::Arc<TerrainGpuShared> {
+        std::sync::Arc::clone(&self.shared)
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -366,8 +824,17 @@ impl TerrainGpu {
         upload: &TerrainUpload,
         normal: &wgpu::Buffer,
         reflection: &wgpu::Buffer,
+        stager_shared: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
+        shared_pipelines: Option<std::sync::Arc<TerrainGpuShared>>,
     ) -> Result<Self, String> {
+        let texture_array_pool = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.texture_array_pool))
+            .unwrap_or_default();
         let m = &upload.materials;
+        let mut stager = stager_shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if m.textures.is_empty() {
             return Err("terrain has no textures".into());
         }
@@ -430,33 +897,29 @@ impl TerrainGpu {
                 } else {
                     256u32 << (group % 3)
                 };
-                crate::mem_stats::TrackedGpuTexture::estimated(
-                    device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("authored compressed terrain"),
-                        size: wgpu::Extent3d {
-                            width: side,
-                            height: side,
-                            depth_or_array_layers: native_counts[group].max(1) as u32,
-                        },
-                        mip_level_count: side.ilog2() + 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: if device
-                            .features()
-                            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                        {
-                            if group < 3 {
-                                wgpu::TextureFormat::Bc1RgbaUnorm
-                            } else {
-                                wgpu::TextureFormat::Bc2RgbaUnorm
-                            }
-                        } else {
-                            wgpu::TextureFormat::Rgba8Unorm
-                        },
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    }),
-                    crate::mem_stats::Category::Other,
+                let format = if device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                {
+                    if group < 3 {
+                        wgpu::TextureFormat::Bc1RgbaUnorm
+                    } else {
+                        wgpu::TextureFormat::Bc2RgbaUnorm
+                    }
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
+                terrain_texture_array(
+                    device,
+                    &texture_array_pool,
+                    "authored compressed terrain",
+                    TerrainTextureArrayKey {
+                        format,
+                        width: side,
+                        height: side,
+                        layers: native_counts[group].max(1) as u32,
+                        mip_levels: side.ilog2() + 1,
+                    },
                 )
             })
             .collect();
@@ -529,23 +992,17 @@ impl TerrainGpu {
         }
         let create_array = |side: usize, count: usize| {
             let side = if count == 0 { 4 } else { side };
-            crate::mem_stats::TrackedGpuTexture::estimated(
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("original terrain texture array"),
-                    size: wgpu::Extent3d {
-                        width: side as u32,
-                        height: side as u32,
-                        depth_or_array_layers: count.max(1) as u32,
-                    },
-                    mip_level_count: side.ilog2() + 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    // D3D8 filters texture bytes in their authored encoded space.
+            terrain_texture_array(
+                device,
+                &texture_array_pool,
+                "original terrain texture array",
+                TerrainTextureArrayKey {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                }),
-                crate::mem_stats::Category::Other,
+                    width: side as u32,
+                    height: side as u32,
+                    layers: count.max(1) as u32,
+                    mip_levels: side.ilog2() + 1,
+                },
             )
         };
         let small_tex = create_array(256, count_small);
@@ -561,13 +1018,14 @@ impl TerrainGpu {
                 let index = native_n[group];
                 native_n[group] += 1;
                 tex_map.push(index | ((group as u32 + 3) << 28));
-                crate::terrain_upload::upload(queue, &native_textures[group], &img.source, index)?;
-                // A submit bounds upload staging; a wait every eight sources
-                // also caps in-flight allocations on shared-memory adapters.
-                if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
-                    queue.submit(std::iter::empty());
-                    device.poll(wgpu::Maintain::Wait);
-                }
+                crate::terrain_upload::upload(
+                    device,
+                    queue,
+                    &mut stager,
+                    &native_textures[group],
+                    &img.source,
+                    index,
+                )?;
                 continue;
             }
             let (image, base_side, index, kind) = if img.w > 512 || img.h > 512 {
@@ -590,32 +1048,34 @@ impl TerrainGpu {
             // carries (`0x7f7ef1`) and only generates a chain when the source has a
             // single level, which is the `generates_mips` case below.
             let decoded = img.decode()?;
-            let mut level = fit_level(&decoded[0], base_side);
+            let mut level: Cow<'_, [u8]> = if decoded[0].width as usize == base_side
+                && decoded[0].height as usize == base_side
+            {
+                Cow::Borrowed(&decoded[0].rgba)
+            } else {
+                Cow::Owned(fit_level(&decoded[0], base_side))
+            };
             let mut side = base_side;
             for mip in 0..=base_side.ilog2() {
-                queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: image,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: index,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                stager.write(
+                    device,
+                    queue,
+                    image,
                     &level,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some((side * 4) as u32),
-                        rows_per_image: Some(side as u32),
+                    side * 4,
+                    side,
+                    mip,
+                    wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: index,
                     },
                     wgpu::Extent3d {
                         width: side as u32,
                         height: side as u32,
                         depth_or_array_layers: 1,
                     },
-                );
+                )?;
                 if side <= 1 {
                     break;
                 }
@@ -625,28 +1085,24 @@ impl TerrainGpu {
                     Some(authored)
                         if authored.width as usize == next && authored.height as usize == next =>
                     {
-                        authored.rgba.clone()
+                        Cow::Borrowed(&authored.rgba)
                     }
                     Some(authored) => {
                         // Authored but non-square or smaller than the slot requests:
                         // fit it rather than silently box-filter it, and keep the
                         // authored reduction where the size already matches.
-                        fit_level(authored, next)
+                        Cow::Owned(fit_level(authored, next))
                     }
-                    None => box_half(&level, next),
+                    None => Cow::Owned(box_half(&level, next)),
                 };
                 side = next;
             }
-            // wgpu keeps write_texture staging alive until submission. Bound
-            // peak memory even when maximum-quality terrain uses 1024px images.
-            if image_number % 8 == 7 || image_number + 1 == m.textures.len() {
-                queue.submit(std::iter::empty());
-                device.poll(wgpu::Maintain::Wait);
-            }
         }
-        let masks = upload_masks(device, queue, m, &tex_map)?;
+        let masks = upload_masks(device, queue, &mut stager, m, &tex_map)?;
         let (lighttex, light_side, light_per_row, light_per_page, light_pages, availability) =
-            load_lightmaps(device, queue, t, m, mask_side)?;
+            load_lightmaps(device, queue, &mut stager, t, m, mask_side)?;
+        stager.finish(device, queue);
+        drop(stager);
         let settings = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain world settings"),
@@ -703,41 +1159,55 @@ impl TerrainGpu {
         // Mirroring the colour lookup invents a conspicuous 2x2 reflected
         // pattern in rock/grass detail. Keep authored mips but wrap the colour
         // sources, matching the CPU sampler and the colour-layer shader lane.
-        let sampler = crate::terrain_upload::color_sampler(device);
+        let sampler = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.sampler))
+            .unwrap_or_else(|| std::sync::Arc::new(crate::terrain_upload::color_sampler(device)));
         // The mask/lightmap atlas is a packed page grid, not a tiled texture:
         // the fragment shader already clamps each tile's local UV to half a
         // Terrain masks now decode their packed R8 byte stream and perform the
         // same clamp-to-edge bilinear interpolation in WGSL. This sampler stays
         // for authored terrain lightmaps, which retain the original atlas path.
-        let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            anisotropy_clamp: 1,
-            ..Default::default()
-        });
+        let mask_sampler = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.mask_sampler))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::FilterMode::Nearest,
+                    anisotropy_clamp: 1,
+                    ..Default::default()
+                }))
+            });
         // Share the exact terrain day/night lightmap texture with grass.  The
         // client's grassrender.txt modulates grass by these two maps, not a
         // separate procedural directional light.
-        let grass_light_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("grass terrain lightmap layout"),
-                entries: &[
-                    buf(
-                        0,
-                        wgpu::ShaderStages::FRAGMENT,
-                        wgpu::BufferBindingType::Uniform,
-                    ),
-                    texture(1),
-                    sam(2),
-                    buf(
-                        3,
-                        wgpu::ShaderStages::FRAGMENT,
-                        wgpu::BufferBindingType::Storage { read_only: true },
-                    ),
-                ],
+        let grass_light_layout = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.grass_light_layout))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("grass terrain lightmap layout"),
+                        entries: &[
+                            buf(
+                                0,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            texture(1),
+                            sam(2),
+                            buf(
+                                3,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                        ],
+                    },
+                ))
             });
         let availability = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -757,54 +1227,62 @@ impl TerrainGpu {
                 entry(3, availability.as_entire_binding()),
             ],
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain material layout"),
-            entries: &[
-                buf(
-                    0,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                buf(
-                    1,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                texture(2),
-                texture(8),
-                texture(9),
-                texture(10),
-                texture(11),
-                texture(12),
-                texture(13),
-                texture(14),
-                texture(15),
-                texture(16),
-                sam(3),
-                texture(4),
-                sam(5),
-                buf(
-                    6,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    7,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    17,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-                buf(
-                    18,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
-            ],
-        });
+        let layout = shared_pipelines
+            .as_ref()
+            .map(|shared| std::sync::Arc::clone(&shared.layout))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("terrain material layout"),
+                        entries: &[
+                            buf(
+                                0,
+                                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            buf(
+                                1,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Uniform,
+                            ),
+                            texture(2),
+                            texture(8),
+                            texture(9),
+                            texture(10),
+                            texture(11),
+                            texture(12),
+                            texture(13),
+                            texture(14),
+                            texture(15),
+                            texture(16),
+                            sam(3),
+                            texture(4),
+                            sam(5),
+                            buf(
+                                6,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                7,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                17,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                            buf(
+                                18,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::BufferBindingType::Storage { read_only: true },
+                            ),
+                        ],
+                    },
+                ))
+            });
+        let lighttex = std::sync::Arc::new(lighttex);
         let mut tracked_textures = native_textures;
         tracked_textures.push(small_tex);
         tracked_textures.push(tex);
@@ -819,108 +1297,201 @@ impl TerrainGpu {
             full_view,
             native_views,
             light_view,
-            sampler,
-            mask_sampler,
+            sampler: std::sync::Arc::clone(&sampler),
+            mask_sampler: std::sync::Arc::clone(&mask_sampler),
         };
         let normal_bind = resources.bind(device, normal, &masks);
         let reflect_bind = resources.bind(device, reflection, &masks);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("layered terrain GPU shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain pipeline"),
-            bind_group_layouts: &[&resources.layout],
-            push_constant_ranges: &[],
-        });
-        // Variant selection and pass state come from the recovered native
-        // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
-        // here. `Caps::default()` is the stock 1.4.2 state: a device with a pixel
-        // pipeline and neither terrain-env mode flag set, i.e. `Variant::Batch3Layer`.
-        let variant = crate::terrain_shading::select(crate::terrain_shading::Caps::default())
-            .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
-        debug_assert_eq!(variant, crate::terrain_shading::Variant::Batch3Layer);
-        let state = crate::terrain_shading::pass_state(variant);
-        // 0x7cd789 pushes D3DCULL_NONE (1); the state type keeps the restored
-        // value explicit so the mapping cannot drift silently.
-        debug_assert!(matches!(state.cull, crate::terrain_shading::Cull::None));
-        // Both the near and the far pipeline are built from this one state
-        // record, so the far path cannot drift back to a restated guess. The
-        // match is exhaustive over `Cull` on purpose: adding a second native
-        // cull mode has to fail to compile here instead of silently keeping no
-        // culling.
-        let cull_mode = match state.cull {
-            crate::terrain_shading::Cull::None => None,
+        let shared = if let Some(shared) = shared_pipelines {
+            shared
+        } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("layered terrain GPU shader"),
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain pipeline"),
+                bind_group_layouts: &[&resources.layout],
+                push_constant_ranges: &[],
+            });
+            // Variant selection and pass state come from the recovered native
+            // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
+            // here. `Caps::default()` is the stock 1.4.2 state: a device with a pixel
+            // pipeline and neither terrain-env mode flag set, i.e. `Variant::Batch3Layer`.
+            let variant =
+                crate::terrain_shading::select(crate::terrain_shading::Caps::default())
+                    .map_err(|e| format!("terrain variant {e:?} is unreachable in the client"))?;
+            debug_assert_eq!(variant, crate::terrain_shading::Variant::Batch3Layer);
+            let state = crate::terrain_shading::pass_state(variant);
+            // 0x7cd789 pushes D3DCULL_NONE (1); the state type keeps the restored
+            // value explicit so the mapping cannot drift silently.
+            debug_assert!(matches!(state.cull, crate::terrain_shading::Cull::None));
+            // Both the near and the far pipeline are built from this one state
+            // record, so the far path cannot drift back to a restated guess. The
+            // match is exhaustive over `Cull` on purpose: adding a second native
+            // cull mode has to fail to compile here instead of silently keeping no
+            // culling.
+            let cull_mode = match state.cull {
+                crate::terrain_shading::Cull::None => None,
+            };
+            let primitive_state = || wgpu::PrimitiveState {
+                cull_mode,
+                ..Default::default()
+            };
+            let colour_targets = || {
+                [Some(wgpu::ColorTargetState {
+                    format,
+                    // ALPHABLENDENABLE is never called for terrain (0x77a290 has no
+                    // caller in 0x7c1400-0x7d3fff), so terrain is opaque.
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })]
+            };
+            let depth_state = || wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: state.z_write,
+                depth_compare: wgpu::CompareFunction::Greater,
+                stencil: Default::default(),
+                bias: Default::default(),
+            };
+            let targets = colour_targets();
+            const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("layered terrain"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &targets,
+                }),
+                primitive: primitive_state(),
+                depth_stencil: Some(depth_state()),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            const FAR_ATTR: [wgpu::VertexAttribute; 2] =
+                wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
+            let far_targets = colour_targets();
+            let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("layered terrain"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_far",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<FarVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &FAR_ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &far_targets,
+                }),
+                primitive: primitive_state(),
+                depth_stencil: Some(depth_state()),
+                multisample: Default::default(),
+                multiview: None,
+            });
+
+            let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("terrain block GPU culling shader"),
+                source: wgpu::ShaderSource::Wgsl(TERRAIN_CULL_SHADER.into()),
+            });
+            let cull_layout = std::sync::Arc::new(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("terrain block GPU culling bindings"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                },
+            ));
+            let cull_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("terrain block GPU culling pipeline layout"),
+                    bind_group_layouts: &[&cull_layout],
+                    push_constant_ranges: &[],
+                });
+            let cull_clear_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("clear terrain indirect command buffer"),
+                    layout: Some(&cull_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: "clear",
+                },
+            ));
+            let cull_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("compact visible terrain block commands"),
+                    layout: Some(&cull_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: "cull",
+                },
+            ));
+            std::sync::Arc::new(TerrainGpuShared {
+                layout: std::sync::Arc::clone(&resources.layout),
+                grass_light_layout: std::sync::Arc::clone(&grass_light_layout),
+                pipeline: std::sync::Arc::new(pipeline),
+                far_pipeline: std::sync::Arc::new(far_pipeline),
+                sampler: std::sync::Arc::clone(&sampler),
+                mask_sampler: std::sync::Arc::clone(&mask_sampler),
+                texture_array_pool: std::sync::Arc::clone(&texture_array_pool),
+                cull_layout,
+                cull_clear_pipeline,
+                cull_pipeline,
+            })
         };
-        let primitive_state = || wgpu::PrimitiveState {
-            cull_mode,
-            ..Default::default()
-        };
-        let colour_targets = || {
-            [Some(wgpu::ColorTargetState {
-                format,
-                // ALPHABLENDENABLE is never called for terrain (0x77a290 has no
-                // caller in 0x7c1400-0x7d3fff), so terrain is opaque.
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })]
-        };
-        let depth_state = || wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: state.z_write,
-            depth_compare: wgpu::CompareFunction::Greater,
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let targets = colour_targets();
-        const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("layered terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &targets,
-            }),
-            primitive: primitive_state(),
-            depth_stencil: Some(depth_state()),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        const FAR_ATTR: [wgpu::VertexAttribute; 2] =
-            wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
-        let far_targets = colour_targets();
-        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("layered terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_far",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<FarVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &FAR_ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &far_targets,
-            }),
-            primitive: primitive_state(),
-            depth_stencil: Some(depth_state()),
-            multisample: Default::default(),
-            multiview: None,
-        });
+        let pipeline = std::sync::Arc::clone(&shared.pipeline);
+        let far_pipeline = std::sync::Arc::clone(&shared.far_pipeline);
         let far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         eprintln!(
             "Terrain residency: {} masks, {:.2} mask GPU MiB (packed pixels + descriptors + palettes), {} far indices",
@@ -934,18 +1505,51 @@ impl TerrainGpu {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: 256 * crate::indirect_args::DRAW_ARGS,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 }),
                 crate::mem_stats::Category::Other,
             )
         };
+        let cull_span_buffer = || {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain culling span bounds"),
+                    size: 256 * std::mem::size_of::<TerrainCullSpan>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            )
+        };
+        let cull_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain culling view matrix"),
+                size: std::mem::size_of::<TerrainCullUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let cull_counter = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain culling compacted command counter"),
+                size: std::mem::size_of::<u32>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         Ok(Self {
             pipeline,
             far_pipeline,
+            shared,
             bind: normal_bind,
             reflect_bind,
             far,
+            near_arena: TerrainBlockArena::new(device, TERRAIN_ARENA_INITIAL_SLOTS),
             resources,
             tex_map,
             mask_bytes: masks.bytes,
@@ -953,17 +1557,40 @@ impl TerrainGpu {
             grass_light_bind,
             near_args: run_args("terrain near run args"),
             far_args: run_args("terrain far run args"),
+            stager: stager_shared,
             _availability: availability,
             near_capacity: 256,
             far_capacity: 256,
             near_records: 0,
             far_records: 0,
             multi_draw: crate::indirect_args::multi_draw(device),
+            gpu_culled_near: false,
+            near_cull_spans: cull_span_buffer(),
+            near_cull_uniform: cull_uniform,
+            near_cull_counter: cull_counter,
+            near_cull_capacity: 256,
+            cull_span_scratch: Vec::with_capacity(256),
             scratch_records: Vec::new(),
             last_near_runs: Vec::new(),
             last_far_runs: Vec::new(),
         })
     }
+    /// Refresh stable GPU slots for the resident terrain blocks. Blocks whose
+    /// geometry fingerprint is unchanged retain their slot and upload no bytes.
+    pub fn update_block_arena(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        blocks: &[crate::terrain_residency::BlockSnapshot],
+    ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
+        self.near_arena.update(device, queue, blocks)
+    }
+
+    /// Buffers used by the terrain shader and the water-edge pass.
+    pub fn near_mesh(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        self.near_arena.mesh()
+    }
+
     pub fn residency_label(&self) -> String {
         let far_bytes = self
             .far
@@ -1020,16 +1647,18 @@ impl TerrainGpu {
         reflection: &wgpu::Buffer,
         upload: &TerrainUpload,
     ) -> Result<(), String> {
-        let masks = upload_masks(device, queue, &upload.materials, &self.tex_map)?;
+        let mut stager = self
+            .stager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let masks = upload_masks(device, queue, &mut stager, &upload.materials, &self.tex_map)?;
+        stager.finish(device, queue);
         self.mask_bytes = masks.bytes;
         self.bind = self.resources.bind(device, normal, &masks);
         self.reflect_bind = self.resources.bind(device, reflection, &masks);
         self.far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         self.last_near_runs.clear();
         self.last_far_runs.clear();
-        // Non-blocking poll lets wgpu retire old in-flight atlas/buffer
-        // references without stalling the CPU/GPU pipeline.
-        device.poll(wgpu::Maintain::Poll);
         Ok(())
     }
     /// `runs` is the per-view visibility result (`block+0x74`): `None` draws the
@@ -1049,6 +1678,8 @@ impl TerrainGpu {
         far_runs: Option<&[(u32, u32)]>,
     ) {
         if let Some(runs) = runs {
+            self.gpu_culled_near = false;
+            self.near_records = runs.len() as u32;
             if self.last_near_runs.as_slice() != runs {
                 self.last_near_runs.clear();
                 self.last_near_runs.extend_from_slice(runs);
@@ -1060,11 +1691,13 @@ impl TerrainGpu {
                     &mut self.scratch_records,
                     "terrain near run args",
                     runs,
+                    Some(TERRAIN_BLOCK_VERTEX_CAPACITY),
                 );
             }
         } else {
             self.last_near_runs.clear();
             self.near_records = 0;
+            self.gpu_culled_near = false;
         }
         if let Some(far_runs) = far_runs {
             if self.last_far_runs.as_slice() != far_runs {
@@ -1078,6 +1711,7 @@ impl TerrainGpu {
                     &mut self.scratch_records,
                     "terrain far run args",
                     far_runs,
+                    None,
                 );
             }
         } else {
@@ -1093,6 +1727,7 @@ impl TerrainGpu {
         scratch: &mut Vec<crate::indirect_args::DrawIndexedArgs>,
         label: &str,
         runs: &[(u32, u32)],
+        base_vertex_stride: Option<usize>,
     ) -> u32 {
         if runs.is_empty() {
             return 0;
@@ -1104,27 +1739,151 @@ impl TerrainGpu {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: *capacity as u64 * crate::indirect_args::DRAW_ARGS,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
                     mapped_at_creation: false,
                 }),
                 crate::mem_stats::Category::Other,
             );
         }
         scratch.clear();
-        scratch.extend(
-            runs.iter()
-                .map(|&(start, count)| crate::indirect_args::record(start..start + count, 0..1)),
-        );
+        scratch.extend(runs.iter().map(|&(start, count)| {
+            let mut command = crate::indirect_args::record(start..start + count, 0..1);
+            if let Some(stride) = base_vertex_stride {
+                command.base_vertex = terrain_base_vertex(start, stride);
+            }
+            command
+        }));
         queue.write_buffer(buffer, 0, bytemuck::cast_slice(scratch));
         records
     }
+    /// GPU frustum culling for the near block arena. The two compute passes
+    /// first clear the fixed command list and then atomically compact visible
+    /// block commands. A fixed-size multi-draw is safe because unused commands
+    /// remain zero-index draws; adapters without multi-draw keep the CPU path.
+    pub fn prepare_gpu_culled_near(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        spans: &[crate::terrain_residency::Span],
+        matrix: glam::Mat4,
+    ) -> bool {
+        let enabled = self.multi_draw
+            && std::env::var("PWE_GPU_TERRAIN_CULLING")
+                .map(|value| value != "0")
+                .unwrap_or(true);
+        if !enabled {
+            self.gpu_culled_near = false;
+            return false;
+        }
+        if spans.is_empty() {
+            self.near_records = 0;
+            self.gpu_culled_near = true;
+            return true;
+        }
+
+        let count = spans.len();
+        if count > self.near_capacity as usize {
+            self.near_capacity = (count as u32).next_power_of_two();
+            self.near_args = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain near run args"),
+                    size: self.near_capacity as u64 * crate::indirect_args::DRAW_ARGS,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+        }
+        if count > self.near_cull_capacity as usize {
+            self.near_cull_capacity = (count as u32).next_power_of_two();
+            self.near_cull_spans = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("terrain culling span bounds"),
+                    size: self.near_cull_capacity as u64
+                        * std::mem::size_of::<TerrainCullSpan>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+        }
+
+        self.cull_span_scratch.clear();
+        self.cull_span_scratch
+            .extend(spans.iter().map(|span| TerrainCullSpan {
+                min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
+                max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
+                draw: [span.count, span.start, span.vertex_start, 0],
+            }));
+        queue.write_buffer(
+            &self.near_cull_spans,
+            0,
+            bytemuck::cast_slice(&self.cull_span_scratch),
+        );
+        let uniform = TerrainCullUniform {
+            matrix: matrix.to_cols_array_2d(),
+            params: [count as u32, 0, 0, 0],
+        };
+        queue.write_buffer(&self.near_cull_uniform, 0, bytemuck::bytes_of(&uniform));
+
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain GPU culling resources"),
+            layout: &self.shared.cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.near_cull_spans.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.near_cull_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.near_args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.near_cull_counter.as_entire_binding(),
+                },
+            ],
+        });
+        let workgroups = count.div_ceil(64) as u32;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("terrain GPU culling and indirect compaction"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear terrain indirect commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shared.cull_clear_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact visible terrain blocks"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shared.cull_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        queue.submit(Some(encoder.finish()));
+        self.near_records = count as u32;
+        self.gpu_culled_near = true;
+        true
+    }
+
     pub fn draw<'a>(
         &'a self,
         p: &mut wgpu::RenderPass<'a>,
         reflected: bool,
-        near_vertex: &'a wgpu::Buffer,
-        near_index: &'a wgpu::Buffer,
-        near_end: u32,
         runs: Option<&[(u32, u32)]>,
         far_runs: Option<&[(u32, u32)]>,
     ) {
@@ -1153,26 +1912,76 @@ impl TerrainGpu {
                 }
             }
         }
-        if (runs.is_none() && near_end > 0) || self.near_records > 0 {
+        if (runs.is_none() && !self.near_arena.resident.is_empty()) || self.near_records > 0 {
             p.set_pipeline(&self.pipeline);
             p.set_bind_group(0, bind, &[]);
-            p.set_vertex_buffer(0, near_vertex.slice(..));
-            p.set_index_buffer(near_index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_vertex_buffer(0, self.near_arena.vertex.slice(..));
+            p.set_index_buffer(self.near_arena.index.slice(..), wgpu::IndexFormat::Uint32);
             match runs {
                 Some(runs) => {
-                    if can_multi_draw(self.multi_draw, self.near_records, runs) {
+                    if self.gpu_culled_near && self.multi_draw {
+                        p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
+                    } else if can_multi_draw(self.multi_draw, self.near_records, runs) {
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else {
                         for &(start, count) in runs {
-                            p.draw_indexed(start..start + count, 0, 0..1);
+                            let base_vertex =
+                                terrain_base_vertex(start, TERRAIN_BLOCK_VERTEX_CAPACITY);
+                            p.draw_indexed(start..start + count, base_vertex, 0..1);
                         }
                     }
                 }
-                None => p.draw_indexed(0..near_end, 0, 0..1),
+                // Arena-backed draws always provide explicit per-block runs.
+                None => {}
             }
         }
     }
 }
+
+impl Drop for TerrainGpu {
+    fn drop(&mut self) {
+        for texture in self.resources._textures.drain(..) {
+            let size = texture.size();
+            let key = TerrainTextureArrayKey {
+                format: texture.format(),
+                width: size.width,
+                height: size.height,
+                layers: size.depth_or_array_layers,
+                mip_levels: texture.mip_level_count(),
+            };
+            self.shared.texture_array_pool.recycle(key, texture);
+        }
+    }
+}
+fn terrain_base_vertex(index_start: u32, vertex_stride: usize) -> i32 {
+    let slot = index_start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+    (slot * vertex_stride) as i32
+}
+
+#[cfg(test)]
+mod terrain_base_vertex_tests {
+    use super::*;
+
+    #[test]
+    fn each_fixed_index_slot_selects_its_matching_vertex_slot() {
+        assert_eq!(terrain_base_vertex(0, TERRAIN_BLOCK_VERTEX_CAPACITY), 0);
+        assert_eq!(
+            terrain_base_vertex(
+                TERRAIN_BLOCK_INDEX_CAPACITY as u32,
+                TERRAIN_BLOCK_VERTEX_CAPACITY
+            ),
+            TERRAIN_BLOCK_VERTEX_CAPACITY as i32
+        );
+        assert_eq!(
+            terrain_base_vertex(
+                (3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                TERRAIN_BLOCK_VERTEX_CAPACITY
+            ),
+            (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32
+        );
+    }
+}
+
 /// The single-call path is only taken for the exact list that was uploaded;
 /// anything else uses the per-run loop, so a caller that forgets
 /// `prepare_runs` still draws exactly what it asked for.
@@ -1272,6 +2081,7 @@ fn pack_mask(values: &[u8], side: usize, encoding: &MaskEncoding) -> Result<Vec<
 fn upload_masks(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stager: &mut crate::terrain_upload::TextureStager,
     m: &crate::material::Materials,
     tex_map: &[u32],
 ) -> Result<MaskResources, String> {
@@ -1424,30 +2234,26 @@ fn upload_masks(
     let mut page_id = 0usize;
     let mut stream_offset = 0usize;
     let mut survey_id = 0usize;
-    let flush_page = |page: &[u8], id: usize| {
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &masktex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: id as u32,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+    let mut flush_page = |page: &[u8], id: usize| {
+        stager.write(
+            device,
+            queue,
+            &masktex,
             page,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(MASK_PAGE as u32),
-                rows_per_image: Some(MASK_PAGE as u32),
+            MASK_PAGE,
+            MASK_PAGE,
+            0,
+            wgpu::Origin3d {
+                x: 0,
+                y: 0,
+                z: id as u32,
             },
             wgpu::Extent3d {
                 width: MASK_PAGE as u32,
                 height: MASK_PAGE as u32,
                 depth_or_array_layers: 1,
             },
-        );
+        )
     };
 
     let mut areas = Vec::new();
@@ -1483,14 +2289,10 @@ fn upload_masks(
                     src += count;
                     stream_offset += count;
                     if page_fill == page_bytes {
-                        flush_page(&page, page_id);
+                        flush_page(&page, page_id)?;
                         page_id += 1;
                         page.fill(0);
                         page_fill = 0;
-                        if page_id % 2 == 0 {
-                            queue.submit(std::iter::empty());
-                            device.poll(wgpu::Maintain::Wait);
-                        }
                     }
                 }
                 let id = survey_id as u32;
@@ -1511,15 +2313,11 @@ fn upload_masks(
         return Err("terrain packed-mask stream did not consume the surveyed corpus".into());
     }
     if page_fill != 0 {
-        flush_page(&page, page_id);
+        flush_page(&page, page_id)?;
         page_id += 1;
     }
     if page_id != if empty { 0 } else { pages } {
         return Err("terrain packed-mask upload page count mismatch".into());
-    }
-    if page_id != 0 {
-        queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
     }
 
     let area_buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -1649,6 +2447,7 @@ fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEn
 fn load_lightmaps(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    stager: &mut crate::terrain_upload::TextureStager,
     t: &Terrain,
     m: &crate::material::Materials,
     side: usize,
@@ -1793,30 +2592,26 @@ fn load_lightmaps(
                 let page = id / per_page + which * pages;
                 let x = (slot % per_row) * side;
                 let y = (slot / per_row) * side;
-                let write_tile = |data: &[u8], bytes_per_row: u32, rows_per_image: u32| {
-                    queue.write_texture(
-                        wgpu::ImageCopyTexture {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: x as u32,
-                                y: y as u32,
-                                z: page as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
+                let mut write_tile = |data: &[u8], bytes_per_row: u32, rows_per_image: u32| {
+                    stager.write(
+                        device,
+                        queue,
+                        &texture,
                         data,
-                        wgpu::ImageDataLayout {
-                            offset: 0,
-                            bytes_per_row: Some(bytes_per_row),
-                            rows_per_image: Some(rows_per_image),
+                        bytes_per_row as usize,
+                        rows_per_image as usize,
+                        0,
+                        wgpu::Origin3d {
+                            x: x as u32,
+                            y: y as u32,
+                            z: page as u32,
                         },
                         wgpu::Extent3d {
                             width: side as u32,
                             height: side as u32,
                             depth_or_array_layers: 1,
                         },
-                    );
+                    )
                 };
                 let dds = crate::model_dds::Dds::parse(raw)
                     .map_err(|e| format!("lightmap {}: {e}", path.display()))?;
@@ -1844,7 +2639,7 @@ fn load_lightmaps(
                 }
                 // Both upload backends must accept exactly the same records.
                 if bc {
-                    write_tile(dds.mips[0].bytes, (side / 4 * 8) as u32, (side / 4) as u32);
+                    write_tile(dds.mips[0].bytes, (side / 4 * 8) as u32, (side / 4) as u32)?;
                 } else {
                     let img = image::load_from_memory_with_format(raw, image::ImageFormat::Dds)
                         .map_err(|e| format!("lightmap {}: {e}", path.display()))?
@@ -1869,15 +2664,9 @@ fn load_lightmaps(
                             image::imageops::FilterType::Triangle,
                         )
                     };
-                    write_tile(img.as_raw(), (side * 4) as u32, side as u32);
+                    write_tile(img.as_raw(), (side * 4) as u32, side as u32)?;
                 }
             }
-        }
-        // write_texture staging belongs to wgpu until the next submission.
-        // Wait periodically to cap temporary upload memory on slower GPUs.
-        if si % 4 == 3 || si + 1 == t.subterrain_names.len() {
-            queue.submit(std::iter::empty());
-            device.poll(wgpu::Maintain::Wait);
         }
     }
     // An unbound area still owns an atlas slot, so fill it with a neutral tile
@@ -1890,37 +2679,27 @@ fn load_lightmaps(
             for which in 0..2usize {
                 let slot = id % per_page;
                 let page = id / per_page + which * pages;
-                queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: ((slot % per_row) * side) as u32,
-                            y: ((slot / per_row) * side) as u32,
-                            z: page as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
+                stager.write(
+                    device,
+                    queue,
+                    &texture,
                     &neutral,
-                    wgpu::ImageDataLayout {
-                        offset: 0,
-                        bytes_per_row: Some(if bc {
-                            (side / 4 * 8) as u32
-                        } else {
-                            (side * 4) as u32
-                        }),
-                        rows_per_image: Some(if bc { (side / 4) as u32 } else { side as u32 }),
+                    if bc { side / 4 * 8 } else { side * 4 },
+                    if bc { side / 4 } else { side },
+                    0,
+                    wgpu::Origin3d {
+                        x: ((slot % per_row) * side) as u32,
+                        y: ((slot / per_row) * side) as u32,
+                        z: page as u32,
                     },
                     wgpu::Extent3d {
                         width: side as u32,
                         height: side as u32,
                         depth_or_array_layers: 1,
                     },
-                );
+                )?;
             }
         }
-        queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
     }
     eprintln!(
         "Loaded {} terrain lightmap areas ({} with authored night maps, {} day-only, {} unbound) at {}px ({})",
@@ -2021,6 +2800,8 @@ fn far_indices(
                 block: (px, py),
                 start,
                 count: indices.len() as u32 - start,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [low[0], low[1], low[2], high[0], high[1], high[2]],
             });
         }
@@ -2039,6 +2820,317 @@ fn grid_axis(size: usize, step: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_block_culling_shader_parses_and_validates_as_wgsl() {
+        let module = naga::front::wgsl::parse_str(TERRAIN_CULL_SHADER)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(TERRAIN_CULL_SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("terrain block culling WGSL must validate");
+    }
+
+    #[test]
+    fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("terrain texture array pool test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        )) else {
+            eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
+            return;
+        };
+
+        let pool = TerrainTextureArrayPool::default();
+        let key = TerrainTextureArrayKey {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            layers: 2,
+            mip_levels: 4,
+        };
+        let texture = terrain_texture_array(&device, &pool, "terrain array pool test", key);
+        let identity = std::sync::Arc::as_ptr(&texture);
+        let expected_bytes = crate::mem_stats::texture_allocation_bytes(
+            key.format,
+            key.width,
+            key.height,
+            key.layers,
+            key.mip_levels,
+            1,
+        );
+        pool.recycle(key, std::sync::Arc::clone(&texture));
+        assert!(pool.take(key).is_none(), "a live array must not be aliased");
+        assert_eq!(pool.retained_bytes(), expected_bytes);
+        drop(texture);
+
+        let different = TerrainTextureArrayKey { width: 16, ..key };
+        assert!(
+            pool.take(different).is_none(),
+            "array reuse must match every descriptor field"
+        );
+        let reused = pool
+            .take(key)
+            .expect("matching released array should be reused");
+        assert_eq!(std::sync::Arc::as_ptr(&reused), identity);
+        assert_eq!(pool.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("terrain culling parity test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        )) else {
+            eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
+            return;
+        };
+
+        let spans = [
+            crate::terrain_residency::Span {
+                block: (0, 0),
+                start: 0,
+                count: 6,
+                vertex_start: 0,
+                vertex_count: 4,
+                bounds: [-0.5, -0.5, 0.0, 0.5, 0.5, 0.5],
+            },
+            crate::terrain_residency::Span {
+                block: (1, 0),
+                start: TERRAIN_BLOCK_INDEX_CAPACITY as u32,
+                count: 6,
+                vertex_start: TERRAIN_BLOCK_VERTEX_CAPACITY as u32,
+                vertex_count: 4,
+                bounds: [2.0, -0.5, 0.0, 3.0, 0.5, 0.5],
+            },
+            crate::terrain_residency::Span {
+                block: (2, 0),
+                start: (2 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: 3,
+                vertex_start: (2 * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
+                vertex_count: 3,
+                bounds: [-0.2, -0.2, 0.2, 0.2, 0.2, 0.6],
+            },
+            crate::terrain_residency::Span {
+                block: (3, 0),
+                start: (3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
+                count: 6,
+                vertex_start: (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as u32,
+                vertex_count: 4,
+                bounds: [0.0, 0.0, 2.0, 1.0, 1.0, 3.0],
+            },
+        ];
+        let matrix = glam::Mat4::IDENTITY;
+        let mut cpu_runs = Vec::new();
+        crate::terrain_residency::visible_block_runs_into(&spans, matrix, &mut cpu_runs);
+        assert_eq!(cpu_runs.len(), 2);
+
+        let gpu_spans: Vec<_> = spans
+            .iter()
+            .map(|span| TerrainCullSpan {
+                min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
+                max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
+                draw: [span.count, span.start, span.vertex_start, 0],
+            })
+            .collect();
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("culling parity spans"),
+            contents: bytemuck::cast_slice(&gpu_spans),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let uniform_data = TerrainCullUniform {
+            matrix: matrix.to_cols_array_2d(),
+            params: [spans.len() as u32, 0, 0, 0],
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("culling parity matrix"),
+            contents: bytemuck::bytes_of(&uniform_data),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let args_size = spans.len() as u64 * crate::indirect_args::DRAW_ARGS;
+        let args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("culling parity output"),
+            size: args_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let counter = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("culling parity counter"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain culling parity shader"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_CULL_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain culling parity layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain culling parity pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let clear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("terrain culling parity clear"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "clear",
+        });
+        let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("terrain culling parity compact"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "cull",
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain culling parity resources"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: counter.as_entire_binding(),
+                },
+            ],
+        });
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain culling parity readback"),
+            size: args_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("terrain culling parity encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear culling parity commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&clear);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compact culling parity commands"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&cull);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, args_size);
+        queue.submit(Some(encoder.finish()));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let bytes = readback.slice(..).get_mapped_range().to_vec();
+        readback.unmap();
+        let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
+        let mut actual: Vec<_> = gpu_records
+            .iter()
+            .filter(|record| record.index_count != 0)
+            .map(|record| (record.first_index, record.index_count, record.base_vertex))
+            .collect();
+        let mut expected: Vec<_> = cpu_runs
+            .iter()
+            .map(|&(start, count)| {
+                let slot = start as usize / TERRAIN_BLOCK_INDEX_CAPACITY;
+                (start, count, (slot * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32)
+            })
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn run_records_draw_what_the_per_run_loop_draws() {
@@ -2200,14 +3292,17 @@ mod tests {
         ))
         .unwrap();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut stager = crate::terrain_upload::TextureStager::new(&device);
         let mut m = crate::material::cutoff_mask_fixture();
-        let full = upload_masks(&device, &queue, &m, &[0]).unwrap();
+        let full = upload_masks(&device, &queue, &mut stager, &m, &[0]).unwrap();
+        stager.flush(&device, &queue);
         // All 400 synthetic masks are single-value planes: they need no R8
         // pixel storage, only one descriptor and one packed palette word each.
         assert_eq!(full.bytes, 16 + 400 * 16 + 400 * 4);
         drop(full);
         let near = m.take_window(Some([2, 3, 5, 6]));
-        let compact = upload_masks(&device, &queue, &near, &[0]).unwrap();
+        let compact = upload_masks(&device, &queue, &mut stager, &near, &[0]).unwrap();
+        stager.flush(&device, &queue);
         assert_eq!(compact.bytes, 16 + 9 * 16 + 9 * 4);
         // Read actual GPU records: cold global IDs must be empty, not aliased
         // to a neighbouring area; retained layers must use compact mask slots.
@@ -2277,7 +3372,8 @@ mod tests {
         // A camera beyond the map has no layers but still needs a valid binding.
         let mut fixture = crate::material::cutoff_mask_fixture();
         let empty = fixture.take_window(Some([0, 0, 0, 0]));
-        let empty_gpu = upload_masks(&device, &queue, &empty, &[0]).unwrap();
+        let empty_gpu = upload_masks(&device, &queue, &mut stager, &empty, &[0]).unwrap();
+        stager.flush(&device, &queue);
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
         device.poll(wgpu::Maintain::Wait);
         assert!(pollster::block_on(device.pop_error_scope()).is_none());

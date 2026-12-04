@@ -26,6 +26,10 @@
 //! sequencing rule the viewer must keep — one snapshot, five submissions, no
 //! per-view rebuild — by re-reading the storage after every pass.
 use wgpu::util::DeviceExt;
+// The production staging helper tracks GPU textures and buffers.
+#[path = "../mem_stats.rs"]
+#[allow(dead_code)]
+mod mem_stats;
 #[path = "../terrain_sampling.rs"]
 #[allow(dead_code)]
 mod terrain_sampling;
@@ -930,7 +934,11 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        terrain_upload::upload(queue, &texture, &source, 0).unwrap();
+        let mut stager = terrain_upload::TextureStager::new(device);
+        terrain_upload::upload(device, queue, &mut stager, &texture, &source, 0).unwrap();
+        // The production uploader batches copies; submit this fixture's batch
+        // before the readback encoder samples the uploaded mip tail.
+        stager.flush(device, queue);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 768,
