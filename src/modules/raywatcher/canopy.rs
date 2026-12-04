@@ -13,6 +13,7 @@ use std::time::Instant;
 pub const SHAFT_MAP_SIZE: u32 = 512;
 const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
+const MAX_GOD_RAY_LENGTH: f32 = 128.0;
 const MAX_FOG_START_DISTANCE: f32 = 1024.0;
 const MAX_HISTORY_MOTION_PIXELS: f32 = 64.0;
 const SHAFT_MAP_CENTER_REFRESH_DISTANCE: f32 = 16.0;
@@ -70,8 +71,7 @@ pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
     requested.min(fog_end)
 }
 
-/// Apply the contrast exponent to an occlusion-defined beam mask.
-/// A zero strength removes local contrast; higher values suppress partial masks.
+/// Apply contrast only to a real directly illuminated canopy opening.
 pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     let exponent = if strength.is_finite() {
         strength.clamp(0.001, 8.0)
@@ -81,27 +81,56 @@ pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     visibility.clamp(0.0, 1.0).powf(exponent)
 }
 
-/// Keep direct-light shafts only where a lit sample borders local occlusion.
-/// Fully open atmosphere and fully shadowed samples both produce no beam.
-pub fn shaft_beam_visibility(
+fn smoothstep_reference(edge0: f32, edge1: f32, value: f32) -> f32 {
+    if !value.is_finite() || edge1 <= edge0 {
+        return 0.0;
+    }
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Blocked neighbours identify an aperture; they never contribute radiance.
+/// The centre and the dynamic centre path must both receive direct light.
+pub fn shaft_aperture_visibility(
     center_visibility: f32,
-    neighborhood_visibility: f32,
+    blocked_neighbour_fraction: f32,
+    dynamic_visibility: f32,
     strength: f32,
 ) -> f32 {
-    let center = if center_visibility.is_finite() {
-        center_visibility.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let neighborhood = if neighborhood_visibility.is_finite() {
-        neighborhood_visibility.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    shaft_visibility_with_strength(
-        (center * (1.0 - neighborhood) * 4.0).clamp(0.0, 1.0),
-        strength,
-    )
+    let center = if center_visibility.is_finite() { center_visibility.clamp(0.0, 1.0) } else { 0.0 };
+    let blocked = if blocked_neighbour_fraction.is_finite() { blocked_neighbour_fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let dynamic = if dynamic_visibility.is_finite() { dynamic_visibility.clamp(0.0, 1.0) } else { 0.0 };
+    if center <= 1e-4 || dynamic <= 1e-4 {
+        return 0.0;
+    }
+    let aperture = smoothstep_reference(0.125, 0.625, blocked);
+    shaft_visibility_with_strength(center * dynamic * aperture, strength)
+}
+
+/// Beam falloff measured from a real canopy aperture, clipped before receivers.
+pub fn shaft_depth_falloff(
+    aperture_depth: f32,
+    sample_depth: f32,
+    max_length: f32,
+    receiver_distance: f32,
+) -> f32 {
+    if !aperture_depth.is_finite()
+        || !sample_depth.is_finite()
+        || !max_length.is_finite()
+        || !receiver_distance.is_finite()
+        || max_length <= 24.0
+        || receiver_distance <= 0.0
+    {
+        return 0.0;
+    }
+    let distance = aperture_depth - sample_depth;
+    if distance <= 8.0 || distance >= max_length {
+        return 0.0;
+    }
+    let fade_in = smoothstep_reference(8.0, 24.0, distance);
+    let fade_out = 1.0 - smoothstep_reference(max_length * 0.70, max_length, distance);
+    let receiver = smoothstep_reference(0.0, 24.0, receiver_distance);
+    (fade_in * fade_out * receiver).clamp(0.0, 1.0)
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
 const WORLD_UNIT_COEFFICIENT_UNIT: f32 = 0.001;
@@ -142,12 +171,12 @@ impl ShaftQuality {
         }
     }
 
-    /// Shared volumetric integration steps. High is the 16-step reference path.
+    /// Shared march budget; high quality has enough deterministic samples for short beams.
     pub const fn volume_steps(self) -> u32 {
         match self {
-            Self::Low => 8,
-            Self::Medium => 12,
-            Self::High => 16,
+            Self::Low => 24,
+            Self::Medium => 40,
+            Self::High => 64,
         }
     }
 
@@ -342,7 +371,7 @@ mod gpu {
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, shared volume start distance, unused
         fog: [f32; 4], // fog density, shared volume top, shaft occlusion contrast, max view distance
-        shaft: [f32; 4], // ray energy per world unit, brightness, dynamic occluders present, reserved
+        shaft: [f32; 4], // ray energy, brightness, dynamic occluders present, max ray length
         extents: [u32; 4], // render width/height, fog width/height
         quality: [u32; 4], // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, fog enabled, shafts enabled
@@ -1442,7 +1471,7 @@ mod gpu {
                     world_unit_coefficient(settings.canopy_shaft_density),
                     settings.canopy_shaft_brightness,
                     if dynamic_occluders_present { 1.0 } else { 0.0 },
-                    0.0,
+                    MAX_GOD_RAY_LENGTH,
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
@@ -2058,13 +2087,11 @@ fn map_texel_visibility(
     return clamp(shaft_data.x, 0.0, 1.0);
 }
 
-fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> vec2<f32> {
+fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
-        return vec2<f32>(1.0);
+        return 1.0;
     }
     let dim = vec2<i32>(textureDimensions(map_tex));
-    // The same four taps provide filtered center visibility and the local
-    // light-space neighbourhood. This adds no extra map fetches.
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
@@ -2074,9 +2101,64 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let bottom_right = map_texel_visibility(map_tex, base + vec2<i32>(1, 1), dim, sample_depth);
     let top = mix(top_left, top_right, frac.x);
     let bottom = mix(bottom_left, bottom_right, frac.x);
-    let center = clamp(mix(top, bottom, frac.y), 0.0, 1.0);
-    let neighborhood = (top_left + top_right + bottom_left + bottom_right) * 0.25;
-    return vec2<f32>(center, neighborhood);
+    return clamp(mix(top, bottom, frac.y), 0.0, 1.0);
+}
+
+// Centre transmission determines whether direct light reaches this sample.
+// Eight wider neighbouring taps locate the canopy opening and its source depth.
+// Crucially, a blocked centre can never become a light source.
+fn map_aperture(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> vec3<f32> {
+    let dim = vec2<i32>(textureDimensions(map_tex));
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return vec3<f32>(1.0, 0.0, fog.map_data.y);
+    }
+    let base = vec2<i32>(round(uv * vec2<f32>(dim) - vec2<f32>(0.5)));
+    let radius = 5;
+    let last = dim - vec2<i32>(1);
+    let c0 = base + vec2<i32>(-radius, 0);
+    let c1 = base + vec2<i32>( radius, 0);
+    let c2 = base + vec2<i32>(0, -radius);
+    let c3 = base + vec2<i32>(0,  radius);
+    let c4 = base + vec2<i32>(-radius, -radius);
+    let c5 = base + vec2<i32>( radius, -radius);
+    let c6 = base + vec2<i32>(-radius,  radius);
+    let c7 = base + vec2<i32>( radius,  radius);
+    let p0 = textureLoad(map_tex, clamp(c0, vec2<i32>(0), last), 0);
+    let p1 = textureLoad(map_tex, clamp(c1, vec2<i32>(0), last), 0);
+    let p2 = textureLoad(map_tex, clamp(c2, vec2<i32>(0), last), 0);
+    let p3 = textureLoad(map_tex, clamp(c3, vec2<i32>(0), last), 0);
+    let p4 = textureLoad(map_tex, clamp(c4, vec2<i32>(0), last), 0);
+    let p5 = textureLoad(map_tex, clamp(c5, vec2<i32>(0), last), 0);
+    let p6 = textureLoad(map_tex, clamp(c6, vec2<i32>(0), last), 0);
+    let p7 = textureLoad(map_tex, clamp(c7, vec2<i32>(0), last), 0);
+    let in0 = all(c0 >= vec2<i32>(0)) && all(c0 < dim);
+    let in1 = all(c1 >= vec2<i32>(0)) && all(c1 < dim);
+    let in2 = all(c2 >= vec2<i32>(0)) && all(c2 < dim);
+    let in3 = all(c3 >= vec2<i32>(0)) && all(c3 < dim);
+    let in4 = all(c4 >= vec2<i32>(0)) && all(c4 < dim);
+    let in5 = all(c5 >= vec2<i32>(0)) && all(c5 < dim);
+    let in6 = all(c6 >= vec2<i32>(0)) && all(c6 < dim);
+    let in7 = all(c7 >= vec2<i32>(0)) && all(c7 < dim);
+    let b0 = select(0.0, 1.0, in0 && sample_depth < p0.y && p0.y < fog.map_data.y);
+    let b1 = select(0.0, 1.0, in1 && sample_depth < p1.y && p1.y < fog.map_data.y);
+    let b2 = select(0.0, 1.0, in2 && sample_depth < p2.y && p2.y < fog.map_data.y);
+    let b3 = select(0.0, 1.0, in3 && sample_depth < p3.y && p3.y < fog.map_data.y);
+    let b4 = select(0.0, 1.0, in4 && sample_depth < p4.y && p4.y < fog.map_data.y);
+    let b5 = select(0.0, 1.0, in5 && sample_depth < p5.y && p5.y < fog.map_data.y);
+    let b6 = select(0.0, 1.0, in6 && sample_depth < p6.y && p6.y < fog.map_data.y);
+    let b7 = select(0.0, 1.0, in7 && sample_depth < p7.y && p7.y < fog.map_data.y);
+    let blocked = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+    let source_depth = (p0.y*b0 + p1.y*b1 + p2.y*b2 + p3.y*b3 + p4.y*b4 + p5.y*b5 + p6.y*b6 + p7.y*b7) / max(blocked, 1.0);
+    return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);
+}
+
+fn beam_depth_fade(distance_from_aperture: f32, max_length: f32, receiver_distance: f32) -> f32 {
+    if distance_from_aperture <= 8.0 || distance_from_aperture >= max_length || receiver_distance <= 0.0 {
+        return 0.0;
+    }
+    let fade_in = smoothstep(8.0, 24.0, distance_from_aperture);
+    let fade_out = 1.0 - smoothstep(max_length * 0.70, max_length, distance_from_aperture);
+    return fade_in * fade_out * smoothstep(0.0, 24.0, receiver_distance);
 }
 
 fn dynamic_depth_visibility(map_tex: texture_depth_2d, uv: vec2<f32>, sample_depth: f32) -> vec2<f32> {
@@ -2162,8 +2244,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Quality remains a strict upper bound, while short clipped rays avoid
     // paying for samples that a long view ray needs.
     let path_length = max_distance - start_distance;
-    let adaptive_steps = u32(ceil(path_length / 128.0));
-    let steps = min(max(adaptive_steps, 6u), max(fog.quality.y, 1u));
+    let adaptive_steps = u32(ceil(path_length / 32.0));
+    let steps = min(max(adaptive_steps, 8u), max(fog.quality.y, 1u));
     // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
@@ -2171,6 +2253,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     var fog_transmittance = 1.0;
     var fog_scatter = vec3<f32>(0.0);
     var shaft_scatter = vec3<f32>(0.0);
+    var shaft_coverage = 0.0;
     // These gates are deliberately independent: shafts do not require fog,
     // and ambient fog never inherits the directional source's shadow mask.
     let fog_enabled = fog.celestial.z != 0u;
@@ -2204,9 +2287,12 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
         let medium_noise = hash_noise(world, fog.quality.x);
         let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);
-        // This is radiance accumulation along an occlusion-defined ray, not a
-        // participating atmosphere: it never attenuates the rest of the view.
-        let ray_energy_per_unit = select(0.0, fog.shaft.x * height, shafts_contribute);
+        // Ray positions are deterministic and independent of fog's noisy jitter.
+        let shaft_u = (f32(step) + 0.5) / f32(steps);
+        let shaft_t = start_distance + path_length * shaft_u;
+        let shaft_world = fog.eye.xyz + ray_dir * shaft_t;
+        let shaft_height = smoothstep(0.0, 180.0, fog.fog.y - shaft_world.y);
+        let ray_energy_per_unit = select(0.0, fog.shaft.x * shaft_height, shafts_contribute);
         if fog_density <= 1e-6 && ray_energy_per_unit <= 1e-6 { continue; }
 
         // Fog is a separate isotropic environment layer.
@@ -2221,50 +2307,61 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         if ray_energy_per_unit > 1e-6 {
             var directional_source = vec3<f32>(0.0);
             if sun_on {
-                let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
+                let sun_uv = map_uv(shaft_world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
                 let sun_origin = fog.sun_map_center.xyz
                     + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
                     + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
-                let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
-                let static_visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
-                // Fully open atmosphere has no local shadow contrast and must
-                // contribute zero: only lit openings bordered by occlusion are rays.
-                if static_visibility.x > 0.0 {
-                    var dynamic_visibility = vec2<f32>(1.0);
+                let sun_sample_depth = dot(shaft_world - sun_origin, fog.sun_dir.xyz);
+                let aperture = map_aperture(sun_map, sun_uv, sun_sample_depth);
+                // Centre transmission must be positive; blockers only identify
+                // the aperture edge and are never themselves rendered as rays.
+                if aperture.x > 1e-4 && aperture.y >= 0.125 {
+                    var dynamic_visibility = 1.0;
                     if fog.shaft.z > 0.5 {
-                        dynamic_visibility =
-                            dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+                        dynamic_visibility = dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth).x;
                     }
-                    let center_visibility = static_visibility.x * dynamic_visibility.x;
-                    let neighborhood_visibility = static_visibility.y * dynamic_visibility.y;
-                    let beam_visibility = pow(
-                        clamp(center_visibility * (1.0 - neighborhood_visibility) * 4.0, 0.0, 1.0),
+                    let aperture_gain = smoothstep(0.125, 0.625, aperture.y);
+                    let direct_visibility = aperture.x * dynamic_visibility;
+                    let direct_beam = pow(
+                        clamp(direct_visibility * aperture_gain, 0.0, 1.0),
                         max(fog.fog.z, 0.001),
                     );
-                    directional_source += fog.sun_colour.rgb * beam_visibility;
+                    let beam_fade = beam_depth_fade(
+                        aperture.z - sun_sample_depth,
+                        fog.shaft.w,
+                        max_distance - shaft_t,
+                    );
+                    let beam = direct_beam * beam_fade;
+                    directional_source += fog.sun_colour.rgb * beam;
+                    shaft_coverage = max(shaft_coverage, beam);
                 }
             }
             if moon_on {
-                let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
+                let moon_uv = map_uv(shaft_world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
                 let moon_origin = fog.moon_map_center.xyz
                     + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
                     + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
-                let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
-                let static_visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
-                if static_visibility.x > 0.0 {
-                    var dynamic_visibility = vec2<f32>(1.0);
+                let moon_sample_depth = dot(shaft_world - moon_origin, fog.moon_dir.xyz);
+                let aperture = map_aperture(moon_map, moon_uv, moon_sample_depth);
+                if aperture.x > 1e-4 && aperture.y >= 0.125 {
+                    var dynamic_visibility = 1.0;
                     if fog.shaft.z > 0.5 {
-                        dynamic_visibility =
-                            dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+                        dynamic_visibility = dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth).x;
                     }
-                    let center_visibility = static_visibility.x * dynamic_visibility.x;
-                    let neighborhood_visibility = static_visibility.y * dynamic_visibility.y;
-                    let beam_visibility = pow(
-                        clamp(center_visibility * (1.0 - neighborhood_visibility) * 4.0, 0.0, 1.0),
+                    let aperture_gain = smoothstep(0.125, 0.625, aperture.y);
+                    let direct_visibility = aperture.x * dynamic_visibility;
+                    let direct_beam = pow(
+                        clamp(direct_visibility * aperture_gain, 0.0, 1.0),
                         max(fog.fog.z, 0.001),
                     );
-                    directional_source +=
-                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * beam_visibility);
+                    let beam_fade = beam_depth_fade(
+                        aperture.z - moon_sample_depth,
+                        fog.shaft.w,
+                        max_distance - shaft_t,
+                    );
+                    let beam = direct_beam * beam_fade;
+                    directional_source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * beam);
+                    shaft_coverage = max(shaft_coverage, beam);
                 }
             }
             let ray_energy = 1.0 - exp(-ray_energy_per_unit * segment);
@@ -2275,7 +2372,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(fog_scatter, fog_transmittance));
-    textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(shaft_scatter, 0.0));
+    textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(shaft_scatter, shaft_coverage));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2305,9 +2402,11 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
         current_shafts = textureLoad(raw_shafts, fog_pixel, 0);
     }
     var result = current;
-    var shaft_result = current_shafts;
+    let shaft_has_current_beam = current_shafts.a > 1e-4;
+    let shaft_history_for_pixel = shaft_history_enabled && shaft_has_current_beam;
+    var shaft_result = select(vec4<f32>(0.0), current_shafts, shaft_has_current_beam);
 
-    if (temporal.flags.x != 0u || temporal.shaft_flags.x != 0u) && current_depth > 0.0 {
+    if (temporal.flags.x != 0u || shaft_history_for_pixel) && current_depth > 0.0 {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
         var source_pixel = center;
         var expected_depth = current_depth;
@@ -2364,7 +2463,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                             lo = min(lo, sample_value);
                             hi = max(hi, sample_value);
                         }
-                        if shaft_history_enabled {
+                        if shaft_history_for_pixel {
                             let sample_shafts = textureLoad(raw_shafts, tap, 0);
                             shaft_lo = min(shaft_lo, sample_shafts);
                             shaft_hi = max(shaft_hi, sample_shafts);
@@ -2376,10 +2475,10 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                     let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
                     result = mix(current, clamped_old, 0.80);
                 }
-                if shaft_history_enabled {
+                if shaft_history_for_pixel {
                     let old_shafts = textureLoad(history_shafts, old_pixel, 0);
-                    let clamped_old_shafts = clamp(old_shafts, shaft_lo - vec4<f32>(0.025), shaft_hi + vec4<f32>(0.025));
-                    shaft_result = mix(current_shafts, clamped_old_shafts, 0.80);
+                    let clamped_old_shafts = clamp(old_shafts, shaft_lo, shaft_hi);
+                    shaft_result = mix(current_shafts, clamped_old_shafts, 0.55);
                 }
             }
         }
@@ -2550,10 +2649,10 @@ mod tests {
     }
 
     #[test]
-    fn quality_selects_a_small_bounded_step_and_refresh_budget() {
-        assert_eq!(ShaftQuality::Low.volume_steps(), 8);
-        assert_eq!(ShaftQuality::Medium.volume_steps(), 12);
-        assert_eq!(ShaftQuality::High.volume_steps(), 16);
+    fn quality_selects_a_bounded_high_sample_budget_and_refresh_rate() {
+        assert_eq!(ShaftQuality::Low.volume_steps(), 24);
+        assert_eq!(ShaftQuality::Medium.volume_steps(), 40);
+        assert_eq!(ShaftQuality::High.volume_steps(), 64);
         assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 2);
         assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 1);
         assert_eq!(ShaftQuality::High.sun_refresh_frames(), 1);
@@ -2867,13 +2966,17 @@ mod tests {
     }
 
     #[test]
-    fn beam_mask_rejects_clear_air_and_shadow_but_keeps_lit_openings() {
-        assert_eq!(shaft_beam_visibility(1.0, 1.0, 1.0), 0.0);
-        assert_eq!(shaft_beam_visibility(0.0, 0.0, 1.0), 0.0);
-        assert_eq!(shaft_beam_visibility(1.0, 0.75, 1.0), 1.0);
-        assert_eq!(shaft_beam_visibility(0.5, 0.5, 1.0), 1.0);
-        assert!(shaft_beam_visibility(0.8, 0.9, 1.0) < 0.33);
-        assert_eq!(shaft_beam_visibility(f32::NAN, 0.0, 1.0), 0.0);
+    fn beams_require_a_lit_center_and_are_bounded_before_the_receiver() {
+        assert_eq!(shaft_aperture_visibility(1.0, 0.0, 1.0, 1.0), 0.0);
+        assert_eq!(shaft_aperture_visibility(0.0, 1.0, 1.0, 1.0), 0.0);
+        assert_eq!(shaft_aperture_visibility(1.0, 1.0, 1.0, 1.0), 1.0);
+        assert_eq!(shaft_aperture_visibility(0.5, 0.625, 1.0, 1.0), 0.5);
+        assert_eq!(shaft_aperture_visibility(1.0, 1.0, 0.0, 1.0), 0.0);
+        assert_eq!(shaft_aperture_visibility(f32::NAN, 1.0, 1.0, 1.0), 0.0);
+        assert_eq!(shaft_depth_falloff(100.0, 84.0, 128.0, 64.0), 0.5);
+        assert_eq!(shaft_depth_falloff(100.0, 60.0, 128.0, 64.0), 1.0);
+        assert_eq!(shaft_depth_falloff(300.0, 60.0, 128.0, 64.0), 0.0);
+        assert_eq!(shaft_depth_falloff(100.0, 60.0, 128.0, 0.0), 0.0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2895,10 +2998,13 @@ mod tests {
         assert!(loop_body.contains(
             "let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);"
         ));
-        assert!(loop_body.contains("fog.shaft.x * height, shafts_contribute"));
+        assert!(loop_body.contains("fog.shaft.x * shaft_height, shafts_contribute"));
         assert!(!loop_body.contains("shaft_transmittance"));
-        assert!(loop_body.contains("1.0 - neighborhood_visibility) * 4.0"));
-        assert!(loop_body.contains("if ray_energy_per_unit > 1e-6"));
+        assert!(loop_body.contains("fn map_aperture("));
+        assert!(loop_body.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
+        assert!(loop_body.contains("let direct_visibility = aperture.x * dynamic_visibility;"));
+        assert!(loop_body.contains("aperture.z - sun_sample_depth"));
+        assert!(loop_body.contains("fog.shaft.w"));
         assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
         assert!(loop_body.contains("textureStore(out_raw_fog"));
@@ -2906,19 +3012,19 @@ mod tests {
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
         assert!(rust_source.contains("settings.canopy_shaft_density"));
         assert!(rust_source.contains("settings.canopy_shaft_brightness"));
-        assert!(shader.contains("let static_visibility = map_visibility(sun_map"));
-        assert!(shader.contains("let static_visibility = map_visibility(moon_map"));
-        assert!(shader.contains("return vec2<f32>(center, neighborhood);"));
-        assert!(shader.contains("if static_visibility.x > 0.0"));
+        assert!(shader.contains("let aperture = map_aperture(sun_map"));
+        assert!(shader.contains("let aperture = map_aperture(moon_map"));
+        assert!(shader.contains("return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);"));
+        assert!(shader.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shafts_enabled;"
         ));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
-        assert!(
-            shader.contains("neighborhood_visibility = static_visibility.y * dynamic_visibility.y")
-        );
+        assert!(shader.contains("shaft_coverage = max(shaft_coverage, beam);"));
+        assert!(shader.contains("let shaft_history_for_pixel = shaft_history_enabled && shaft_has_current_beam;"));
+        assert!(shader.contains("let fade_out = 1.0 - smoothstep(max_length * 0.70, max_length, distance_from_aperture);"));
         assert!(shader.contains("if fog.shaft.z > 0.5"));
         assert!(shader.contains("let direction = shaft.light_dir.xyz;"));
         assert!(!shader.contains("normalize(shaft.light_dir.xyz)"));
