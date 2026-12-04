@@ -330,7 +330,8 @@ pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
     /// Immutable commands are visibility-tested once per distinct view matrix.
-    visible_cache: RefCell<Option<WorldVisibleRuns>>,
+    /// Separate cached visibility for ordinary and SDR-only replays.
+    visible_cache: RefCell<[Option<WorldVisibleRuns>; 2]>,
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1914,7 +1915,8 @@ pub struct GpuPage {
     rt_triangles: Arc<[RtMeshTriangle]>,
     rt_diag: RtPageDiag,
     /// Static placement bounds are re-tested only when this page's view changes.
-    visible_cache: RefCell<Option<PageVisibleRuns>>,
+    /// Separate cached visibility for ordinary and SDR-only replays.
+    visible_cache: RefCell<[Option<PageVisibleRuns>; 2]>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2415,7 +2417,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-            visible_cache: RefCell::new(None),
+            visible_cache: RefCell::new([None, None]),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -2548,13 +2550,15 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        let cache_index = usize::from(sdr_only);
         {
             let mut cache = list.visible_cache.borrow_mut();
-            let refresh = cache.as_ref().is_none_or(|cached| {
-                cached.frustum != *frustum || cached.sdr_only != sdr_only
-            });
+            let entry = &mut cache[cache_index];
+            let refresh = entry
+                .as_ref()
+                .is_none_or(|cached| cached.frustum != *frustum);
             if refresh {
-                *cache = Some(WorldVisibleRuns {
+                *entry = Some(WorldVisibleRuns {
                     frustum: *frustum,
                     sdr_only,
                     runs: world_visible_runs(list, frustum, sdr_only),
@@ -2562,7 +2566,7 @@ impl GpuPage {
             }
         }
         let cache = list.visible_cache.borrow();
-        let Some(visible) = cache.as_ref() else {
+        let Some(visible) = cache[cache_index].as_ref() else {
             return;
         };
         let mut bound = None;
@@ -2590,15 +2594,15 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        let cache_index = usize::from(sdr_only);
         {
             let mut cache = self.visible_cache.borrow_mut();
-            let refresh = cache.as_ref().is_none_or(|cached| {
-                cached.frustum != *frustum
-                    || cached.view != view
-                    || cached.sdr_only != sdr_only
-            });
+            let entry = &mut cache[cache_index];
+            let refresh = entry
+                .as_ref()
+                .is_none_or(|cached| cached.frustum != *frustum || cached.view != view);
             if refresh {
-                *cache = Some(PageVisibleRuns {
+                *entry = Some(PageVisibleRuns {
                     frustum: *frustum,
                     view,
                     sdr_only,
@@ -2617,7 +2621,7 @@ impl GpuPage {
             }
         }
         let cache = self.visible_cache.borrow();
-        let Some(visible) = cache.as_ref() else {
+        let Some(visible) = cache[cache_index].as_ref() else {
             return;
         };
         if visible.runs.is_empty() {
@@ -2763,7 +2767,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
         WorldDrawList {
             cmds: out,
             chunks,
-            visible_cache: RefCell::new(None),
+            visible_cache: RefCell::new([None, None]),
         }
     };
     [
