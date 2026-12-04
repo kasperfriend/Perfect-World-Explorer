@@ -742,13 +742,6 @@ impl Manager {
             .map(|o| o.request.attachment)
     }
 
-    /// Whether the owner manager can still advance clocks or admit pending roots.
-    /// This conservative check is O(1): even an inactive live owner advances its
-    /// authored clock, and an inactive pending owner may become visible later.
-    pub fn needs_continuous_update(&self) -> bool {
-        !self.owners.is_empty()
-    }
-
     pub fn active(&self, identity: u64) -> Option<bool> {
         self.position_of(identity)
             .map(|index| self.owners[index].request.active)
