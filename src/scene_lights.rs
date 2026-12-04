@@ -433,8 +433,22 @@ mod tests {
         // An unchanged static corpus and stationary camera retain the revision.
         grid.update(&lights, [0.; 3]);
         assert_eq!(grid.revision(), static_revision);
+
+        // Identical runtime publications are not a candidate-set rebuild.
         grid.update_dynamic(&[]);
-        assert_ne!(grid.revision(), static_revision);
+        assert_eq!(grid.revision(), static_revision);
+        let runtime = [DynamicLight {
+            position: [1., 0., 0.],
+            radius: 20.,
+            color: [0.5; 4],
+        }];
+        grid.update_dynamic(&runtime);
+        let dynamic_revision = grid.revision();
+        assert_ne!(dynamic_revision, static_revision);
+        grid.update_dynamic(&runtime);
+        assert_eq!(grid.revision(), dynamic_revision);
+        grid.update_dynamic(&[]);
+        assert_ne!(grid.revision(), dynamic_revision);
     }
 
     #[test]
