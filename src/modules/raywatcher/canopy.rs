@@ -2083,12 +2083,16 @@ fn map_texel_visibility(
         return 1.0;
     }
     let shaft_data = textureLoad(map_tex, coord, 0);
-    // Evaluate the blocker test per tap before filtering. This keeps opaque
-    // building/terrain silhouettes correct while softening the edge itself.
+    // Opaque hits block only on the receiver side of the solid. Alpha-cutout
+    // foliage attenuates only before its first hit; samples between leaf layers
+    // and the light are clear again. Apply this per tap before bilinear filtering.
     if sample_depth < shaft_data.y && shaft_data.y < fog.map_data.y {
         return 0.0;
     }
-    return clamp(shaft_data.x, 0.0, 1.0);
+    if sample_depth < shaft_data.z && shaft_data.z < fog.map_data.y {
+        return clamp(shaft_data.x, 0.0, 1.0);
+    }
+    return 1.0;
 }
 
 fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) -> f32 {
@@ -2863,7 +2867,7 @@ mod tests {
         let shader = gpu::CANOPY_COMPOSITE_SHADER;
         assert!(shader.contains("best_error = 1e20"));
         assert!(shader.contains("best_fog_value = textureLoad(fog_layer, tap, 0)"));
-        assert!(shader.contains("best_shaft_value = textureLoad(shaft_layer, tap, 0).rgb"));
+        assert!(shader.contains("best_shaft_value = textureLoad(shaft_layer, tap, 0)"));
         assert!(shader.contains("Reuse the nearest valid-depth pair from the primary 3x3 scan"));
         let source = include_str!("canopy.rs");
         let composite = source
@@ -2889,6 +2893,8 @@ mod tests {
         );
         assert!(gpu::CANOPY_SHADER.contains("mix(top, bottom, frac.y)"));
         assert!(gpu::CANOPY_SHADER.contains("sample_depth < shaft_data.y"));
+        assert!(gpu::CANOPY_SHADER.contains("sample_depth < shaft_data.z"));
+        assert!(gpu::CANOPY_SHADER.contains("return 1.0;"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2925,8 +2931,8 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fog_value.rgb + shaft_value.rgb"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER
             .contains("let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER
-            .contains("let radiance = (fog_scatter + shaft_scatter) / weight_sum;"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let fog_radiance = fog_scatter / weight_sum;"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let shaft_radiance = select(vec3<f32>(0.0), shaft_scatter / max(shaft_weight_sum, 1e-5), center_has_beam && shaft_weight_sum > 1e-5);"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(radiance, fog_opacity)"));
         assert!(source.contains("entry_point: \"fs\""));
         assert!(source.contains("composite_pipeline"));
