@@ -137,6 +137,10 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     let resource_count = checked_count(r.i32()?, "resource area", MAX_AREAS)?;
     let dynamic_count = if version >= 6 { checked_count(r.i32()?, "dynamic object", MAX_AREAS)? } else { 0 };
     let controller_count = if version >= 7 { checked_count(r.i32()?, "controller", MAX_AREAS)? } else { 0 };
+    let area_stride = if version >= 7 { 71 } else { 59 };
+    if ai_count.checked_mul(area_stride).is_none_or(|needed| needed > r.remaining()) {
+        return Err("npcgen.data has a truncated AI area section".into());
+    }
 
     let mut areas = Vec::with_capacity(ai_count);
     let mut total_generators = 0usize;
@@ -160,6 +164,10 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
             id
         } else { 0 };
 
+        let generator_stride = if version >= 11 { 64 } else { 60 };
+        if count.checked_mul(generator_stride).is_none_or(|needed| needed > r.remaining()) {
+            return Err(format!("AI area {area_index} has a truncated generator list"));
+        }
         let mut generators = Vec::with_capacity(count);
         for _ in 0..count {
             let template_id = r.u32()?;
@@ -193,6 +201,10 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
 
     // Resource areas are parsed and consumed even though Populator currently
     // renders NPC/monster templates only. Their format differs at v6 and v7.
+    let resource_stride = if version >= 7 { 42 } else if version >= 6 { 34 } else { 31 };
+    if resource_count.checked_mul(resource_stride).is_none_or(|needed| needed > r.remaining()) {
+        return Err("npcgen.data has a truncated resource area section".into());
+    }
     for _ in 0..resource_count {
         r.skip(20)?; // position and X/Z extents
         let count = checked_count(r.i32()?, "resource generator", MAX_GENERATORS_PER_AREA)?;
@@ -206,8 +218,14 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     // v10-11: 24 B. The compressed direction is deliberately not decoded as
     // a yaw; treating its bytes as an angle would create incorrect rotation.
     let dyn_stride = if version >= 10 { 24 } else if version >= 9 { 23 } else { 19 };
-    r.skip(dynamic_count.checked_mul(dyn_stride).ok_or("dynamic object size overflow")?)?;
+    let dynamic_bytes = dynamic_count.checked_mul(dyn_stride).ok_or("dynamic object size overflow")?;
+    if dynamic_bytes > r.remaining() { return Err("npcgen.data has a truncated dynamic object section".into()); }
+    r.skip(dynamic_bytes)?;
 
+    let controller_stride = if version >= 8 { 199 } else { 195 };
+    if controller_count.checked_mul(controller_stride).is_none_or(|needed| needed > r.remaining()) {
+        return Err("npcgen.data has a truncated controller section".into());
+    }
     let mut controller_active = HashMap::with_capacity(controller_count);
     for _ in 0..controller_count {
         let id = r.u32()?;
