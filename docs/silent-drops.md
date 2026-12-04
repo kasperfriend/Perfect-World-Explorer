@@ -32,11 +32,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 2057 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2103 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 3993 | `let-underscore` | **named** | `let _ = sender.send(world);` |
-| `src/gpu.rs` | 6563 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7538 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 2068 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 2114 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 4008 | `let-underscore` | **named** | `let _ = sender.send(world);` |
+| `src/gpu.rs` | 6567 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7542 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
