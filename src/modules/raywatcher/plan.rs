@@ -372,6 +372,8 @@ pub struct Settings {
     pub sdk_dir: String,
     /// Optional canopy-transmittance volumetric shafts. This is module-local and defaults off.
     pub canopy_fog_enabled: bool,
+    /// Direct world-space sun/moon shafts, independent of atmospheric fog.
+    pub canopy_shafts_enabled: bool,
     /// Sun shaft quality controls march samples and map refresh cadence.
     pub canopy_sun_quality: super::canopy::ShaftQuality,
     /// Trace the bluish moon shaft map at night (every second frame).
@@ -435,6 +437,7 @@ impl Default for Settings {
             diagnostics_log: false,
             sdk_dir: String::new(),
             canopy_fog_enabled: false,
+            canopy_shafts_enabled: false,
             canopy_sun_quality: super::canopy::ShaftQuality::Medium,
             canopy_moon_shafts: true,
             canopy_fog_density: 1.0,
