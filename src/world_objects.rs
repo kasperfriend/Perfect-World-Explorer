@@ -1788,6 +1788,11 @@ pub struct GpuPage {
     _index_allocation: crate::mem_stats::Allocation,
     atlas_format: wgpu::TextureFormat,
     placements: Vec<PlacementRange>,
+    /// Per-view contiguous ranges folded once at upload. These are the same
+    /// index ranges draw_selected used to rebuild and allocate every frame.
+    draw_spans: [Vec<(u32, u32)>; 6],
+    /// Pages with no placement records are explicit diagnostic full-page draws.
+    full_draw: bool,
     bounds: Vec<PlacementBounds>,
     page_min: [f32; 3],
     page_max: [f32; 3],
@@ -2245,6 +2250,13 @@ impl GpuPage {
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
+        let full_draw = page.placements.is_empty();
+        if full_draw {
+            eprintln!("scenery page has no placement visibility ranges; drawing all indices");
+        }
+        let draw_spans = std::array::from_fn(|index| {
+            fold_page_spans(&page.placements, Pass::ALL[index])
+        });
         Self {
             vertex,
             index,
@@ -2260,6 +2272,8 @@ impl GpuPage {
             _index_allocation: index_allocation,
             atlas_format,
             placements: page.placements,
+            draw_spans,
+            full_draw,
             bounds: page.bounds,
             page_min: page.page_min,
             page_max: page.page_max,
@@ -2292,12 +2306,19 @@ impl GpuPage {
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
-        if self.placements.is_empty() {
-            eprintln!("scenery page has no placement visibility ranges; drawing all indices");
+        if self.full_draw {
             pass.draw_indexed(0..self.count, 0, 0..1);
             return;
         }
-        for (start, end) in fold_page_spans(&self.placements, view) {
+        let view_index = match view {
+            Pass::Main => 0,
+            Pass::Fog => 1,
+            Pass::Reflection => 2,
+            Pass::Refraction => 3,
+            Pass::Minimap => 4,
+            Pass::FullMap => 5,
+        };
+        for &(start, end) in &self.draw_spans[view_index] {
             pass.draw_indexed(start..end, 0, 0..1);
         }
     }
