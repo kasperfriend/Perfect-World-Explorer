@@ -257,28 +257,137 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     Ok(output)
 }
 
-/// Read and structurally validate the matching path.sev. The current runtime
-/// keeps route identifiers on the converted records; route playback is only
-/// enabled when a path table can be decoded without missing references.
-pub fn path_ids(bytes: &[u8]) -> Result<HashSet<i32>, String> {
-    if bytes.is_empty() { return Ok(HashSet::new()); }
+#[derive(Clone)]
+struct Curve {
+    id: i32,
+    global: i32,
+    next_global: i32,
+    points: Vec<[f32; 3]>,
+    segments: Vec<Segment>,
+}
+#[derive(Clone, Copy)]
+struct Segment {
+    control_a: [f32; 3],
+    control_b: [f32; 3],
+    start: usize,
+    end: usize,
+    length: f32,
+}
+impl Segment {
+    fn bezier(&self, points: &[[f32; 3]], t: f32) -> [f32; 3] {
+        let (p0, p1, p2, p3) = (points[self.start], self.control_a, self.control_b, points[self.end]);
+        let mut out = [0.0; 3];
+        for axis in 0..3 {
+            let c = 3.0 * (p1[axis] - p0[axis]);
+            let b = 3.0 * (p2[axis] - p1[axis]) - c;
+            let a = p3[axis] - p0[axis] - c - b;
+            out[axis] = a*t*t*t + b*t*t + c*t + p0[axis];
+        }
+        out
+    }
+}
+fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
+    const SPEED: f32 = 8.0;
+    if curve.segments.is_empty() || curve.points.is_empty() { return; }
+    let duration = |i: usize| (curve.segments[i].length * (1000.0 / SPEED)) as i32;
+    let total: i32 = (0..curve.segments.len()).map(duration).sum();
+    let mut elapsed = 0i32;
+    let mut segment = 0usize;
+    let mut segment_start = 0i32;
+    let mut segment_duration = duration(0);
+    let mut moving = true;
+    let position = |moving: bool, elapsed: i32, segment_start: i32, segment: usize, segment_duration: i32| {
+        if moving {
+            let t = if segment_duration > 0 { (elapsed - segment_start) as f32 / segment_duration as f32 } else { 0.0 };
+            curve.segments[segment].bezier(&curve.points, t)
+        } else {
+            curve.segments[curve.segments.len()-1].bezier(&curve.points, 1.0)
+        }
+    };
+    if total <= 0 {
+        out.push(position(true, 0, 0, 0, segment_duration));
+        return;
+    }
+    for _ in 0..1_000_000 {
+        let current = position(moving, elapsed, segment_start, segment, segment_duration);
+        out.push(current);
+        if moving {
+            elapsed += 1000 % total;
+            while elapsed >= segment_start + segment_duration {
+                if segment + 1 >= curve.segments.len() {
+                    elapsed = segment_start + segment_duration;
+                    moving = false;
+                    break;
+                }
+                segment += 1;
+                segment_start += segment_duration;
+                segment_duration = duration(segment);
+            }
+        }
+        let next = position(moving, elapsed, segment_start, segment, segment_duration);
+        let distance = ((next[0]-current[0]).powi(2) + (next[1]-current[1]).powi(2) + (next[2]-current[2]).powi(2)).sqrt();
+        if !moving || distance < 1e-3 { break; }
+    }
+}
+
+/// Parse path.sev's Bezier records and produce the same 1-second, 8-unit/s
+/// sampled point routes the server path manager walks. Curves chained through
+/// global IDs are concatenated; cyclic chains are stopped safely.
+pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> {
+    if bytes.is_empty() { return Ok(HashMap::new()); }
     let mut r = Reader::new(bytes);
     let version = r.i32()?;
     if !(0..=1).contains(&version) { return Err(format!("unsupported path.sev version {version}")); }
-    let curves = checked_count(r.i32()?, "path curve", MAX_AREAS)?;
-    let mut ids = HashSet::with_capacity(curves);
-    for _ in 0..curves {
+    let count = checked_count(r.i32()?, "path curve", MAX_AREAS)?;
+    let mut curves = Vec::with_capacity(count);
+    let mut ids = HashSet::with_capacity(count);
+    for _ in 0..count {
         let curve_version = r.u32()?;
         let id = r.i32()?;
-        if curve_version >= 2 { r.skip(8)?; }
-        let points = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
-        r.skip(points.checked_mul(24).ok_or("path point size overflow")?)?;
-        let segments = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
-        r.skip(segments.checked_mul(36).ok_or("path segment size overflow")?)?;
+        let (global, next_global) = if curve_version >= 2 { (r.i32()?, r.i32()?) } else { (-1, -1) };
         if !ids.insert(id) { return Err(format!("path.sev contains duplicate curve id {id}")); }
+        let point_count = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
+        let mut points = Vec::with_capacity(point_count);
+        for _ in 0..point_count {
+            points.push(r.vec3()?);
+            r.skip(12)?; // tangent direction stored alongside each point
+        }
+        let segment_count = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
+        let mut segments = Vec::with_capacity(segment_count);
+        for _ in 0..segment_count {
+            let control_a = r.vec3()?;
+            let control_b = r.vec3()?;
+            let start = checked_count(r.i32()?, "path segment start index", point_count.saturating_sub(1).max(1))?;
+            let end = checked_count(r.i32()?, "path segment end index", point_count.saturating_sub(1).max(1))?;
+            let length = r.f32()?;
+            if start >= point_count || end >= point_count || !length.is_finite() || length < 0.0 {
+                return Err(format!("path.sev curve {id} has an invalid segment"));
+            }
+            segments.push(Segment { control_a, control_b, start, end, length });
+        }
+        curves.push(Curve { id, global, next_global, points, segments });
     }
     if r.remaining() != 0 { return Err(format!("path.sev has {} trailing bytes", r.remaining())); }
-    Ok(ids)
+    let by_global: HashMap<i32, usize> = curves.iter().enumerate()
+        .filter(|(_, curve)| curve.global > 0)
+        .map(|(index, curve)| (curve.global, index)).collect();
+    let mut routes = HashMap::new();
+    for curve in &curves {
+        let mut points = Vec::new();
+        let mut current = Some(curve);
+        let mut visited = HashSet::new();
+        while let Some(part) = current {
+            if !visited.insert(part.id) { break; }
+            sample_curve(part, &mut points);
+            current = if part.next_global < 0 {
+                None
+            } else {
+                by_global.get(&part.next_global).map(|index| &curves[*index])
+            };
+        }
+        routes.insert(curve.id, points);
+    }
+    Ok(routes)
 }
 
 fn safe_label(label: &str) -> Result<String, String> {
