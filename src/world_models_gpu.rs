@@ -383,6 +383,18 @@ impl TexturePool {
         Some((texture, alpha))
     }
 
+    fn owns(
+        &self,
+        texture: &std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+    ) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .values()
+            .any(|entry| std::sync::Arc::ptr_eq(&entry.texture, texture))
+    }
+
     fn insert(
         &self,
         digest: [u8; 32],
@@ -448,8 +460,8 @@ pub struct World {
             bool,
         ),
     >,
-    /// Weak content index lets different archive paths share an identical GPU
-    /// texture without extending its residency beyond the owning draws/cache.
+    /// Bounded device-scoped content pool lets different archive paths and
+    /// maps share an identical GPU texture without unbounded residency.
     content_textures: std::sync::Arc<TexturePool>,
     receivers: crate::model_draw_gpu::ReceiverCache,
     sampler: wgpu::Sampler,
@@ -1029,10 +1041,21 @@ impl World {
             }
         }
         if bounds.is_some() {
-            // Draw-owned Arcs pin active/shared textures; do not keep every
-            // texture and pipeline ever visited after its last draw is evicted.
-            self.textures
-                .retain(|_, (texture, _)| std::sync::Arc::strong_count(texture) > 1);
+            // A texture may have one strong reference in the device-scoped
+            // content pool as well as one for every path in this world's cache.
+            // Count those cache-owned references separately: only references
+            // beyond both caches indicate a live draw (or another live world).
+            let mut local_refs = HashMap::<usize, usize>::new();
+            for (texture, _) in self.textures.values() {
+                *local_refs.entry(std::sync::Arc::as_ptr(texture) as usize).or_default() += 1;
+            }
+            let content_textures = std::sync::Arc::clone(&self.content_textures);
+            self.textures.retain(|_, (texture, _)| {
+                let pointer = std::sync::Arc::as_ptr(texture) as usize;
+                let local = local_refs.get(&pointer).copied().unwrap_or(1);
+                let shared_pool = usize::from(content_textures.owns(texture));
+                std::sync::Arc::strong_count(texture) > local + shared_pool
+            });
             self.receivers.trim_unreferenced();
         }
     }
@@ -2233,9 +2256,9 @@ fn draw_one(
             }
             let data = read(path)?;
             // Exact source bytes imply the same GPU format, mip contents and
-            // alpha metadata. Share an existing live allocation across alias
-            // paths rather than uploading an identical texture a second time.
-            // The weak index does not pin memory when the last draw goes away.
+            // alpha metadata. Share an existing allocation across alias paths
+            // rather than uploading an identical texture a second time. The
+            // device pool is bounded and owns its own reference for map reuse.
             let digest: [u8; 32] = sha2::Sha256::digest(&data).into();
             if let Some((texture, alpha)) = content_textures.get(&digest) {
                 textures.insert(path.into(), (texture.clone(), alpha));
