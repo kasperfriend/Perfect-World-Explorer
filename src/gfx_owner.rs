@@ -1057,9 +1057,7 @@ impl Manager {
     pub fn camera_shake(&self) -> glam::Vec3 {
         self.owners
             .iter()
-            .filter(|owner| {
-                matches!(owner.state, State::Live { .. }) && owner.request.active
-            })
+            .filter(|owner| matches!(owner.state, State::Live { .. }) && owner.request.active)
             .filter_map(|owner| owner.player.as_ref())
             .fold(glam::Vec3::ZERO, |sum, player| sum + player.camera_shake())
     }
