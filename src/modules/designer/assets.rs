@@ -26,10 +26,10 @@ pub struct Assets {
 impl Assets {
     pub fn open(element: &Path) -> Result<Self, String> {
         let models = Archive::open(element)?;
-        let facedata = Archive::open_archive(&element.join("facedata.pck"))?;
-        let configs = Archive::open_archive(&element.join("configs.pck"))?;
-        let textures = Archive::open_archive(&element.join("textures.pck"))?;
-        let gfx = Archive::open_archive(&element.join("gfx.pck"))?;
+        let facedata = Archive::open_optional(&element.join("facedata.pck"), element)?;
+        let configs = Archive::open_optional(&element.join("configs.pck"), element)?;
+        let textures = Archive::open_optional(&element.join("textures.pck"), element)?;
+        let gfx = Archive::open_optional(&element.join("gfx.pck"), element)?;
         let elements_path = element.join("data/elements.data");
         let (catalog, catalog_warning) = match fs::read(&elements_path) {
             Ok(elements) => match Catalog::parse_v27(&elements) {
@@ -50,6 +50,16 @@ impl Assets {
             ),
         };
         let mut facedata = facedata;
+        let mut warnings = Vec::new();
+        for archive in ["models.pck", "facedata.pck", "configs.pck", "textures.pck", "gfx.pck"] {
+            if !element.join(archive).is_file() {
+                warnings.push(format!("{archive} is absent; Walker will use available loose files and disable features that need missing assets"));
+            }
+        }
+        if let Some(warning) = catalog_warning {
+            warnings.insert(0, warning);
+        }
+        let catalog_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         let bounds_path = "facedata/整容卷/普通整容卷限制参数.ini";
         let bounds = SliderBounds::parse(&facedata.read(bounds_path).unwrap_or_default())
             .map_err(|error| format!("{bounds_path}: {error}"))?;
