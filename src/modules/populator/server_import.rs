@@ -422,6 +422,14 @@ fn find_elements_file(root: &Path) -> Option<PathBuf> {
         let path = root.join(candidate);
         if path.is_file() { return Some(path); }
     }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_type().ok()?.is_dir() { continue; }
+        for candidate in ["config/elements.data", "elements.data"] {
+            let path = entry.path().join(candidate);
+            if path.is_file() { return Some(path); }
+        }
+    }
     None
 }
 
