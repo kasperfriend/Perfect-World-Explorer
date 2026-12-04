@@ -1685,7 +1685,7 @@ mod reflection_tests {
         assert!(SHADER.contains("if i==7 {return 4.0;}"));
         assert!(SHADER.contains("if i==8 {return -2.5;}"));
         assert!(SHADER.contains("if i==9 {return -4.0;}"));
-        assert!(SHADER.contains("if i==14 {return -9.0;}"));
+        assert!(SHADER.contains("if i==13 {return -8.0;} return -9.0;"));
         assert!(SHADER.contains("fn flare_offset(i:i32)->f32"));
         assert!(SHADER.contains("let c_pix = sun_pix + dir_pix * flare_offset(i);"));
         assert!(!SHADER.contains("let t = f32(i) * 0.1142857;"));
