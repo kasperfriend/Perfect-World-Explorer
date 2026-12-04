@@ -163,8 +163,7 @@ struct CloudCache {
     lru: std::collections::VecDeque<std::path::PathBuf>,
 }
 
-static CLOUD_CACHE: std::sync::OnceLock<std::sync::Mutex<CloudCache>> =
-    std::sync::OnceLock::new();
+static CLOUD_CACHE: std::sync::OnceLock<std::sync::Mutex<CloudCache>> = std::sync::OnceLock::new();
 
 impl CloudSurface {
     /// Load a native cloud surface from disk, retaining a bounded immutable
@@ -185,12 +184,15 @@ impl CloudSurface {
             let before_len = before.len();
             let before_modified = before.modified().ok();
             {
-                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let hit = cache.entries.get(&canonical).is_some_and(|entry| {
                     entry.len == before_len && entry.modified == before_modified
                 });
                 if hit {
-                    let surface = std::sync::Arc::clone(&cache.entries.get(&canonical).unwrap().surface);
+                    let surface =
+                        std::sync::Arc::clone(&cache.entries.get(&canonical).unwrap().surface);
                     cache.lru.retain(|path| path != &canonical);
                     cache.lru.push_back(canonical.clone());
                     return Ok(Some(surface));
@@ -205,7 +207,9 @@ impl CloudSurface {
                 continue;
             }
             let parsed = std::sync::Arc::new(parse(&bytes)?);
-            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.entries.get(&canonical) {
                 if entry.len == after_len && entry.modified == after_modified {
                     let surface = std::sync::Arc::clone(&entry.surface);

@@ -1627,7 +1627,6 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
     key.value()
 }
 
-
 /// Content signature for locally streamed scenery before atlas packing.
 /// Models and decoded textures are immutable for this loaded map, so a
 /// process-local key needs placement transforms, model/mesh identifiers and
@@ -1668,11 +1667,15 @@ fn local_page_source_key(
         let Some(model) = t.objects.get(id) else {
             continue;
         };
-        let page_meshes: Vec<_> = model.meshes.iter().filter(|mesh| {
-            texture_slots
-                .get(&mesh.texture.to_lowercase())
-                .is_some_and(|(index, _)| *index == page_index)
-        }).collect();
+        let page_meshes: Vec<_> = model
+            .meshes
+            .iter()
+            .filter(|mesh| {
+                texture_slots
+                    .get(&mesh.texture.to_lowercase())
+                    .is_some_and(|(index, _)| *index == page_index)
+            })
+            .collect();
         if page_meshes.is_empty() {
             continue;
         }
@@ -1683,7 +1686,9 @@ fn local_page_source_key(
         key.bytes(ornament.path.as_bytes());
         key.byte(0xfe);
         key.bytes(ornament.map_id.as_bytes());
-        for value in ornament.position.into_iter()
+        for value in ornament
+            .position
+            .into_iter()
             .chain(ornament.direction)
             .chain(ornament.up)
             .chain(model.position)
@@ -1702,7 +1707,9 @@ fn local_page_source_key(
             key.bytes(texture.as_bytes());
             key.byte(0xfc);
             key.byte(u8::from(
-                mesh.material.as_ref().is_some_and(|material| material.two_sided),
+                mesh.material
+                    .as_ref()
+                    .is_some_and(|material| material.two_sided),
             ));
             key.usize(mesh.vertices.len());
             key.usize(mesh.indices.len());
@@ -1711,10 +1718,7 @@ fn local_page_source_key(
     key.value().max(1)
 }
 
-fn local_scenery_source_key(
-    t: &Terrain,
-    ornament_ids: &[usize],
-) -> u64 {
+fn local_scenery_source_key(t: &Terrain, ornament_ids: &[usize]) -> u64 {
     let mut key = crate::texture_atlas::LayoutKey::new();
     key.usize(ornament_ids.len());
     let mut hashed_models = HashSet::new();
@@ -1732,7 +1736,9 @@ fn local_scenery_source_key(
         key.bytes(ornament.path.as_bytes());
         key.byte(0xfe);
         key.bytes(ornament.map_id.as_bytes());
-        for value in ornament.position.into_iter()
+        for value in ornament
+            .position
+            .into_iter()
             .chain(ornament.direction)
             .chain(ornament.up)
         {
@@ -1749,7 +1755,9 @@ fn local_scenery_source_key(
             continue;
         };
         key.byte(3);
-        for value in model.position.into_iter()
+        for value in model
+            .position
+            .into_iter()
             .chain(model.direction)
             .chain(model.up)
             .chain(model.scale)
@@ -1764,7 +1772,10 @@ fn local_scenery_source_key(
             let texture = mesh.texture.to_lowercase();
             key.bytes(texture.as_bytes());
             key.byte(0xfc);
-            let two_sided = mesh.material.as_ref().is_some_and(|material| material.two_sided);
+            let two_sided = mesh
+                .material
+                .as_ref()
+                .is_some_and(|material| material.two_sided);
             key.byte(u8::from(two_sided));
             match t.objects.texture_key(&texture) {
                 Some(content) => {
@@ -2361,9 +2372,8 @@ fn build(
     } else {
         local_scenery_source_key(t, &ornament_ids)
     };
-    let local_scenery_unchanged = !skip_local_scenery
-        && local_scenery_hint != 0
-        && local_scenery_hint == local_scenery_key;
+    let local_scenery_unchanged =
+        !skip_local_scenery && local_scenery_hint != 0 && local_scenery_hint == local_scenery_key;
     let mut local_pages = Vec::new();
     let mut local_page_keys = Vec::new();
     let mut local_page_source_keys = Vec::new();
@@ -2392,13 +2402,12 @@ fn build(
         // iteration order must never change atlas slot assignment: pre-pack reuse
         // relies on the same inputs producing the same slot layout.
         requested.sort_by(|(name_a, (wa, ha)), (name_b, (wb, hb))| {
-            let area_a = wa.next_power_of_two().max(TEX)
-                * ha.next_power_of_two().max(TEX);
-            let area_b = wb.next_power_of_two().max(TEX)
-                * hb.next_power_of_two().max(TEX);
+            let area_a = wa.next_power_of_two().max(TEX) * ha.next_power_of_two().max(TEX);
+            let area_b = wb.next_power_of_two().max(TEX) * hb.next_power_of_two().max(TEX);
             area_b.cmp(&area_a).then_with(|| name_a.cmp(name_b))
         });
-        let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> = HashMap::new();
+        let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> =
+            HashMap::new();
         let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
         for (key, (w, h)) in &requested {
             let mut chosen = None;
@@ -2450,12 +2459,9 @@ fn build(
         // therefore bypass both expensive packing stages, not just the final
         // GPU upload.
         let page_source_keys: Vec<u64> = (0..pages.len())
-            .map(|page_index| {
-                local_page_source_key(t, &ornament_ids, &texture_slots, page_index)
-            })
+            .map(|page_index| local_page_source_key(t, &ornament_ids, &texture_slots, page_index))
             .collect();
-        let page_reuse_keys =
-            match_local_page_cache(&page_source_keys, local_page_cache_hint);
+        let page_reuse_keys = match_local_page_cache(&page_source_keys, local_page_cache_hint);
 
         // Only materialize pixels for pages whose source/layout signature
         // changed. The old GPU page for a reused key remains the authoritative
@@ -2630,7 +2636,6 @@ fn build(
             local_page_source_keys.push(page_source_keys[index]);
             local_pages.push(page);
         }
-    
     } else if local_scenery_unchanged {
         crate::diag!(
             TimingLoad,
@@ -3450,37 +3455,39 @@ impl Renderer {
                 anisotropy_clamp: 16,
                 ..Default::default()
             }));
-            let layout = std::sync::Arc::new(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("world bindings"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+            let layout = std::sync::Arc::new(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("world bindings"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            }));
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                },
+            ));
             (sampler, layout)
         };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3634,14 +3641,15 @@ impl Renderer {
         t.heights.trim();
         queue.submit(std::iter::empty());
         device.poll(wgpu::Maintain::Wait);
-        let (pipeline, scenery_pipeline, sdr_blend_pipeline) =
-            if let Some(resources) = shared.as_ref() {
-                (
-                    std::sync::Arc::clone(&resources.pipeline),
-                    std::sync::Arc::clone(&resources.scenery_pipeline),
-                    std::sync::Arc::clone(&resources.sdr_blend_pipeline),
-                )
-            } else {
+        let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
+            shared.as_ref()
+        {
+            (
+                std::sync::Arc::clone(&resources.pipeline),
+                std::sync::Arc::clone(&resources.scenery_pipeline),
+                std::sync::Arc::clone(&resources.sdr_blend_pipeline),
+            )
+        } else {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("world WGSL"),
                 source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -3762,58 +3770,59 @@ impl Renderer {
             // card is exactly the lily-pad/canopy failure the cutout exists to
             // avoid (see the `scenery_pipeline` note). Depth *test* is unchanged,
             // so nearer geometry still occludes the sheet.
-            let sdr_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("sdr blend GPU pipeline"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &ATTR,
-                    }],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "fs_sdr",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-            });
-                (
-                    std::sync::Arc::new(pipeline),
-                    std::sync::Arc::new(scenery_pipeline),
-                    std::sync::Arc::new(sdr_blend_pipeline),
-                )
-            };
+            let sdr_blend_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("sdr blend GPU pipeline"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: "vs",
+                        buffers: &[wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &ATTR,
+                        }],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: "fs_sdr",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: false,
+                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview: None,
+                });
+            (
+                std::sync::Arc::new(pipeline),
+                std::sync::Arc::new(scenery_pipeline),
+                std::sync::Arc::new(sdr_blend_pipeline),
+            )
+        };
         let shared = shared.unwrap_or_else(|| {
             std::sync::Arc::new(RendererShared {
                 format,
@@ -3823,9 +3832,15 @@ impl Renderer {
                 scenery_pipeline: std::sync::Arc::clone(&scenery_pipeline),
                 sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
                 terrain_stager: std::sync::Arc::clone(&terrain_stager),
-                model_texture_pool: std::sync::Arc::new(crate::world_models_gpu::TexturePool::default()),
-                model_archive_pool: std::sync::Arc::new(crate::world_models_gpu::ModelArchivePool::default()),
-                local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(crate::world_objects::AtlasPagePool::default())),
+                model_texture_pool: std::sync::Arc::new(
+                    crate::world_models_gpu::TexturePool::default(),
+                ),
+                model_archive_pool: std::sync::Arc::new(
+                    crate::world_models_gpu::ModelArchivePool::default(),
+                ),
+                local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::world_objects::AtlasPagePool::default(),
+                )),
                 terrain_pipelines: terrain_gpu.shared_pipelines(),
                 water_pipelines: water.shared_pipelines(),
             })
@@ -4611,9 +4626,9 @@ impl Renderer {
             )?;
             upload.materials.release_gpu_source();
         }
-        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
-            self.terrain_gpu
-                .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
+        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) = self
+            .terrain_gpu
+            .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
@@ -4633,8 +4648,7 @@ impl Renderer {
             let keys = std::mem::take(&mut m.local_page_keys);
             let previous: Vec<crate::world_objects::GpuPage> =
                 std::mem::take(&mut self.local_pages);
-            let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> =
-                HashMap::new();
+            let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> = HashMap::new();
             for (key, page) in self.local_page_keys.drain(..).zip(previous) {
                 reused.entry(key).or_default().push(page);
             }
@@ -4652,7 +4666,8 @@ impl Renderer {
             }
             // The free-list is shared with the old/new renderer during an in-process
             // swap. Hold it only for this bounded page replacement batch.
-            let mut atlas_pool = self.local_atlas_pool
+            let mut atlas_pool = self
+                .local_atlas_pool
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for page in reused.into_values().flatten() {
@@ -5244,19 +5259,16 @@ impl Renderer {
             Some(&self.terrain_runs),
             Some(&self.far_terrain_runs),
         );
-        self.terrain_gpu.prepare_gpu_culled_near(
-            &self.device,
-            &self.queue,
-            &self.spans,
-            matrix,
-        );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
     }
     /// Queue every resident near block for the full-world minimap. Arena slots
     /// are sparse by design, so a full draw must still use explicit block ranges.
     fn queue_full_runs(&mut self) {
         self.full_terrain_runs.clear();
         self.full_terrain_runs.extend(
-            self.spans.iter()
+            self.spans
+                .iter()
                 .filter(|span| span.count > 0)
                 .map(|span| (span.start, span.count)),
         );
@@ -5283,12 +5295,8 @@ impl Renderer {
             Some(&self.map_terrain_runs),
             Some(&self.map_far_runs),
         );
-        self.terrain_gpu.prepare_gpu_culled_near(
-            &self.device,
-            &self.queue,
-            &self.spans,
-            matrix,
-        );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
     }
     /// Queue only the terrain blocks the water surface can sample. This
     /// prevents water's small scissor rectangle from still submitting the
@@ -5345,12 +5353,8 @@ impl Renderer {
             Some(&self.reflected_terrain_runs),
             Some(&self.reflected_far_runs),
         );
-        self.terrain_gpu.prepare_gpu_culled_near(
-            &self.device,
-            &self.queue,
-            &self.spans,
-            matrix,
-        );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -8600,12 +8604,8 @@ fn spawn_world_swap(
             let result = crate::world_load::load_with_main_world_fallback_notified(
                 &map_id,
                 |world_id, notice| {
-                    let mut terrain = crate::terrain(
-                        &client_root,
-                        all_to_vram,
-                        Some(world_id),
-                        notice,
-                    )?;
+                    let mut terrain =
+                        crate::terrain(&client_root, all_to_vram, Some(world_id), notice)?;
                     let spawn_camera = Camera::new(&terrain);
                     let mut residency = crate::terrain_residency::Residency::default();
                     let mesh = build(
@@ -8639,7 +8639,9 @@ fn spawn_world_swap(
             )
             .map(|(prepared, _notice)| prepared);
             if tx.send(result).is_err() {
-                eprintln!("[WorldSwap] receiver closed before the replacement world finished loading");
+                eprintln!(
+                    "[WorldSwap] receiver closed before the replacement world finished loading"
+                );
             }
         })
         .map_err(|error| format!("cannot start in-process world loader: {error}"))?;
@@ -9437,7 +9439,8 @@ pub fn run(
     let mut world_loading_overlay: Option<WorldLoadingOverlay> = None;
     let mut world_loading_sampler = ThroughputSampler::new();
     let mut handoff_rx: Option<std::sync::mpsc::Receiver<crate::world_handoff::Message>> = None;
-    let mut world_swap_rx: Option<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>> = None;
+    let mut world_swap_rx: Option<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>> =
+        None;
     let mut handoff_ready_signaled = false;
     let mut saved_settings = settings.clone();
     let mut last_settings_save = Instant::now();

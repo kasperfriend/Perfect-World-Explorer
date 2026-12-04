@@ -2,7 +2,6 @@
 //! removed for terrain (the terrain shader reads RGB only), while preserving
 //! every decoded RGB value in its four-colour block palette.
 
-
 /// One reusable 64 MiB upload buffer for terrain texture copies. Rows are
 /// padded to wgpu's 256-byte copy alignment, and batches are submitted before
 /// the fixed staging budget would be exceeded.

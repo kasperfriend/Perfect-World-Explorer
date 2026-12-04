@@ -1724,7 +1724,6 @@ fn page_index_format(vertex_count: usize) -> wgpu::IndexFormat {
     }
 }
 
-
 /// A detached local-scene atlas texture that can be filled by a later page.
 pub struct ReusableAtlas {
     texture: Arc<wgpu::Texture>,
@@ -1746,9 +1745,10 @@ impl AtlasPagePool {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
     pub fn take(&mut self, format: wgpu::TextureFormat, height: u32) -> Option<ReusableAtlas> {
-        let index = self.available.iter().position(|entry| {
-            entry.format == format && entry.height == height
-        })?;
+        let index = self
+            .available
+            .iter()
+            .position(|entry| entry.format == format && entry.height == height)?;
         let entry = self.available.remove(index)?;
         self.bytes = self.bytes.saturating_sub(entry.allocation.bytes());
         Some(entry)
