@@ -1,4 +1,4 @@
-//! Optional canopy-transmittance volumetric shafts for Raywatcher.
+//! Optional world-space light shafts and independently composited canopy fog for Raywatcher.
 //!
 //! The only scene rays in this effect are the two 512x512 light-space maps.
 //! The quarter-resolution fog march samples those maps; it never traces a
@@ -1261,7 +1261,7 @@ mod gpu {
                 fog: [
                     if settings.canopy_fog_enabled { fog_extinction_coefficient(settings.canopy_fog_density) } else { 0.0 },
                     settings.canopy_fog_top_height,
-                    settings.canopy_shaft_strength,
+                    if settings.canopy_shafts_enabled { settings.canopy_shaft_strength } else { 0.0 },
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
