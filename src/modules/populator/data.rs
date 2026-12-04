@@ -170,6 +170,9 @@ pub struct Population {
     pub routes: Vec<Route>,
     pub npc_templates: usize,
     pub monster_templates: usize,
+    pub server_npc_placements: usize,
+    pub server_monster_placements: usize,
+    pub server_unresolved_templates: usize,
     pub table_size: u32,
     pub table_timestamp: u32,
     /// Why no mob placement exists, shown verbatim in the settings window.
@@ -295,6 +298,8 @@ impl Population {
         let (npcgen_version, imported, imported_routes) = super::server_import::read_map(&placement_file)?;
         let mut route_indices = std::collections::HashMap::<(i32, i32), usize>::new();
         let mut unresolved = 0usize;
+        let mut server_npc_placements = 0usize;
+        let mut server_monster_placements = 0usize;
         let mut appended = 0usize;
         for record in imported {
             let template = if record.template_id >= 10_000 {
@@ -337,6 +342,10 @@ impl Population {
             } else {
                 None
             };
+            match kind {
+                TemplateKind::Npc => server_npc_placements += 1,
+                TemplateKind::Monster => server_monster_placements += 1,
+            }
             population.spawns.push(Spawn {
                 kind,
                 id: record.template_id,
@@ -352,6 +361,9 @@ impl Population {
             appended += 1;
         }
         population.skipped += unresolved;
+        population.server_npc_placements = server_npc_placements;
+        population.server_monster_placements = server_monster_placements;
+        population.server_unresolved_templates = unresolved;
         population.provenance.push(format!(
             "{}: npcgen format v{}, {} placements joined, {} unresolved templates",
             placement_file.display(), npcgen_version, appended, unresolved
