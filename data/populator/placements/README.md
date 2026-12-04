@@ -29,7 +29,7 @@ same-ID template points at a different model. It does not copy server
 archives or proprietary game assets into the application. NPC and monster templates are resolved against
 the currently selected client's own `elements.data` at runtime.
 
-The selected release is remembered separately in the per-user `PerfectWorldExplorer/Populator/selected_release.txt`, so a personal setting is not accidentally committed with distributable datasets. User-imported datasets take precedence over a bundled dataset with the same release label.
+The selected release is remembered separately in the per-user `PerfectWorldExplorer/Populator/selected_release.txt`, so a personal setting is not accidentally committed with distributable datasets. The active writable import store takes precedence, followed by any older per-user imports and then bundled datasets with the same release label.
 
 No server placement datasets are bundled by default. Users import data from
 their own server files; redistribution rights for converted game data remain
