@@ -3697,6 +3697,7 @@ impl Renderer {
         )?;
         let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
             terrain_gpu.update_block_arena(&device, &queue, &m.terrain_blocks)?;
+        terrain_gpu.update_cull_spans(&device, &queue, &spans);
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
@@ -4698,6 +4699,7 @@ impl Renderer {
         let (terrain_blocks_kept, terrain_blocks_uploaded, spans) = self
             .terrain_gpu
             .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
+        self.terrain_gpu.update_cull_spans(&self.device, &self.queue, &spans);
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
