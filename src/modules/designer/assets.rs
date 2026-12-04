@@ -51,7 +51,13 @@ impl Assets {
         };
         let mut facedata = facedata;
         let mut warnings = Vec::new();
-        for archive in ["models.pck", "facedata.pck", "configs.pck", "textures.pck", "gfx.pck"] {
+        for archive in [
+            "models.pck",
+            "facedata.pck",
+            "configs.pck",
+            "textures.pck",
+            "gfx.pck",
+        ] {
             if !element.join(archive).is_file() {
                 warnings.push(format!("{archive} is absent; Walker will use available loose files and disable features that need missing assets"));
             }
