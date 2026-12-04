@@ -8232,7 +8232,16 @@ fn set_cursor_capture(
             .map_err(|error| error.to_string())
     };
 
-    window.set_cursor_visible(!capture);
+    if capture {
+        // A failed native clip must leave a visible, usable pointer.
+        if result.is_ok() {
+            window.set_cursor_visible(false);
+        }
+    } else {
+        // Always restore visibility on release, even if ClipCursor reports an
+        // error while the host is being torn down.
+        window.set_cursor_visible(true);
+    }
     result
 }
 
