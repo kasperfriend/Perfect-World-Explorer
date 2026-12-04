@@ -629,7 +629,12 @@ pub fn bundled_placement_store_root() -> PathBuf {
 
 pub fn find_release_dir(label: &str) -> Option<PathBuf> {
     let slug = release_slug(label).ok()?;
-    for root in [placement_store_root(), bundled_placement_store_root()] {
+    let mut roots = vec![placement_store_root()];
+    let user_root = user_populator_root().join("placements");
+    let bundled_root = bundled_placement_store_root();
+    if !roots.contains(&user_root) { roots.push(user_root); }
+    if !roots.contains(&bundled_root) { roots.push(bundled_root); }
+    for root in roots {
         let candidate = root.join(&slug);
         let Ok(marker) = fs::read_to_string(candidate.join("release.txt")) else { continue; };
         if marker.lines().any(|line| line.strip_prefix("release=").is_some_and(|value| value.trim() == label)) {
@@ -678,9 +683,10 @@ pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
 
 pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
     let mut releases = Vec::new();
-    let bundled = bundled_placement_store_root();
     let mut roots = vec![output_root.to_path_buf()];
-    if bundled.as_path() != output_root { roots.push(bundled); }
+    for root in [user_populator_root().join("placements"), bundled_placement_store_root()] {
+        if !roots.contains(&root) { roots.push(root); }
+    }
     for root in roots {
         if !root.exists() { continue; }
         for entry in fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))? {
