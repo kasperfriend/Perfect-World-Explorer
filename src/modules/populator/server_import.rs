@@ -536,7 +536,7 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
 }
 
 fn model_fingerprint(model: &str) -> u64 {
-    let normalized = model.replace('\\', "/").to_ascii_lowercase();
+    let normalized = model.trim().replace('\\', "/").to_ascii_lowercase();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in normalized.bytes() {
         hash ^= byte as u64;
