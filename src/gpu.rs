@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 use wgpu::util::DeviceExt;
+use winit::window::CursorGrabMode;
 #[cfg(not(windows))]
 use winit::window::Fullscreen;
 use winit::{
@@ -23,7 +24,6 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::WindowBuilder,
 };
-use winit::window::CursorGrabMode;
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
 
@@ -8209,7 +8209,9 @@ fn set_cursor_capture(
         } else {
             CursorGrabMode::None
         };
-        let winit_result = window.set_cursor_grab(mode).map_err(|error| error.to_string());
+        let winit_result = window
+            .set_cursor_grab(mode)
+            .map_err(|error| error.to_string());
         let host_result = crate::windows_setup::set_host_cursor_clip(host_window, capture);
         match (winit_result, host_result) {
             (_, Ok(())) => Ok(()),
