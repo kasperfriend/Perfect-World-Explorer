@@ -70,9 +70,8 @@ pub fn effective_fog_start_distance(requested: f32, fog_end: f32) -> f32 {
     requested.min(fog_end)
 }
 
-/// Apply the shaft occlusion-contrast exponent without changing open-path radiance.
-/// A zero strength removes occlusion contrast (visibility approaches 1); values
-/// above one darken partially attenuated map samples while preserving hard blockers.
+/// Apply the contrast exponent to an occlusion-defined beam mask.
+/// A zero strength removes local contrast; higher values suppress partial masks.
 pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     let exponent = if strength.is_finite() {
         strength.clamp(0.001, 8.0)
@@ -105,7 +104,7 @@ pub fn shaft_beam_visibility(
     )
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
-const FOG_DENSITY_UNIT: f32 = 0.001;
+const WORLD_UNIT_COEFFICIENT_UNIT: f32 = 0.001;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShaftQuality {
@@ -205,10 +204,10 @@ pub fn accumulate_transmittance(
     }
 }
 
-/// Convert the Fog density slider (0..=3) into world-space extinction.
-/// A slider value of 1.0 is the user's preferred coefficient of 0.001.
-pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
-    slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
+/// Convert the fog-density or ray-energy slider into a per-world-unit coefficient.
+/// A slider value of 1.0 maps to 0.001.
+pub fn world_unit_coefficient(slider_value: f32) -> f32 {
+    slider_value.clamp(0.0, 3.0) * WORLD_UNIT_COEFFICIENT_UNIT
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
@@ -1306,7 +1305,7 @@ mod gpu {
             let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             let dynamic_occluders_present = dynamic_vertex_count > 0;
             let fog_contributes_cpu = settings.canopy_fog_enabled
-                && fog_extinction_coefficient(settings.canopy_fog_density) > 1e-6;
+                && world_unit_coefficient(settings.canopy_fog_density) > 1e-6;
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
             let moved_far = self
@@ -1314,7 +1313,7 @@ mod gpu {
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
             let shafts_contribute = settings.canopy_shafts_enabled
-                && fog_extinction_coefficient(settings.canopy_shaft_density) > 1e-6
+                && world_unit_coefficient(settings.canopy_shaft_density) > 1e-6
                 && settings.canopy_shaft_brightness > 0.0;
             let sun_active = shafts_contribute
                 && sun_term_enabled(frame.celestial_shafts.sun_visible)
@@ -1434,13 +1433,13 @@ mod gpu {
                     0.0,
                 ],
                 fog: [
-                    fog_extinction_coefficient(settings.canopy_fog_density),
+                    world_unit_coefficient(settings.canopy_fog_density),
                     settings.canopy_fog_top_height,
                     settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
                 shaft: [
-                    fog_extinction_coefficient(settings.canopy_shaft_density),
+                    world_unit_coefficient(settings.canopy_shaft_density),
                     settings.canopy_shaft_brightness,
                     if dynamic_occluders_present { 1.0 } else { 0.0 },
                     0.0,
@@ -2187,19 +2186,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }
-    // God rays are generated solely from light-space visibility contrast;
+    // God rays are generated solely from world-space light visibility contrast;
     // ambient fog remains a separate isotropic layer.
-    var sun_phase = 0.0;
-    if sun_on {
-        // Shafts are defined by world-space direct-light visibility, not by
-        // a camera/view-direction phase lobe. Their contrast comes from the
-        // Sun visibility map and geometry blockers below.
-        sun_phase = 1.0;
-    }
-    var moon_phase = 0.0;
-    if moon_on {
-        moon_phase = 1.0;
-    }
     for (var step = 0u; step < steps; step = step + 1u) {
         // Jitter the sample *inside* this step, but integrate the complete
         // interval up to its deterministic boundary. In particular the last
@@ -2218,8 +2206,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let fog_density = select(0.0, fog.fog.x * height * medium_noise, fog_contributes);
         // This is radiance accumulation along an occlusion-defined ray, not a
         // participating atmosphere: it never attenuates the rest of the view.
-        let shaft_energy_density = select(0.0, fog.shaft.x * height, shafts_contribute);
-        if fog_density <= 1e-6 && shaft_energy_density <= 1e-6 { continue; }
+        let ray_energy_per_unit = select(0.0, fog.shaft.x * height, shafts_contribute);
+        if fog_density <= 1e-6 && ray_energy_per_unit <= 1e-6 { continue; }
 
         // Fog is a separate isotropic environment layer.
         if fog_density > 1e-6 {
@@ -2229,8 +2217,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         }
 
         // Directional light is integrated into its own additive radiance layer.
-        // Its density and brightness are independent of the fog controls.
-        if shaft_energy_density > 1e-6 {
+        // Its energy control and brightness are independent of the fog controls.
+        if ray_energy_per_unit > 1e-6 {
             var directional_source = vec3<f32>(0.0);
             if sun_on {
                 let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
@@ -2253,7 +2241,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                         clamp(center_visibility * (1.0 - neighborhood_visibility) * 4.0, 0.0, 1.0),
                         max(fog.fog.z, 0.001),
                     );
-                    directional_source += fog.sun_colour.rgb * sun_phase * beam_visibility;
+                    directional_source += fog.sun_colour.rgb * beam_visibility;
                 }
             }
             if moon_on {
@@ -2276,10 +2264,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                         max(fog.fog.z, 0.001),
                     );
                     directional_source +=
-                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * beam_visibility);
+                        vec3<f32>(0.30, 0.48, 1.0) * (0.12 * beam_visibility);
                 }
             }
-            let ray_energy = 1.0 - exp(-shaft_energy_density * segment);
+            let ray_energy = 1.0 - exp(-ray_energy_per_unit * segment);
             shaft_scatter += ray_energy * directional_source * fog.shaft.y;
         }
         if fog_contributes && fog_transmittance < 0.01 && !shafts_contribute {
@@ -2553,12 +2541,12 @@ mod tests {
     }
 
     #[test]
-    fn fog_density_slider_maps_one_to_the_preferred_point_zero_zero_one() {
-        assert_eq!(fog_extinction_coefficient(0.0), 0.0);
-        assert!((fog_extinction_coefficient(1.0) - 0.001).abs() < 1e-7);
-        assert!((fog_extinction_coefficient(3.0) - 0.003).abs() < 1e-7);
-        assert_eq!(fog_extinction_coefficient(-1.0), 0.0);
-        assert!((fog_extinction_coefficient(9.0) - 0.003).abs() < 1e-7);
+    fn fog_and_ray_energy_controls_map_to_world_unit_coefficients() {
+        assert_eq!(world_unit_coefficient(0.0), 0.0);
+        assert!((world_unit_coefficient(1.0) - 0.001).abs() < 1e-7);
+        assert!((world_unit_coefficient(3.0) - 0.003).abs() < 1e-7);
+        assert_eq!(world_unit_coefficient(-1.0), 0.0);
+        assert!((world_unit_coefficient(9.0) - 0.003).abs() < 1e-7);
     }
 
     #[test]
@@ -2898,8 +2886,8 @@ mod tests {
             .expect("volumetric march loop");
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
-        assert!(before_loop.contains("sun_phase = 1.0;"));
-        assert!(before_loop.contains("moon_phase = 1.0;"));
+        assert!(!before_loop.contains("sun_phase"));
+        assert!(!before_loop.contains("moon_phase"));
         assert!(!before_loop.contains("phase_hg(dot(ray_dir"));
         assert!(!before_loop.contains("shaft_angular_gate"));
         assert!(before_loop.contains("let fog_enabled = fog.celestial.z != 0u;"));
@@ -2910,7 +2898,7 @@ mod tests {
         assert!(loop_body.contains("fog.shaft.x * height, shafts_contribute"));
         assert!(!loop_body.contains("shaft_transmittance"));
         assert!(loop_body.contains("1.0 - neighborhood_visibility) * 4.0"));
-        assert!(loop_body.contains("if shaft_energy_density > 1e-6"));
+        assert!(loop_body.contains("if ray_energy_per_unit > 1e-6"));
         assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
         assert!(loop_body.contains("textureStore(out_raw_fog"));
