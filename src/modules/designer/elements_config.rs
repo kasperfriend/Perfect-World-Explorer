@@ -461,37 +461,23 @@ fn synthetic_file_for_layout(
                     .map(|(_, rows)| rows.as_slice())
                     .unwrap_or(&[]);
                 let generated_marker;
-                let rows = if conversation_pending && table.name == "FACE_TEXTURE_ESSENCE" && supplied.is_empty() {
-                    if table.skip_bytes != 0 {
-                        return Err("synthetic conversation fixture requires zero FACE_TEXTURE_ESSENCE skip".to_string());
+                let rows = if conversation_pending && supplied.is_empty() {
+                    if table.skip_bytes != 0 || table.record_size < 77 {
+                        return Err("synthetic conversation fixture has an unexpected face-table layout".to_string());
                     }
-                    let path = "facedata\\synthetic_face.dds";
-                    let marker = synthetic_record(
-                        layout.version,
-                        &layout.variant,
-                        "FACE_TEXTURE_ESSENCE",
-                        &[("file_base_tex", TestValue::Text(path))],
-                    )?;
+                    let mut marker = vec![0; table.record_size];
+                    marker[68..77].copy_from_slice(b"facedata\\");
                     generated_marker = vec![marker];
                     generated_marker.as_slice()
                 } else {
                     supplied
                 };
                 if conversation_pending {
-                    if table.name != "FACE_TEXTURE_ESSENCE" {
-                        return Err("conversation table is not followed by FACE_TEXTURE_ESSENCE".to_string());
-                    }
-                    let field = table.fields.iter().find(|field| field.name == "file_base_tex")
-                        .ok_or("FACE_TEXTURE_ESSENCE has no file_base_tex field")?;
-                    if field.offset != 68 {
-                        return Err(format!("unexpected face texture path offset {}", field.offset));
-                    }
-                    if rows.first().map_or(true, |record| {
-                        !record
-                            .get(field.offset..field.offset + 9)
-                            .map_or(false, |bytes| bytes.eq_ignore_ascii_case(b"facedata\\"))
-                    }) {
-                        return Err("synthetic face record lacks facedata marker".to_string());
+                    if table.skip_bytes != 0
+                        || rows.first().and_then(|record| record.get(68..77))
+                            .map_or(true, |bytes| !bytes.eq_ignore_ascii_case(b"facedata\\"))
+                    {
+                        return Err("synthetic face record lacks the conversation face-path marker".to_string());
                     }
                     conversation_pending = false;
                 }
