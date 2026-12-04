@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const MAX_AREAS: usize = 2_000_000;
@@ -605,9 +606,11 @@ fn directory_is_writable(path: &Path) -> bool {
 /// datasets can be committed and shipped. Fall back to per-user storage when
 /// the application is installed in a read-only directory.
 pub fn placement_store_root() -> PathBuf {
-    let bundled = bundled_placement_store_root();
-    if directory_is_writable(&bundled) { return bundled; }
-    user_populator_root().join("placements")
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let bundled = bundled_placement_store_root();
+        if directory_is_writable(&bundled) { bundled } else { user_populator_root().join("placements") }
+    }).clone()
 }
 
 /// Read-only datasets shipped alongside the application (or in the repository
