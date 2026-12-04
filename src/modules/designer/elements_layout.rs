@@ -676,6 +676,9 @@ pub(crate) fn parse_tables(bytes: &[u8], expected_version: u32) -> Result<Parsed
         ));
     }
     if version != expected_version {
+        return Err(format!(
+            "elements.data header is v{version}, expected v{expected_version}"
+        ));
     }
     let second = read_u32(bytes, 4)?;
     let header_size = if second > 900_000_000 { 8 } else { 4 };
