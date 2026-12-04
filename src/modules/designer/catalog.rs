@@ -868,7 +868,7 @@ impl Catalog {
                 equip_location: location,
                 required_level: record_i32(record, "require_level")?,
                 item_level: record_i32(record, "level")?,
-                dye_count: record_i32(record, "require_dye_count")?,
+                dye_count: record_i32_or(record, "require_dye_count", 0),
                 gender: record_u32(record, "gender")?,
                 id_hair: record_u32_or(record, "id_hair", 0),
                 id_hair_texture: record_u32_or(record, "id_hair_texture", 0),
@@ -1015,17 +1015,22 @@ impl Catalog {
 
 fn record_i32(record: &Record, field: &str) -> Result<i32, String> {
     match record.get(field) {
-        Some(FieldValue::Int(value)) => Ok(*value),
+        Some(FieldValue::Int(value)) => i32::try_from(*value)
+            .map_err(|_| format!("elements.data field {field} is outside the i32 range")),
         Some(_) => Err(format!("elements.data field {field} is not an integer")),
         None => Err(format!("elements.data record is missing field {field}")),
     }
 }
 fn record_u32(record: &Record, field: &str) -> Result<u32, String> {
-    Ok(record_i32(record, field)? as u32)
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => Ok(*value as u32),
+        Some(_) => Err(format!("elements.data field {field} is not an integer")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
 }
 fn record_f32(record: &Record, field: &str) -> Result<f32, String> {
     match record.get(field) {
-        Some(FieldValue::Float(value)) if value.is_finite() => Ok(*value),
+        Some(FieldValue::Float(value)) if value.is_finite() => Ok(*value as f32),
         Some(FieldValue::Float(_)) => Err(format!("elements.data field {field} is not finite")),
         Some(_) => Err(format!("elements.data field {field} is not a float")),
         None => Err(format!("elements.data record is missing field {field}")),
@@ -1036,6 +1041,12 @@ fn record_text(record: &Record, field: &str) -> Result<String, String> {
         Some(FieldValue::Text(value)) => Ok(value.clone()),
         Some(_) => Err(format!("elements.data field {field} is not text")),
         None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_i32_or(record: &Record, field: &str, default: i32) -> i32 {
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => *value as i32,
+        _ => default,
     }
 }
 fn record_u32_or(record: &Record, field: &str, default: u32) -> u32 {
