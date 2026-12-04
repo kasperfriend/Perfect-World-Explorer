@@ -2849,11 +2849,10 @@ struct Renderer {
     /// Sub-tick remainder of the sky clock in milli-thirty-seconds: the native
     /// tick is a 1/30 s step and the viewer's frames are not a multiple of it.
     sky_tick_residual: u64,
-    /// Stage-0 sky texture-matrix translation. `A3DSky::Tick` (`0x79a040`)
-    /// advances the descriptor's x/z accumulators by `rate / 30` per 30 Hz tick
-    /// and `A3DSky::Render` installs the resulting matrix on texture stage 0, so
-    /// the ceiling art slides at `rate` per second in both axes.
+    /// Stage-0 roof texture-matrix translation; distinct from the rotating sphere.
     sky_drift: [f32; 2],
+    /// Native A3DSkySphere X/Y angle accumulators; celestial overlays stay fixed.
+    sky_sphere_angles: [f32; 2],
     // Native SetLightParam/SetAmbient state persists when a frame selects no
     // environment box (0x41ec65 keeps the in-flight environment). Keeping the
     // last published regional light avoids erasing ordinary model light on an
@@ -3668,6 +3667,7 @@ impl Renderer {
             sky_transition,
             sky_tick_residual: 0,
             sky_drift: [0.; 2],
+            sky_sphere_angles: [0.; 2],
             retained_regional_light: None,
             glow_requested_fade: None,
             grass_wind_state: crate::grass_wind::GrassWind::new(),
@@ -3983,6 +3983,13 @@ impl Renderer {
             crate::sky_gpu::SKY_DRIFT_RATE * (camera.logic_delta_ms.max(0) as f32 / 1000.);
         self.sky_drift[0] += drift_step;
         self.sky_drift[1] += drift_step;
+        // A3DSkySphere's separate world rotation accumulators advance at 0.018
+        // radians/second on X and Y (0x79a0e0). This is not A3DSky's 0.003 roof
+        // texture slide above; both are stepped from the logic delta once here.
+        self.sky_sphere_angles = crate::sky_gpu::advance_sky_sphere_angles(
+            self.sky_sphere_angles,
+            camera.logic_delta_ms.max(0) as f32,
+        );
         // World-tab override: publish one pinned `sky.lst` row. The machine
         // above still advances underneath, so returning to `Auto` resumes the
         // client's own ladder instead of snapping to a stale set, but nothing it
@@ -4041,6 +4048,7 @@ impl Renderer {
                 0.
             },
             drift: self.sky_drift,
+            sphere_angles: self.sky_sphere_angles,
         };
         self.last_sky_frame = Some((frame, main_sets));
         self.sky

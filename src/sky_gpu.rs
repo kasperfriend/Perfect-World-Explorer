@@ -125,6 +125,9 @@ pub struct SkyFrame {
     /// (the angle only advances when the descriptor's third slot is non-zero,
     /// and it is zero). Both numbers are `x` and `y` here.
     pub drift: [f32; 2],
+    /// Two-axis rotation of the surrounding sky sphere; celestial billboards
+    /// remain in their independently recovered world directions.
+    pub sphere_angles: [f32; 2],
 }
 
 impl Default for SkyFrame {
@@ -139,6 +142,7 @@ impl Default for SkyFrame {
             tint: [1.0; 3],
             disc_brightness: DISC_BRIGHTNESS,
             drift: [0.0; 2],
+            sphere_angles: [0.0; 2],
         }
     }
 }
@@ -163,20 +167,14 @@ struct Uniform {
     /// `zw` the sun's screen position in NDC for the lens-flare chain.
     glow_center: [f32; 4],
     moon_glow: [f32; 4],
-    /// `xy` the stage-0 sky texture-matrix translation, `z` the NDC height of
-    /// one pixel (`2 / height`, the screen-space scale the client's flare
-    /// sprites are sized in), `w` the matrix's diagonal scale.
-    ///
-    /// The matrix is the client's own: `A3DSky::Rotate` (`0x79a0e0`) builds it
-    /// as `Translate(accumulated) * Scale(+0x4cc) * Rotate(angle)`, the
-    /// constructor `0x7995e0` puts 8.0 in the scale slot and zero in the angle,
-    /// and `CECWorld::LoadSky` puts 0.003 in both rate slots. `A3DSky::Render`
-    /// (`0x799a40`) enables the transform for stage 0 with `0x77a1f0(0, 2)`
-    /// (`D3DTTFF_COUNT2`) and hangs the matrix there, so the ceiling texture is
-    /// sampled at `8 * uv + drift` with the sampler's repeat addressing. The
-    /// curtain (`0x799b40`) inherits the *stage-1* matrix, which stays identity,
-    /// so its panorama keeps the authored UVs.
+    /// `xy` the stage-0 roof texture-matrix translation, `z` the NDC height
+    /// of one pixel (`2 / height`, used for flare sprites), and `w` the
+    /// viewer's roof texture-matrix scale.
     sky: [f32; 4],
+    /// `xy` the inverse X/Y rotation of the sky sphere in radians. This is
+    /// separate from the roof texture matrix: the sphere rotates, while its
+    /// celestial overlays keep their independently computed directions.
+    sphere_rot: [f32; 4],
 }
 
 pub struct SkyGpu {
@@ -286,7 +284,7 @@ pub(crate) fn glow_lookup_center(disc: &image::RgbaImage, glow: &image::RgbaImag
 }
 
 pub(crate) const SHADER: &str = r#"
-struct Params {inv:mat4x4<f32>,time:vec4<f32>,celestial:vec4<f32>,celestial2:vec4<f32>,background:vec4<f32>,tint:vec4<f32>,sets:vec4<f32>,glow_center:vec4<f32>,moon_glow:vec4<f32>,skyrot:vec4<f32>};
+struct Params {inv:mat4x4<f32>,time:vec4<f32>,celestial:vec4<f32>,celestial2:vec4<f32>,background:vec4<f32>,tint:vec4<f32>,sets:vec4<f32>,glow_center:vec4<f32>,moon_glow:vec4<f32>,skyrot:vec4<f32>,sphere_rot:vec4<f32>};
 // Recovered `CECSunMoon::Init` templates: world units in the disc plane at
 // distance 100. Mirrors `sky_celestial::SUN_HALF_EXTENT` and friends.
 const SUN_HALF:f32=10.0;
@@ -369,6 +367,14 @@ fn cap_uv(d:vec3<f32>)->vec2<f32>{
  let dy=clamp(d.y,0.0,1.0);
  let t=-47.685848*dy+sqrt(226.05995+2273.93991*dy*dy);
  return vec2<f32>(0.5)+d.xz*(t/30.070580);
+}
+fn sky_local(d:vec3<f32>,angles:vec2<f32>)->vec3<f32>{
+ let ay=-angles.y;
+ let cy=cos(ay);let sy=sin(ay);
+ let yrot=vec3<f32>(cy*d.x+sy*d.z,d.y,-sy*d.x+cy*d.z);
+ let ax=-angles.x;
+ let cx=cos(ax);let sx=sin(ax);
+ return vec3<f32>(yrot.x,cx*yrot.y-sx*yrot.z,sx*yrot.y+cx*yrot.z);
 }
 fn sample_sky(d:vec3<f32>,base:i32,bg:vec3<f32>,tint:vec3<f32>)->vec4<f32>{
  let tn=clamp(tint,vec3<f32>(0.0),vec3<f32>(1.0));
@@ -645,9 +651,10 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  let base=i32(clamp(p.sets.x,0.,2.))*3;
  let incoming=i32(clamp(p.sets.y,0.,2.))*3;
  let swap=clamp(p.sets.z,0.,1.);
- var sky=sample_sky(d,base,p.background.rgb,p.tint.rgb);
+ let sky_d=sky_local(d,p.sphere_rot.xy);
+ var sky=sample_sky(sky_d,base,p.background.rgb,p.tint.rgb);
  if swap>0. && incoming!=base {
-  let other=sample_sky(d,incoming,p.background.rgb,p.tint.rgb);
+  let other=sample_sky(sky_d,incoming,p.background.rgb,p.tint.rgb);
   sky=vec4<f32>(mix(sky.rgb,other.rgb,swap),mix(sky.a,other.a,swap));
  }
  var color=mix(p.background.rgb,sky.rgb,clamp(sky.a,0.,1.));
@@ -706,6 +713,22 @@ pub const NATIVE_SKY_DRIFT_SCALE: f32 = 8.0;
 /// on every 30 Hz tick (`0x8f14bc` is the tick length), i.e. `rate` per second.
 /// The descriptor's angle slot stays zero, so there is no rotation.
 pub const SKY_DRIFT_RATE: f32 = 0.003;
+
+/// Native `A3DSkySphere` angle rates in radians per second on X and Y.
+pub const SKY_SPHERE_ROTATION_RATE: f32 = 0.018;
+
+/// Advance the sphere's native angle accumulators from elapsed milliseconds.
+/// The 1/30 factor in `0x79a0e0` is a tick length, not a per-render-frame
+/// increment, so the same rate is preserved at any frame rate.
+pub fn advance_sky_sphere_angles(mut angles: [f32; 2], delta_ms: f32) -> [f32; 2] {
+    if !delta_ms.is_finite() || delta_ms <= 0.0 {
+        return angles;
+    }
+    let step = SKY_SPHERE_ROTATION_RATE * (delta_ms / 1000.0);
+    angles[0] += step;
+    angles[1] += step;
+    angles
+}
 
 /// The vertical field of view `update` builds its projection with.
 pub(crate) const FOV_DEGREES: f32 = 70.;
@@ -1095,6 +1118,7 @@ impl SkyGpu {
                         // the sphere's angles start at zero in the client too
                         // (`0x7995e0` clears +0x10..+0x18).
                         sky: [0.; 4],
+                        sphere_rot: [0.; 4],
                     }),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 }),
@@ -1354,6 +1378,7 @@ impl SkyGpu {
                 2. / h.max(1) as f32,
                 SKY_DRIFT_SCALE,
             ],
+            sphere_rot: [frame.sphere_angles[0], frame.sphere_angles[1], 0., 0.],
         };
         queue.write_buffer(
             if reflected {
@@ -1490,6 +1515,7 @@ impl SkyGpu {
                 2. / h.max(1) as f32,
                 SKY_DRIFT_SCALE,
             ],
+            sphere_rot: [frame.sphere_angles[0], frame.sphere_angles[1], 0., 0.],
         };
         queue.write_buffer(&self.normal_buf, 0, bytemuck::bytes_of(&uniform));
     }
@@ -1832,7 +1858,40 @@ mod reflection_tests {
         let frame = SkyFrame::default();
         assert_eq!(frame.hour, 12.0);
         assert_eq!(frame.night_weight, 0.0);
+        assert_eq!(frame.sphere_angles, [0.0; 2]);
         assert_eq!(crate::sky_time::night_weight(frame.hour), Some(0.0));
+    }
+
+    #[test]
+    fn sky_sphere_rotation_matches_native_axes_and_is_frame_rate_independent() {
+        let mut at_30_hz = [0.0; 2];
+        for _ in 0..30 {
+            at_30_hz = advance_sky_sphere_angles(at_30_hz, 1000.0 / 30.0);
+        }
+        let mut at_60_hz = [0.0; 2];
+        for _ in 0..60 {
+            at_60_hz = advance_sky_sphere_angles(at_60_hz, 1000.0 / 60.0);
+        }
+        for axis in 0..2 {
+            assert!((at_30_hz[axis] - SKY_SPHERE_ROTATION_RATE).abs() < 1e-6);
+            assert!((at_60_hz[axis] - at_30_hz[axis]).abs() < 1e-6);
+        }
+        assert_eq!(advance_sky_sphere_angles(at_30_hz, 0.0), at_30_hz);
+        assert_eq!(advance_sky_sphere_angles(at_30_hz, f32::NAN), at_30_hz);
+
+        // The recovered lookup is Rx(-ax) * Ry(-ay) * d; celestial overlays
+        // stay on the unrotated view ray.
+        let direction = Vec3::new(0.2, 0.4, 0.8).normalize();
+        let angles = [0.31, 0.17];
+        let rotated = (Mat4::from_rotation_x(-angles[0])
+            * Mat4::from_rotation_y(-angles[1]))
+            .transform_vector3(direction);
+        assert!(rotated.is_finite());
+        assert!((rotated.length() - 1.0).abs() < 1e-6);
+        assert!(SHADER.contains("fn sky_local(d:vec3<f32>,angles:vec2<f32>)"));
+        assert!(SHADER.contains("let sky_d=sky_local(d,p.sphere_rot.xy);"));
+        assert!(SHADER.contains("color=celestial(color,d,p.celestial,9,11,night);"));
+        assert!(SHADER.contains("flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
     }
     fn ray(projection: Mat4, view: Mat4, clip: glam::Vec2, reflected: bool) -> Vec3 {
         let v = sky_inverse(projection, view, reflected) * glam::Vec4::new(clip.x, clip.y, 1., 1.);
