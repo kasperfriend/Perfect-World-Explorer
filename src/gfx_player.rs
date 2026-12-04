@@ -13045,10 +13045,7 @@ mod tests {
         fn run(reset: bool) -> (usize, usize) {
             let source = trail(4, true, false, 100_000., 100.)
                 .replace("RepeatCount: -1", "RepeatCount: 2")
-                .replace(
-                    "ResetLoopEnd: 0",
-                    &format!("ResetLoopEnd: {}", reset as u8),
-                );
+                .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8));
             // There is no repeat delay: the second play begins exactly at 100 ms.
             let mut player = build(&source);
             let mut frames = Vec::new();
