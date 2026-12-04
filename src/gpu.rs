@@ -13141,6 +13141,6 @@ mod camera_shake_view_tests {
             .next()
             .expect("view-position body");
         assert!(view_position.contains("self.pos + self.shake_offset"));
-        assert!(source.contains("camera.shake_offset = renderer.modules.camera_shake();"));
+        assert!(source.contains("camera.shake_offset = renderer.modules.camera_shake() + world_shake;"));
     }
 }
