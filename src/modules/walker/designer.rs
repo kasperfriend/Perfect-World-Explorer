@@ -36,12 +36,32 @@ impl Default for Designer {
 }
 
 impl Designer {
+    fn available_characters(assets: &Assets) -> Vec<(Class, Gender)> {
+        let mut available = Vec::new();
+        for class in Class::ALL {
+            for gender in Gender::ALL {
+                if class.allows(gender) && !assets.body_variants(class, gender).is_empty() {
+                    available.push((class, gender));
+                }
+            }
+        }
+        available
+    }
+
     pub(super) fn ensure_initialized(
         &mut self,
         assets: &mut Assets,
     ) -> Result<CharacterDesign, String> {
         if !self.initialized {
-            self.design = starter_design(assets, self.design.class, self.design.gender)?;
+            let available = Self::available_characters(assets);
+            let (class, gender) = available.first().copied().ok_or_else(|| {
+                "the loaded client has no complete supported Walker body/head/face set".to_owned()
+            })?;
+            if !available.contains(&(self.design.class, self.design.gender)) {
+                self.design = starter_design(assets, class, gender)?;
+            } else {
+                self.design = starter_design(assets, self.design.class, self.design.gender)?;
+            }
             self.initialized = true;
             self.status = "Authentic level-one preview equipment equipped.".into();
             self.status_error = false;
@@ -92,6 +112,14 @@ impl Designer {
     /// rebuild request, and the Walker applies it to its current character.
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, assets: &mut Assets) -> Option<CharacterDesign> {
         ui.heading("Character Designer");
+        let available = Self::available_characters(assets);
+        if available.is_empty() {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "This client has no complete supported Walker character assets.",
+            );
+            return None;
+        }
         ui.label(
             egui::RichText::new(
                 "Customize this Walker character; every change applies immediately. New and reset characters use an Explorer-selected loadout of authentic item-level-0 weapons and level-1 armor; this is not a recovered server grant table.",
@@ -105,7 +133,9 @@ impl Designer {
             .selected_text(class.name())
             .show_ui(ui, |ui| {
                 for choice in Class::ALL {
-                    ui.selectable_value(&mut class, choice, choice.name());
+                    if available.iter().any(|(candidate, _)| *candidate == choice) {
+                        ui.selectable_value(&mut class, choice, choice.name());
+                    }
                 }
             });
         let mut gender = self.design.gender;
@@ -113,13 +143,16 @@ impl Designer {
             .selected_text(gender.name())
             .show_ui(ui, |ui| {
                 for choice in Gender::ALL {
-                    if class.allows(choice) {
+                    if available.contains(&(class, choice)) {
                         ui.selectable_value(&mut gender, choice, choice.name());
                     }
                 }
             });
-        if !class.allows(gender) {
-            gender = class.default_gender();
+        if !available.contains(&(class, gender)) {
+            gender = available
+                .iter()
+                .find_map(|(candidate, gender)| (*candidate == class).then_some(*gender))
+                .unwrap_or(available[0].1);
         }
         let mut rebuild = if class != self.design.class || gender != self.design.gender {
             self.load_default(assets, class, gender)
