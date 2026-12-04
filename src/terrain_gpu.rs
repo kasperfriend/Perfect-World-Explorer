@@ -254,9 +254,9 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     if span.draw.x == 0u || !aabb_visible(span.min.xyz, span.max.xyz) {
         return;
     }
-    let target = atomicAdd(&counter.value, 1u);
-    if target < view.params.x {
-        draws[target] = Draw(
+    let draw_index = atomicAdd(&counter.value, 1u);
+    if draw_index < view.params.x {
+        draws[draw_index] = Draw(
             span.draw.x,
             1u,
             span.draw.y,
