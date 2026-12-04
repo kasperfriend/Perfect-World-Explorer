@@ -406,8 +406,8 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
-    /// Pose culling is keyed independently from the current draw-view cache.
-    pose_frustum_key: Option<[[f32; 4]; 6]>,
+    /// Last main-view frustum revision used for this slot's pose-culling result.
+    pose_frustum_revision: u64,
     pose_in_frustum: bool,
 }
 
@@ -826,6 +826,8 @@ pub struct World {
     alpha: Vec<model_queue::AlphaCandidate>,
     reported: Vec<String>,
     frustum: Option<[[f32; 4]; 6]>,
+    /// Incremented once when the normalized main-view frustum changes.
+    frustum_revision: u64,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
     scratch_failures: Vec<(usize, String)>,
     /// A few exact main/reflection/refraction frusta retain compact candidate
@@ -968,7 +970,7 @@ impl World {
                 light_cache_night: 0,
                 light_cache_position: [0; 3],
                 light_cache: None,
-                pose_frustum_key: None,
+                pose_frustum_revision: 0,
                 pose_in_frustum: false,
             })
             .collect();
@@ -1013,6 +1015,7 @@ impl World {
             alpha: Vec::new(),
             reported: Vec::new(),
             frustum: None,
+            frustum_revision: 0,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             opaque_visibility: std::cell::RefCell::new(OpaqueVisibilityCache::default()),
             scratch_candidates: Vec::new(),
@@ -1050,9 +1053,13 @@ impl World {
     }
 
     pub fn set_frustum(&mut self, frustum: Option<[[f32; 4]; 6]>) {
-        // Normalize once per view rather than taking six square roots for
-        // every retained model slot on every main/reflection/refraction pass.
-        self.frustum = frustum.map(normalize_frustum_planes);
+        // Normalize and compare once per view. Every resident slot can then
+        // validate its cached pose visibility with one integer comparison.
+        let frustum = frustum.map(normalize_frustum_planes);
+        if self.frustum != frustum {
+            self.frustum_revision = self.frustum_revision.wrapping_add(1).max(1);
+            self.frustum = frustum;
+        }
     }
 
     /// Enable expensive-pose deferral only when no secondary model view will
@@ -1997,6 +2004,7 @@ impl World {
         self.active_animations.store(false, Ordering::Relaxed);
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
+        let frustum_revision = self.frustum_revision;
         // Hook-attached effects need their parent bone matrices even when the
         // parent is outside the camera view. In worlds without such attachments,
         // defer expensive skinning/mesh generation for off-frustum models while
@@ -2056,8 +2064,8 @@ impl World {
                             };
                             if defer_offscreen_poses {
                                 let outside_view = frustum.is_some_and(|planes| {
-                                    if slot.pose_frustum_key != Some(planes) {
-                                        slot.pose_frustum_key = Some(planes);
+                                    if slot.pose_frustum_revision != frustum_revision {
+                                        slot.pose_frustum_revision = frustum_revision;
                                         slot.pose_in_frustum = sphere_in_frustum(
                                             &planes,
                                             instance.placement.position,
@@ -2152,8 +2160,8 @@ impl World {
             };
             if defer_offscreen_poses {
                 let outside_view = frustum.is_some_and(|planes| {
-                    if slot.pose_frustum_key != Some(planes) {
-                        slot.pose_frustum_key = Some(planes);
+                    if slot.pose_frustum_revision != frustum_revision {
+                        slot.pose_frustum_revision = frustum_revision;
                         slot.pose_in_frustum =
                             sphere_in_frustum(&planes, instance.placement.position, 128.0);
                     }
