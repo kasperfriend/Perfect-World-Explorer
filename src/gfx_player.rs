@@ -7332,14 +7332,12 @@ fn update_trail(
 /// +0x144 with a zero argument, gated by a byte at +0x14d (`0x7121b0`); and the
 /// particle emitter (120 to 125, vtable `0x8edab4`) frees both of its node lists
 /// at +0x168 and +0x188, sets a byte at +0x20c and zeroes +0x1a8 (`0x715600`).
-/// None of the three tests `ResetLoopEnd` itself — only the base and the trail
-/// do — so either the caller gates the whole slot and those three are
-/// unconditional once it fires, or the caller does not gate and ribbons, children
-/// and particle emitters restart at every loop end whatever the file says. The
-/// slot is reached through a computed pointer rather than a `call *0x44`, so
-/// neither reading can be settled from the call site yet, and emptying a ribbon
-/// or a particle emitter on the wrong reading would be visible on every looping
-/// effect in the corpus. Both stay as they are until that is resolved.
+/// None of those three class overrides tests `ResetLoopEnd` itself — only
+/// the base and trail do — so the caller may gate the slot for all classes or
+/// invoke these overrides unconditionally. The slot is reached through a
+/// computed pointer rather than a `call *0x44`, so the caller's gate is not
+/// recovered. Keep the ribbon, child and emitter side effects unimplemented:
+/// applying them on the wrong reading would visibly restart looping effects.
 fn reset_at_loop_end(runtime: &mut Runtime, element_id: u32) {
     // Both authored strip classes share Runtime::Fractal, but only the
     // A3DGFXLightningEx trail (152) overrides ResumeLoop to clear its ring.
@@ -13235,7 +13233,7 @@ mod tests {
         assert_eq!(lightning.trail.laid, 1);
         assert_eq!(lightning.trail.records.len(), 1);
         assert_eq!(lightning.timer, 17.);
-        assert_eq!(lightning.offsets, [Vec3::X]);
+        assert_eq!(lightning.offsets, vec![Vec3::X]);
 
         let mut trail = with_history();
         reset_at_loop_end(&mut trail, 152);
@@ -13246,7 +13244,7 @@ mod tests {
         assert_eq!(trail.trail.laid, 0);
         assert!(trail.trail.records.is_empty());
         assert_eq!(trail.timer, 17.);
-        assert_eq!(trail.offsets, [Vec3::X]);
+        assert_eq!(trail.offsets, vec![Vec3::X]);
     }
 
     #[test]
