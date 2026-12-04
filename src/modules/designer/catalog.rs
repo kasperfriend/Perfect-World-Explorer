@@ -18,17 +18,18 @@ pub fn unsupported_layout(version: u32) -> String {
     let number = version & 0xffff;
     let family = version >> 16;
     if version == ELEMENTS_V27 {
-        return "elements.data v27 is the supported layout".into();
+        return "elements.data v27 is a supported Walker layout".into();
     }
     if family != 0x3000 {
         return format!(
             "elements.data 0x{version:08x} is not an elements file this build knows \
-             (family 0x{family:04x}, version {number}); the v27 reader expects family 0x3000"
+             (family 0x{family:04x}, version {number}); Walker elements readers expect family 0x3000"
         );
     }
     format!(
-        "elements.data is v{number}, not a supported Walker layout (v7, v27, v156, v159); \
-         other face and equipment table layouts are not guessed"
+        "elements.data is v{number}, with no bundled Walker schema for this revision; \
+         bundled layouts cover selected revisions from v6 through v190, and unknown \
+         face/equipment table layouts are never guessed"
     )
 }
 
