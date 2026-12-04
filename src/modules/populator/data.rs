@@ -261,11 +261,14 @@ impl Population {
             routes: Vec::new(),
             npc_templates: catalog.npcs.len(),
             monster_templates: catalog.monsters.len(),
+            server_npc_placements: 0,
+            server_monster_placements: 0,
+            server_unresolved_templates: 0,
             table_size: table.declared_size,
             table_timestamp: table.timestamp,
-            mob_placement: "MONSTER_ESSENCE templates are loaded, but mob placement is \
-                            server-authoritative: the client ships no npcgen.data. Point the \
-                            module at a server gamedata/npcgen.data to populate mobs."
+            mob_placement: "Client task-NPC placements are active. Select or import a server \
+                            placement release in Populator settings to add authoritative NPC \
+                            and monster locations."
                 .to_string(),
             route_source: "no patrol route exists in the client data; routes arrive with the \
                            server npcgen.data"
