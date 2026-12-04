@@ -1080,7 +1080,9 @@ fn stand_height(
     floors: Option<&dyn FloorSource>,
     enabled: bool,
 ) -> f32 {
-    spot_height(spawn.height, spawn.anchor, terrain, floors, enabled) + spawn.height_offset
+    let height = spot_height(spawn.height, spawn.anchor, terrain, floors, enabled);
+    let height = if spawn.clamp_height_to_terrain { height.max(terrain) } else { height };
+    height + spawn.height_offset
 }
 
 /// Where one placement ends up, and what had to be done to get it there.
@@ -1882,6 +1884,7 @@ fn build_live_world_spawn(
                 anchor: [start.x, start.z],
                 height: None,
                 height_offset: 0.0,
+                clamp_height_to_terrain: false,
                 direction: None,
                 task_count: 0,
                 route: None,
@@ -3796,6 +3799,7 @@ mod tests {
             anchor: [-1571., 2184.],
             height,
             height_offset: 0.0,
+            clamp_height_to_terrain: false,
             direction: None,
             task_count: 12,
             route: None,
