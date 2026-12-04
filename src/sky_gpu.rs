@@ -1009,33 +1009,18 @@ impl SkyGpu {
                 frame.background[2],
                 0.,
             ],
-            tint: [
-                frame.tint[0],
-                frame.tint[1],
-                frame.tint[2],
-                1.0,
-            ],
+            tint: [frame.tint[0], frame.tint[1], frame.tint[2], 1.0],
             // `sets.w` carries the night strength into `celestial` (the sun's
             // `1 + 2 * n` swell and the recovered shine ramp).
             sets: [sets.0 as f32, sets.1 as f32, sets.2, frame.night_weight],
-            glow_center: [
-                self.glow_center[0],
-                self.glow_center[1],
-                0.,
-                0.,
-            ],
+            glow_center: [self.glow_center[0], self.glow_center[1], 0., 0.],
             moon_glow: [
                 self.moon_halo_offset[0],
                 self.moon_halo_offset[1],
                 if self.glow_layers[1] { 1. } else { 0. },
                 0.,
             ],
-            sky: [
-                frame.drift[0],
-                frame.drift[1],
-                0.,
-                SKY_DRIFT_SCALE,
-            ],
+            sky: [frame.drift[0], frame.drift[1], 0., SKY_DRIFT_SCALE],
         };
         queue.write_buffer(
             if reflected {
@@ -1112,24 +1097,14 @@ impl SkyGpu {
             ],
             tint: [frame.tint[0], frame.tint[1], frame.tint[2], 1.0],
             sets: [sets.0 as f32, sets.1 as f32, sets.2, frame.night_weight],
-            glow_center: [
-                self.glow_center[0],
-                self.glow_center[1],
-                0.,
-                0.,
-            ],
+            glow_center: [self.glow_center[0], self.glow_center[1], 0., 0.],
             moon_glow: [
                 self.moon_halo_offset[0],
                 self.moon_halo_offset[1],
                 if self.glow_layers[1] { 1. } else { 0. },
                 0.,
             ],
-            sky: [
-                frame.drift[0],
-                frame.drift[1],
-                0.,
-                SKY_DRIFT_SCALE,
-            ],
+            sky: [frame.drift[0], frame.drift[1], 0., SKY_DRIFT_SCALE],
         };
         queue.write_buffer(&self.normal_buf, 0, bytemuck::bytes_of(&uniform));
     }

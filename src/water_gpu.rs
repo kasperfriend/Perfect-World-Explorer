@@ -665,11 +665,8 @@ impl WaterGpu {
                 }),
             )
         };
-        let (water_pipeline, blit_pipeline, edge_layout, edge_near, edge_far, edge_clear) = if let Some(
-            shared,
-        ) =
-            shared.as_ref()
-        {
+        let (water_pipeline, blit_pipeline, edge_layout, edge_near, edge_far, edge_clear) =
+            if let Some(shared) = shared.as_ref() {
             (
                 std::sync::Arc::clone(&shared.water_pipeline),
                 std::sync::Arc::clone(&shared.blit_pipeline),
