@@ -370,7 +370,7 @@ pub struct Settings {
     /// Folder the reconstruction SDKs are loaded from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, then `<exe>/sdk`, the same rule the upscalers use.
     pub sdk_dir: String,
-    /// Optional canopy-transmittance volumetric shafts. This is module-local and defaults off.
+    /// Optional canopy atmospheric extinction and ambient in-scattering.
     pub canopy_fog_enabled: bool,
     /// Direct world-space sun/moon shafts, independent of atmospheric fog.
     pub canopy_shafts_enabled: bool,
