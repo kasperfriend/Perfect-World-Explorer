@@ -1,8 +1,8 @@
-# Original GFX effect correctness audit — 2026-12-04
+# Original game effect correctness audit — 2026-12-04
 
 ## Scope and evidence
 
-This audit is about reproducing the original Perfect World 1.4.2 client effect behaviour, not adding new visual effects or optimizing the renderer. It follows the effect path from the retail `.gfx` grammar through root/child ownership, per-element clocks and controllers, geometry generation, texture sampling, blend/depth/fog state, lighting publication and the final GPU pass.
+This audit is about reproducing the original Perfect World 1.4.2 client effect behaviour, not adding new visual effects or optimizing the renderer. It covers both the retail GFX graph (root/child ownership, per-element clocks and controllers, geometry, texture sampling, blend/depth/fog state and light publication) and the scene-level sky, celestial, cloud, weather, water, glow/post-process and audio effect systems.
 
 The audit branch was created from the repository's then-current `main` at `7cf9eebfc3cfec45fdb2fd277e54bc8f59a5fcbf`. Existing reverse-engineering reports and source comments were checked against the current implementation, especially:
 
@@ -68,6 +68,22 @@ This closes the host-integration gap for both Walker-owned and world-owned GFX r
 The runtime effect GPU pass groups quads by layer, priority, tile mode, blend pair, texture and depth-test state. It uses client-derived colour/alpha modulation, disables lighting and culling for quads, uses the authored D3D8 blend pair, and keeps quad depth writes off. Element-160 skin draws are a different path: their `WriteZ` field controls model depth writes. Additive slots use black fog (`GFX_FOG_ZERO`); other slots use current region fog. These distinctions are deliberate and should not be collapsed into one generic “effect” pipeline.
 
 Remaining verification work is a capture-driven comparison of the same retail root and frame in the original client and viewer. In particular, render-layer ordering, overlapping translucent sheets, alpha-test edges, fog transitions, animated UVs and model-slot depth writes cannot be certified from parser tests alone.
+
+## Scene-level effects outside the GFX graph
+
+These systems were cross-checked against the existing native-recovery reports and current implementation. They already have substantial code and regression coverage, but their remaining gaps are separate from the element/controller gaps above.
+
+| System | Existing recovered/implemented behaviour | Remaining parity gap |
+|---|---|---|
+| Sky and celestial | AutoFamily day/night sky IDs and the three textures per set are loaded; the 0.5 day/night selector, 1000 ms transition, sun/moon visibility and elevation curves are represented. | The retail flare is a 15-sprite atlas chain; the viewer's smaller six-sample chain is still approximate because the exact viewport metric and view-direction input are not pinned. The off-screen accumulation target/band object and sky-rotation rate remain unresolved. |
+| Clouds | .cld grid/group data is parsed and bounds-checked; client cumulus texture/atlas selection, depth/fog and main/reflection/refraction submission are present, with a persisted CloudDetail gate. | The current billboard geometry and group scale do not reproduce the native cloud primitive/point-size and time-shading path; secondary water-mask admission is not fully matched. |
+| Rain and snow | Regional rain/snow flags are independent; the strict 33 ms clock and client textures are used. Reversed-Z depth, fog, secondary-view clipping and submerged-camera water-mask suppression are covered by tests. | This is still deterministic shader-generated precipitation, not the native per-object RNG/lifetime simulation. Native spawn randomness, lifetime/reset state, terrain collision, wind, impact/splash and exact transition semantics are not complete. |
+| Regional fog and visibility | Day/night and underwater fog, EC-BSD local/default selection, AutoFamily fallback ranges/colors, reflection/refraction fog and precipitation fog are wired. | Native material/weather fog variants and authoritative main-world visibility/far-distance policy remain unresolved. |
+| Water and refraction | Recovered water shader sources, normal animation, refraction/underwater paths, edge-mask work and alternate-area material have synthetic GPU coverage. | The water implementation is explicitly not parity-certified: low-quality/scroll modes, exact target/clear/depth state, below-surface fog, area-overlap order, RNG phase, dynamic water lighting/fog and live texture comparison remain open. |
+| Glow and post-processing | The 17 named full-glow resources are accounted for; blur/mono/sharpen ordering is tested. The underwater warp's texkill is reproduced and spacewarp_tl is confirmed as an equivalent shader variant. | The runtime per-vertex warp-offset scale is still approximated because its stream is generated in native code. Final target dimensions and live-output comparison also remain unverified. |
+| Scene audio | World-audio asset decoding and distance/day/night voice selection have Windows synthetic-fixture coverage. | GFX element-170 sound records are still not connected to the effect graph's event timing/loop/spatial playback. |
+
+The sun-shaft/fog separation work tracked separately in PR #72 is intentionally untouched by this branch; this audit does not claim to resolve that PR's outstanding behaviour. These scene-level gaps are recorded rather than filled with new guesses: their remaining rules require the original client call sites, assets or same-frame visual captures.
 
 ## Scope boundary and safe next steps
 
