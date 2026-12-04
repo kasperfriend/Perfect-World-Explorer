@@ -3067,6 +3067,13 @@ struct Renderer {
     /// Reusable per-frame effect-light clusters and membership set.
     raywatcher_eff_light_clusters: std::collections::HashMap<(i32, i32, i32), EffectLightCluster>,
     raywatcher_eff_light_seen: std::collections::HashSet<(i32, i32, i32)>,
+    /// Reusable Raywatcher visibility and point-light staging buffers.
+    raywatcher_water_scratch: Vec<crate::modules::raywatcher::harvest::WaterSurface>,
+    raywatcher_point_light_candidates:
+        Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
+    raywatcher_effect_light_candidates:
+        Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
+    raywatcher_active_point_lights: Vec<crate::modules::raywatcher::frame::PointLight>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
@@ -4131,6 +4138,10 @@ impl Renderer {
             raywatcher_eff_light_cache: std::collections::HashMap::new(),
             raywatcher_eff_light_clusters: std::collections::HashMap::with_capacity(64),
             raywatcher_eff_light_seen: std::collections::HashSet::with_capacity(64),
+            raywatcher_water_scratch: Vec::with_capacity(16),
+            raywatcher_point_light_candidates: Vec::with_capacity(64),
+            raywatcher_effect_light_candidates: Vec::with_capacity(64),
+            raywatcher_active_point_lights: Vec::with_capacity(129),
             raywatcher_dyn_rt_verts: Vec::new(),
             last_sky_frame: None,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
@@ -6501,26 +6512,29 @@ impl Renderer {
         // The G-buffer only needs planes that can contribute pixels in this view.
         // Filtering before the 16-plane cap prevents off-screen batches from
         // evicting a visible lake/river plane from the water classifier.
-        let mut active_water: Vec<crate::modules::raywatcher::harvest::WaterSurface> = self
-            .water_batches
-            .iter()
-            .filter(|w| w.visible(matrix))
-            .map(|w| crate::modules::raywatcher::harvest::WaterSurface {
-                bounds: w.bounds,
-                height: w.height,
-            })
-            .collect();
-        prioritize_raywatcher_water_surfaces(&mut active_water, camera.pos);
+        let active_water = &mut self.raywatcher_water_scratch;
+        active_water.clear();
+        active_water.extend(
+            self.water_batches
+                .iter()
+                .filter(|w| w.visible(matrix))
+                .map(|w| crate::modules::raywatcher::harvest::WaterSurface {
+                    bounds: w.bounds,
+                    height: w.height,
+                }),
+        );
+        prioritize_raywatcher_water_surfaces(active_water, camera.pos);
         let need_point_lights = plan.effects.lighting
             || plan.point_light_shadows
             || !layered
             || plan.debug_view == crate::modules::raywatcher::plan::DebugView::PointLights;
-        let active_point_lights: Vec<crate::modules::raywatcher::frame::PointLight> =
-            if need_point_lights {
+        let point_lights = &mut self.raywatcher_point_light_candidates;
+        point_lights.clear();
+        let active_point_lights = &mut self.raywatcher_active_point_lights;
+        active_point_lights.clear();
+        if need_point_lights {
                 // Boost #30: Pre-size light list + fast 1D XZ reject before 3D distance.
                 let night = crate::environment::night_factor(camera.time_of_day);
-                let mut point_lights: Vec<(f32, crate::modules::raywatcher::frame::PointLight)> =
-                    Vec::with_capacity(64);
                 for l in &self.model_lights.lights {
                     // Retail flag 1 (`l.flags & 1 != 0`) marks night-only lamps/lanterns
                     // (see `SceneLights::query`); skip them completely during daytime so
@@ -6827,13 +6841,10 @@ impl Renderer {
                                 && c.intensity >= 0.08
                                 && c.pos.distance_squared(camera.pos) <= prune_d_sq
                         });
-                        let mut eff_lights: Vec<(
-                            f32,
-                            crate::modules::raywatcher::frame::PointLight,
-                        )> = self
-                            .raywatcher_eff_light_cache
-                            .values()
-                            .filter_map(|c| {
+                        let eff_lights = &mut self.raywatcher_effect_light_candidates;
+                        eff_lights.clear();
+                        eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(
+                            |c| {
                                 let dist_sq = c.pos.distance_squared(camera.pos);
                                 let max_d = params.far + c.radius;
                                 if dist_sq > max_d * max_d {
@@ -6849,15 +6860,14 @@ impl Renderer {
                                         casts_shadow: true,
                                     },
                                 ))
-                            })
-                            .collect();
+                            },
+                        ));
                         eff_lights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                         eff_lights.truncate(eff_slots);
-                        point_lights.extend(eff_lights);
+                        point_lights.extend(eff_lights.drain(..));
                     }
                 }
-                let mut final_lights: Vec<crate::modules::raywatcher::frame::PointLight> =
-                    point_lights.into_iter().map(|(_, l)| l).collect();
+                active_point_lights.extend(point_lights.drain(..).map(|(_, light)| light));
                 // Dynamic RT Camera Light (Hotkey: L): always placed at slot 0 so it never gets culled.
                 if settings.camera_light_enabled {
                     let cam_int = settings.camera_light_intensity.clamp(0.5, 100.0);
@@ -6878,12 +6888,9 @@ impl Renderer {
                         intensity: cam_int,
                         casts_shadow: true,
                     };
-                    final_lights.insert(0, cam_light);
+                    active_point_lights.insert(0, cam_light);
                 }
-                final_lights
-            } else {
-                Vec::new()
-            };
+            }
         let walker_pos = self.modules.walker_world_pos();
         self.raywatcher_dyn_rt_verts.clear();
         if walker_pos.is_some() {
@@ -6927,8 +6934,8 @@ impl Renderer {
             &self.object_mv,
             &self.object_coverage,
             &self.depth,
-            &active_water,
-            &active_point_lights,
+            active_water.as_slice(),
+            active_point_lights.as_slice(),
             unjittered_vp,
             has_object_motion,
             walker_pos,
