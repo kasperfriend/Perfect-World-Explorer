@@ -5324,10 +5324,11 @@ impl Renderer {
     /// refraction passes) submits with these; the water reflection overwrites
     /// the buffer with its mirrored view, so each plane puts them back first.
     fn queue_main_runs(&mut self, matrix: Mat4) {
+        let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
-            Some(&self.terrain_runs),
+            (!gpu_culling).then_some(self.terrain_runs.as_slice()),
             Some(&self.far_terrain_runs),
         );
         self.terrain_gpu
@@ -5353,17 +5354,20 @@ impl Renderer {
     /// Culls both terrain meshes to the top-down map's window and queues those
     /// records. `matrix` is the map's orthographic projection.
     fn queue_map_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_block_runs_into(
-            &self.spans,
-            matrix,
-            &mut self.map_terrain_runs,
-        );
+        let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
+        if !gpu_culling {
+            crate::terrain_residency::visible_block_runs_into(
+                &self.spans,
+                matrix,
+                &mut self.map_terrain_runs,
+            );
+        }
         self.terrain_gpu
             .visible_far_runs_into(matrix, &mut self.map_far_runs);
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
-            Some(&self.map_terrain_runs),
+            (!gpu_culling).then_some(self.map_terrain_runs.as_slice()),
             Some(&self.map_far_runs),
         );
         self.terrain_gpu
@@ -5411,17 +5415,20 @@ impl Renderer {
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
     fn queue_reflected_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_block_runs_into(
-            &self.spans,
-            matrix,
-            &mut self.reflected_terrain_runs,
-        );
+        let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
+        if !gpu_culling {
+            crate::terrain_residency::visible_block_runs_into(
+                &self.spans,
+                matrix,
+                &mut self.reflected_terrain_runs,
+            );
+        }
         self.terrain_gpu
             .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
-            Some(&self.reflected_terrain_runs),
+            (!gpu_culling).then_some(self.reflected_terrain_runs.as_slice()),
             Some(&self.reflected_far_runs),
         );
         self.terrain_gpu
@@ -7000,7 +7007,15 @@ impl Renderer {
         let terrain_gpu = &self.terrain_gpu;
         let far_terrain_runs = &mut self.far_terrain_runs;
         let far_span_count = terrain_gpu.far_span_count();
-        if parallelize_terrain_culling(spans.len(), far_span_count) {
+        let gpu_culls_near = terrain_gpu.gpu_culling_enabled();
+        let fog_check_enabled =
+            crate::diagnostics::enabled(crate::diagnostics::Channel::FogCheck);
+        if gpu_culls_near && !fog_check_enabled {
+            // The GPU compaction shader applies the same span/frustum predicate.
+            // Do not walk every near block on the CPU only to throw that list
+            // away when the GPU indirect path is active.
+            terrain_runs.clear();
+        } else if parallelize_terrain_culling(spans.len(), far_span_count) {
             // Keep the two large culls parallel when both near and far meshes
             // are substantial; otherwise the scoped OS-thread startup costs
             // more than running these small linear walks sequentially.
@@ -7016,7 +7031,11 @@ impl Renderer {
         }
         // Snapshot counts before releasing the disjoint field borrows; the
         // renderer's following &mut self calls must not overlap these borrows.
-        let terrain_run_count = terrain_runs.len();
+        let terrain_run_count = if fog_check_enabled || !gpu_culls_near {
+            terrain_runs.len()
+        } else {
+            0
+        };
         let far_terrain_run_count = far_terrain_runs.len();
         let span_count = spans.len();
         // One indirect record per run, so the terrain itself is one call per mesh
