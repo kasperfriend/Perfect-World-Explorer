@@ -59,10 +59,19 @@ impl Assets {
         if let Some(warning) = catalog_warning {
             warnings.insert(0, warning);
         }
-        let catalog_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         let bounds_path = "facedata/整容卷/普通整容卷限制参数.ini";
-        let bounds = SliderBounds::parse(&facedata.read(bounds_path).unwrap_or_default())
+        let bounds_bytes = match facedata.read(bounds_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warnings.push(format!(
+                    "{bounds_path} unavailable ({error}); using default slider bounds"
+                ));
+                Vec::new()
+            }
+        };
+        let bounds = SliderBounds::parse(&bounds_bytes)
             .map_err(|error| format!("{bounds_path}: {error}"))?;
+        let catalog_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         Ok(Self {
             element: element.to_owned(),
             models,
