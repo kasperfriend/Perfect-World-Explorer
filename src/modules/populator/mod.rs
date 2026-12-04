@@ -2455,8 +2455,7 @@ impl Populator {
                 None
             } else {
                 server_import::release_slug(&self.placement_version).ok().map(|slug| {
-                    std::env::current_dir().unwrap_or_default()
-                        .join("data/populator/placements").join(slug)
+                    server_import::placement_store_root().join(slug)
                 })
             };
             match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
@@ -3446,9 +3445,7 @@ impl Populator {
         ui.separator();
 
         ui.heading("Server placement dataset");
-        let placement_root = std::env::current_dir()
-            .unwrap_or_default()
-            .join("data/populator/placements");
+        let placement_root = server_import::placement_store_root();
         if let Ok(versions) = server_import::available_releases(&placement_root) {
             self.available_placement_versions = versions;
         }
