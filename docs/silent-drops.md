@@ -34,9 +34,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
 | `src/gpu.rs` | 2099 | `else-continue` | **named** | `} else {` |
 | `src/gpu.rs` | 2145 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 4038 | `let-underscore` | **named** | `let _ = sender.send(world);` |
-| `src/gpu.rs` | 6618 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7596 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 4036 | `let-underscore` | **named** | `let _ = sender.send(world);` |
+| `src/gpu.rs` | 6606 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7584 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -57,7 +57,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/objects.rs` | 322 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
 | `src/objects.rs` | 325 | `ok-question` | **probe** | `.ok()?` |
 | `src/objects.rs` | 327 | `ok-question` | **probe** | `.ok()?;` |
-| `src/sky_gpu.rs` | 1397 | `else-continue` | **probe** | `} else {` |
+| `src/sky_gpu.rs` | 1190 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
 | `src/terrain_store.rs` | 1066 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |

@@ -1089,12 +1089,11 @@ impl SkyGpu {
         queue: &wgpu::Queue,
         view: Mat4,
         projection: Mat4,
-        h: u32,
+        _h: u32,
         frame: SkyFrame,
         sets: (i32, i32, f32),
     ) {
         let inv = sky_inverse(projection, view, false);
-        let _ = h;
         let uniform = Uniform {
             inv: inv.to_cols_array_2d(),
             time: [
