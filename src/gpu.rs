@@ -7422,6 +7422,9 @@ const CAMERA_FOV_Y_RADIANS: f32 = 70.0 * std::f32::consts::PI / 180.0;
 
 struct Camera {
     pos: Vec3,
+    /// Per-frame displacement from active Walker GFX camera-shake roots.
+    /// Kept separate so movement and world-position state never accumulates it.
+    shake_offset: Vec3,
     yaw: f32,
     pitch: f32,
     far: f32,
@@ -7484,6 +7487,7 @@ impl Camera {
         let y = t.height / 2;
         Self {
             pos: Vec3::new(0., t.heights.at(y * t.width + x) + 160., 0.),
+            shake_offset: Vec3::ZERO,
             yaw: 0.,
             pitch: -0.15,
             far: 16000.,
@@ -7605,7 +7609,7 @@ impl Camera {
         Vec3::new(s * cp, sp, -c * cp)
     }
     fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_rh(self.pos, self.direction(), Vec3::Y)
+        Mat4::look_to_rh(self.pos + self.shake_offset, self.direction(), Vec3::Y)
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -9548,6 +9552,10 @@ pub fn run(
                     let active_keys: &HashSet<KeyCode> =
                         if input_allowed { &keys } else { &empty_keys };
                     let addon_camera = renderer.modules.update(dt, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
+                    // Walker's GFX player advances during the previous render. Apply
+                    // its resulting shake to this frame's view only; never mutate the
+                    // camera's persistent position or feed shake back into movement.
+                    camera.shake_offset = renderer.modules.camera_shake();
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
                     if input_allowed && addon_camera.is_some() {
                         camera.pos = addon_camera.unwrap();
@@ -11453,6 +11461,7 @@ pub fn preview(
         }
         Camera {
             pos: Vec3::new(x, y, z),
+            shake_offset: Vec3::ZERO,
             yaw,
             pitch,
             far: 16000.,

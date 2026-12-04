@@ -50,9 +50,9 @@ The following fields are parsed but not fully applied by the runtime player. Cou
 
 ### Host integration: camera shake is computed but not applied
 
-The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. However, the host render camera path does not consume the aggregated offset. Therefore these roots can parse, advance and report a non-zero shake offset without moving the rendered camera.
+The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. The host now consumes that aggregate once per frame through `Camera::view_matrix()`: the offset is applied to the view eye, while the persistent `Camera::pos` remains untouched. Raster, water, overlay and ray-tracing view matrices therefore share the same shaken camera transform without accumulating shake into movement, teleportation, audio position or world state.
 
-This is a real integration gap, distinct from the quality of the noise calculation. The fix belongs at the single authoritative camera/view-projection construction point and must be applied exactly once per frame. It must not be added to effect placement transforms, nor applied independently to the raster and ray-tracing cameras. The host camera update call site needs to be identified and covered with a camera-matrix regression test before changing it.
+This closes the known host-integration gap without changing the recovered noise law. The offset is refreshed after the module update and used by the next rendered view, because Walker advances its GFX player during rendering. The one-frame handoff is deliberate and avoids advancing effects twice or mutating the camera while secondary views are rendered.
 
 ## Composition and asset-resolution findings
 
@@ -75,12 +75,12 @@ This pass did not change runtime effect code. The open gaps above have different
 - a retail-corpus measurement that distinguishes competing interpretations, or
 - a regression test that fails on the old implementation and passes on the proposed one.
 
-The next implementation order should be: (1) apply ShakeCam at the host camera boundary with a once-per-frame test; (2) recover and implement `DummyEle` source/basis semantics; (3) recover `ScaleNoOff` channel gating; (4) implement average-generation scheduling; (5) investigate the small `AlphaCmp` and `StrokeAmp` populations; (6) implement root 2D rendering and grid ground matching. The remaining visual work must be checked against the 1.4.2 client with the same assets and scene/time settings.
+The remaining implementation order is: (1) implement the evidence-backed `YawEffect` and element-210 ground matching paths where existing terrain projection data is sufficient; (2) investigate and close any code-path defects in particle/ribbon/trail composition that have existing corpus assertions; (3) continue with `DummyEle`, `ScaleNoOff`, average-generation scheduling, `AlphaCmp`, `StrokeAmp` and root 2D rendering only when their native semantics are known. The remaining visual work must be checked against the 1.4.2 client with the same assets and scene/time settings.
 
 ## Validation status
 
 - Static source review: performed on the listed effect modules on `main`.
 - Prior retail corpus counts: reused from the dated findings listed above; not regenerated in this environment.
-- Rust build/tests: not run here; no repository checkout or Rust toolchain was available through the GitHub file interface.
+- Rust build/tests: not run in this environment; a local checkout and Rust toolchain are unavailable. A regression test for the camera transform is still required before considering this runtime fix verified.
 - Original-client side-by-side captures: not run.
-- Runtime changes in this audit: none; this report intentionally does not claim that unresolved behaviours were fixed.
+- Runtime changes in this audit: `ShakeCam` is now wired from Walker through `Modules` into the shared camera view transform. Other unresolved field semantics remain unchanged.

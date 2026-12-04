@@ -578,6 +578,11 @@ impl Modules {
         self.effect_catalog = Some(catalog);
     }
 
+    /// Sum the active character effects' camera offsets for the host view.
+    pub fn camera_shake(&self) -> Vec3 {
+        self.walker.camera_shake()
+    }
+
     pub fn update_walker_audio(&mut self, enabled: bool, volume: f32) {
         self.walker.update_audio(enabled, volume);
     }
