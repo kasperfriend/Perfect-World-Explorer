@@ -13598,8 +13598,10 @@ mod handoff_exit_tests {
             .map(|offset| prepare + offset)
             .expect("end of host display-mode restoration");
         let block = &code[prepare..end];
-        assert!(block.find("restore_host_loading_placement(handle);") <
-            block.find("set_host_fullscreen(handle, true);").unwrap());
+        assert!(
+            block.find("restore_host_loading_placement(handle);").unwrap()
+                < block.find("set_host_fullscreen(handle, true);").unwrap()
+        );
         assert!(!block.contains("SW_MAXIMIZE"));
     }
 
