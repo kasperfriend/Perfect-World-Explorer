@@ -297,7 +297,16 @@ fn selected_visible_runs(
 ) -> Vec<(u32, u32)> {
     let mut runs = Vec::new();
     selected_visible_runs_into(
-        count, placements, bounds, page_min, page_max, page_has_sdr, view, frustum, sdr_only, &mut runs,
+        count,
+        placements,
+        bounds,
+        page_min,
+        page_max,
+        page_has_sdr,
+        view,
+        frustum,
+        sdr_only,
+        &mut runs,
     );
     runs
 }
