@@ -505,9 +505,8 @@ impl Emitter {
         // StartTime. Its world position and colour are fully determined by
         // these inputs; return the prior value without revalidating and
         // multiplying the same parent matrix on every rendered frame.
-        let static_key = (self.definition.track.is_none()
-            && self.definition.duration_ms.is_none())
-        .then(|| StaticEmitterKey::new(parent, outer, visible, manager_priority));
+        let static_key = (self.definition.track.is_none() && self.definition.duration_ms.is_none())
+            .then(|| StaticEmitterKey::new(parent, outer, visible, manager_priority));
         if let Some(key) = static_key {
             if self.static_cached && self.static_key == Some(key) {
                 return Ok(self.static_result);
