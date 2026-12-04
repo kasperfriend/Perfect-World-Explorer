@@ -922,6 +922,58 @@ impl Receiver {
         pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
         Ok(())
     }
+    /// Update a retained skinned mesh and record its vertex deformation into
+    /// the caller's frame encoder. Queue writes are ordered before the encoder
+    /// submission, so the compute result is ready before the following draw pass.
+    pub fn update_skin(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin update used with a CPU mesh")?;
+        if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
+            return Err("GPU model skin pose changed type or has nonfinite fog".into());
+        }
+        let matrices: Vec<glam::Mat4> = if let Some(rigid) = pose.rigid {
+            vec![rigid]
+        } else {
+            pose.palette.as_ref().clone()
+        };
+        if matrices.len() != skin.palette_count || matrices.iter().any(|matrix| !matrix.is_finite()) {
+            return Err("GPU model skin palette changed size or contains a nonfinite matrix".into());
+        }
+        let params = SkinParams {
+            vertex_count: mesh.vertices as u32,
+            palette_count: matrices.len() as u32,
+            rigid: u32::from(skin.rigid),
+            fog,
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
+        };
+        let matrix_arrays: Vec<[[f32; 4]; 4]> = matrices
+            .iter()
+            .map(|matrix| matrix.to_cols_array_2d())
+            .collect();
+        queue.write_buffer(&skin.palette, 0, bytemuck::cast_slice(&matrix_arrays));
+        queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("production model skinning dispatch"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.skin_pipeline);
+        pass.set_bind_group(0, &skin.bind, &[]);
+        pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
+        Ok(())
+    }
+
     pub fn set_pipeline<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.pipeline);
     }
