@@ -741,6 +741,7 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
     }
     unsafe {
         let hwnd = handle as Hwnd;
+        save_host_loading_placement(hwnd, handle);
         ShowWindow(hwnd, 9); // SW_RESTORE
         let style = GetWindowLongW(hwnd, -16) as u32;
         let ex_style = GetWindowLongW(hwnd, -20) as u32;
@@ -935,10 +936,7 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
-    // The main viewer's saved windowed mode is maximised. Apply that mode
-    // before taking the placement snapshot for borderless fullscreen so the
-    // loading-image dimensions are never mistaken for the user's app size.
-    unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
+    restore_host_loading_placement(handle);
     if fullscreen {
         set_host_fullscreen(handle, true);
     }
@@ -1767,7 +1765,7 @@ impl LoadingWindow {
             }
             let (width, height) = host_client_size(host);
             let hwnd = CreateWindowExW(
-                0,
+                WS_EX_NOPARENTNOTIFY,
                 class.as_ptr(),
                 text.as_ptr(),
                 0x5000_0000, // WS_CHILD | WS_VISIBLE; never a top-level window
@@ -2041,15 +2039,7 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             0
         }
         0x0002 => {
-            let path = host_placement_path(hwnd as usize);
-            if let Err(error) = fs::remove_file(&path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "[HostWindow] could not remove saved placement {}: {error}",
-                        path.display()
-                    );
-                }
-            }
+            cleanup_host_placement_files(hwnd as usize);
             PostQuitMessage(0);
             0
         }
@@ -2388,6 +2378,112 @@ pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+
+// A child created on the loading thread must not synchronously notify the host
+// thread when it is created or destroyed. The host joins the loading thread
+// after the first rendered frame; WM_PARENTNOTIFY would wait on that blocked host.
+const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
+
+fn host_loading_placement_path(handle: usize) -> PathBuf {
+    std::env::temp_dir().join(format!("pwe-host-window-{handle}.loading-placement"))
+}
+
+fn save_host_loading_placement(hwnd: Hwnd, handle: usize) {
+    let mut placement = HostWindowPlacement {
+        length: std::mem::size_of::<HostWindowPlacement>() as u32,
+        flags: 0,
+        show_cmd: 0,
+        min_position: Point::default(),
+        max_position: Point::default(),
+        normal_position: WindowRect::default(),
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
+        eprintln!("[Window] could not capture the pre-loading window placement");
+        return;
+    }
+    let snapshot = format!(
+        "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        placement.flags,
+        placement.show_cmd,
+        placement.min_position.x,
+        placement.min_position.y,
+        placement.max_position.x,
+        placement.max_position.y,
+        placement.normal_position.left,
+        placement.normal_position.top,
+        placement.normal_position.right,
+        placement.normal_position.bottom,
+        unsafe { GetWindowLongW(hwnd, -16) },
+        unsafe { GetWindowLongW(hwnd, -20) },
+        placement.length,
+    );
+    let path = host_loading_placement_path(handle);
+    if let Err(error) = fs::write(&path, snapshot) {
+        eprintln!(
+            "[Window] could not save the pre-loading placement {}: {error}",
+            path.display()
+        );
+    }
+}
+
+fn remove_host_placement_file(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[HostWindow] could not remove saved placement {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn cleanup_host_placement_files(handle: usize) {
+    remove_host_placement_file(&host_placement_path(handle));
+    remove_host_placement_file(&host_loading_placement_path(handle));
+}
+
+fn restore_host_loading_placement(handle: usize) {
+    let hwnd = handle as Hwnd;
+    let path = host_loading_placement_path(handle);
+    let snapshot = fs::read_to_string(&path)
+        .ok()
+        .and_then(|value| parse_host_window_snapshot(&value));
+    if let Some((placement, saved_style, saved_ex_style)) = snapshot {
+        unsafe {
+            SetWindowLongW(hwnd, -16, saved_style);
+            SetWindowLongW(hwnd, -20, saved_ex_style);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                0x0001 | 0x0002 | 0x0004 | 0x0020,
+            );
+            if SetWindowPlacement(hwnd, &placement) == 0 {
+                eprintln!("[Window] could not restore the pre-loading window placement");
+            }
+        }
+        remove_host_placement_file(&path);
+    } else {
+        // An externally supplied host has no launcher placement to restore.
+        unsafe {
+            SetWindowLongW(hwnd, -16, HOST_WINDOWED_STYLE | 0x1000_0000);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                80,
+                80,
+                1280,
+                800,
+                0x0004 | 0x0020,
+            );
+            ShowWindow(hwnd, 9);
         }
     }
 }

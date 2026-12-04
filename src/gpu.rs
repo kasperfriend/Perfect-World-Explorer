@@ -13560,6 +13560,49 @@ mod handoff_exit_tests {
         );
     }
 
+    #[test]
+    fn destroying_the_loading_child_cannot_deadlock_the_first_frame() {
+        let windows = include_str!("windows_setup.rs");
+        let code = windows
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the Windows runtime source");
+        let start = code
+            .find("pub fn start_for(")
+            .expect("the embedded loading window entry point");
+        let create = code[start..]
+            .find("let hwnd = CreateWindowExW(")
+            .map(|offset| start + offset)
+            .expect("the loading child creation");
+        assert!(
+            code[create..create + 160].contains("WS_EX_NOPARENTNOTIFY"),
+            "the child must not synchronously notify the host while Drop joins its owner thread"
+        );
+        assert!(code.contains("const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;"));
+    }
+
+    #[test]
+    fn initial_loading_restores_the_windowed_placement_before_applying_fullscreen() {
+        let windows = include_str!("windows_setup.rs");
+        let code = windows
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the Windows runtime source");
+        assert!(code.contains("save_host_loading_placement(hwnd, handle);"));
+        assert!(code.contains("restore_host_loading_placement(handle);"));
+        let prepare = code
+            .find("pub fn prepare_host_window(")
+            .expect("host display-mode restoration");
+        let end = code[prepare..]
+            .find("/// Set a renderer child")
+            .map(|offset| prepare + offset)
+            .expect("end of host display-mode restoration");
+        let block = &code[prepare..end];
+        assert!(block.find("restore_host_loading_placement(handle);") <
+            block.find("set_host_fullscreen(handle, true);").unwrap());
+        assert!(!block.contains("SW_MAXIMIZE"));
+    }
+
     /// A failed handoff must not leave the shared host with no renderer.
     ///
     /// The outgoing renderer is hidden only after the replacement has presented
