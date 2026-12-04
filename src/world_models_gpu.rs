@@ -357,7 +357,7 @@ impl TexturePool {
     fn get(
         &self,
         digest: &[u8; 32],
-        ) -> Option<(
+    ) -> Option<(
         std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
         bool,
     )> {
