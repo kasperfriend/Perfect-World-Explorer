@@ -7218,8 +7218,9 @@ fn update_trail(
     }
 }
 
-/// What the client's per-element "reset at the end of the loop" virtual throws
-/// away, for the part of it the viewer can reproduce without guessing.
+/// What the client's per-element `ResumeLoop` virtual throws away when its
+/// finite keypoint set completes a play, for the part of it the viewer can
+/// reproduce without guessing.
 ///
 /// Slot 17 of the element vtable. Ten of the fourteen element classes leave it
 /// at the base `0x6fa640`, which zeroes the texture-animation clocks at +0xac,
@@ -7233,9 +7234,11 @@ fn update_trail(
 /// writes next to the vtable it installs. The trail's is decoded exactly:
 /// `0x714620` calls the base and then zeroes the ring's accumulator (+0x314),
 /// laid count (+0x318) and live count (+0x328) under the same `ResetLoopEnd`
-/// test, so a looping trail starts its strip again from nothing instead of
-/// carrying the previous loop's vertices into the next one. 98 of the 156 corpus
-/// trails author that flag non-zero. That is the part implemented here.
+/// test, so each new element play starts its strip again from nothing instead
+/// of carrying the previous play's vertices into the next one. The runtime
+/// calls this from the element play-counter transition, not only from an
+/// explicit whole-player reset. 98 of the 156 corpus trails author that flag
+/// non-zero. That is the part implemented here.
 ///
 /// The other three are attributed but not implemented, because the call site is
 /// not recovered and the gate is therefore ambiguous. The ribbon (110, vtable
@@ -12987,13 +12990,12 @@ mod tests {
         );
     }
 
-    /// `0x714620`: when the root's loop restarts, a trail that authors
-    /// `ResetLoopEnd` zeroes its accumulator (+0x314), its laid count (+0x318)
-    /// and its live count (+0x328), so the next loop lays the strip down again
-    /// from its first vertex instead of carrying the previous loop's vertices
-    /// with it.
+    /// `0x714620`: the trail override zeroes its accumulator (+0x314), laid
+    /// count (+0x318) and live count (+0x328) when the element's own
+    /// `ResumeLoop` runs. This test pins the separate explicit `Player::reset()`
+    /// path; the next tests pin per-element repeat boundaries.
     #[test]
-    fn reset_loop_end_empties_the_trail_ring_on_a_restart() {
+    fn reset_loop_end_empties_the_trail_ring_on_explicit_player_reset() {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
@@ -13017,11 +13019,11 @@ mod tests {
         );
     }
 
-    /// The same restart without the flag: `0x714620` tests `ResetLoopEnd` at
-    /// +0x13d before it zeroes anything, so a trail that does not author it
-    /// keeps the vertices it has already laid and simply goes on aging them.
+    /// The same explicit player reset without the flag: `0x714620` tests
+    /// `ResetLoopEnd` at +0x13d before it zeroes anything, so a trail that does
+    /// not author it keeps the vertices it has already laid and simply ages them.
     #[test]
-    fn a_trail_without_reset_loop_end_keeps_its_ring_across_a_restart() {
+    fn a_trail_without_reset_loop_end_keeps_its_ring_across_explicit_player_reset() {
         let mut player = build(&trail(4, true, false, 100_000., 100.));
         for _ in 0..4 {
             trail_quads(&mut player, 30.);
