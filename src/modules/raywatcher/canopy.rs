@@ -2772,8 +2772,9 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("return vec4<f32>(radiance, fog_opacity)"));
         assert!(source.contains("entry_point: \"fs\""));
         assert!(source.contains("composite_pipeline"));
-        assert!(source.contains("pass.set_pipeline(composite_pipeline);"));
-        assert_eq!(source.matches("pass.draw(0..3, 0..1)").count(), 1);
+        assert!(source.contains(
+            "pass.set_pipeline(composite_pipeline);\n            pass.draw(0..3, 0..1);"
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
