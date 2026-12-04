@@ -303,6 +303,7 @@ impl Population {
         let mut server_npc_placements = 0usize;
         let mut server_monster_placements = 0usize;
         let mut appended = 0usize;
+        let mut matched_client_spawns = std::collections::HashSet::new();
         for record in imported {
             let template = if record.template_id >= 10_000 {
                 catalog.npc(record.template_id).filter(|item| item.is_spawnable())
@@ -354,19 +355,49 @@ impl Population {
                 TemplateKind::Npc => server_npc_placements += 1,
                 TemplateKind::Monster => server_monster_placements += 1,
             }
-            population.spawns.push(Spawn {
-                kind,
-                id: record.template_id,
-                name,
-                model,
-                anchor: [record.position[0], record.position[2]],
-                height: (record.area_type == 1).then_some(record.position[1]),
-                height_offset: record.ground_offset,
-                clamp_height_to_terrain: record.area_type == 1,
-                direction: Some(record.direction),
-                task_count: 0,
-                route,
-            });
+            let matched_client = if kind == TemplateKind::Npc {
+                let radius = record.area_extents[0].abs().hypot(record.area_extents[2].abs()) * 0.5 + 2.0;
+                population.spawns.iter().enumerate()
+                    .filter(|(index, spawn)| {
+                        !matched_client_spawns.contains(index)
+                            && spawn.kind == TemplateKind::Npc
+                            && spawn.id == record.template_id
+                    })
+                    .map(|(index, spawn)| {
+                        let dx = spawn.anchor[0] - record.area_center[0];
+                        let dz = spawn.anchor[1] - record.area_center[2];
+                        (index, dx * dx + dz * dz)
+                    })
+                    .filter(|(_, distance2)| *distance2 <= radius * radius)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(index, _)| index)
+            } else {
+                None
+            };
+            if let Some(index) = matched_client {
+                matched_client_spawns.insert(index);
+                let existing = &mut population.spawns[index];
+                existing.anchor = [record.position[0], record.position[2]];
+                existing.height = (record.area_type == 1).then_some(record.position[1]);
+                existing.height_offset = record.ground_offset;
+                existing.clamp_height_to_terrain = record.area_type == 1;
+                existing.direction = Some(record.direction);
+                existing.route = route;
+            } else {
+                population.spawns.push(Spawn {
+                    kind,
+                    id: record.template_id,
+                    name,
+                    model,
+                    anchor: [record.position[0], record.position[2]],
+                    height: (record.area_type == 1).then_some(record.position[1]),
+                    height_offset: record.ground_offset,
+                    clamp_height_to_terrain: record.area_type == 1,
+                    direction: Some(record.direction),
+                    task_count: 0,
+                    route,
+                });
+            }
             appended += 1;
         }
         population.skipped += unresolved;
