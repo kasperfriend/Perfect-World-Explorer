@@ -5174,7 +5174,9 @@ mod tests {
         assert!((stand_height(&ground_spawn, 12.0, None, false) - 12.75).abs() < 1e-6);
         let mut box_spawn = spawn(Some(30.0));
         box_spawn.height_offset = 0.0;
-        assert!((stand_height(&box_spawn, 12.0, None, false) - 30.0).abs() < 1e-6);
+        box_spawn.clamp_height_to_terrain = true;
+        assert!((stand_height(&box_spawn, 40.0, None, false) - 40.0).abs() < 1e-6);
+        assert!((stand_height(&box_spawn, 20.0, None, false) - 30.0).abs() < 1e-6);
     }
 
     #[test]
