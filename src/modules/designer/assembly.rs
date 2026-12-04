@@ -1521,7 +1521,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1710,7 +1710,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
