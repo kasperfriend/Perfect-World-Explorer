@@ -247,7 +247,7 @@ impl Designer {
         if controls::show(
             ui,
             &mut self.design,
-            &assets.catalog,
+            assets,
             &assets.bounds,
             &mut self.control_state,
         ) {
