@@ -420,6 +420,19 @@ pub(crate) fn synthetic_record(
 }
 
 #[cfg(test)]
+pub(crate) fn synthetic_file(
+    version: u32,
+    variant: &str,
+    records: &[(&str, Vec<Vec<u8>>)],
+) -> Result<Vec<u8>, String> {
+    let layout = layouts_for(version)?
+        .into_iter()
+        .find(|layout| layout.variant == variant)
+        .ok_or_else(|| format!("missing synthetic layout {variant}"))?;
+    synthetic_file_for_layout(&layout, records)
+}
+
+#[cfg(test)]
 fn synthetic_file_for_layout(
     layout: &Layout,
     records: &[(&str, Vec<Vec<u8>>)],
