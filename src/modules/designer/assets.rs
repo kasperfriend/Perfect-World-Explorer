@@ -31,14 +31,21 @@ impl Assets {
         let textures = Archive::open_archive(&element.join("textures.pck"))?;
         let gfx = Archive::open_archive(&element.join("gfx.pck"))?;
         let elements_path = element.join("data/elements.data");
-        let elements = fs::read(&elements_path)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
-        let (catalog, catalog_warning) = match Catalog::parse_v27(&elements) {
-            Ok(catalog) => (catalog, None),
+        let (catalog, catalog_warning) = match fs::read(&elements_path) {
+            Ok(elements) => match Catalog::parse_v27(&elements) {
+                Ok(catalog) => (catalog, None),
+                Err(error) => (
+                    Catalog::default(),
+                    Some(format!(
+                        "{error}; Walker will use files present in this client and omit catalogue-only equipment"
+                    )),
+                ),
+            },
             Err(error) => (
                 Catalog::default(),
                 Some(format!(
-                    "{error}; Walker will use files present in this client and omit catalogue-only equipment"
+                    "{} could not be read ({error}); Walker will use files present in this client and omit catalogue-only equipment",
+                    elements_path.display()
                 )),
             ),
         };
