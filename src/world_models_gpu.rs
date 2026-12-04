@@ -213,8 +213,16 @@ fn alpha_cache_is_current(
 mod draw_visibility_cache_tests {
     use super::*;
 
-    fn key(bounds: Option<[f32; 4]>, frustum: Option<[[f32; 4]; 6]>, keep_unbounded: bool) -> DrawVisibilityKey {
-        DrawVisibilityKey { bounds, frustum, keep_unbounded }
+    fn key(
+        bounds: Option<[f32; 4]>,
+        frustum: Option<[[f32; 4]; 6]>,
+        keep_unbounded: bool,
+    ) -> DrawVisibilityKey {
+        DrawVisibilityKey {
+            bounds,
+            frustum,
+            keep_unbounded,
+        }
     }
 
     #[test]
@@ -260,8 +268,14 @@ mod draw_visibility_cache_tests {
         let bounds = Some([-50.0, 50.0, -50.0, 50.0]);
         let key = ProducerActivationKey::new(view, bounds, 0.25, 128);
         assert_eq!(key, ProducerActivationKey::new(view, bounds, 0.25, 128));
-        assert_ne!(key, ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128));
-        assert_ne!(key, ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128));
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128)
+        );
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128)
+        );
         assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128));
         assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128));
         assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129));
@@ -272,7 +286,10 @@ mod draw_visibility_cache_tests {
         let eye = [1.0, 2.0, 3.0];
         let key = ProducerAttenuationKey::new(eye, 60.0, 40);
         assert_eq!(key, ProducerAttenuationKey::new(eye, 60.0, 40));
-        assert_eq!(key, ProducerAttenuationKey::new([1.0, 999.0, 3.0], 60.0, 40));
+        assert_eq!(
+            key,
+            ProducerAttenuationKey::new([1.0, 999.0, 3.0], 60.0, 40)
+        );
         assert_ne!(key, ProducerAttenuationKey::new([1.0, 2.0, 4.0], 60.0, 40));
         assert_ne!(key, ProducerAttenuationKey::new(eye, 120.0, 40));
         assert_ne!(key, ProducerAttenuationKey::new(eye, 60.0, 41));
@@ -1520,11 +1537,7 @@ impl World {
     /// here would hold that root invisible for the rest of the session.
     fn apply_attenuation(&mut self, delta_ms: u32, eye: [f32; 3]) {
         let distance = self.effect_distance;
-        let key = ProducerAttenuationKey::new(
-            eye,
-            distance,
-            self.attenuating_producers.len(),
-        );
+        let key = ProducerAttenuationKey::new(eye, distance, self.attenuating_producers.len());
         let off = distance <= 0.;
         if self.attenuation_settled && self.attenuation_key == Some(key) {
             if off {
@@ -2267,7 +2280,9 @@ impl World {
             });
         }
 
-        let cache = draw_visibility.last_mut().expect("visibility cache was inserted");
+        let cache = draw_visibility
+            .last_mut()
+            .expect("visibility cache was inserted");
         if advance && !cache.main_visibility_ready {
             // A cache can first be built by a secondary view. Restore the main
             // view's alpha-order flags once when it becomes the advancing view.
