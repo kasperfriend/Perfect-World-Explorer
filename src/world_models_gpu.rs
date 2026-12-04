@@ -174,6 +174,32 @@ struct DrawVisibilityCache {
     main_visibility_ready: bool,
 }
 
+/// Compact index list for opaque model draws. Visibility/draw membership only
+/// changes at points that advance alpha_revision, so static views can render
+/// their visible models without testing every loaded slot on every pass.
+#[derive(Default)]
+struct OpaqueVisibilityCache {
+    revision: Option<u64>,
+    indices: Vec<usize>,
+}
+
+fn refresh_opaque_visibility<I>(
+    revision: u64,
+    slots: I,
+    cache: &mut OpaqueVisibilityCache,
+) where
+    I: IntoIterator<Item = (usize, bool)>,
+{
+    if cache.revision == Some(revision) {
+        return;
+    }
+    cache.indices.clear();
+    cache
+        .indices
+        .extend(slots.into_iter().filter_map(|(index, visible)| visible.then_some(index)));
+    cache.revision = Some(revision);
+}
+
 const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
 
 fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
@@ -223,6 +249,33 @@ mod draw_visibility_cache_tests {
             frustum,
             keep_unbounded,
         }
+    }
+
+    #[test]
+    fn opaque_visibility_indices_are_rebuilt_only_after_revision_changes() {
+        let mut cache = OpaqueVisibilityCache::default();
+        refresh_opaque_visibility(
+            7,
+            [(0, true), (1, false), (2, true)].into_iter(),
+            &mut cache,
+        );
+        assert_eq!(cache.indices, vec![0, 2]);
+
+        // A matching revision is authoritative: the caller does not walk all
+        // slots again just because another pass asks to draw the same snapshot.
+        refresh_opaque_visibility(
+            7,
+            [(0, false), (1, true), (2, false)].into_iter(),
+            &mut cache,
+        );
+        assert_eq!(cache.indices, vec![0, 2]);
+
+        refresh_opaque_visibility(
+            8,
+            [(0, false), (1, true), (2, false)].into_iter(),
+            &mut cache,
+        );
+        assert_eq!(cache.indices, vec![1]);
     }
 
     #[test]
@@ -779,6 +832,9 @@ pub struct World {
     /// A few exact main/reflection/refraction frusta retain compact candidate
     /// lists. The cache is bounded because individual water planes add views.
     draw_visibility: Vec<DrawVisibilityCache>,
+    /// Per-revision opaque slot indices avoid scanning hidden models in every
+    /// main/reflection/refraction render pass.
+    opaque_visibility: std::cell::RefCell<OpaqueVisibilityCache>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
     alpha_key: Vec<u64>,
@@ -956,6 +1012,7 @@ impl World {
             reported: Vec::new(),
             frustum: None,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
+            opaque_visibility: std::cell::RefCell::new(OpaqueVisibilityCache::default()),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             alpha_key: Vec::new(),
@@ -2593,14 +2650,21 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        for slot in &self.slots {
-            if !slot.visible {
-                self.counters
-                    .draw_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if let Some(draw) = &slot.draw {
+        let mut opaque_visibility = self.opaque_visibility.borrow_mut();
+        refresh_opaque_visibility(
+            self.alpha_revision,
+            self.slots
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| (index, slot.visible)),
+            &mut opaque_visibility,
+        );
+        self.counters.draw_invisible_skips.fetch_add(
+            self.slots.len().saturating_sub(opaque_visibility.indices.len()),
+            Ordering::Relaxed,
+        );
+        for &index in &opaque_visibility.indices {
+            if let Some(draw) = &self.slots[index].draw {
                 draw.draw_opaque(pass);
             }
         }
