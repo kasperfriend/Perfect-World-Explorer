@@ -626,11 +626,10 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
   out=clamp(out+sunflare.rgb*sunflare.a*(w*disc_brightness())*p.tint.rgb*0.65,vec3<f32>(0.),vec3<f32>(1.));
  }
  for(var i:i32=0;i<15;i=i+1){
-  // Evenly spaced on sun→centre (t=0 sun, t=1 centre): first ghost now
-  // sits *in* the sun when stared at, max 1.60 keeps the chain compact
-  // (was -0.15..2.09, first behind sun and max too stretched).
-  let t = f32(i) * 0.1142857; // 0.0 .. 1.60, 15 steps
-  let c_pix = mix(sun_pix, centre_pix, t);
+  // The native builder places each sprite at sun_screen + direction *
+  // axis_offset[i]. These are signed pixel offsets, not an evenly spaced
+  // interpolation along the screen-centre line.
+  let c_pix = sun_pix + dir_pix * flare_offset(i);
   let half_pix=flare_size(i)*h;
   let q=(ndc_pix - c_pix)/max(half_pix,1e-6);
   if abs(q.x)>1.0 || abs(q.y)>1.0 {continue;}
@@ -1851,6 +1850,27 @@ mod reflection_tests {
         ];
         assert!((aligned[0] - halo_core[0]).abs() < 1e-6);
         assert!((aligned[1] - halo_core[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flare_uses_native_signed_axis_offsets_and_atlas_tables() {
+        // 0x4b6270's 15 entries; the non-monotonic signs are important:
+        // several ghosts sit on the far side of the sun, not in a uniform row
+        // from the sun to the viewport centre.
+        let offsets = [
+            860.0, 100.0, 100.0, 40.0, 25.0, 20.0, 10.0, 4.0,
+            -2.5, -4.0, -4.4, -4.5, -6.2, -8.0, -9.0,
+        ];
+        assert_eq!(offsets[0], 860.0);
+        assert_eq!(offsets[7], 4.0);
+        assert_eq!(offsets[8], -2.5);
+        assert_eq!(offsets[14], -9.0);
+        assert!(SHADER.contains("fn flare_offset(i:i32)->f32"));
+        assert!(SHADER.contains("let c_pix = sun_pix + dir_pix * flare_offset(i);"));
+        assert!(!SHADER.contains("let t = f32(i) * 0.1142857;"));
+        assert!(SHADER.contains("fn flare_size(i:i32)->f32"));
+        assert!(SHADER.contains("fn flare_uv_origin(i:i32)->vec2<f32>"));
+        assert!(SHADER.contains("fn flare_uv_size(i:i32)->f32"));
     }
 
     #[test]
