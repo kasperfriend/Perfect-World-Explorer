@@ -759,10 +759,16 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
         spawns.push(ImportedSpawn { template_id, model_fingerprint, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
     }
     let route_count = checked_count(r.i32()?, "converted route", MAX_AREAS)?;
+    if route_count.checked_mul(8).is_none_or(|minimum| minimum > r.remaining()) {
+        return Err(format!("{} has a truncated route table", path.display()));
+    }
     let mut routes = HashMap::with_capacity(route_count);
     for _ in 0..route_count {
         let id = r.i32()?;
         let points = checked_count(r.i32()?, "converted route point", MAX_OUTPUT_SPAWNS)?;
+        if points.checked_mul(12).is_none_or(|needed| needed > r.remaining()) {
+            return Err(format!("{} has a truncated route {id}", path.display()));
+        }
         if points > 0 {
             let mut route = Vec::with_capacity(points);
             for _ in 0..points {
