@@ -2310,6 +2310,19 @@ fn advance_element(
         0.
     };
     if runtime.seeded != index as isize || runtime.play != play {
+        // The native keypoint set calls `Resume(true)` and then
+        // `m_pEle->ResumeLoop()` at each completed finite play
+        // (A3DGFXKeyPoint.cpp:1403-1410). The trail override
+        // `0x714620` clears its vertex ring there, but only when
+        // `ResetLoopEnd` is set. This is an element-loop boundary, not just
+        // a whole-player Stop/Start, so perform the same reset when the
+        // per-element play counter advances.
+        if runtime.seeded == index as isize
+            && runtime.play != play
+            && element.common.reset_loop_end
+        {
+            reset_at_loop_end(&mut runtime.runtime);
+        }
         runtime.seeded = index as isize;
         runtime.play = play;
         runtime.state = CtrlState::new();
@@ -13020,6 +13033,43 @@ mod tests {
             trail_quads(&mut player, 16.),
             3,
             "the ring survives the restart and the strip is still whole"
+        );
+    }
+
+    /// `ResumeLoop` is called by the element's own keypoint clock, not only
+    /// when the containing Player is explicitly reset. A finite two-play trail
+    /// must therefore clear its laid ring at the second play when
+    /// `ResetLoopEnd` is set, while an otherwise identical trail keeps its
+    /// existing ring when the flag is clear.
+    #[test]
+    fn reset_loop_end_clears_the_trail_at_each_element_repeat_boundary() {
+        fn run(reset: bool) -> (usize, usize) {
+            let mut source = trail(4, true, false, 100_000., 100.)
+                .replace("RepeatCount: -1", "RepeatCount: 2")
+                .replace(
+                    "ResetLoopEnd: 0",
+                    &format!("ResetLoopEnd: {}", reset as u8),
+                );
+            // There is no repeat delay: the second play begins exactly at 100 ms.
+            let mut player = build(&source);
+            let mut frames = Vec::new();
+            for _ in 0..4 {
+                frames.push(trail_quads(&mut player, 30.));
+            }
+            (*frames.iter().max().unwrap(), *frames.last().unwrap())
+        }
+
+        let (flagged_peak, flagged_after_boundary) = run(true);
+        let (unflagged_peak, unflagged_after_boundary) = run(false);
+        assert_eq!(flagged_peak, 3, "the first play lays the complete strip");
+        assert_eq!(unflagged_peak, 3, "the unflagged strip also fills");
+        assert!(
+            flagged_after_boundary < flagged_peak,
+            "ResetLoopEnd starts the second play with an empty ring; got {flagged_after_boundary}"
+        );
+        assert_eq!(
+            unflagged_after_boundary, unflagged_peak,
+            "without ResetLoopEnd, the trail ring survives the element repeat"
         );
     }
 
