@@ -13944,7 +13944,10 @@ mod handoff_exit_tests {
 
         // The child is stopped asynchronously after the first frame. Its
         // JoinHandle stays captured by the event loop until that loop exits.
-        let gpu = include_str!("gpu.rs");
+        let gpu = include_str!("gpu.rs")
+            .split("#[cfg(test)]\\nmod handoff_exit_tests")
+            .next()
+            .expect("the renderer runtime source");
         assert!(gpu.contains("loading.request_stop();"));
         assert!(!gpu.contains("drop(loading.take());"));
     }
