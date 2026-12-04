@@ -374,6 +374,12 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
     }
 
     let destination = output_root.join(slug(&label));
+    if destination.exists() {
+        return Err(format!(
+            "placement release {} already exists at {}; choose a different label or remove that dataset deliberately before importing again",
+            label, destination.display()
+        ));
+    }
     let staging = output_root.join(format!(".{}-importing", slug(&label)));
     if staging.exists() { fs::remove_dir_all(&staging).map_err(|e| e.to_string())?; }
     fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
@@ -398,7 +404,6 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    if destination.exists() { fs::remove_dir_all(&destination).map_err(|e| e.to_string())?; }
     fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))?;
     Ok(ImportReport { release_label: label, config_root: root.to_path_buf(), maps, output_dir: destination })
 }
