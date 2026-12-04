@@ -12641,7 +12641,7 @@ mod tests {
                 .replace(
                     "TexInterval: 50",
                     &format!(
-                        "TexInterval: 50\\r\\nResetLoopEnd: {}",
+                        "TexInterval: 50\r\nResetLoopEnd: {}",
                         reset as u8
                     ),
                 );
