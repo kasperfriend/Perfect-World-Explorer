@@ -1508,6 +1508,13 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
         return;
     }
     let background = launcher_ui::rgb(12, 24, 30);
+    let resizing = lock_loading_state()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|state| state.pending_resize.is_some())
+        })
+        .unwrap_or(false);
     let mut buffer = match back_buffer().lock() {
         Ok(buffer) => buffer,
         Err(_) => {
@@ -1517,8 +1524,22 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
             return;
         }
     };
-    let fresh_surface = buffer.resize(dc, width as i32, height as i32);
-    let offscreen = buffer.memory_dc != 0;
+    // Do not recreate a screen-sized GDI bitmap for every intermediate drag
+    // size. Reuse it while it fits, otherwise paint directly until the
+    // debounced resize is complete and one correctly sized buffer can be made.
+    let fits_current = buffer.memory_dc != 0
+        && buffer.width >= width as i32
+        && buffer.height >= height as i32;
+    let fresh_surface = if resizing {
+        false
+    } else {
+        buffer.resize(dc, width as i32, height as i32)
+    };
+    let offscreen = if resizing {
+        fits_current
+    } else {
+        buffer.memory_dc != 0
+    };
     let target = if offscreen {
         // The back buffer keeps the rest of the frame from the last paint, so
         // composing only the dirty band leaves the untouched rows exactly as
