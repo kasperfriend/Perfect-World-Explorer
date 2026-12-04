@@ -176,6 +176,13 @@ fn fold_page_spans(placements: &[PlacementRange], view: Pass) -> Vec<(u32, u32)>
     fold_page_spans_counted(placements, view).0
 }
 
+fn page_draw_args(spans: &[(u32, u32)]) -> Vec<crate::indirect_args::DrawIndexedArgs> {
+    spans
+        .iter()
+        .map(|&(start, end)| crate::indirect_args::record(start..end, 0..1))
+        .collect()
+}
+
 /// One opaque scenery draw: a page and a contiguous span of its index buffer.
 ///
 /// Several `PlacementRange`s can fold into one command (see
@@ -1790,7 +1797,9 @@ pub struct GpuPage {
     placements: Vec<PlacementRange>,
     /// Per-view contiguous ranges folded once at upload. These are the same
     /// index ranges draw_selected used to rebuild and allocate every frame.
-    draw_spans: [Vec<(u32, u32)>; 6],
+    draw_spans: [Vec<(u32, u32)>; 3],
+    /// Immutable GPU command lists batch all visible spans of each view into one call.
+    draw_args: [Option<wgpu::Buffer>; 3],
     /// Pages with no placement records are explicit diagnostic full-page draws.
     full_draw: bool,
     bounds: Vec<PlacementBounds>,
@@ -2254,9 +2263,27 @@ impl GpuPage {
         if full_draw {
             eprintln!("scenery page has no placement visibility ranges; drawing all indices");
         }
-        let draw_spans = std::array::from_fn(|index| {
-            fold_page_spans(&page.placements, Pass::ALL[index])
-        });
+        // Main, fog, minimap and full-map share the default visibility rule.
+        // Only reflection/refraction have different native gates.
+        let draw_spans = [
+            fold_page_spans(&page.placements, Pass::Main),
+            fold_page_spans(&page.placements, Pass::Reflection),
+            fold_page_spans(&page.placements, Pass::Refraction),
+        ];
+        let draw_args = if device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT) {
+            std::array::from_fn(|index| {
+                let commands = page_draw_args(&draw_spans[index]);
+                (!commands.is_empty()).then(|| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("scenery page indirect draw list"),
+                        contents: bytemuck::cast_slice(&commands),
+                        usage: wgpu::BufferUsages::INDIRECT,
+                    })
+                })
+            })
+        } else {
+            std::array::from_fn(|_| None)
+        };
         Self {
             vertex,
             index,
@@ -2273,6 +2300,7 @@ impl GpuPage {
             atlas_format,
             placements: page.placements,
             draw_spans,
+            draw_args,
             full_draw,
             bounds: page.bounds,
             page_min: page.page_min,
@@ -2311,15 +2339,20 @@ impl GpuPage {
             return;
         }
         let view_index = match view {
-            Pass::Main => 0,
-            Pass::Fog => 1,
-            Pass::Reflection => 2,
-            Pass::Refraction => 3,
-            Pass::Minimap => 4,
-            Pass::FullMap => 5,
+            Pass::Main | Pass::Fog | Pass::Minimap | Pass::FullMap => 0,
+            Pass::Reflection => 1,
+            Pass::Refraction => 2,
         };
-        for &(start, end) in &self.draw_spans[view_index] {
-            pass.draw_indexed(start..end, 0, 0..1);
+        if let Some(args) = &self.draw_args[view_index] {
+            pass.multi_draw_indexed_indirect(
+                args,
+                0,
+                self.draw_spans[view_index].len() as u32,
+            );
+        } else {
+            for &(start, end) in &self.draw_spans[view_index] {
+                pass.draw_indexed(start..end, 0, 0..1);
+            }
         }
     }
     /// Freeze the original submission sequence once loading is complete.
@@ -2944,6 +2977,23 @@ mod page_tests {
             .map(|(start, end)| end - start)
             .sum();
         assert_eq!(drawn, 30 + 80);
+    }
+
+    #[test]
+    fn page_indirect_args_preserve_span_order_and_index_ranges() {
+        let args = page_draw_args(&[(0, 12), (24, 36), (48, 60)]);
+        assert_eq!(args.len(), 3);
+        assert_eq!(
+            args.iter().map(|arg| arg.first_index).collect::<Vec<_>>(),
+            vec![0, 24, 48]
+        );
+        assert_eq!(
+            args.iter().map(|arg| arg.index_count).collect::<Vec<_>>(),
+            vec![12, 12, 12]
+        );
+        assert!(args.iter().all(|arg| {
+            arg.instance_count == 1 && arg.base_vertex == 0 && arg.first_instance == 0
+        }));
     }
 
     #[test]
