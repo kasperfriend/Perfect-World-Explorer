@@ -1894,7 +1894,7 @@ impl Player {
             element.placement = None;
             let source = &self.root.elements[element.index];
             if source.common.reset_loop_end {
-                reset_at_loop_end(&mut element.runtime);
+                reset_at_loop_end(&mut element.runtime, source.id);
                 if base_texture_animation_rewinds(source) {
                     element.texture_clock_ms = 0.;
                 }
@@ -2309,7 +2309,7 @@ fn advance_element(
             cycle,
             element.common.repeat_count,
         ) {
-            reset_at_loop_end(&mut runtime.runtime);
+            reset_at_loop_end(&mut runtime.runtime, element.id);
             if base_texture_animation_rewinds(element) {
                 // The element's own TexAnimation clock starts again at the
                 // boundary; any elapsed RepeatDelay after that boundary is
@@ -7340,9 +7340,16 @@ fn update_trail(
 /// neither reading can be settled from the call site yet, and emptying a ribbon
 /// or a particle emitter on the wrong reading would be visible on every looping
 /// effect in the corpus. Both stay as they are until that is resolved.
-fn reset_at_loop_end(runtime: &mut Runtime) {
-    if let Runtime::Fractal(fractal) = runtime {
-        fractal.trail = TrailRing::default();
+fn reset_at_loop_end(runtime: &mut Runtime, element_id: u32) {
+    // Both authored strip classes share Runtime::Fractal, but only the
+    // A3DGFXLightningEx trail (152) overrides ResumeLoop to clear its ring.
+    // A3DGFXLightning (150) rebuilds its strip from the authored ends each
+    // frame and inherits the base hook, so the shared representation alone is
+    // not enough to decide whether trail history should be cleared.
+    if element_id == 152 {
+        if let Runtime::Fractal(fractal) = runtime {
+            fractal.trail = TrailRing::default();
+        }
     }
 }
 
@@ -13194,10 +13201,54 @@ mod tests {
         );
     }
 
-    /// `0x714620`: the trail override zeroes its accumulator (+0x314), laid
-    /// count (+0x318) and live count (+0x328) when the element's own
+    /// `0x714620`: only element 152's trail override zeroes its accumulator
+    /// (+0x314), laid count (+0x318) and live count (+0x328) when its own
     /// `ResumeLoop` runs. This test pins the separate explicit `Player::reset()`
     /// path; the next tests pin per-element repeat boundaries.
+    /// 150 and 152 share a Rust runtime variant, but not the native
+    /// ResumeLoop override: only 152 owns a persistent trail ring.
+    #[test]
+    fn reset_loop_end_is_specific_to_the_element_152_trail_override() {
+        fn with_history() -> Runtime {
+            let mut trail = TrailRing::default();
+            trail.accumulator = 12.;
+            trail.laid = 1;
+            trail.records.push(TrailVertex {
+                index: 3,
+                life: 40.,
+                age: 5.,
+            });
+            Runtime::Fractal(FractalState {
+                timer: 17.,
+                offsets: vec![Vec3::X],
+                rng: Rng::new(7),
+                trail,
+            })
+        }
+
+        let mut lightning = with_history();
+        reset_at_loop_end(&mut lightning, 150);
+        let Runtime::Fractal(lightning) = lightning else {
+            panic!("element 150 uses the shared fractal runtime");
+        };
+        assert_eq!(lightning.trail.accumulator, 12.);
+        assert_eq!(lightning.trail.laid, 1);
+        assert_eq!(lightning.trail.records.len(), 1);
+        assert_eq!(lightning.timer, 17.);
+        assert_eq!(lightning.offsets, [Vec3::X]);
+
+        let mut trail = with_history();
+        reset_at_loop_end(&mut trail, 152);
+        let Runtime::Fractal(trail) = trail else {
+            panic!("element 152 uses the shared fractal runtime");
+        };
+        assert_eq!(trail.trail.accumulator, 0.);
+        assert_eq!(trail.trail.laid, 0);
+        assert!(trail.trail.records.is_empty());
+        assert_eq!(trail.timer, 17.);
+        assert_eq!(trail.offsets, [Vec3::X]);
+    }
+
     #[test]
     fn reset_loop_end_empties_the_trail_ring_on_explicit_player_reset() {
         let source =
