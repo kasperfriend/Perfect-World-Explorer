@@ -6,7 +6,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -294,6 +293,27 @@ fn slug(label: &str) -> String {
     label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
 }
+pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
+    if !output_root.exists() { return Ok(Vec::new()); }
+    let mut releases = Vec::new();
+    for entry in fs::read_dir(output_root).map_err(|e| format!("{}: {e}", output_root.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let marker = entry.path().join("release.txt");
+        let Ok(contents) = fs::read_to_string(&marker) else { continue; };
+        if let Some(label) = contents.lines().find_map(|line| line.strip_prefix("release=")) {
+            if !label.trim().is_empty() { releases.push(label.trim().to_string()); }
+        }
+    }
+    releases.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    releases.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    Ok(releases)
+}
+
+pub fn release_slug(label: &str) -> Result<String, String> {
+    Ok(slug(&safe_label(label)?))
+}
+
 fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut maps = Vec::new();
     let entries = fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
