@@ -18,6 +18,7 @@ mod archive;
 mod data;
 mod draw;
 mod nameplate;
+mod server_import;
 
 pub use nameplate::install_client_cjk;
 mod patrol;
@@ -1007,8 +1008,10 @@ impl Live {
 /// The shipped client placement records have no per-instance facing. Keep the
 /// model's authored forward direction until server-authored yaw data is
 /// available; invented per-record rotations make existing NPCs face randomly.
-fn initial_yaw(_spawn: &Spawn) -> f32 {
-    0.0
+fn initial_yaw(spawn: &Spawn) -> f32 {
+    let Some(direction) = spawn.direction else { return 0.0; };
+    let direction = Vec3::new(direction[0], 0.0, direction[2]);
+    if direction.length_squared() < 1e-8 { 0.0 } else { patrol::yaw_towards(direction) }
 }
 
 /// Model-to-world matrix with the actor's local `+Z` as forward, matching
@@ -1077,7 +1080,7 @@ fn stand_height(
     floors: Option<&dyn FloorSource>,
     enabled: bool,
 ) -> f32 {
-    spot_height(spawn.height, spawn.anchor, terrain, floors, enabled)
+    spot_height(spawn.height, spawn.anchor, terrain, floors, enabled) + spawn.height_offset
 }
 
 /// Where one placement ends up, and what had to be done to get it there.
@@ -1878,6 +1881,8 @@ fn build_live_world_spawn(
                 model: template.model.clone(),
                 anchor: [start.x, start.z],
                 height: None,
+                height_offset: 0.0,
+                direction: None,
                 task_count: 0,
                 route: None,
             },
@@ -2056,6 +2061,12 @@ pub struct Populator {
     /// The client's own overhead-name font, read from `configs/fonts.txt` and
     /// handed to the host's egui context on first use.
     name_font: Option<NameFont>,
+    /// Explicit server release selected for placements; empty means client-only.
+    placement_version: String,
+    available_placement_versions: Vec<String>,
+    server_config_path: String,
+    server_release_label: String,
+    server_import_status: Option<String>,
 }
 
 impl Default for Populator {
@@ -2104,6 +2115,11 @@ impl Default for Populator {
             time_advanced: true,
             stream_cache: None,
             name_font: None,
+            placement_version: String::new(),
+            available_placement_versions: Vec::new(),
+            server_config_path: String::new(),
+            server_release_label: String::new(),
+            server_import_status: None,
         }
     }
 }
@@ -2435,7 +2451,15 @@ impl Populator {
             return;
         }
         if self.population.is_none() && self.load_error.is_none() {
-            match Population::open(&self.element) {
+            let release_dir = if self.placement_version.is_empty() {
+                None
+            } else {
+                server_import::release_slug(&self.placement_version).ok().map(|slug| {
+                    std::env::current_dir().unwrap_or_default()
+                        .join("data/populator/placements").join(slug)
+                })
+            };
+            match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
                 Ok(population) => {
                     eprintln!(
                         "Populator: {} client-placed NPCs, {} server-placed records, {} skipped",
@@ -3672,6 +3696,8 @@ mod tests {
             model: "models/npcs/npc/男npc4/男npc4.ecm".into(),
             anchor: [-1571., 2184.],
             height,
+            height_offset: 0.0,
+            direction: None,
             task_count: 12,
             route: None,
         }
