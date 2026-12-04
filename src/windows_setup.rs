@@ -506,6 +506,10 @@ extern "system" {
     fn SetWindowPlacement(window: Hwnd, placement: *const HostWindowPlacement) -> i32;
     fn MonitorFromWindow(window: Hwnd, flags: u32) -> Hwnd;
     fn GetMonitorInfoW(monitor: Hwnd, info: *mut MonitorInfo) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
+    fn ClientToScreen(window: Hwnd, point: *mut Point) -> i32;
+    fn ClipCursor(rect: *const WindowRect) -> i32;
+    fn SetFocus(window: Hwnd) -> Hwnd;
 }
 static LOADING_SENDER: std::sync::OnceLock<
     std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -691,8 +695,8 @@ impl LoadingArt {
         if self.matches(width, height) {
             return Ok(());
         }
-        let source = self.source.clone();
-        *self = Self::new(&source, width, height, self.label.clone())?;
+        let replacement = Self::new(&self.source, width, height, self.label.clone())?;
+        *self = replacement;
         Ok(())
     }
 
@@ -726,6 +730,56 @@ unsafe fn client_size(window: Hwnd) -> (u32, u32) {
 /// window.
 pub fn host_window_exists(handle: usize) -> bool {
     !handle.eq(&0) && unsafe { IsWindow(handle as Hwnd) != 0 }
+}
+
+/// The renderer is a child HWND, so Winit's child focus state is not a reliable
+/// signal for whether the persistent top-level viewer is the foreground window.
+pub fn host_window_is_foreground(handle: usize) -> bool {
+    host_window_exists(handle) && unsafe { GetForegroundWindow() == handle as Hwnd }
+}
+
+/// Confine the native cursor to the viewer's client area. Winit 0.29's Windows
+/// backend checks GetActiveWindow against its child HWND, which cannot succeed
+/// for this host/child arrangement; ClipCursor must target the actual host.
+pub fn set_host_cursor_clip(handle: usize, clipped: bool) -> Result<(), String> {
+    if !host_window_exists(handle) {
+        return Err("The viewer host window is no longer available".into());
+    }
+    unsafe {
+        if !clipped {
+            return if ClipCursor(std::ptr::null()) != 0 {
+                Ok(())
+            } else {
+                Err(format!("Could not release mouse confinement: {}", std::io::Error::last_os_error()))
+            };
+        }
+        let hwnd = handle as Hwnd;
+        if GetForegroundWindow() != hwnd {
+            return Err("The viewer is not the foreground window".into());
+        }
+        let mut rect = WindowRect::default();
+        if GetClientRect(hwnd, &mut rect) == 0 {
+            return Err(format!("Could not read viewer client area: {}", std::io::Error::last_os_error()));
+        }
+        let mut top_left = Point { x: rect.left, y: rect.top };
+        let mut bottom_right = Point { x: rect.right, y: rect.bottom };
+        if ClientToScreen(hwnd, &mut top_left) == 0
+            || ClientToScreen(hwnd, &mut bottom_right) == 0
+        {
+            return Err(format!("Could not map viewer client area to screen: {}", std::io::Error::last_os_error()));
+        }
+        rect = WindowRect {
+            left: top_left.x,
+            top: top_left.y,
+            right: bottom_right.x,
+            bottom: bottom_right.y,
+        };
+        if ClipCursor(&rect) == 0 {
+            Err(format!("Could not confine the mouse to the viewer: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub fn host_client_size(handle: usize) -> (u32, u32) {
@@ -1066,8 +1120,9 @@ fn resize_child_windows(parent: Hwnd) {
                         eprintln!("[Window] could not queue a loading-child resize request");
                     }
                 } else {
-                    // The winit renderer shares the host thread, so this resize
-                    // does not wait on another message pump.
+                    // A renderer child can belong to a replacement process and
+                    // therefore a different UI thread. Never make the host's
+                    // WM_SIZE handler wait synchronously for that event loop.
                     SetWindowPos(
                         child,
                         std::ptr::null_mut(),
@@ -1075,7 +1130,7 @@ fn resize_child_windows(parent: Hwnd) {
                         0,
                         width as i32,
                         height as i32,
-                        0x0004 | 0x0010,
+                        0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
                     );
                 }
                 child = FindWindowExW(parent, child, class.as_ptr(), std::ptr::null());
@@ -1113,31 +1168,39 @@ fn paint_loading_art(dc: *mut c_void, art: &LoadingArt) {
 /// The picture is a top-down DIB, so a row slice of the source maps one-to-one
 /// onto the destination rows; `StretchDIBits` is given the sub-rectangle so a
 /// bar-only repaint does not re-upload a full-screen bitmap.
-fn paint_loading_art_band(dc: *mut c_void, art: &LoadingArt, top: i32, bottom: i32, width: u32) {
+fn paint_loading_art_band(
+    dc: *mut c_void,
+    art: &LoadingArt,
+    top: i32,
+    bottom: i32,
+    width: u32,
+    height: u32,
+) {
     let top = top.max(0);
-    let bottom = bottom.min(art.height as i32);
-    if bottom <= top {
+    let bottom = bottom.min(height as i32);
+    if bottom <= top || width == 0 || height == 0 {
         return;
     }
     let rows = bottom - top;
-    // The window can be wider than the fitted picture if it grew between the
-    // WM_SIZE that refitted it and this paint; only the overlap is copied and
-    // the remainder is the window's own background.
-    let columns = width.min(art.width) as i32;
-    if columns <= 0 {
-        return;
-    }
+    // During a live resize keep the last completed artwork fitted to the
+    // changing client area. The expensive image crop is rebuilt only after the
+    // user stops dragging; this GDI stretch keeps every intermediate frame filled.
+    let source_top = (top as u64 * art.height as u64 / height as u64) as i32;
+    let source_bottom = ((bottom as u64 * art.height as u64 + height as u64 - 1)
+        / height as u64)
+        .min(art.height as u64) as i32;
+    let source_rows = (source_bottom - source_top).max(1);
     unsafe {
         launcher_ui::StretchDIBits(
             dc,
             0,
             top,
-            columns,
+            width as i32,
             rows,
             0,
-            top,
-            columns,
-            rows,
+            source_top,
+            art.width as i32,
+            source_rows,
             art.pixels(),
             art.info(),
             0,
@@ -1289,6 +1352,8 @@ struct LoadingWindowState {
     graph: String,
     totals: String,
     note: String,
+    /// Latest client size awaiting a settled resize before expensive image fitting.
+    pending_resize: Option<(u32, u32, std::time::Instant)>,
     /// Bar sweep angle in radians, advanced on the overlay timer.
     phase: f32,
 }
@@ -1464,24 +1529,15 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
     let mut guard = lock_loading_state();
     match guard.as_mut().and_then(|state| state.as_mut()) {
         Some(state) => {
-            // The client area can differ from the fitted picture between a
-            // WM_SIZE and the paint that follows it (a maximise changes the size
-            // before the message is delivered). Re-fitting here keeps the
-            // picture flush with the window instead of leaving an unpainted
-            // edge, and it is a no-op when the sizes already agree.
-            if let Some(art) = state.art.as_mut() {
-                if !art.matches(width, height) {
-                    if let Err(error) = art.refit(width, height) {
-                        eprintln!("Loading screen artwork could not be refitted: {error}");
-                    }
-                    // A refit rewrites the whole picture, so the band optimisation
-                    // cannot be used for this paint.
-                    band_top = 0;
-                    band_bottom = height as i32;
-                }
+            // Re-fitting the archive image on every WM_SIZE/paint makes a drag
+            // spend most of its time cropping and allocating full-screen buffers.
+            // Stretch the last finished frame until the debounced refit completes.
+            if state.art.as_ref().is_some_and(|art| !art.matches(width, height)) {
+                band_top = 0;
+                band_bottom = height as i32;
             }
             match state.art.as_ref() {
-                Some(art) => paint_loading_art_band(target, art, band_top, band_bottom, width),
+                Some(art) => paint_loading_art_band(target, art, band_top, band_bottom, width, height),
                 None => launcher_ui::fill_rect(
                     target,
                     0,
@@ -1562,14 +1618,14 @@ unsafe extern "system" fn loading_window_proc(
         // frame.
         0x0014 => 1,
         0x0005 => {
-            // WM_SIZE: refit the artwork instead of stretching a stale bitmap.
+            // WM_SIZE can arrive dozens of times during a drag. Record only the
+            // latest dimensions; the loading thread performs one refit after
+            // the resize has been quiet for a short interval.
             let width = (lparam as u32 & 0xffff).max(MIN_ART_WIDTH);
             let height = ((lparam as u32 >> 16) & 0xffff).max(MIN_ART_HEIGHT);
             if let Some(mut guard) = lock_loading_state() {
-                if let Some(art) = guard.as_mut().and_then(|state| state.art.as_mut()) {
-                    if let Err(error) = art.refit(width, height) {
-                        eprintln!("Loading screen artwork could not be refitted: {error}");
-                    }
+                if let Some(state) = guard.as_mut() {
+                    state.pending_resize = Some((width, height, std::time::Instant::now()));
                 }
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1840,6 +1896,7 @@ impl LoadingWindow {
                         "DirectStorage: 0 reads / 0 MiB | attempts: 0 | fallback: 0 | active: 0"
                             .into(),
                     note,
+                    pending_resize: None,
                     phase: 0.0,
                 });
             }
@@ -1920,6 +1977,32 @@ impl LoadingWindow {
                     }
                 }
                 let now = std::time::Instant::now();
+                let resize_settled = if let Some(mut guard) = lock_loading_state() {
+                    if let Some(state) = guard.as_mut() {
+                        match state.pending_resize {
+                            Some((width, height, requested_at))
+                                if now.duration_since(requested_at)
+                                    >= std::time::Duration::from_millis(220) =>
+                            {
+                                state.pending_resize = None;
+                                if let Some(art) = state.art.as_mut() {
+                                    if let Err(error) = art.refit(width, height) {
+                                        eprintln!("[LoadingWindow] could not refit artwork after resize: {error}");
+                                    }
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if resize_settled {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 let stats = crate::pck::direct_storage::read_stats();
                 let ds_state = directstorage_state(stats);
                 let totals = format!(
@@ -2095,12 +2178,27 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             }
             0
         }
-        0x0100 => {
-            let a = crate::launcher_ui::key(hwnd, wparam);
-            if a != 0 {
-                LAUNCH_ACTION.store(a, Ordering::SeqCst);
+        0x0100..=0x0102 => {
+            // The persistent host may retain keyboard focus while the visible
+            // renderer is its child. Forward key-down/up/character messages
+            // asynchronously so both the initial renderer and a replacement
+            // process receive movement input without blocking the host pump.
+            let class = wide("Window Class");
+            let renderer = FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            if !renderer.is_null() {
+                if PostMessageW(renderer, msg, wparam, lparam) == 0 {
+                    eprintln!("[Input] could not forward keyboard input to the renderer child");
+                }
+                0
+            } else if msg == 0x0100 {
+                let a = crate::launcher_ui::key(hwnd, wparam);
+                if a != 0 {
+                    LAUNCH_ACTION.store(a, Ordering::SeqCst);
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            0
         }
         0x111 => {
             // WM_COMMAND, button ID in low word
@@ -2241,6 +2339,9 @@ fn prepare_host_windowed_style(hwnd: Hwnd) {
             0,
             0x0001 | 0x0002 | 0x0004 | 0x0020, // NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
         );
+        // Let the host receive keys until the renderer child is clicked; its
+        // window procedure forwards those messages across process hand-offs.
+        SetFocus(hwnd);
     }
 }
 
