@@ -1057,6 +1057,9 @@ impl Manager {
     pub fn camera_shake(&self) -> glam::Vec3 {
         self.owners
             .iter()
+            .filter(|owner| {
+                matches!(owner.state, State::Live { .. }) && owner.request.active
+            })
             .filter_map(|owner| owner.player.as_ref())
             .fold(glam::Vec3::ZERO, |sum, player| sum + player.camera_shake())
     }
@@ -1977,6 +1980,14 @@ mod tests {
             glam::Vec3::ZERO,
             "the active owner is within 30 units"
         );
+
+        // A state/time transition can happen before the render pass releases
+        // the old player. Stale players must not keep shaking the host camera.
+        assert!(manager.set_active(1, false));
+        assert_eq!(manager.camera_shake(), glam::Vec3::ZERO);
+        assert!(manager.set_active(1, true));
+        manager.owners[0].state = State::Failed;
+        assert_eq!(manager.camera_shake(), glam::Vec3::ZERO);
     }
 
     #[test]
