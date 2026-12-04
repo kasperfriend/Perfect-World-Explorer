@@ -38,6 +38,8 @@ struct Producer {
     /// EC_WorldFile.h:248). ECM model events carry no such record and stay at
     /// full alpha.
     attenuation: bool,
+    /// Last published visibility state; owner-index writes are needed only on edges.
+    active: bool,
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
@@ -928,6 +930,7 @@ impl World {
                     position: effect.position,
                     hook: None,
                     attenuation: effect.attenuation,
+                    active: false,
                     fade: if effect.attenuation { 0. } else { 1. },
                 });
                 installed += 1;
@@ -1043,6 +1046,7 @@ impl World {
                     valid_time: None,
                     position: instance.placement.position,
                     attenuation: false,
+                    active: false,
                     fade: 1.,
                     hook: record.map(|record| HookBinding {
                         instance: index,
@@ -1201,7 +1205,11 @@ impl World {
                 None => true,
             };
             crate::effect_census::record(&mut census, near, resident, visible);
-            owners.set_active(producer.identity, near && resident && visible);
+            let active = near && resident && visible;
+            if producer.active != active {
+                producer.active = active;
+                owners.set_active(producer.identity, active);
+            }
         }
         self.census = census;
         self.apply_attenuation(delta_ms, eye);
@@ -1245,8 +1253,11 @@ impl World {
                 continue;
             }
             let target = attenuation_target(distance, producer.position, eye);
-            producer.fade = attenuation_step(producer.fade, target, delta_ms);
-            owners.set_attenuation(producer.identity, producer.fade);
+            let next = attenuation_step(producer.fade, target, delta_ms);
+            if producer.fade != next {
+                producer.fade = next;
+                owners.set_attenuation(producer.identity, next);
+            }
         }
     }
     pub fn update(
