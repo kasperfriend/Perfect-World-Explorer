@@ -20,8 +20,7 @@ metadata. A converted release is selected explicitly in Populator settings;
 the active client build never selects or silently substitutes a placement
 release.
 
-The importer requires the matching server `elements.data` (currently the
-validated v27 layout), reads every map-local `npcgen.data` and matching
+The importer requires the matching server `elements.data` in a supported v7, v27, v156 or v159 layout, reads every map-local `npcgen.data` and matching
 `path.sev`, validates the supported NPCGEN formats (5–11), controller
 activation, route references and file boundaries, then writes only the compact
 converted placement/route records. It fingerprints each server template's
