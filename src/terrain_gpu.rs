@@ -212,27 +212,25 @@ struct Counter { value: atomic<u32> };
 @group(0) @binding(2) var<storage, read_write> draws: array<Draw>;
 @group(0) @binding(3) var<storage, read_write> counter: Counter;
 
+fn plane_visible(plane: vec4<f32>, minimum: vec3<f32>, maximum: vec3<f32>) -> bool {
+    let positive = select(minimum, maximum, plane.xyz >= vec3<f32>(0.0));
+    return dot(plane.xyz, positive) + plane.w >= 0.0;
+}
+
 fn aabb_visible(minimum: vec3<f32>, maximum: vec3<f32>) -> bool {
     let r0 = vec4<f32>(view.matrix[0].x, view.matrix[1].x, view.matrix[2].x, view.matrix[3].x);
     let r1 = vec4<f32>(view.matrix[0].y, view.matrix[1].y, view.matrix[2].y, view.matrix[3].y);
     let r2 = vec4<f32>(view.matrix[0].z, view.matrix[1].z, view.matrix[2].z, view.matrix[3].z);
     let r3 = vec4<f32>(view.matrix[0].w, view.matrix[1].w, view.matrix[2].w, view.matrix[3].w);
-    let planes = array<vec4<f32>, 6>(
-        r3 + r0,
-        r3 - r0,
-        r3 + r1,
-        r3 - r1,
-        r2,
-        r3 - r2
-    );
-    for (var i = 0u; i < 6u; i = i + 1u) {
-        let plane = planes[i];
-        let positive = select(minimum, maximum, plane.xyz >= vec3<f32>(0.0));
-        if dot(plane.xyz, positive) + plane.w < 0.0 {
-            return false;
-        }
-    }
-    return true;
+
+    // Keep the six plane tests explicit. WGSL/Naga 0.19 rejects dynamic
+    // indexing of this local value array even though every element is known.
+    return plane_visible(r3 + r0, minimum, maximum)
+        && plane_visible(r3 - r0, minimum, maximum)
+        && plane_visible(r3 + r1, minimum, maximum)
+        && plane_visible(r3 - r1, minimum, maximum)
+        && plane_visible(r2, minimum, maximum)
+        && plane_visible(r3 - r2, minimum, maximum);
 }
 
 @compute @workgroup_size(64)
