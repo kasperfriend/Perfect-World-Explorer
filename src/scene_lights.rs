@@ -582,6 +582,39 @@ mod tests {
         assert!(q.entries.is_empty());
     }
     #[test]
+    fn unchanged_frame_publications_skip_grid_work_and_sync_each_grid() {
+        let light = |x| DynamicLight {
+            position: [x, 100., 0.],
+            radius: 20.,
+            color: [0.5; 4],
+        };
+        let mut publications = LightPublications::default();
+        let mut first_grid = StaticGrid::default();
+        first_grid.update(&SceneLights::default(), [0.; 3]);
+
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut first_grid);
+        let revision = first_grid.revision();
+
+        // A stable frame still receives every light from the owner, but it no
+        // longer scans/copies the whole list into the already-synchronized grid.
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut first_grid);
+        assert_eq!(first_grid.revision(), revision);
+
+        // A new grid must receive the set even when the frame data itself is
+        // identical to the previous consumer's data.
+        let mut second_grid = StaticGrid::default();
+        second_grid.update(&SceneLights::default(), [0.; 3]);
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut second_grid);
+        assert_eq!(second_grid.dynamic_lights(), &[light(1.), light(2.)]);
+    }
+
+    #[test]
     fn candidate_range_is_not_a_query_cutoff_and_night_does_not_change_priority() {
         let first = fixture([0., 100., 0.], 1.);
         let mut second = first.clone();
