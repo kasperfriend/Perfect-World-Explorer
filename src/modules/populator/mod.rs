@@ -2023,6 +2023,8 @@ pub struct Populator {
     live: Vec<Live>,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
+    /// Reused two-phase placement results while streamed building floors change.
+    floor_scratch: Vec<Option<(usize, Placement)>>,
     eye: Vec3,
     reload_pending: bool,
     /// One-shot camera move the settings window can ask the host for.
@@ -2094,6 +2096,7 @@ impl Default for Populator {
             renderer: None,
             live: Vec::new(),
             occupied_scratch: Vec::new(),
+            floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
             reload_pending: false,
             camera_request: None,
@@ -3059,40 +3062,44 @@ impl Populator {
             return;
         };
         let stamp = floors.floor_stamp();
+        // Hull batches are unchanged on almost every update. Do not build or
+        // walk a staging list when every actor already has this exact floor set.
+        if self.live.iter().all(|live| live.floor_stamp == stamp) {
+            return;
+        }
         let Some(map) = self.map.as_ref() else {
             return;
         };
         let Some(population) = self.population.as_ref() else {
             return;
         };
+        let stand_on_objects = self.settings.stand_on_objects;
         // Resolve first, apply second: the sweep reads the map and the hulls,
-        // so it cannot run while `self.live` is borrowed mutably.
-        let placements: Vec<Option<(usize, Placement)>> = self
-            .live
-            .iter()
-            .map(|live| {
-                if live.floor_stamp == stamp {
-                    return None;
-                }
-                let spawn = population.spawns.get(live.spawn)?;
-                // Native placements always re-resolve to their authored point.
-                // A wandering resident instead re-resolves under its current
-                // feet so a newly streamed hull cannot teleport it back to its
-                // initial ambient spawn.
-                let placement = if live.live_world {
-                    let mut current = spawn.clone();
-                    current.anchor = [live.position.x, live.position.z];
-                    current.height = None;
-                    resolve_placement(&current, map, Some(floors), false)
-                } else {
-                    // An authored height is the game's own answer and never
-                    // moves, but the column can still be inside a wall.
-                    resolve_placement(spawn, map, Some(floors), self.settings.stand_on_objects)
-                };
-                Some((live.spawn, placement))
-            })
-            .collect();
-        for (live, resolved) in self.live.iter_mut().zip(placements) {
+        // so it cannot run while `self.live` is borrowed mutably. Keep the
+        // staging vector's allocation across floor batches.
+        self.floor_scratch.clear();
+        self.floor_scratch.extend(self.live.iter().map(|live| {
+            if live.floor_stamp == stamp {
+                return None;
+            }
+            let spawn = population.spawns.get(live.spawn)?;
+            // Native placements always re-resolve to their authored point.
+            // A wandering resident instead re-resolves under its current
+            // feet so a newly streamed hull cannot teleport it back to its
+            // initial ambient spawn.
+            let placement = if live.live_world {
+                let mut current = spawn.clone();
+                current.anchor = [live.position.x, live.position.z];
+                current.height = None;
+                resolve_placement(&current, map, Some(floors), false)
+            } else {
+                // An authored height is the game's own answer and never
+                // moves, but the column can still be inside a wall.
+                resolve_placement(spawn, map, Some(floors), stand_on_objects)
+            };
+            Some((live.spawn, placement))
+        }));
+        for (live, resolved) in self.live.iter_mut().zip(self.floor_scratch.drain(..)) {
             live.floor_stamp = stamp;
             let Some((spawn_index, placement)) = resolved else {
                 continue;
