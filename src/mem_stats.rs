@@ -552,12 +552,7 @@ mod tests {
 
     #[test]
     fn process_cpu_is_reported_as_core_equivalents_and_machine_percent() {
-        let sample = process_cpu_sample(
-            5_000_000,
-            std::time::Duration::from_secs(2),
-            8,
-        )
-        .unwrap();
+        let sample = process_cpu_sample(5_000_000, std::time::Duration::from_secs(2), 8).unwrap();
         assert!((sample.core_equivalents - 0.25).abs() < 1e-9);
         assert!((sample.system_percent - 3.125).abs() < 1e-9);
         assert!(process_cpu_sample(1, std::time::Duration::ZERO, 8).is_none());
