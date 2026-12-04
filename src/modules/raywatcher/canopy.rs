@@ -191,7 +191,7 @@ pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
 
 /// Dense-near / sparse-far normalized raymarch position.
 /// Choose a per-ray sample count from the clipped medium path length.
-/// The quality setting is a hard ceiling; short paths retain at least four
+/// The quality setting is a hard ceiling; short paths retain at least six
 /// samples to avoid coarse integration across the density transition.
 pub fn adaptive_volume_steps(path_length: f32, quality_steps: u32) -> u32 {
     let quality_steps = quality_steps.max(1);
@@ -205,6 +205,11 @@ pub fn adaptive_volume_steps(path_length: f32, quality_steps: u32) -> u32 {
 
 pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let count = steps.max(1) as f32;
+    // The final interval must terminate at the far boundary. Without this,
+    // jitter leaves an unintegrated tail on every ray.
+    if step + 1 >= steps.max(1) {
+        return 1.0;
+    }
     let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
     u.powf(1.65)
 }
@@ -2178,7 +2183,13 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
     for (var step = 0u; step < steps; step = step + 1u) {
-        let u = (f32(step) + jitter) / f32(steps);
+        // Force the last sample to the exact ray end so jitter never drops
+        // the final segment of the volume integral.
+        let u = select(
+            (f32(step) + jitter) / f32(steps),
+            1.0,
+            step + 1u == steps,
+        );
         let t = start_distance
             + (max_distance - start_distance) * pow(clamp(u, 0.0, 1.0), 1.65);
         let segment = max(t - previous_t, 0.0);
@@ -2512,7 +2523,7 @@ mod tests {
         let last = step_distribution(15, 0.5, steps);
         assert!(first < 0.01);
         assert!(second - first < last - middle);
-        assert!(last < 1.0 && last > 0.8);
+        assert_eq!(last, 1.0, "the final sample must cover the ray endpoint");
     }
 
     #[test]
