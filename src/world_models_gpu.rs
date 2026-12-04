@@ -43,6 +43,29 @@ struct Producer {
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
+/// Keep thread startup out of small pose batches. A scoped worker should
+/// receive enough models to amortize the OS thread/join cost; available
+/// parallelism is process-static, so query it only once.
+const POSE_MODELS_PER_WORKER: usize = 128;
+const MAX_POSE_WORKERS: usize = 16;
+
+fn pose_worker_count_for(models: usize, available: usize) -> usize {
+    available
+        .max(1)
+        .min(MAX_POSE_WORKERS)
+        .min((models / POSE_MODELS_PER_WORKER).max(1))
+}
+
+fn pose_worker_count(models: usize) -> usize {
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    });
+    pose_worker_count_for(models, available)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProducerActivationKey {
     view: [u32; 3],
@@ -218,6 +241,17 @@ mod draw_visibility_cache_tests {
         retain_current_main_visibility_cache(&mut caches, next_main);
         assert_eq!(caches.len(), 1);
         assert_eq!(caches[0].key, secondary);
+    }
+
+    #[test]
+    fn pose_workers_are_bounded_by_batch_size_and_cached_parallelism() {
+        assert_eq!(pose_worker_count_for(0, 16), 1);
+        assert_eq!(pose_worker_count_for(127, 16), 1);
+        assert_eq!(pose_worker_count_for(255, 16), 1);
+        assert_eq!(pose_worker_count_for(256, 16), 2);
+        assert_eq!(pose_worker_count_for(1024, 16), 8);
+        assert_eq!(pose_worker_count_for(4096, 64), MAX_POSE_WORKERS);
+        assert_eq!(pose_worker_count_for(4096, 0), 1);
     }
 
     #[test]
@@ -1889,11 +1923,8 @@ impl World {
         // still advancing their playback clocks.
         let defer_offscreen_poses = self.pose_culling && !has_hooked_producers;
         let len = self.slots.len();
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16);
-        if len >= 64 && threads > 1 {
+        let threads = pose_worker_count(len);
+        if threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
             let chunk_size = (len + threads - 1) / threads;
