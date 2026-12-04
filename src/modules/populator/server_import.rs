@@ -577,8 +577,25 @@ fn slug(label: &str) -> String {
         .trim_matches('-')
         .to_string()
 }
-/// Writable per-user storage for imported datasets and the selected release.
+fn directory_is_writable(path: &Path) -> bool {
+    if fs::create_dir_all(path).is_err() { return false; }
+    let probe = path.join(format!(".pwe-write-test-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Prefer the repository/portable data directory when writable so imported
+/// datasets can be committed and shipped. Fall back to per-user storage when
+/// the application is installed in a read-only directory.
 pub fn placement_store_root() -> PathBuf {
+    let bundled = bundled_placement_store_root();
+    if directory_is_writable(&bundled) { return bundled; }
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -592,12 +609,15 @@ pub fn placement_store_root() -> PathBuf {
 /// Read-only datasets shipped alongside the application (or in the repository
 /// data directory when running from a development checkout).
 pub fn bundled_placement_store_root() -> PathBuf {
+    let current = std::env::current_dir().unwrap_or_default()
+        .join("data/populator/placements");
+    if current.join("README.md").is_file() { return current; }
     let executable_dir = std::env::current_exe().ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
     if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data/populator/placements").is_dir()) {
         return dir.join("data/populator/placements");
     }
-    std::env::current_dir().unwrap_or_default().join("data/populator/placements")
+    current
 }
 
 pub fn find_release_dir(label: &str) -> Option<PathBuf> {
