@@ -3462,7 +3462,7 @@ impl Populator {
         ui.label(egui::RichText::new(self.status()).small().weak());
         ui.separator();
 
-        ui.heading("Server placement dataset");
+        ui.heading("Use following placements");
         let placement_root = server_import::placement_store_root();
         if let Ok(versions) = server_import::available_releases(&placement_root) {
             self.available_placement_versions = versions;
@@ -3526,16 +3526,18 @@ impl Populator {
                     self.reload_pending = true;
                     let imported_spawns = report.maps.iter().map(|map| map.spawns.len()).sum::<usize>();
                     let imported_routes = report.maps.iter().map(|map| map.routes.len()).sum::<usize>();
+                    let missing_paths = report.maps.iter().map(|map| map.missing_paths.len()).sum::<usize>();
                     let unresolved_server_templates = report.maps.iter()
                         .flat_map(|map| map.spawns.iter())
                         .filter(|spawn| spawn.model_fingerprint == 0)
                         .count();
                     let summary = format!(
-                        "Imported {} maps for {}: {} placements, {} patrol routes, {} server templates missing from server elements.data. Output: {}",
+                        "Imported {} maps for {}: {} placements, {} patrol routes, {} missing route references, {} server templates missing from server elements.data. Output: {}",
                         report.maps.len(),
                         report.release_label,
                         imported_spawns,
                         imported_routes,
+                        missing_paths,
                         unresolved_server_templates,
                         report.output_dir.display()
                     );
