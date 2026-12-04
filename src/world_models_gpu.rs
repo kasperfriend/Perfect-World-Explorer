@@ -183,20 +183,19 @@ struct OpaqueVisibilityCache {
     indices: Vec<usize>,
 }
 
-fn refresh_opaque_visibility<I>(
-    revision: u64,
-    slots: I,
-    cache: &mut OpaqueVisibilityCache,
-) where
+fn refresh_opaque_visibility<I>(revision: u64, slots: I, cache: &mut OpaqueVisibilityCache)
+where
     I: IntoIterator<Item = (usize, bool)>,
 {
     if cache.revision == Some(revision) {
         return;
     }
     cache.indices.clear();
-    cache
-        .indices
-        .extend(slots.into_iter().filter_map(|(index, visible)| visible.then_some(index)));
+    cache.indices.extend(
+        slots
+            .into_iter()
+            .filter_map(|(index, visible)| visible.then_some(index)),
+    );
     cache.revision = Some(revision);
 }
 
@@ -2660,7 +2659,9 @@ impl World {
             &mut opaque_visibility,
         );
         self.counters.draw_invisible_skips.fetch_add(
-            self.slots.len().saturating_sub(opaque_visibility.indices.len()),
+            self.slots
+                .len()
+                .saturating_sub(opaque_visibility.indices.len()),
             Ordering::Relaxed,
         );
         for &index in &opaque_visibility.indices {
