@@ -988,6 +988,36 @@ mod tests {
         b
     }
 
+    fn server_elements_fixture(version: u32) -> Vec<u8> {
+        let sizes: &[usize] = match version {
+            7 => &ELEMENTS_V7_SIZES,
+            156 | 159 => &ELEMENTS_V156_SIZES,
+            _ => panic!("unsupported test version"),
+        };
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, 0x3000_0000 | version);
+        if version >= 156 { push_u32(&mut bytes, 1_700_000_000); }
+        for (index, size) in sizes.iter().copied().enumerate() {
+            let count = if index == 38 || index == 57 { 1 } else { 0 };
+            push_u32(&mut bytes, count);
+            if count != 0 {
+                let mut record = vec![0u8; size];
+                let id = if index == 38 { 1234u32 } else { 10001u32 };
+                record[..4].copy_from_slice(&id.to_le_bytes());
+                let model_offset = if index == 38 { 144 } else { 80 };
+                let model = if index == 38 { b"models/monster/test.ecm" } else { b"models/npc/test.ecm" };
+                record[model_offset..model_offset + model.len()].copy_from_slice(model);
+                bytes.extend_from_slice(&record);
+            }
+            if version >= 156 && index == 19 {
+                push_u32(&mut bytes, 0xab76_89dd);
+                push_u32(&mut bytes, 0); // exporter name length
+                push_u32(&mut bytes, 1_700_000_000); // exporter timestamp
+            }
+        }
+        bytes
+    }
+
     fn empty_npcgen(version: u32) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&version.to_le_bytes());
@@ -997,6 +1027,25 @@ mod tests {
         if version >= 7 { b.extend_from_slice(&0i32.to_le_bytes()); }
         b
     }
+    #[test]
+    fn server_elements_templates_are_read_for_v7_v156_and_v159() {
+        for version in [7, 156, 159] {
+            let bytes = server_elements_fixture(version);
+            let (parsed_version, models) = parse_server_template_models(&bytes).unwrap();
+            assert_eq!(parsed_version, version);
+            assert_eq!(models.get(&1234), Some(&model_fingerprint("models/monster/test.ecm")));
+            assert_eq!(models.get(&10001), Some(&model_fingerprint("models/npc/test.ecm")));
+        }
+    }
+
+    #[test]
+    fn server_elements_reject_unknown_layouts_and_headers() {
+        let mut unsupported = server_elements_fixture(156);
+        unsupported[..4].copy_from_slice(&(0x3000_009d_u32).to_le_bytes());
+        assert!(parse_server_template_models(&unsupported).is_err());
+        assert!(parse_server_template_models(&[0, 0, 0, 0]).is_err());
+    }
+
     #[test]
     fn npcgen_versioned_records_decode_and_controller_state_is_respected() {
         for version in [5, 6, 7, 8, 9, 10, 11] {
