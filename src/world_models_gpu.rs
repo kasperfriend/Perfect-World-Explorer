@@ -125,12 +125,67 @@ fn draw_visibility_cache_index(
     caches.iter().position(|cache| cache.key == key)
 }
 
+fn retain_current_main_visibility_cache(
+    caches: &mut Vec<DrawVisibilityCache>,
+    key: DrawVisibilityKey,
+) {
+    // Slot::visible is the advancing main view's alpha-order input. Once a
+    // different advancing view replaces it, an old main cache cannot restore
+    // those flags without a scan, so retain only that latest key.
+    caches.retain(|cache| cache.key == key || !cache.main_visibility_ready);
+}
+
+fn alpha_cache_is_current(
+    cached_eye: Option<[u32; 3]>,
+    cached_revision: u64,
+    eye: [f32; 3],
+    revision: u64,
+) -> bool {
+    cached_eye == Some(eye.map(f32::to_bits)) && cached_revision == revision
+}
+
 #[cfg(test)]
 mod draw_visibility_cache_tests {
     use super::*;
 
     fn key(bounds: Option<[f32; 4]>, frustum: Option<[[f32; 4]; 6]>, keep_unbounded: bool) -> DrawVisibilityKey {
         DrawVisibilityKey { bounds, frustum, keep_unbounded }
+    }
+
+    #[test]
+    fn advancing_view_discards_only_old_alpha_visibility_cache_entries() {
+        let main = key(None, Some([[1.; 4]; 6]), false);
+        let next_main = key(None, Some([[2.; 4]; 6]), false);
+        let secondary = key(None, Some([[3.; 4]; 6]), false);
+        let mut caches = vec![
+            DrawVisibilityCache {
+                key: main,
+                candidates: Vec::new(),
+                outside_bounds: 0,
+                frustum_culled: 0,
+                main_visibility_ready: true,
+            },
+            DrawVisibilityCache {
+                key: secondary,
+                candidates: Vec::new(),
+                outside_bounds: 0,
+                frustum_culled: 0,
+                main_visibility_ready: false,
+            },
+        ];
+        retain_current_main_visibility_cache(&mut caches, next_main);
+        assert_eq!(caches.len(), 1);
+        assert_eq!(caches[0].key, secondary);
+    }
+
+    #[test]
+    fn alpha_order_cache_requires_matching_eye_and_slot_revision() {
+        let eye = [1.0, 2.0, 3.0];
+        let cached_eye = Some(eye.map(f32::to_bits));
+        assert!(alpha_cache_is_current(cached_eye, 7, eye, 7));
+        assert!(!alpha_cache_is_current(cached_eye, 6, eye, 7));
+        assert!(!alpha_cache_is_current(cached_eye, 7, [1.0, 2.0, 4.0], 7));
+        assert!(!alpha_cache_is_current(None, 7, eye, 7));
     }
 
     #[test]
@@ -1997,6 +2052,9 @@ impl World {
         // Retain the common main/reflection/refraction views. In a static world,
         // the complete model census is built once per distinct frustum; later
         // passes visit only models that can actually be drawn.
+        if advance {
+            retain_current_main_visibility_cache(draw_visibility, visibility_key);
+        }
         if let Some(index) = draw_visibility_cache_index(draw_visibility, visibility_key) {
             if index + 1 != draw_visibility.len() {
                 let cache = draw_visibility.remove(index);
@@ -2139,9 +2197,12 @@ impl World {
     /// they stay zero and the comparison falls through to distance.
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
         let eye_key = eye.map(f32::to_bits);
-        if self.alpha_cached_eye == Some(eye_key)
-            && self.alpha_cached_revision == self.alpha_revision
-        {
+        if alpha_cache_is_current(
+            self.alpha_cached_eye,
+            self.alpha_cached_revision,
+            eye,
+            self.alpha_revision,
+        ) {
             self.counters
                 .alpha_invisible_skips
                 .fetch_add(self.alpha_cached_invisible, Ordering::Relaxed);
