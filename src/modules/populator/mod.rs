@@ -1858,9 +1858,9 @@ fn build_live_world_spawn(
             continue;
         }
         let min_sep2 = LIVE_WORLD_MIN_SEPARATION * LIVE_WORLD_MIN_SEPARATION;
-        if population.spawns.iter().any(|other| {
-            let dx = other.anchor[0] - x;
-            let dz = other.anchor[1] - z;
+        if occupied.iter().any(|other| {
+            let dx = other.x - x;
+            let dz = other.z - z;
             dx * dx + dz * dz < min_sep2
         }) {
             continue;
@@ -2573,6 +2573,14 @@ impl Populator {
         let floor_source = floors.expect("checked above");
         let end = (self.live_world_cursor + LIVE_WORLD_BATCH).min(target_count);
         let before = population.spawns.len();
+        // Build the occupied-position snapshot once per batch, then extend it
+        // as each resident is admitted. Rebuilding this vector inside the loop
+        // copied the entire authored/generated population for every resident.
+        let mut occupied = population
+            .spawns
+            .iter()
+            .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
+            .collect::<Vec<_>>();
         let started = std::time::Instant::now();
         while self.live_world_cursor < end {
             let generation = self.live_world_cursor;
@@ -2592,13 +2600,10 @@ impl Populator {
                     &self.live_world_name_tokens,
                     map,
                     floor_source,
-                    &population
-                        .spawns
-                        .iter()
-                        .map(|other| Vec3::new(other.anchor[0], 0., other.anchor[1]))
-                        .collect::<Vec<_>>(),
+                    &occupied,
                     zone,
                 ) {
+                    occupied.push(Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]));
                     spawn.route = Some(population.routes.len());
                     population.spawns.push(spawn);
                     population.routes.push(route);
@@ -3841,6 +3846,11 @@ mod tests {
         };
         let map = flat_map();
         let clear = OneFloor(None, 1, false);
+        let occupied = population
+            .spawns
+            .iter()
+            .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
+            .collect::<Vec<_>>();
         let (resident, route) = build_live_world_spawn(
             &population,
             0,
@@ -3850,7 +3860,7 @@ mod tests {
             &live_world_name_tokens(),
             &map,
             &clear,
-            &[],
+            &occupied,
             &zone,
         )
         .expect("clear city route");
@@ -3893,7 +3903,7 @@ mod tests {
             &live_world_name_tokens(),
             &map,
             &SolidEverywhere,
-            &[],
+            &occupied,
             &zone
         )
         .is_none());
