@@ -12641,7 +12641,7 @@ mod tests {
                     "TexInterval: 50",
                     &format!("TexInterval: 50\\r\\nResetLoopEnd: {}", reset as u8),
                 );
-            let mut player = build(&(header37(1) + &source));
+            let mut player = build(&(header79(1) + &source));
             step(&mut player, 60.);
             assert_eq!(
                 player.quads()[0].uv[0],
