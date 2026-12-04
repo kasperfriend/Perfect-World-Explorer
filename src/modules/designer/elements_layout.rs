@@ -52,6 +52,7 @@ impl ParsedTables {
     }
 }
 
+#[rustfmt::skip]
 const V7_TABLES: &[TableSpec] = &[
     TableSpec { index: 0, name: "EQUIPMENT_ADDON", record_size: 84, variable_size: false, fields: &[] },
     TableSpec { index: 1, name: "WEAPON_MAJOR_TYPE", record_size: 68, variable_size: false, fields: &[] },
@@ -174,6 +175,7 @@ const V7_TABLES: &[TableSpec] = &[
     TableSpec { index: 118, name: "DYE_TICKET_ESSENCE", record_size: 368, variable_size: false, fields: &[] },
 ];
 
+#[rustfmt::skip]
 const V156_TABLES: &[TableSpec] = &[
     TableSpec { index: 0, name: "EQUIPMENT_ADDON", record_size: 84, variable_size: false, fields: &[] },
     TableSpec { index: 1, name: "WEAPON_MAJOR_TYPE", record_size: 68, variable_size: false, fields: &[] },
@@ -408,6 +410,7 @@ const V156_TABLES: &[TableSpec] = &[
     TableSpec { index: 230, name: "RED_PACKET_PAPER_ESSENCE", record_size: 504, variable_size: false, fields: &[] },
 ];
 
+#[rustfmt::skip]
 const V159_TABLES: &[TableSpec] = &[
     TableSpec { index: 0, name: "EQUIPMENT_ADDON", record_size: 84, variable_size: false, fields: &[] },
     TableSpec { index: 1, name: "WEAPON_MAJOR_TYPE", record_size: 68, variable_size: false, fields: &[] },
