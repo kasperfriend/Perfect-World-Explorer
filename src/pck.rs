@@ -1507,7 +1507,12 @@ pub fn read_entries_in(
                         && (first.offset as u64) < start.saturating_add(first_and_rest[piece].1)
                 })
             })
-            .ok_or_else(|| format!("PCK entry {} starts past the last package piece", first.name))?;
+            .ok_or_else(|| {
+                format!(
+                    "PCK entry {} starts past the last package piece",
+                    first.name
+                )
+            })?;
         let piece_start = layout.start_of(first_piece).unwrap_or(0);
         let piece_end = piece_start.saturating_add(first_and_rest[first_piece].1);
         let first_fits_piece = first_end <= piece_end;
@@ -1561,11 +1566,7 @@ pub fn read_entries_in(
                     }
                     #[cfg(unix)]
                     {
-                        std::os::unix::fs::FileExt::read_at(
-                            file,
-                            &mut combined[read..],
-                            offset,
-                        )?
+                        std::os::unix::fs::FileExt::read_at(file, &mut combined[read..], offset)?
                     }
                 };
                 if n == 0 {
@@ -1629,10 +1630,7 @@ pub fn read_entries_in(
 /// one bounded/coalesced batch. Preserve the caller's entry order and cap the
 /// number of workers so a very large scenery directory cannot create a thread
 /// per archive member.
-fn inflate_entries_parallel(
-    entries: &[&Entry],
-    raw: Vec<Vec<u8>>,
-) -> Result<Vec<Vec<u8>>, String> {
+fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
     if entries.len() != raw.len() {
         return Err("PCK batch entry/data count mismatch".into());
     }

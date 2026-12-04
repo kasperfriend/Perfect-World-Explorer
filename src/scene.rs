@@ -385,15 +385,17 @@ impl Scene {
     /// Map switches often revisit a recently used instance; retaining the
     /// immutable scene avoids rereading and reparsing thousands of placements.
     pub fn load_cached(path: &Path) -> Result<Arc<Self>, String> {
-        let canonical = fs::canonicalize(path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let canonical =
+            fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneCache::default()));
         for _ in 0..2 {
             let before = fs::metadata(&canonical).map_err(|error| error.to_string())?;
             let before_len = before.len();
             let before_modified = before.modified().ok();
             {
-                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let hit = cache.entries.get(&canonical).is_some_and(|entry| {
                     entry.len == before_len && entry.modified == before_modified
                 });
@@ -413,7 +415,9 @@ impl Scene {
                 continue;
             }
             let parsed = Arc::new(Self::parse(&bytes)?);
-            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.entries.get(&canonical) {
                 if entry.len == after_len && entry.modified == after_modified {
                     let scene = Arc::clone(&entry.scene);
@@ -751,19 +755,16 @@ impl Scene {
     /// references, because two map scenes may share a sidecar but select
     /// different record subsets from it.
     pub fn load_ornaments_cached(&self, path: &Path) -> Result<Arc<[Ornament]>, String> {
-        let canonical = fs::canonicalize(path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let canonical =
+            fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let cache = ORNAMENT_CACHE.get_or_init(|| Mutex::new(OrnamentCache::default()));
         for _ in 0..2 {
             let before = fs::metadata(&canonical).map_err(|error| error.to_string())?;
-            let key = ornament_cache_key(
-                &canonical,
-                before.len(),
-                before.modified().ok(),
-                self,
-            );
+            let key = ornament_cache_key(&canonical, before.len(), before.modified().ok(), self);
             {
-                let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(ornaments) = cache.entries.get(&key).cloned() {
                     cache.lru.retain(|cached| cached != &key);
                     cache.lru.push_back(key);
@@ -779,7 +780,9 @@ impl Scene {
             let ornaments = Arc::<[Ornament]>::from(
                 self.parse_ornaments(&bytes, &canonical)?.into_boxed_slice(),
             );
-            let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = cache.entries.get(&key).cloned() {
                 cache.lru.retain(|cached| cached != &key);
                 cache.lru.push_back(key);
