@@ -8234,6 +8234,7 @@ fn recreate_surface(
         .get_default_config(adapter, config.width.max(1), config.height.max(1))
         .ok_or("surface configuration unavailable")?;
     cfg.format = surface_format;
+    cfg.desired_maximum_frame_latency = 1;
     if surface_format.is_srgb() {
         cfg.view_formats.push(surface_format.remove_srgb_suffix());
     }
@@ -9218,6 +9219,7 @@ pub fn run(
     // interval 1. Start with FIFO rather than selecting Mailbox/Immediate here
     // and reconfiguring the surface on the first redraw.
     config.present_mode = wgpu::PresentMode::Fifo;
+    config.desired_maximum_frame_latency = 1;
     if surface_format.is_srgb() {
         config
             .view_formats
