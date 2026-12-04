@@ -1554,6 +1554,7 @@ const SECTION_SIZES: [Size; 131] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::elements_config::{self, TestValue};
 
     #[test]
     fn another_elements_revision_is_named_by_its_own_version() {
@@ -1827,5 +1828,125 @@ mod tests {
             let bytes = elements_layout::synthetic_file(version, &[]);
             assert!(Catalog::parse(&bytes).is_ok(), "v{version}");
         }
+    }
+
+    fn configured_mount_and_flight(version: u32, variant: &str, old_fields: bool) -> Catalog {
+        let mut pet_values = vec![
+            ("ID", TestValue::Int(500)),
+            ("id_type", TestValue::Int(8781)),
+            ("Name", TestValue::Text("Test mount")),
+            ("file_model", TestValue::Text("models/test_mount.ecm")),
+            ("character_combo_id", TestValue::Int(i64::from(Class::Blademaster.bit()))),
+            ("level_max", TestValue::Int(50)),
+            ("level_require", TestValue::Int(1)),
+            ("speed_a", TestValue::Float(8.0)),
+            ("speed_b", TestValue::Float(0.25)),
+        ];
+        if !old_fields {
+            pet_values.push(("pet_snd_type", TestValue::Int(2)));
+        }
+        let pet = elements_config::synthetic_record(version, variant, "PET_ESSENCE", &pet_values)
+            .unwrap();
+
+        let mut flight_values = vec![
+            ("ID", TestValue::Int(600)),
+            ("Name", TestValue::Text("Test flight")),
+            ("file_model", TestValue::Text("models/test_flight.ecm")),
+            ("require_player_level_min", TestValue::Int(1)),
+            ("speed_increase_min", TestValue::Float(1.0)),
+            ("speed_increase_max", TestValue::Float(1.5)),
+            ("speed_rush_increase_min", TestValue::Float(2.0)),
+            ("speed_rush_increase_max", TestValue::Float(2.5)),
+            ("time_max_min", TestValue::Float(30.0)),
+            ("time_max_max", TestValue::Float(40.0)),
+            ("time_increase_per_element", TestValue::Float(0.5)),
+            ("fly_mode", TestValue::Int(0)),
+            ("character_combo_id", TestValue::Int(i64::from(Class::Blademaster.bit()))),
+        ];
+        if !old_fields {
+            flight_values.push(("file_model2", TestValue::Text("models/test_flight_alt.ecm")));
+        }
+        let flight = elements_config::synthetic_record(
+            version,
+            variant,
+            "FLYSWORD_ESSENCE",
+            &flight_values,
+        )
+        .unwrap();
+
+        let class = elements_config::synthetic_record(
+            version,
+            variant,
+            "CHARRACTER_CLASS_CONFIG",
+            &[
+                ("character_class_id", TestValue::Int(i64::from(Class::Blademaster.index()))),
+                ("walk_speed", TestValue::Float(1.25)),
+                ("run_speed", TestValue::Float(5.25)),
+                ("swim_speed", TestValue::Float(3.0)),
+                ("fly_speed", TestValue::Float(5.0)),
+            ],
+        )
+        .unwrap();
+
+        let bytes = elements_config::synthetic_file(
+            version,
+            variant,
+            &[
+                ("PET_ESSENCE", vec![pet]),
+                ("FLYSWORD_ESSENCE", vec![flight]),
+                ("CHARRACTER_CLASS_CONFIG", vec![class]),
+            ],
+        )
+        .unwrap();
+        Catalog::parse(&bytes).expect("configured synthetic catalog")
+    }
+
+    #[test]
+    fn parses_v70_mounts_flights_and_class_speeds_from_client_schema() {
+        let catalog = configured_mount_and_flight(70, "PW_1.4.6_v70", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.mounts[0].speed_a, 8.0);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.flights[0].normal_speed, (1.0, 1.5));
+        assert_eq!(catalog.flights[0].rush_speed, Some((2.0, 2.5)));
+        assert_eq!(catalog.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_v6_catalog_when_optional_newer_fields_are_absent() {
+        let catalog = configured_mount_and_flight(6, "PW_1.2.4_v6", true);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 0);
+        assert_eq!(catalog.flights.len(), 1);
+        assert!(catalog.flights[0].secondary_model.is_empty());
+
+        let fashion = elements_config::synthetic_record(
+            6,
+            "PW_1.2.4_v6",
+            "FASHION_ESSENCE",
+            &[
+                ("ID", TestValue::Int(501)),
+                ("id_sub_type", TestValue::Int(1)),
+                ("Name", TestValue::Text("Legacy fashion")),
+                ("realname", TestValue::Text("Legacy fashion")),
+                ("equip_location", TestValue::Int(1)),
+                ("level", TestValue::Int(1)),
+                ("require_level", TestValue::Int(1)),
+                ("gender", TestValue::Int(0)),
+            ],
+        )
+        .unwrap();
+        let bytes = elements_config::synthetic_file(
+            6,
+            "PW_1.2.4_v6",
+            &[("FASHION_ESSENCE", vec![fashion])],
+        )
+        .unwrap();
+        let catalog = Catalog::parse(&bytes).unwrap();
+        assert_eq!(catalog.fashion.len(), 1);
+        assert_eq!(catalog.fashion[0].dye_count, 0);
     }
 }
