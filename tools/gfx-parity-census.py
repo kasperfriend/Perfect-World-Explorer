@@ -157,18 +157,18 @@ def binding_census(pairs):
 
 
 def _self_test():
+    newline = chr(10)
     sample = [
-        ('100', 'Name: emitter\\nBindEle: target\\n'),
-        ('100', 'Name: target\\nBindEle: \\n'),
-        ('100', 'Name: orphan\\nBindEle: missing\\n'),
-        ('100', 'Name: empty\\nBindEle: \\n'),
+        ('100', newline.join(('Name: emitter', 'BindEle: target'))),
+        ('100', newline.join(('Name: target', 'BindEle: '))),
+        ('100', newline.join(('Name: orphan', 'BindEle: missing'))),
+        ('100', newline.join(('Name: empty', 'BindEle: '))),
     ]
     assert binding_census(sample) == {
         'elements_with_bind': 2,
         'resolvable_sibling_targets': 1,
         'unresolved_targets': 1,
     }
-
 
 def authored(fields_map, key, flag_only):
     values = fields_map.get(key)
