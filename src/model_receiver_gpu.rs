@@ -945,8 +945,11 @@ impl Receiver {
         } else {
             pose.palette.as_ref().clone()
         };
-        if matrices.len() != skin.palette_count || matrices.iter().any(|matrix| !matrix.is_finite()) {
-            return Err("GPU model skin palette changed size or contains a nonfinite matrix".into());
+        if matrices.len() != skin.palette_count || matrices.iter().any(|matrix| !matrix.is_finite())
+        {
+            return Err(
+                "GPU model skin palette changed size or contains a nonfinite matrix".into(),
+            );
         }
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
