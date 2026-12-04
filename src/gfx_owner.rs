@@ -742,13 +742,11 @@ impl Manager {
             .map(|o| o.request.attachment)
     }
 
-    /// Whether an active effect owner still needs clock advancement or lazy loading.
-    /// This is O(owners) only when queried after a rendered frame; the renderer
-    /// caches the answer at its existing update boundary.
+    /// Whether the owner manager can still advance clocks or admit pending roots.
+    /// This conservative check is O(1): even an inactive live owner advances its
+    /// authored clock, and an inactive pending owner may become visible later.
     pub fn needs_continuous_update(&self) -> bool {
-        self.owners.iter().any(|owner| {
-            owner.request.active && matches!(&owner.state, State::Pending | State::Live { .. })
-        })
+        !self.owners.is_empty()
     }
 
     pub fn active(&self, identity: u64) -> Option<bool> {
