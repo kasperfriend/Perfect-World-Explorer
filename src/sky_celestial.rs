@@ -46,6 +46,9 @@ pub const DISTANCE: f32 = 100.0;
 // sits `height/2` below the emitted position; [`template_hang`] applies it.
 /// Native sun stream half extent, world units at [`DISTANCE`].
 pub const SUN_HALF_EXTENT: f32 = 10.0;
+/// Solar-source cutoff when the native sun billboard's centre reaches the
+/// horizon. Its top-edge anchor hangs 10 world units above the centre at 100.
+pub const SUN_CENTER_HORIZON_RADIANS: f32 = 0.099_668_65;
 /// Native moon stream half extent, world units at [`DISTANCE`].
 pub const MOON_HALF_EXTENT: f32 = 20.0;
 /// Native sun-shine stream half width (`x` in `-60..60`).
@@ -383,6 +386,10 @@ mod tests {
         // is not, and at these sizes the difference is 0.07 units.
         assert!((sun.tan() * DISTANCE - SUN_HALF_EXTENT).abs() < 1e-3);
         assert!((moon.tan() * DISTANCE - MOON_HALF_EXTENT).abs() < 1e-3);
+        assert!(
+            (SUN_CENTER_HORIZON_RADIANS.tan() * DISTANCE - SUN_HALF_EXTENT).abs() < 1e-5,
+            "solar lighting cutoff must match the native billboard-centre hang"
+        );
         // The templates say exactly 20, 40 and 120 x 40 units.
         assert_eq!(SUN_HALF_EXTENT * 2.0, 20.0);
         assert_eq!(MOON_HALF_EXTENT * 2.0, 40.0);

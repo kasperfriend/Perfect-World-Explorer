@@ -226,7 +226,6 @@ struct Terrain {
     /// (`0x424020`). Owned here because `Terrain` lives on the streaming worker.
     scenery_residency: scenery_visibility::RegionResidency,
     terrain_material_window: Option<Option<[usize; 4]>>,
-    models: world_models::Assets,
     water_normals: Vec<Vec<image::RgbaImage>>,
     water_simple_frames: Vec<Vec<image::RgbaImage>>,
     trees: trees::Trees,
@@ -246,49 +245,144 @@ struct Terrain {
     scenery_placements: Option<std::sync::Arc<Vec<scenery_visibility::Placement>>>,
 }
 
-/// Everything one tile needs to decode its blocks: the tile's own bytes plus the
-/// shared tables. Bundled so a worker only needs a borrow of it.
-struct TileDecode<'a> {
-    data: &'a [u8],
-    name: &'a str,
+/// Everything one tile needs to decode its blocks. Large input arrays are
+/// Arc-backed so queued jobs share them without copying the tile payload.
+#[derive(Clone)]
+struct TileDecode {
+    data: std::sync::Arc<[u8]>,
+    name: std::sync::Arc<str>,
     version: u32,
     flags: u8,
-    layout: &'a terrain_block::Layout,
+    layout: std::sync::Arc<terrain_block::Layout>,
     grid: usize,
-    sin_table: &'a [f32],
-    cos_table: &'a [f32],
+    sin_table: std::sync::Arc<[f32]>,
+    cos_table: std::sync::Arc<[f32]>,
     blocks: usize,
 }
 
 /// One decoded block on its way back from a worker: its index in the tile and,
 /// when the decode succeeded, the `grid * grid` arrays.
-type BlockPayload = (usize, Result<(Vec<f32>, Vec<[i8; 3]>), String>);
-
-#[derive(Default)]
-struct DecodeWindow {
-    next: usize,
-    next_expected: usize,
-    cancelled: bool,
+enum BlockOutput {
+    /// Full-precision samples for the explicit all-to-VRAM resident mode.
+    Decoded {
+        heights: Vec<f32>,
+        normals: Vec<[i8; 3]>,
+    },
+    /// Checksummed and compressed cache page; the ordered writer only performs I/O.
+    Encoded(terrain_store::EncodedBlock),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum DecodeClaim {
-    Block(usize),
-    Wait,
-    Done,
+type BlockPayload = (usize, Result<BlockOutput, String>);
+
+/// One queued block decode. Tile data is shared and remains alive until every
+/// submitted block has returned its result to the ordered loader.
+struct DecodeTask {
+    tile: std::sync::Arc<TileDecode>,
+    block: usize,
+    encode_for_cache: bool,
+    results: std::sync::mpsc::SyncSender<BlockPayload>,
 }
 
-impl DecodeWindow {
-    fn claim(&mut self, blocks: usize, window: usize) -> DecodeClaim {
-        if self.cancelled || self.next >= blocks {
-            return DecodeClaim::Done;
+/// Process-wide terrain decoder. Worker threads and their scratch vectors live
+/// across all T2BK tiles rather than being spawned and joined for every tile.
+struct DecodeWorkerPool {
+    sender: std::sync::mpsc::SyncSender<DecodeTask>,
+    workers: usize,
+}
+
+impl DecodeWorkerPool {
+    fn global(requested_workers: usize) -> Result<&'static Self, String> {
+        static POOL: std::sync::OnceLock<Result<DecodeWorkerPool, String>> =
+            std::sync::OnceLock::new();
+        POOL.get_or_init(|| Self::new(requested_workers))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn new(requested_workers: usize) -> Result<Self, String> {
+        let requested_workers = requested_workers.clamp(1, 64);
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<DecodeTask>(requested_workers.saturating_mul(2).max(1));
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        let mut workers = 0usize;
+
+        for worker in 0..requested_workers {
+            let receiver = std::sync::Arc::clone(&receiver);
+            match std::thread::Builder::new()
+                .name(format!("pwe-terrain-decode-{worker}"))
+                .spawn(move || {
+                    let mut scratch = BlockScratch::default();
+                    loop {
+                        let task = {
+                            let receiver = receiver
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            receiver.recv()
+                        };
+                        let Ok(task) = task else {
+                            break;
+                        };
+                        let decoded = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                decode_block(&task.tile, &mut scratch, task.block)?;
+                                prepare_block_output(
+                                    &mut scratch,
+                                    task.tile.grid,
+                                    task.encode_for_cache,
+                                )
+                            }),
+                        )
+                        .map_err(|payload| {
+                            let message = payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| {
+                                    payload
+                                        .downcast_ref::<&str>()
+                                        .map(|message| (*message).to_string())
+                                })
+                                .unwrap_or_else(|| "unknown panic in terrain decoder".into());
+                            format!(
+                                "{} block {}: decoder panic: {message}",
+                                task.tile.name, task.block
+                            )
+                        })
+                        .and_then(|result| {
+                            result.map_err(|error| {
+                                format!(
+                                    "{} block {}: {error}",
+                                    task.tile.name, task.block
+                                )
+                            })
+                        });
+                        if task.results.send((task.block, decoded)).is_err() {
+                            eprintln!(
+                                "[TerrainDecode] result receiver closed while delivering block {} from {}",
+                                task.block, task.tile.name
+                            );
+                        }
+                    }
+                }) {
+                Ok(_) => workers += 1,
+                Err(error) => {
+                    eprintln!(
+                        "[TerrainDecode] could not start worker {worker}; continuing with {workers} workers: {error}"
+                    );
+                    break;
+                }
+            }
         }
-        if self.next >= self.next_expected.saturating_add(window) {
-            return DecodeClaim::Wait;
+
+        if workers == 0 {
+            return Err("could not start any terrain decode worker".into());
         }
-        let block = self.next;
-        self.next += 1;
-        DecodeClaim::Block(block)
+        Ok(Self { sender, workers })
+    }
+
+    fn submit(&self, task: DecodeTask) -> Result<(), String> {
+        self.sender
+            .send(task)
+            .map_err(|_| "terrain decode worker pool stopped unexpectedly".to_string())
     }
 }
 
@@ -320,17 +414,23 @@ impl Default for BlockScratch {
         }
     }
 }
-/// Decode one block and move its two arrays out of the worker's scratch.
-fn decode_block_owned(
-    tile: &TileDecode,
+/// Compress/checksum a paged-cache block directly from worker scratch. This
+/// keeps its height/normal vector capacities for the next block; only resident
+/// mode moves those arrays out because the full grid must be retained.
+fn prepare_block_output(
     scratch: &mut BlockScratch,
-    bi: usize,
-) -> Result<(Vec<f32>, Vec<[i8; 3]>), String> {
-    decode_block(tile, scratch, bi)?;
-    Ok((
-        std::mem::take(&mut scratch.heights),
-        std::mem::take(&mut scratch.normals),
-    ))
+    grid: usize,
+    encode_for_cache: bool,
+) -> Result<BlockOutput, String> {
+    if encode_for_cache {
+        terrain_store::encode_block(&scratch.heights, &scratch.normals, grid)
+            .map(BlockOutput::Encoded)
+    } else {
+        Ok(BlockOutput::Decoded {
+            heights: std::mem::take(&mut scratch.heights),
+            normals: std::mem::take(&mut scratch.normals),
+        })
+    }
 }
 
 /// Decode every block of one tile, handing the finished arrays to `insert` in
@@ -343,9 +443,20 @@ fn decode_block_owned(
 /// bounds decoded-but-not-yet-inserted memory if an early block is unusually
 /// slow. `insert` runs on the calling thread, so the builder needs no locking.
 /// `PW_TERRAIN_THREADS=1` restores the plain loop.
-fn decode_blocks<F>(tile: &TileDecode, threads: usize, mut insert: F) -> Result<(), String>
+
+/// Exclusive upper bound for submitted-but-not-yet-inserted block indices.
+fn terrain_decode_window_end(next_expected: usize, window: usize, blocks: usize) -> usize {
+    next_expected.saturating_add(window).min(blocks)
+}
+
+fn decode_blocks<F>(
+    tile: &TileDecode,
+    threads: usize,
+    encode_for_cache: bool,
+    mut insert: F,
+) -> Result<(), String>
 where
-    F: FnMut(usize, &[f32], &[[i8; 3]]) -> Result<(), String>,
+    F: FnMut(usize, BlockOutput) -> Result<(), String>,
 {
     if tile.blocks == 0 {
         return Ok(());
@@ -354,93 +465,101 @@ where
         let mut scratch = BlockScratch::default();
         for bi in 0..tile.blocks {
             decode_block(tile, &mut scratch, bi)?;
-            insert(bi, &scratch.heights, &scratch.normals)?;
+            let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
+            insert(bi, output)?;
         }
         return Ok(());
     }
-    let worker_count = threads.min(tile.blocks);
-    // Keep only a small window of decoded blocks ahead of the next ordered
-    // insertion. Without this bound, a single slow early block lets every other
-    // worker decode the whole tile into the channel/pending map at once.
+
+    // Initialize the process-wide pool only once. It retains BlockScratch
+    // capacity across all tiles; the current tile only owns its result channel.
+    let pool = match DecodeWorkerPool::global(threads.min(tile.blocks)) {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("[TerrainDecode] {error}; decoding this tile sequentially");
+            let mut scratch = BlockScratch::default();
+            for bi in 0..tile.blocks {
+                decode_block(tile, &mut scratch, bi)?;
+                let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
+                insert(bi, output)?;
+            }
+            return Ok(());
+        }
+    };
+    let worker_count = threads.min(tile.blocks).min(pool.workers);
+    if worker_count <= 1 {
+        let mut scratch = BlockScratch::default();
+        for bi in 0..tile.blocks {
+            decode_block(tile, &mut scratch, bi)?;
+            let output = prepare_block_output(&mut scratch, tile.grid, encode_for_cache)?;
+            insert(bi, output)?;
+        }
+        return Ok(());
+    }
+
+    // Never let more than two worker waves get ahead of ordered insertion.
     let window = worker_count.saturating_mul(2).max(worker_count);
-    let state = std::sync::Mutex::new(DecodeWindow {
-        next: 0,
-        next_expected: 0,
-        cancelled: false,
-    });
-    let wake = std::sync::Condvar::new();
-    let (tx, rx) = std::sync::mpsc::channel::<BlockPayload>();
-    std::thread::scope(|scope| -> Result<(), String> {
-        for _ in 0..worker_count {
-            let tx = tx.clone();
-            let state = &state;
-            let wake = &wake;
-            scope.spawn(move || {
-                let mut scratch = BlockScratch::default();
-                loop {
-                    let bi = {
-                        let mut scheduler = state.lock().unwrap();
-                        loop {
-                            match scheduler.claim(tile.blocks, window) {
-                                DecodeClaim::Block(bi) => break bi,
-                                DecodeClaim::Done => return,
-                                DecodeClaim::Wait => {
-                                    scheduler = wake.wait(scheduler).unwrap();
-                                }
-                            }
-                        }
-                    };
-                    let decoded = decode_block_owned(tile, &mut scratch, bi);
-                    let failed = decoded.is_err();
-                    if tx.send((bi, decoded)).is_err() {
-                        return;
-                    }
-                    if failed {
-                        let mut scheduler = state.lock().unwrap();
-                        scheduler.cancelled = true;
-                        wake.notify_all();
-                        return;
-                    }
-                }
-            });
+    let tile = std::sync::Arc::new(tile.clone());
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<BlockPayload>(window);
+    let mut scheduled = 0usize;
+    let mut next_expected = 0usize;
+    let mut in_flight = 0usize;
+    let mut pending = std::collections::BTreeMap::new();
+    let mut first_error: Option<String> = None;
+
+    while next_expected < tile.blocks || in_flight > 0 {
+        // Once a decode or insertion error occurs, stop scheduling but drain
+        // already-submitted jobs so their shared tile data is released safely.
+        while first_error.is_none()
+            && scheduled < tile.blocks
+            && scheduled < terrain_decode_window_end(next_expected, window, tile.blocks)
+        {
+            let block = scheduled;
+            pool.submit(DecodeTask {
+                tile: std::sync::Arc::clone(&tile),
+                block,
+                encode_for_cache,
+                results: result_tx.clone(),
+            })?;
+            scheduled += 1;
+            in_flight += 1;
         }
-        drop(tx);
-        let result = (|| -> Result<(), String> {
-            let mut next_expected = 0usize;
-            let mut pending = std::collections::BTreeMap::new();
-            while next_expected < tile.blocks {
-                let Ok((bi, decoded)) = rx.recv() else {
+
+        if in_flight == 0 {
+            break;
+        }
+        let (block, decoded) = result_rx
+            .recv()
+            .map_err(|_| format!("{}: terrain decoder stopped early", tile.name))?;
+        in_flight = in_flight.saturating_sub(1);
+
+        match decoded {
+            Ok(payload) if first_error.is_none() => {
+                pending.insert(block, payload);
+            }
+            Ok(_) => {}
+            Err(error) if first_error.is_none() => first_error = Some(error),
+            Err(_) => {}
+        }
+
+        if first_error.is_none() {
+            while let Some(output) = pending.remove(&next_expected) {
+                if let Err(error) = insert(next_expected, output) {
+                    first_error = Some(format!("{} block {}: {error}", tile.name, next_expected));
                     break;
-                };
-                match decoded {
-                    Ok(pair) => {
-                        pending.insert(bi, pair);
-                    }
-                    Err(e) => return Err(e),
                 }
-                while let Some((heights, normals)) = pending.remove(&next_expected) {
-                    insert(next_expected, &heights, &normals)?;
-                    next_expected += 1;
-                    let mut scheduler = state.lock().unwrap();
-                    scheduler.next_expected = next_expected;
-                    wake.notify_one();
-                    if next_expected >= tile.blocks {
-                        break;
-                    }
-                }
+                next_expected += 1;
             }
-            if next_expected < tile.blocks {
-                return Err(format!("{}: terrain decode stopped early", tile.name));
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let mut scheduler = state.lock().unwrap();
-            scheduler.cancelled = true;
-            wake.notify_all();
         }
-        result
-    })
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if next_expected < tile.blocks {
+        return Err(format!("{}: terrain decode stopped early", tile.name));
+    }
+    Ok(())
 }
 
 /// Decode one T2BK block into `scratch.heights` / `scratch.normals` (both
@@ -451,17 +570,14 @@ where
 /// blocks of one tile at the same time. The returned arrays are exactly what
 /// the sequential loop used to hand to `Builder::block`.
 fn decode_block(tile: &TileDecode, scratch: &mut BlockScratch, bi: usize) -> Result<(), String> {
-    let TileDecode {
-        data,
-        name,
-        version,
-        flags,
-        layout,
-        grid,
-        sin_table,
-        cos_table,
-        ..
-    } = *tile;
+    let data = tile.data.as_ref();
+    let name = tile.name.as_ref();
+    let version = tile.version;
+    let flags = tile.flags;
+    let layout = tile.layout.as_ref();
+    let grid = tile.grid;
+    let sin_table = tile.sin_table.as_ref();
+    let cos_table = tile.cos_table.as_ref();
     let BlockScratch {
         decoded,
         values,
@@ -611,16 +727,339 @@ fn decode_block(tile: &TileDecode, scratch: &mut BlockScratch, bi: usize) -> Res
 /// the fully decoded terrain grid (no disk paging, no block decode) instead of
 /// the paged cache, which is much faster at load and while flying and uses the
 /// whole grid in RAM.
-fn terrain(
+
+/// Prepare a selected map's terrain cache in the background. This intentionally
+/// stops after the cache identity/index and a few central hot pages: the real
+/// map loader still owns all terrain decoding and validation.
+fn prefetch_terrain_map(root: &Path, map_id: &str, generation: u64) -> Result<(), String> {
+    let cancelled =
+        || TERRAIN_PREFETCH_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation;
+    if cancelled() {
+        return Ok(());
+    }
+    let map = world_catalog::resolve(root, Some(map_id))?;
+    let dir = map.dir;
+    let terrain_path = world_catalog::data_file(&dir, "trn2");
+    let header =
+        fs::read(&terrain_path).map_err(|error| format!("{}: {error}", terrain_path.display()))?;
+    if u32at(&header, 0)? != 0x54524e32 || u32at(&header, 4)? > 1 {
+        return Err(format!("{}: unsupported TRN2", terrain_path.display()));
+    }
+    let grid = u32at(&header, 20)? as usize;
+    let rows = u32at(&header, 28)? as usize;
+    let cols = u32at(&header, 32)? as usize;
+    let count = u32at(&header, 52)? as usize;
+    let subgrid = u32at(&header, 64)? as usize;
+    let loader = u32at(&header, 76)?;
+    let list_offset = u32at(&header, 80)? as usize;
+    if loader != 1
+        || grid == 0
+        || grid > 256
+        || subgrid == 0
+        || subgrid % grid != 0
+        || rows == 0
+        || cols == 0
+        || rows > 4096
+        || cols > 4096
+        || count > 10000
+    {
+        return Err(format!(
+            "{}: unsupported terrain header",
+            terrain_path.display()
+        ));
+    }
+    let per = subgrid / grid;
+    if rows % per != 0 || cols % per != 0 || rows / per * (cols / per) != count {
+        return Err(format!(
+            "{}: inconsistent subterrain dimensions",
+            terrain_path.display()
+        ));
+    }
+    let width = cols.checked_mul(grid).ok_or("terrain width overflow")?;
+    let height = rows.checked_mul(grid).ok_or("terrain height overflow")?;
+    if width < 2
+        || height < 2
+        || width
+            .checked_mul(height)
+            .map_or(true, |cells| cells > 100_000_000)
+    {
+        return Err(format!(
+            "{}: invalid terrain dimensions",
+            terrain_path.display()
+        ));
+    }
+    let mut position = list_offset
+        .checked_add(4)
+        .ok_or("terrain name offset overflow")?;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cancelled() {
+            return Ok(());
+        }
+        names.push(read_string(&header, &mut position)?);
+    }
+
+    let cache_root = crate::app_paths::cache_root().join("terrain-v1");
+    let identity = terrain_store::source_identity_with_cancel_and_stamp_dir(
+        &header,
+        &dir,
+        &names,
+        &cache_root,
+        cancelled,
+    )?;
+    if cancelled() {
+        return Ok(());
+    }
+    if let Some((heights, _normals)) = terrain_store::restore(
+        &cache_root,
+        &identity,
+        width,
+        height,
+        grid,
+        terrain_store::budget(),
+    )? {
+        if cancelled() {
+            return Ok(());
+        }
+        // A small 3x3 sample around the spawn-area centre warms the OS file
+        // cache and the terrain store's hot-page LRU before the new viewer starts.
+        // Each point is one grid-page apart and is clamped at map edges.
+        let mut reader = heights.reader();
+        let centre_x = width / 2;
+        let centre_y = height / 2;
+        for dy in [-1isize, 0, 1] {
+            for dx in [-1isize, 0, 1] {
+                if cancelled() {
+                    return Ok(());
+                }
+                let x =
+                    (centre_x as isize + dx * grid as isize).clamp(0, width as isize - 1) as usize;
+                let y =
+                    (centre_y as isize + dy * grid as isize).clamp(0, height as isize - 1) as usize;
+                let _ = reader.cell(y * width + x);
+            }
+        }
+        eprintln!(
+            "[TerrainPrefetch] {}: cache identity and central pages prepared",
+            map_id
+        );
+    } else {
+        eprintln!(
+            "[TerrainPrefetch] {}: source identity prepared; terrain cache is not built yet",
+            map_id
+        );
+    }
+    Ok(())
+}
+
+struct TerrainPrefetchRequest {
+    root: PathBuf,
+    map_id: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerrainPrefetchKey {
+    root: PathBuf,
+    map_id: String,
+}
+
+impl TerrainPrefetchKey {
+    fn new(root: &Path, map_id: &str) -> Self {
+        Self {
+            root: fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            map_id: map_id.to_ascii_lowercase(),
+        }
+    }
+}
+
+fn duplicate_terrain_prefetch(
+    previous: Option<&TerrainPrefetchKey>,
+    next: &TerrainPrefetchKey,
+) -> bool {
+    previous == Some(next)
+}
+
+/// Update the selected prefetch identity. Returns false when the same map is
+/// already selected so callers do not advance the generation or enqueue work.
+fn select_terrain_prefetch(
+    previous: &mut Option<TerrainPrefetchKey>,
+    next: TerrainPrefetchKey,
+) -> bool {
+    if duplicate_terrain_prefetch(previous.as_ref(), &next) {
+        return false;
+    }
+    *previous = Some(next);
+    true
+}
+
+fn clear_terrain_prefetch_selection(previous: &mut Option<TerrainPrefetchKey>) {
+    *previous = None;
+}
+
+fn last_terrain_prefetch_key() -> &'static std::sync::Mutex<Option<TerrainPrefetchKey>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<TerrainPrefetchKey>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn forget_terrain_prefetch(key: &TerrainPrefetchKey) {
+    let mut last = last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref() == Some(key) {
+        *last = None;
+    }
+}
+
+static TERRAIN_PREFETCH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidate queued or currently-running map prefetch work without starting
+/// another request (for example, when the picker moves back to the active map).
+fn cancel_terrain_prefetch() {
+    TERRAIN_PREFETCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let mut last = last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_terrain_prefetch_selection(&mut last);
+}
+
+/// Queue only the latest highlighted map. The single long-lived worker drains
+/// superseded selections and the identity hashing loop checks the generation
+/// between source files. Re-highlighting the same map is idempotent: it neither
+/// restarts the hash nor invalidates a useful in-flight prefetch.
+fn request_terrain_prefetch(root: PathBuf, map_id: String) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    static SENDER: std::sync::OnceLock<
+        Result<std::sync::mpsc::Sender<TerrainPrefetchRequest>, String>,
+    > = std::sync::OnceLock::new();
+
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TerrainPrefetchRequest>();
+        std::thread::Builder::new()
+            .name("pwe-map-prefetch".into())
+            .spawn(move || {
+                while let Ok(mut request) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        request = newer;
+                    }
+                    if TERRAIN_PREFETCH_GENERATION.load(Ordering::Acquire) != request.generation {
+                        continue;
+                    }
+                    if let Err(error) =
+                        prefetch_terrain_map(&request.root, &request.map_id, request.generation)
+                    {
+                        if error != "terrain prefetch superseded" {
+                            eprintln!("[TerrainPrefetch] {}: {error}", request.map_id);
+                            forget_terrain_prefetch(&TerrainPrefetchKey::new(
+                                &request.root,
+                                &request.map_id,
+                            ));
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("could not start map prefetch worker: {error}"))?;
+        Ok(tx)
+    });
+    let sender = sender.as_ref().map_err(Clone::clone)?;
+    let key = TerrainPrefetchKey::new(&root, &map_id);
+    let mut last = last_terrain_prefetch_key()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !select_terrain_prefetch(&mut last, key.clone()) {
+        return Ok(());
+    }
+    let generation = TERRAIN_PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Err(error) = sender.send(TerrainPrefetchRequest {
+        root,
+        map_id,
+        generation,
+    }) {
+        if last.as_ref() == Some(&key) {
+            *last = None;
+        }
+        return Err(format!("could not queue map prefetch: {error}"));
+    }
+    Ok(())
+}
+
+fn timed_load_task<T>(label: &'static str, load: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let result = load();
+    eprintln!(
+        "[LoadTiming][task] {}: {:.3}s",
+        label,
+        started.elapsed().as_secs_f64()
+    );
+    result
+}
+
+fn load_map_trees(
+    element: &Path,
+    scene_path: &Path,
+    scene: &scene::Scene,
+    override_dir: Option<PathBuf>,
+) -> Result<trees::Trees, String> {
+    #[cfg(windows)]
+    windows_setup::loading_progress(
+        "Preparing trees (first run may take several minutes)...".into(),
+    );
+    #[cfg(windows)]
+    let automatic_cache = override_dir.is_none();
+    let tree_cache = if let Some(dir) = override_dir {
+        dir
+    } else {
+        #[cfg(windows)]
+        {
+            windows_setup::prepare_trees_for_scene(element, scene_path, scene.tree_types.len())?
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("tree-cache")
+        }
+    };
+    let trees = trees::Trees::open(element, scene, &tree_cache)?;
+    #[cfg(windows)]
+    if automatic_cache && trees.types.iter().any(|tree| tree.is_none()) {
+        return Err(format!(
+            "Some prepared tree types could not be loaded. Close Perfect World Explorer, remove this cache folder, and try again:\n{}",
+            tree_cache.display()
+        ));
+    }
+    Ok(trees)
+}
+
+pub(crate) fn terrain(
     root: &Path,
     all_to_vram: bool,
     preferred: Option<&str>,
     startup_notice: Option<String>,
 ) -> Result<Terrain, String> {
+    // Measure cold/warm startup phases on the user's actual client. These
+    // measurements intentionally do not alter scheduling or cache decisions.
+    let load_started = std::time::Instant::now();
+    let mut last_load_mark = load_started;
+    let timing_map = preferred.unwrap_or("auto").to_string();
+    macro_rules! load_mark {
+        ($phase:literal) => {{
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[LoadTiming][{}] {}: +{:.3}s (total {:.3}s)",
+                timing_map,
+                $phase,
+                now.duration_since(last_load_mark).as_secs_f64(),
+                now.duration_since(load_started).as_secs_f64()
+            );
+            last_load_mark = now;
+        }};
+    }
     if let Some(id) = preferred {
         world_catalog::validate_selection(id)?;
     }
     let map = world_catalog::resolve(root, preferred)?;
+    load_mark!("map resolution");
     let dir = map.dir.clone();
     let element = map.element.as_path();
     let client_root = world_catalog::client_root(root);
@@ -680,6 +1119,7 @@ fn terrain(
     for _ in 0..count {
         names.push(read_string(&t, &mut pos)?)
     }
+    load_mark!("terrain header and subterrain names");
     let cache_root = crate::app_paths::cache_root().join("terrain-v1");
     // Residency choice, made before a single block is read:
     //
@@ -689,13 +1129,15 @@ fn terrain(
     let identity = if all_to_vram {
         String::new()
     } else {
-        terrain_store::source_identity(&t, &dir, &names)?
+        terrain_store::source_identity_with_stamp_dir(&t, &dir, &names, &cache_root)?
     };
+    load_mark!("terrain source identity");
     let cached = if all_to_vram {
         None
     } else {
         terrain_store::restore(&cache_root, &identity, w, h, grid, terrain_store::budget())?
     };
+    load_mark!("terrain cache restore");
     let mut terrain_pages = if cached.is_some() {
         None
     } else if all_to_vram {
@@ -711,6 +1153,8 @@ fn terrain(
     let cos_table: Vec<f32> = (0..256)
         .map(|i| (i as f32 * std::f32::consts::TAU / 256.).cos())
         .collect();
+    let sin_table: std::sync::Arc<[f32]> = sin_table.into();
+    let cos_table: std::sync::Arc<[f32]> = cos_table.into();
     let subs_x = cols / per;
     // Decoding threads for the block loop below: one per core unless pinned.
     // Each block is independent, so this is pure throughput; the builder still
@@ -725,76 +1169,112 @@ fn terrain(
                 .unwrap_or(1)
         });
     // A warm start already owns the grid, so the block loop is skipped entirely.
+    // On a cold load, read the next tile while the current tile's decode workers
+    // are busy. The one-entry channel caps read-ahead memory at one T2BK and the
+    // consumer still writes pages in the original deterministic row-major order.
     if terrain_pages.is_some() {
-        for (si, name) in names.iter().enumerate() {
+        for name in &names {
             if name.contains('/') || name.contains('\\') || name.contains("..") {
                 return Err("unsafe subterrain path".into());
             }
-            // A terrain block that cannot be read costs that block, not the
-            // map: the rest of the terrain, the scenery, the water and the
-            // effects are all still worth showing, and a named block is
-            // something an author can act on. The version check and the layout
-            // check below both report by block name.
-            let Ok(data) = fs::read(dir.join(format!("{name}.t2bk"))) else {
-                eprintln!("terrain block {name}: missing or unreadable, skipped");
-                continue;
-            };
-            if u32at(&data, 0)? != 0x54424b42 {
-                eprintln!("terrain block {name}: not a T2BK, skipped");
-                continue;
-            };
-            let v = u32at(&data, 4)?;
-            if !terrain_block::KNOWN_VERSIONS.contains(&v) {
-                eprintln!(
-                    "terrain block {name}: unsupported T2BK version {v} \
-                     (this build reads {}..={}), skipped",
-                    terrain_block::KNOWN_VERSIONS.start(),
-                    terrain_block::KNOWN_VERSIONS.end()
-                );
-                continue;
-            }
-            let n = u32at(&data, 8)? as usize;
-            if n < per * per {
-                return Err(format!("{name}: missing blocks"));
-            };
-            let flags = if v < 5 {
-                if data[12] != 0 {
-                    0x15
-                } else {
-                    0
-                }
-            } else {
-                data[12]
-            };
-            // Validate the whole offset table and section layout before reading any
-            // heights: this is what catches a flags bit the reader does not implement,
-            // and it is what found the missing per-vertex colour section.
-            let block_layout =
-                terrain_block::layout(&data, grid).map_err(|e| format!("{name}: {e}"))?;
-            let tile = TileDecode {
-                data: &data,
-                name,
-                version: v,
-                flags,
-                layout: &block_layout,
-                grid,
-                sin_table: &sin_table,
-                cos_table: &cos_table,
-                blocks: per * per,
-            };
-            decode_blocks(&tile, threads, |bi, heights, normals| {
-                let br = (si / subs_x) * per + bi / per;
-                let bc = (si % subs_x) * per + bi % per;
-                terrain_pages
-                    .as_mut()
-                    .expect("terrain builder present while parsing blocks")
-                    .block(bc, br, heights, normals)
-            })?;
-            eprintln!("Loaded terrain tile {}/{}: {}", si + 1, count, name);
-            #[cfg(windows)]
-            windows_setup::loading_progress(format!("Loading terrain tiles {}/{}", si + 1, count));
         }
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (read_tx, read_rx) = std::sync::mpsc::sync_channel(1);
+            let read_names = &names;
+            let read_dir = &dir;
+            let reader = scope.spawn(move || {
+                for (si, name) in read_names.iter().enumerate() {
+                    let read = fs::read(read_dir.join(format!("{name}.t2bk")));
+                    if read_tx.send((si, name.clone(), read)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for expected_si in 0..names.len() {
+                let (si, name, read) = read_rx
+                    .recv()
+                    .map_err(|error| format!("terrain tile reader stopped early: {error}"))?;
+                if si != expected_si || name != names[si] {
+                    return Err("terrain tile reader returned tiles out of order".into());
+                }
+                // An unreadable tile costs that tile, not the map: the rest of
+                // the terrain, scenery, water and effects are still useful.
+                let Ok(data) = read else {
+                    eprintln!("terrain block {name}: missing or unreadable, skipped");
+                    continue;
+                };
+                if u32at(&data, 0)? != 0x54424b42 {
+                    eprintln!("terrain block {name}: not a T2BK, skipped");
+                    continue;
+                };
+                let v = u32at(&data, 4)?;
+                if !terrain_block::KNOWN_VERSIONS.contains(&v) {
+                    eprintln!(
+                        "terrain block {name}: unsupported T2BK version {v} \
+                         (this build reads {}..={}), skipped",
+                        terrain_block::KNOWN_VERSIONS.start(),
+                        terrain_block::KNOWN_VERSIONS.end()
+                    );
+                    continue;
+                }
+                let n = u32at(&data, 8)? as usize;
+                if n < per * per {
+                    return Err(format!("{name}: missing blocks"));
+                };
+                let flags = if v < 5 {
+                    if data[12] != 0 {
+                        0x15
+                    } else {
+                        0
+                    }
+                } else {
+                    data[12]
+                };
+                // Validate the whole offset table and section layout before
+                // sending any data to decode workers.
+                let block_layout =
+                    terrain_block::layout(&data, grid).map_err(|e| format!("{name}: {e}"))?;
+                let tile = TileDecode {
+                    data: std::sync::Arc::from(data),
+                    name: std::sync::Arc::from(name.as_str()),
+                    version: v,
+                    flags,
+                    layout: std::sync::Arc::new(block_layout),
+                    grid,
+                    sin_table: std::sync::Arc::clone(&sin_table),
+                    cos_table: std::sync::Arc::clone(&cos_table),
+                    blocks: per * per,
+                };
+                decode_blocks(&tile, threads, !all_to_vram, |bi, output| {
+                    let br = (si / subs_x) * per + bi / per;
+                    let bc = (si % subs_x) * per + bi % per;
+                    let builder = terrain_pages
+                        .as_mut()
+                        .expect("terrain builder present while parsing blocks");
+                    match output {
+                        BlockOutput::Decoded { heights, normals } => {
+                            builder.block(bc, br, &heights, &normals)
+                        }
+                        BlockOutput::Encoded(encoded) => {
+                            builder.write_encoded_block(bc, br, encoded)
+                        }
+                    }
+                })?;
+                eprintln!("Loaded terrain tile {}/{}: {}", si + 1, count, name);
+                #[cfg(windows)]
+                windows_setup::loading_progress(format!(
+                    "Loading terrain tiles {}/{}",
+                    si + 1,
+                    count
+                ));
+            }
+            reader
+                .join()
+                .map_err(|_| "terrain tile reader panicked".to_string())?;
+            Ok(())
+        })?;
     }
+    load_mark!("terrain block decode");
     #[cfg(windows)]
     windows_setup::loading_progress("Loading world scenery and water...".into());
     let (heights, normals) = match (cached, terrain_pages) {
@@ -802,43 +1282,54 @@ fn terrain(
         (None, Some(pages)) => pages.finish(terrain_store::budget())?,
         (None, None) => return Err("terrain cache was not built".into()),
     };
+    load_mark!("terrain grid finalize");
     let scene_path = world_catalog::data_file(&dir, "ecwld");
-    let world_scene = scene::Scene::load(&scene_path)?;
     let cloud_path = world_catalog::data_file(&dir, "cld");
-    let cloud_surface = match fs::read(&cloud_path) {
-        Ok(bytes) => {
-            let cloud = cloud_surface::parse(&bytes)
-                .map_err(|e| format!("{}: {e}", cloud_path.display()))?;
-            let (cell_count, vertex_count, group_count, index_count) =
-                cloud.cells.iter().flatten().fold(
-                    (0usize, 0usize, 0usize, 0usize),
-                    |(cells, vertices, groups, indices), cell| {
-                        (
-                            cells + usize::from(!cell.vertices.is_empty()),
-                            vertices + cell.vertices.len(),
-                            groups + cell.groups.len(),
-                            indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
-                        )
-                    },
+    // ECWLD and the optional MOXB cloud grid are independent files. Parse both
+    // concurrently after terrain pages are ready instead of serializing their
+    // filesystem latency and CPU work.
+    let (world_scene, cloud_surface) = std::thread::scope(|scope| {
+        let scene_task = scope.spawn(|| scene::Scene::load_cached(&scene_path));
+        let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
+            let cloud = cloud_surface::CloudSurface::load_cached(&cloud_path)
+                .map_err(|error| format!("{}: {error}", cloud_path.display()))?;
+            if let Some(cloud) = cloud.as_ref() {
+                let (cell_count, vertex_count, group_count, index_count) =
+                    cloud.cells.iter().flatten().fold(
+                        (0usize, 0usize, 0usize, 0usize),
+                        |(cells, vertices, groups, indices), cell| {
+                            (
+                                cells + usize::from(!cell.vertices.is_empty()),
+                                vertices + cell.vertices.len(),
+                                groups + cell.groups.len(),
+                                indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
+                            )
+                        },
+                    );
+                eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
+            } else {
+                eprintln!(
+                    "{} unavailable; native cloud surface omitted",
+                    cloud_path.display()
                 );
-            eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
-            Some(std::sync::Arc::new(cloud))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "{} unavailable; native cloud surface omitted",
-                cloud_path.display()
-            );
-            None
-        }
-        Err(e) => return Err(format!("{}: {e}", cloud_path.display())),
-    };
+            }
+            Ok(cloud)
+        });
+        let scene = scene_task
+            .join()
+            .map_err(|_| "ECWLD loader panicked".to_string())??;
+        let cloud = cloud_task
+            .join()
+            .map_err(|_| "MOXB cloud loader panicked".to_string())??;
+        Ok::<_, String>((scene, cloud))
+    })?;
     if (world_scene.width - w as f32 * grid_spacing).abs() > 0.1
         || (world_scene.length - h as f32 * grid_spacing).abs() > 0.1
     {
         return Err("ECWLD and TRN2 world dimensions differ".into());
     }
-    let ornaments = world_scene.load_ornaments(&world_catalog::ecbsd_path(&dir))?;
+    let ornaments = world_scene.load_ornaments_cached(&world_catalog::ecbsd_path(&dir))?;
+    load_mark!("ECWLD, cloud, and EC-BSD placements");
     eprintln!(
         "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
         ornaments.len()
@@ -851,64 +1342,51 @@ fn terrain(
     windows_setup::loading_progress("Loading terrain materials and masks...".into());
     // Shared PCK archives stay rooted at the owning `element` folder, while
     // terrain, scene and object data come from the selected map directory.
-    let placements: Vec<_> = world_scene
-        .blocks
-        .iter()
-        .flat_map(|b| b.models.iter().cloned())
-        .collect();
-    #[cfg(windows)]
-    windows_setup::loading_progress(
-        "Preparing trees (first run may take several minutes)...".into(),
-    );
-    let tree_cache = if let Some(dir) = std::env::var_os("PW_TREE_CACHE") {
-        PathBuf::from(dir)
-    } else {
-        #[cfg(windows)]
-        {
-            windows_setup::prepare_trees_for_scene(
-                element,
-                &scene_path,
-                world_scene.tree_types.len(),
-            )?
-        }
-        #[cfg(not(windows))]
-        {
-            PathBuf::from("tree-cache")
-        }
-    };
-    let (water, materials, (water_normals, water_simple_frames), objects, models, grass, trees) =
+    let tree_cache_override = std::env::var_os("PW_TREE_CACHE").map(PathBuf::from);
+    let (water, materials, (water_normals, water_simple_frames), objects, grass, trees) =
         if all_to_vram {
             std::thread::scope(|s| {
-                let water_task =
-                    s.spawn(|| water::load(&world_scene, &dir).map_err(|e| e.to_string()));
-                let materials_task = s.spawn(|| {
-                    material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                        .map_err(|e| e.to_string())
+                let water_task = s.spawn(|| {
+                    timed_load_task("water areas", || {
+                        water::load(&world_scene, &dir).map_err(|e| e.to_string())
+                    })
                 });
-                let water_frames_task = s.spawn(|| -> Result<_, String> {
-                    Ok((
-                        water::load_normals(element).map_err(|e| e.to_string())?,
-                        water::load_simple_frames(element).map_err(|e| e.to_string())?,
-                    ))
+                let materials_task = s.spawn(|| {
+                    timed_load_task("terrain materials and masks", || {
+                        material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
+                            .map_err(|e| e.to_string())
+                    })
+                });
+                let water_frames_task = s.spawn(|| {
+                    timed_load_task(
+                        "water textures and animation frames",
+                        || -> Result<_, String> {
+                            Ok((
+                                water::load_normals(element).map_err(|e| e.to_string())?,
+                                water::load_simple_frames(element).map_err(|e| e.to_string())?,
+                            ))
+                        },
+                    )
                 });
                 let objects_task = s.spawn(|| {
-                    objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                    timed_load_task("object archive/index open", || {
+                        objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                    })
                 });
-                let models_task =
-                    s.spawn(
-                        || match world_models::Assets::open(element, placements.clone()) {
-                            Ok(models) => models,
-                            Err(e) => {
-                                world_models::Assets::load_with(placements, |_| Err(e.clone()))
-                            }
-                        },
-                    );
                 let grass_task = s.spawn(|| {
-                    grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    timed_load_task("grass records and textures", || {
+                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    })
                 });
                 let trees_task = s.spawn(|| {
-                    trees::Trees::open(element, &world_scene, &tree_cache)
-                        .map_err(|e| e.to_string())
+                    timed_load_task("tree cache preparation and textures", || {
+                        load_map_trees(
+                            element,
+                            &scene_path,
+                            &world_scene,
+                            tree_cache_override.clone(),
+                        )
+                    })
                 });
 
                 Ok::<_, String>((
@@ -916,7 +1394,6 @@ fn terrain(
                     materials_task.join().unwrap()?,
                     water_frames_task.join().unwrap()?,
                     objects_task.join().unwrap()?,
-                    models_task.join().unwrap(),
                     grass_task.join().unwrap()?,
                     trees_task.join().unwrap()?,
                 ))
@@ -924,20 +1401,33 @@ fn terrain(
         } else {
             let (water, materials, (water_normals, water_simple_frames), objects) =
                 std::thread::scope(|s| {
-                    let water_task =
-                        s.spawn(|| water::load(&world_scene, &dir).map_err(|e| e.to_string()));
-                    let materials_task = s.spawn(|| {
-                        material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                            .map_err(|e| e.to_string())
+                    let water_task = s.spawn(|| {
+                        timed_load_task("water areas", || {
+                            water::load(&world_scene, &dir).map_err(|e| e.to_string())
+                        })
                     });
-                    let water_frames_task = s.spawn(|| -> Result<_, String> {
-                        Ok((
-                            water::load_normals(element).map_err(|e| e.to_string())?,
-                            water::load_simple_frames(element).map_err(|e| e.to_string())?,
-                        ))
+                    let materials_task = s.spawn(|| {
+                        timed_load_task("terrain materials and masks", || {
+                            material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
+                                .map_err(|e| e.to_string())
+                        })
+                    });
+                    let water_frames_task = s.spawn(|| {
+                        timed_load_task(
+                            "water textures and animation frames",
+                            || -> Result<_, String> {
+                                Ok((
+                                    water::load_normals(element).map_err(|e| e.to_string())?,
+                                    water::load_simple_frames(element)
+                                        .map_err(|e| e.to_string())?,
+                                ))
+                            },
+                        )
                     });
                     let objects_task = s.spawn(|| {
-                        objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                        timed_load_task("object archive/index open", || {
+                            objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+                        })
                     });
 
                     Ok::<_, String>((
@@ -947,83 +1437,83 @@ fn terrain(
                         objects_task.join().unwrap()?,
                     ))
                 })?;
-            let (models, grass, trees) = std::thread::scope(|s| {
-                let models_task =
-                    s.spawn(
-                        || match world_models::Assets::open(element, placements.clone()) {
-                            Ok(models) => models,
-                            Err(e) => {
-                                world_models::Assets::load_with(placements, |_| Err(e.clone()))
-                            }
-                        },
-                    );
+            let (grass, trees) = std::thread::scope(|s| {
                 let grass_task = s.spawn(|| {
-                    grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    timed_load_task("grass records and textures", || {
+                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+                    })
                 });
                 let trees_task = s.spawn(|| {
-                    trees::Trees::open(element, &world_scene, &tree_cache)
-                        .map_err(|e| e.to_string())
+                    timed_load_task("tree cache preparation and textures", || {
+                        load_map_trees(
+                            element,
+                            &scene_path,
+                            &world_scene,
+                            tree_cache_override.clone(),
+                        )
+                    })
                 });
 
-                Ok::<_, String>((
-                    models_task.join().unwrap(),
-                    grass_task.join().unwrap()?,
-                    trees_task.join().unwrap()?,
-                ))
+                Ok::<_, String>((grass_task.join().unwrap()?, trees_task.join().unwrap()?))
             })?;
             (
                 water,
                 materials,
                 (water_normals, water_simple_frames),
                 objects,
-                models,
                 grass,
                 trees,
             )
         };
+    load_mark!("parallel water, materials, objects, grass, and trees");
     eprintln!(
         "Loaded {} water areas from client BSData grids",
         water.len()
     );
+    eprintln!("EC model parsing and GPU upload are deferred off the first-frame path");
+    // Environment and static scene-light files are independent. Read and parse
+    // them concurrently after the scene/material data is available.
+    let (environments, scene_lights) = std::thread::scope(|scope| {
+        let environment_task = scope.spawn(|| environment::Environments::load(&world_scene, &dir));
+        // Ordinary world-model receivers query these actual client records.
+        // Do not also add them to static baked BMDs or terrain: those surfaces
+        // use their separately traced baked-light paths.
+        let lights_task = scope.spawn(|| {
+            match scene_lights::SceneLights::load(&world_catalog::named_file(
+                &dir,
+                "scenelights.dat",
+            )) {
+                Ok(lights) => {
+                    eprintln!(
+                        "Loaded {} client scene lights (static query only)",
+                        lights.lights.len()
+                    );
+                    lights
+                }
+                Err(error) => {
+                    eprintln!("Scene lights unavailable: {error}");
+                    scene_lights::SceneLights::default()
+                }
+            }
+        });
+        let environments = environment_task
+            .join()
+            .map_err(|_| "environment loader panicked".to_string())??;
+        let scene_lights = lights_task
+            .join()
+            .map_err(|_| "scene-light loader panicked".to_string())?;
+        Ok::<_, String>((environments, scene_lights))
+    })?;
+    load_mark!("environment and scene lights");
     eprintln!(
-        "Retained {} EC model assets for {} placements; {} unloaded placements (ordinary animated submission enabled unless PW_DISABLE_WORLD_MODELS is set)",
-        models.assets.len(),
-        models.instances.len(),
-        models.unloaded.len()
+        "[LoadTiming][{}] terrain() total: {:.3}s",
+        timing_map,
+        load_started.elapsed().as_secs_f64()
     );
-    for failure in &models.failures {
-        eprintln!("EC model dependency: {failure}");
-    }
-    #[cfg(windows)]
-    if std::env::var_os("PW_TREE_CACHE").is_none() && trees.types.iter().any(|tree| tree.is_none())
-    {
-        return Err(format!("Some prepared tree types could not be loaded. Close Perfect World Explorer, remove this cache folder, and try again:\n{}",tree_cache.display()));
-    }
-    let environments = environment::Environments::load(&world_scene, &dir)?;
-    // Ordinary world-model receivers query these actual client records.
-    // Do not also add them to static baked BMDs or terrain: those surfaces
-    // use their separately traced baked-light paths.
-    let scene_lights = match scene_lights::SceneLights::load(&world_catalog::named_file(
-        &dir,
-        "scenelights.dat",
-    )) {
-        Ok(lights) => {
-            eprintln!(
-                "Loaded {} client scene lights (static query only)",
-                lights.lights.len()
-            );
-            lights
-        }
-        Err(e) => {
-            eprintln!("Scene lights unavailable: {e}");
-            scene_lights::SceneLights::default()
-        }
-    };
     Ok(Terrain {
-        models,
         environments,
         scene_lights: std::sync::Arc::new(scene_lights),
-        scene: std::sync::Arc::new(world_scene),
+        scene: world_scene,
         scenery_residency: scenery_visibility::RegionResidency::default(),
         scenery_placements: None,
         terrain_material_window: None,
@@ -4544,9 +5034,9 @@ fn main() {
         let mut t = t;
         match args.len() {
             #[cfg(windows)]
-            2 => gpu::run(t, host_window, loading),
+            2 => gpu::run(t, all_to_vram, host_window, loading),
             #[cfg(not(windows))]
-            2 => gpu::run(t, 0),
+            2 => gpu::run(t, all_to_vram, 0),
             3 => export_png(&t, Path::new(&args[2])).map(|_| gpu::RunExit::CloseHost),
             4 if args[2] == "--preview-3d" => {
                 viewer::preview(&mut t, Path::new(&args[3])).map(|_| gpu::RunExit::CloseHost)
@@ -4700,17 +5190,11 @@ fn main() {
 #[cfg(test)]
 mod ram_export_tests {
     #[test]
-    fn terrain_decode_window_bounds_work_ahead_and_releases_in_order() {
-        let mut window = super::DecodeWindow::default();
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(0));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(1));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(2));
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Wait);
-
-        window.next_expected = 2;
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Block(3));
-        window.cancelled = true;
-        assert_eq!(window.claim(10, 3), super::DecodeClaim::Done);
+    fn terrain_decode_window_bounds_work_ahead() {
+        assert_eq!(super::terrain_decode_window_end(0, 3, 10), 3);
+        assert_eq!(super::terrain_decode_window_end(2, 3, 10), 5);
+        assert_eq!(super::terrain_decode_window_end(8, 3, 10), 10);
+        assert_eq!(super::terrain_decode_window_end(usize::MAX, 3, 10), 10);
     }
 
     #[test]
@@ -4728,5 +5212,37 @@ mod ram_export_tests {
         assert_eq!(&pixels[..frame.buffer_size()], &[76u8, 93, 60].repeat(12));
         drop(reader);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod terrain_prefetch_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_prefetch_for_the_same_canonical_map_is_idempotent() {
+        let first = TerrainPrefetchKey::new(Path::new("."), "A01");
+        let duplicate = TerrainPrefetchKey::new(Path::new("./"), "a01");
+        assert_eq!(first, duplicate);
+
+        let mut selected = None;
+        let mut generation_updates = 0usize;
+        if select_terrain_prefetch(&mut selected, first.clone()) {
+            generation_updates += 1;
+        }
+        if select_terrain_prefetch(&mut selected, duplicate) {
+            generation_updates += 1;
+        }
+        assert_eq!(generation_updates, 1);
+        assert_eq!(selected, Some(first));
+    }
+
+    #[test]
+    fn cancelling_a_prefetch_allows_the_same_map_to_be_queued_again() {
+        let key = TerrainPrefetchKey::new(Path::new("."), "A01");
+        let mut selected = Some(key.clone());
+        clear_terrain_prefetch_selection(&mut selected);
+        assert!(select_terrain_prefetch(&mut selected, key.clone()));
+        assert_eq!(selected, Some(key));
     }
 }

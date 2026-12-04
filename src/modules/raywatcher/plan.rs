@@ -370,6 +370,25 @@ pub struct Settings {
     /// Folder the reconstruction SDKs are loaded from. Empty means
     /// `PW_UPSCALER_SDK_DIR`, then `<exe>/sdk`, the same rule the upscalers use.
     pub sdk_dir: String,
+    /// Optional canopy-transmittance volumetric shafts. This is module-local and defaults off.
+    pub canopy_fog_enabled: bool,
+    /// Sun shaft quality controls march samples and map refresh cadence.
+    pub canopy_sun_quality: super::canopy::ShaftQuality,
+    /// Trace the bluish moon shaft map at night (every second frame).
+    pub canopy_moon_shafts: bool,
+    /// Fog density slider in thousandths: 1.0 means an extinction coefficient of 0.001.
+    pub canopy_fog_density: f32,
+    /// World-space ceiling at which the fog density fades out.
+    pub canopy_fog_top_height: f32,
+    /// Maximum camera-to-sample fog integration distance in world units.
+    /// 4096 preserves the previous automatic camera-far-plane limit.
+    pub canopy_fog_distance: f32,
+    /// Minimum camera-to-sample distance before volumetric fog begins.
+    pub canopy_fog_start_distance: f32,
+    /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
+    pub canopy_shaft_strength: f32,
+    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
+    pub canopy_resolution_scale: u32,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -415,6 +434,15 @@ impl Default for Settings {
             camera_light_warmness: 0.0,
             diagnostics_log: false,
             sdk_dir: String::new(),
+            canopy_fog_enabled: false,
+            canopy_sun_quality: super::canopy::ShaftQuality::Medium,
+            canopy_moon_shafts: true,
+            canopy_fog_density: 1.0,
+            canopy_fog_top_height: 420.0,
+            canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
+            canopy_fog_start_distance: 0.0,
+            canopy_shaft_strength: 1.0,
+            canopy_resolution_scale: 4,
         }
     }
 }
@@ -431,6 +459,13 @@ pub const DEFAULT_RAY_LENGTH: f32 = 1024.0;
 /// Maximum ray length allowed by the UI and sanitizer to keep BVH/BLAS buffers
 /// safely below GPU storage-buffer size limits.
 pub const MAX_RAY_LENGTH: f32 = 4096.0;
+/// Restored Canopy fog distance defaults to the former shader maximum so the
+/// default image remains unchanged.
+pub const DEFAULT_CANOPY_FOG_DISTANCE: f32 = 4096.0;
+/// User-selectable maximum integration distance, in world units.
+pub const CANOPY_FOG_DISTANCE_RANGE: (f32, f32) = (0.0, 4096.0);
+/// User-selectable near-camera fog start distance, in world units.
+pub const CANOPY_FOG_START_DISTANCE_RANGE: (f32, f32) = (0.0, 1024.0);
 
 impl Settings {
     /// Clamp every numeric field into its advertised range. A settings file is
@@ -449,6 +484,19 @@ impl Settings {
             finite_or(self.reflection_roughness_cutoff, 0.4).clamp(0., 1.);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
+        self.canopy_fog_density = finite_or(self.canopy_fog_density, 1.0).clamp(0.0, 3.0);
+        self.canopy_fog_top_height =
+            finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
+        self.canopy_fog_distance = finite_or(self.canopy_fog_distance, DEFAULT_CANOPY_FOG_DISTANCE)
+            .clamp(CANOPY_FOG_DISTANCE_RANGE.0, CANOPY_FOG_DISTANCE_RANGE.1);
+        self.canopy_fog_start_distance = finite_or(self.canopy_fog_start_distance, 0.0).clamp(
+            CANOPY_FOG_START_DISTANCE_RANGE.0,
+            CANOPY_FOG_START_DISTANCE_RANGE.1,
+        );
+        self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
+        if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
+            self.canopy_resolution_scale = 4;
+        }
     }
 
     /// True when this configuration replaces at least one original effect, i.e.

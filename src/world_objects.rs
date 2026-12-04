@@ -1724,6 +1724,55 @@ fn page_index_format(vertex_count: usize) -> wgpu::IndexFormat {
     }
 }
 
+/// A detached local-scene atlas texture that can be filled by a later page.
+pub struct ReusableAtlas {
+    texture: Arc<wgpu::Texture>,
+    format: wgpu::TextureFormat,
+    height: u32,
+    allocation: Arc<crate::mem_stats::Allocation>,
+}
+
+/// Free-list for local scenery atlas textures. Reuse is exact-size and bounded
+/// so camera flythroughs avoid repeated texture creation without retaining an
+/// unbounded history of every atlas ever encountered.
+#[derive(Default)]
+pub struct AtlasPagePool {
+    available: std::collections::VecDeque<ReusableAtlas>,
+    bytes: u64,
+}
+
+impl AtlasPagePool {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+    pub fn take(&mut self, format: wgpu::TextureFormat, height: u32) -> Option<ReusableAtlas> {
+        let index = self
+            .available
+            .iter()
+            .position(|entry| entry.format == format && entry.height == height)?;
+        let entry = self.available.remove(index)?;
+        self.bytes = self.bytes.saturating_sub(entry.allocation.bytes());
+        Some(entry)
+    }
+
+    pub fn recycle(&mut self, page: GpuPage) {
+        let Some(entry) = page.into_reusable_atlas() else {
+            return;
+        };
+        let bytes = entry.allocation.bytes();
+        if bytes > Self::MAX_BYTES {
+            return;
+        }
+        while self.bytes.saturating_add(bytes) > Self::MAX_BYTES {
+            let Some(oldest) = self.available.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.allocation.bytes());
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.available.push_back(entry);
+    }
+}
+
 pub struct GpuPage {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
@@ -1732,6 +1781,7 @@ pub struct GpuPage {
     count: u32,
     normal: Arc<wgpu::BindGroup>,
     reflected: Arc<wgpu::BindGroup>,
+    atlas_texture: Arc<wgpu::Texture>,
     atlas_thumb: AtlasThumb,
     atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     _vertex_allocation: crate::mem_stats::Allocation,
@@ -1777,6 +1827,34 @@ impl WorldPageMeta {
     }
 }
 impl GpuPage {
+    fn into_reusable_atlas(self) -> Option<ReusableAtlas> {
+        let Self {
+            normal,
+            reflected,
+            atlas_texture,
+            atlas_format,
+            atlas_allocation,
+            ..
+        } = self;
+        if Arc::strong_count(&atlas_texture) != 1
+            || Arc::strong_count(&normal) != 1
+            || Arc::strong_count(&reflected) != 1
+        {
+            return None;
+        }
+        // Bind groups hold the old view. Drop them before returning the texture
+        // to the pool; queue order keeps already-submitted draws ahead of reuse.
+        drop(normal);
+        drop(reflected);
+        let height = atlas_texture.size().height;
+        Some(ReusableAtlas {
+            texture: atlas_texture,
+            format: atlas_format,
+            height,
+            allocation: atlas_allocation,
+        })
+    }
+
     pub fn release_cpu_ranges(&mut self) {
         self.placements.clear();
         self.placements.shrink_to_fit();
@@ -1810,6 +1888,45 @@ impl GpuPage {
         reflected: &wgpu::Buffer,
         page: Page,
     ) -> Self {
+        Self::upload_with_pool(
+            device, queue, layout, sampler, normal, reflected, page, None,
+        )
+    }
+
+    /// Upload a new local page, reusing an exact-size detached atlas texture
+    /// when the bounded local page pool has one available.
+    pub fn upload_reusing(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        normal: &wgpu::Buffer,
+        reflected: &wgpu::Buffer,
+        page: Page,
+        pool: &mut AtlasPagePool,
+    ) -> Self {
+        Self::upload_with_pool(
+            device,
+            queue,
+            layout,
+            sampler,
+            normal,
+            reflected,
+            page,
+            Some(pool),
+        )
+    }
+
+    fn upload_with_pool(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        normal: &wgpu::Buffer,
+        reflected: &wgpu::Buffer,
+        page: Page,
+        mut pool: Option<&mut AtlasPagePool>,
+    ) -> Self {
         assert!(
             page.shared_atlas.is_none(),
             "shared atlas requires upload_world"
@@ -1824,24 +1941,33 @@ impl GpuPage {
             Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
             None => wgpu::TextureFormat::Rgba8Unorm,
         };
-        let image = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(if compressed.is_some() {
-                "whole-world object atlas (native BC)"
-            } else {
-                "whole-world object atlas (RGBA fallback)"
-            }),
-            size: wgpu::Extent3d {
-                width: SIDE as u32,
-                height: page.used_height as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 8,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: atlas_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let reused = pool
+            .as_deref_mut()
+            .and_then(|pool| pool.take(atlas_format, page.used_height as u32));
+        let (image, reused_allocation) = match reused {
+            Some(entry) => (entry.texture, Some(entry.allocation)),
+            None => (
+                Arc::new(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(if compressed.is_some() {
+                        "local scenery atlas (native BC)"
+                    } else {
+                        "local scenery atlas (RGBA fallback)"
+                    }),
+                    size: wgpu::Extent3d {
+                        width: SIDE as u32,
+                        height: page.used_height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 8,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: atlas_format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })),
+                None,
+            ),
+        };
         if let Some(compressed) = compressed {
             let block_bytes = compressed.format.bytes_per_block() as u32;
             for (mip_level, level) in compressed.levels.iter().enumerate() {
@@ -1904,10 +2030,12 @@ impl GpuPage {
         let atlas_bytes = compressed
             .map(|atlas| atlas.total_bytes)
             .unwrap_or_else(|| page.atlas.len() + page.mips.iter().map(Vec::len).sum::<usize>());
-        let atlas_allocation = std::sync::Arc::new(crate::mem_stats::Allocation::new(
-            crate::mem_stats::Category::ScenerAtlas,
-            atlas_bytes as u64,
-        ));
+        let atlas_allocation = reused_allocation.unwrap_or_else(|| {
+            std::sync::Arc::new(crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::ScenerAtlas,
+                atlas_bytes as u64,
+            ))
+        });
         let view = image.create_view(&Default::default());
         let make = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1956,6 +2084,7 @@ impl GpuPage {
             page,
             normal,
             reflected,
+            image,
             atlas_thumb,
             atlas_format,
             atlas_allocation,
@@ -1982,6 +2111,7 @@ impl GpuPage {
                 page,
                 Arc::clone(&source.normal),
                 Arc::clone(&source.reflected),
+                Arc::clone(&source.atlas_texture),
                 Arc::clone(&source.atlas_thumb),
                 source.atlas_format,
                 Arc::clone(&source.atlas_allocation),
@@ -2016,6 +2146,7 @@ impl GpuPage {
         mut page: Page,
         normal: Arc<wgpu::BindGroup>,
         reflected: Arc<wgpu::BindGroup>,
+        atlas_texture: Arc<wgpu::Texture>,
         mut atlas_thumb: AtlasThumb,
         atlas_format: wgpu::TextureFormat,
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
@@ -2122,6 +2253,7 @@ impl GpuPage {
             count,
             normal,
             reflected,
+            atlas_texture,
             atlas_thumb,
             atlas_allocation,
             _vertex_allocation: vertex_allocation,

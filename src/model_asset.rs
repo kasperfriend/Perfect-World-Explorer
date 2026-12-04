@@ -165,10 +165,24 @@ pub fn hook_matrix(
         .ok_or_else(|| format!("hook {name:?} binds missing bone {}", hook.bone))?;
     Ok(*bone * local)
 }
+/// Per-mesh palette published to the production GPU skinning path. The
+/// palette is shared by all meshes in one SKI so animated characters do not
+/// duplicate their bone matrices for every submesh.
+#[derive(Clone)]
+pub struct GpuSkinPose {
+    pub palette: std::sync::Arc<Vec<Mat4>>,
+    /// Rigid SKI meshes use the direct skeleton blend-array index, not the
+    /// weighted v9 skin-name remap. The compute shader takes this matrix alone.
+    pub rigid: Option<Mat4>,
+}
+
 pub struct PosedMesh {
     pub skin: usize,
     pub mesh: usize,
     pub vertices: Vec<skin_pose::PosedVertex>,
+    /// Present only when the caller requests GPU deformation. CPU preview
+    /// consumers keep using the fully deformed vertices path.
+    pub gpu_skin: Option<GpuSkinPose>,
 }
 
 pub fn has_nonfinite_weights(vertex: &skin::Vertex) -> bool {
@@ -672,6 +686,59 @@ impl ModelAsset {
     pub fn hook_matrix(&self, pose: &skeleton_pose::Pose, name: &str) -> Result<Mat4, String> {
         hook_matrix(&self.skeleton, pose, name)
     }
+    /// Build lightweight per-mesh pose records for the production renderer.
+    /// Bone and hook evaluation remains CPU-side, but all weighted and rigid
+    /// vertex deformation is dispatched on the GPU. The zeroed vertex records
+    /// are finite validation tombstones; source position/normal/UV/weights are
+    /// uploaded once by the retained GPU mesh and never CPU-deformed here.
+    pub fn gpu_meshes_from_pose(
+        &self,
+        pose: &skeleton_pose::Pose,
+    ) -> Result<Vec<PosedMesh>, String> {
+        let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
+        let mut meshes = Vec::with_capacity(total);
+        for (skin_index, asset) in self.skins.iter().enumerate() {
+            // This also validates every v9 skin-bone name, including on skins
+            // that happen to contain rigid meshes only.
+            let palette =
+                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
+            for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
+                let rigid = data
+                    .rigid_bone
+                    .map(|bone| skeleton_pose::rigid_matrix(pose, bone))
+                    .transpose()?;
+                if rigid.is_none() {
+                    // Match the CPU path's palette validation: every stored
+                    // joint index must address the remapped palette even when
+                    // its corresponding weight is zero.
+                    for vertex in &data.vertices {
+                        if !has_nonfinite_weights(vertex)
+                            && vertex
+                                .joints
+                                .iter()
+                                .any(|&joint| palette.get(joint as usize).is_none())
+                        {
+                            return Err("skin palette index out of bounds".into());
+                        }
+                    }
+                }
+                meshes.push(PosedMesh {
+                    skin: skin_index,
+                    mesh: mesh_index,
+                    // GPU consumers need only the source SKI stream and palette;
+                    // allocating one dummy CPU vertex per source vertex would
+                    // reintroduce per-frame geometry memory traffic.
+                    vertices: Vec::new(),
+                    gpu_skin: Some(GpuSkinPose {
+                        palette: palette.clone(),
+                        rigid,
+                    }),
+                });
+            }
+        }
+        Ok(meshes)
+    }
+
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
         let mut meshes = Vec::with_capacity(total);
@@ -711,6 +778,7 @@ impl ModelAsset {
                     skin,
                     mesh,
                     vertices,
+                    gpu_skin: None,
                 });
             }
         }

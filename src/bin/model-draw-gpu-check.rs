@@ -80,6 +80,8 @@ mod skeleton_pose;
 mod skin;
 #[path = "../skin_pose.rs"]
 mod skin_pose;
+#[path = "../sky_celestial.rs"]
+mod sky_celestial;
 #[path = "../sky_config.rs"]
 mod sky_config;
 #[path = "../sky_gpu.rs"]
@@ -340,12 +342,81 @@ fn main() {
     // A BC1 DDS decoded into RGBA8 must retain its source queue category.
     assert_eq!(draw.alpha_texture(0), Some(false));
     assert_eq!(draw.alpha_texture(1), Some(false));
+    // The production weighted/rigid compute path writes the retained vertex
+    // buffers consumed by the ordinary raster receiver. This bypasses the
+    // CPU preview pose path and compares the rendered result against it.
+    let gpu_skeleton_pose = asset.bind_pose(glam::Mat4::IDENTITY).unwrap();
+    let gpu_poses = asset.gpu_meshes_from_pose(&gpu_skeleton_pose).unwrap();
+    assert!(gpu_poses
+        .iter()
+        .all(|pose| pose.vertices.is_empty() && pose.gpu_skin.is_some()));
+    let mut gpu_receivers = model_draw_gpu::ReceiverCache::default();
+    let mut gpu_draw = model_draw_gpu::Draw::with_textures(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        None,
+        false,
+        &sampler,
+        &asset,
+        &gpu_poses,
+        frame,
+        &mut gpu_receivers,
+        |_| {
+            let texture = std::sync::Arc::new(model_texture_gpu::upload(
+                &device,
+                &queue,
+                &white_dds(),
+                model_texture_gpu::UploadMode::Auto,
+            )?);
+            Ok((texture, false))
+        },
+    )
+    .unwrap();
+    let mut skin_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("production model skinning regression"),
+    });
+    let mut skin_belt = wgpu::util::StagingBelt::new(64 * 1024);
+    {
+        let mut upload =
+            model_receiver_gpu::UploadContext::new(&device, &mut skin_encoder, &mut skin_belt);
+        gpu_draw
+            .update_posed_staged(&mut upload, &asset, &gpu_poses, frame)
+            .unwrap();
+    }
+    skin_belt.finish();
+    queue.submit(Some(skin_encoder.finish()));
+    skin_belt.recall();
     check(
         &device,
         &queue,
-        &draw,
+        &gpu_draw,
         [[64, 128, 191, 255], [191, 64, 128, 255]],
     );
+    println!("::notice::production GPU skinning passed: weighted and rigid source vertices -> compute -> retained raster buffers");
+    // Four opaque meshes exercise the parallel render-bundle recording branch.
+    let (mut parallel_asset, _) = model_draw_fixture::fixture();
+    let repeated_mesh = parallel_asset.skins[0].data.meshes[0].clone();
+    parallel_asset.skins[0].data.meshes = (0..4).map(|_| repeated_mesh.clone()).collect();
+    let parallel_poses = parallel_asset.pose_bind(glam::Mat4::IDENTITY).unwrap();
+    let mut parallel_frame = frame;
+    parallel_frame.blend_enabled = false;
+    parallel_frame.lighting.transparency = -1.;
+    let parallel_draw = model_draw_gpu::Draw::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        None,
+        false,
+        &sampler,
+        &parallel_asset,
+        &parallel_poses,
+        parallel_frame,
+        |_| Ok(white_dds()),
+    )
+    .unwrap();
+    assert_eq!(parallel_draw.mesh_count(), 4);
+    println!("::notice::parallel model command recording passed: four opaque meshes recorded across independent view slots");
     // Independent instances must share immutable GPU resources, but changing
     // one instance's constants must never change its neighbor's lighting.
     let mut receivers = model_draw_gpu::ReceiverCache::default();
@@ -507,7 +578,7 @@ fn main() {
     }
     let playback = model_playback::Playback::new(&asset, None).unwrap();
     let scene_assets = world_models::Assets {
-        assets: vec![asset],
+        assets: vec![asset.into()],
         instances: vec![world_models::Instance {
             placement: scene::SceneModel {
                 export_id: 1,

@@ -293,6 +293,7 @@ const SUN_HALF:f32=10.0;
 const MOON_HALF:f32=20.0;
 const SHINE_HALF_WIDTH:f32=60.0;
 const SHINE_HALF_HEIGHT:f32=20.0;
+const SUN_SHINE_HORIZON:f32=0.09966865;
 // `CECSunMoon::Render` packs each disc's vertex diffuse as
 // `([+0x48] & 0xfefefe | 0x01010100) >> 1 | fade << 24` (0x4b405f..0x4b4080):
 // the object colour is halved, and the `| 0x01010100` floor only makes sense for
@@ -448,7 +449,10 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
   // sunset — strip, disc and the apparent setting line — sat 10 units (5.71
   // degrees) too high, which is the "the sun never reaches the horizon" report.
   let strength=shine_ramp(n);
-  if strength>0.0 {
+  // The native sun's emitted point is its top edge; its centre hangs 10 units
+  // below that point. Stop shine at the matching centre-horizon angle so the
+  // halo cannot remain lit after the visible solar disc has set.
+  if strength>0.0 && el>SUN_SHINE_HORIZON {
    // `strip` is the native rectangle: -0.5..0.5 across it, 0 at its centre,
    // which is the disc's centre. Gate on *it*, not on the shifted sampling
    // coordinate, so the drawn glow is the client's 120 x 40 rectangle even when
@@ -656,14 +660,20 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
   color=mix(fog,color,smoothstep(0.,0.08,d.y));
  }
  let night=clamp(p.sets.w,0.0,1.0);
- color=celestial(color,d,p.celestial,9,11,night);
- color=celestial(color,d,p.celestial2,10,12,night);
- // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
- // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
- // half extent in NDC; the host has already subtracted it (swelled by the night
- // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
- // rather than on the point the quad is emitted from.
- color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
+ // The sky backdrop fills the lower hemisphere with the horizon fog, but
+ // celestial sprites are overlays and must not be composited below the
+ // geometric horizon. Clip the discs, their halos/shine and every flare ghost
+ // against the same world-space horizon used by the sky skirt.
+ if d.y > 0.0 {
+  color=celestial(color,d,p.celestial,9,11,night);
+  color=celestial(color,d,p.celestial2,10,12,night);
+  // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
+  // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
+  // half extent in NDC; the host has already subtracted it (swelled by the night
+  // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
+  // rather than on the point the quad is emitted from.
+  color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
+ }
  return vec4<f32>(color,1.);
 }
 "#;
@@ -780,7 +790,11 @@ fn flare_lanes(projection: Mat4, view: Mat4, sun: [f32; 4], reflected: bool) -> 
     // Point 100 units along the sun's own direction, so the projection's
     // near/far planes behave exactly as they do for the disc quad.
     let clip = projection * view * (direction * 100.).extend(1.);
-    if reflected || sun[0] <= 0. || elevation <= 0. || clip.w <= 1e-6 {
+    if reflected
+        || sun[0] <= 0.0
+        || elevation <= crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS
+        || clip.w <= 1e-6
+    {
         return ([0., 0.], 0.);
     }
     let ndc = [clip.x / clip.w, clip.y / clip.w];
@@ -1746,6 +1760,9 @@ mod reflection_tests {
     fn celestial_shader_renders_only_sun_and_moon_discs() {
         assert!(SHADER.contains("textureSampleLevel(skies,smp,uv,disc,0.)"));
         assert!(SHADER.contains("shine_ramp("));
+        assert!(SHADER.contains("if strength>0.0 && el>SUN_SHINE_HORIZON"));
+        assert!(SHADER.contains("if d.y > 0.0 {"));
+        assert!(SHADER.contains("color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(SHADER.contains("p.moon_glow.z>0.5"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
@@ -1891,8 +1908,14 @@ mod reflection_tests {
         let faded = super::flare_lanes(projection, view, [0.5, el, az, 0.], false);
         assert_eq!(faded.1, 0.5);
         assert!((faded.0[0] - ndc[0]).abs() < 1e-6);
-        // A sun that has set submits no disc (0x4b4035) and must not flare, even
-        // though its visibility fade is still at full strength.
+        // The upper rim can still graze the horizon while the disc centre is
+        // already below it. Neither sunshine nor the flare chain should remain.
+        let below_centre = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS - 0.001;
+        assert_eq!(
+            super::flare_lanes(projection, view, [1., below_centre, az, 0.], false).1,
+            0.
+        );
+        // A fully set Sun must also remain off, even at full fade.
         for below in [-0.001, -0.4] {
             assert_eq!(
                 super::flare_lanes(projection, view, [1., below, az, 0.], false).1,

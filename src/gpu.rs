@@ -871,7 +871,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 11;
+const GPU_FRAME_QUERY_COUNT: u32 = 15;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -884,6 +884,10 @@ const GPU_QUERY_FG_PREPARE_START: u32 = 7;
 const GPU_QUERY_FG_PREPARE_END: u32 = 8;
 const GPU_QUERY_UI_END: u32 = 9;
 const GPU_QUERY_FRAME_END: u32 = 10;
+pub(crate) const GPU_QUERY_CANOPY_SHAFT_START: u32 = 11;
+pub(crate) const GPU_QUERY_CANOPY_SHAFT_END: u32 = 12;
+pub(crate) const GPU_QUERY_CANOPY_FOG_START: u32 = 13;
+pub(crate) const GPU_QUERY_CANOPY_FOG_END: u32 = 14;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -894,6 +898,8 @@ struct GpuFrameDurations {
     fg_prepare_ms: f64,
     ui_minimap_ms: f64,
     fg_finish_ms: f64,
+    canopy_shaft_ms: Option<f64>,
+    canopy_fog_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -908,6 +914,16 @@ fn gpu_frame_durations(
         fg_prepare_ms: gpu_timestamp_delta_ms(timestamps[7], timestamps[8], period_ns)?,
         ui_minimap_ms: gpu_timestamp_delta_ms(timestamps[8], timestamps[9], period_ns)?,
         fg_finish_ms: gpu_timestamp_delta_ms(timestamps[9], timestamps[10], period_ns)?,
+        canopy_shaft_ms: if timestamps[11] > timestamps[0] && timestamps[12] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[11], timestamps[12], period_ns)
+        } else {
+            None
+        },
+        canopy_fog_ms: if timestamps[13] > timestamps[0] && timestamps[14] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[13], timestamps[14], period_ns)
+        } else {
+            None
+        },
     })
 }
 
@@ -932,6 +948,8 @@ struct GpuFrameProfiler {
     fg_prepare_samples_ms: Vec<f64>,
     ui_minimap_samples_ms: Vec<f64>,
     fg_finish_samples_ms: Vec<f64>,
+    canopy_shaft_samples_ms: Vec<f64>,
+    canopy_fog_samples_ms: Vec<f64>,
     skipped_samples: u32,
     failed_samples: u32,
     since: Instant,
@@ -991,6 +1009,8 @@ impl GpuFrameProfiler {
             fg_prepare_samples_ms: Vec::with_capacity(64),
             ui_minimap_samples_ms: Vec::with_capacity(64),
             fg_finish_samples_ms: Vec::with_capacity(64),
+            canopy_shaft_samples_ms: Vec::with_capacity(64),
+            canopy_fog_samples_ms: Vec::with_capacity(64),
             skipped_samples: 0,
             failed_samples: 0,
             since: Instant::now(),
@@ -1020,6 +1040,12 @@ impl GpuFrameProfiler {
                     self.fg_prepare_samples_ms.push(sample.fg_prepare_ms);
                     self.ui_minimap_samples_ms.push(sample.ui_minimap_ms);
                     self.fg_finish_samples_ms.push(sample.fg_finish_ms);
+                    if let Some(ms) = sample.canopy_shaft_ms {
+                        self.canopy_shaft_samples_ms.push(ms);
+                    }
+                    if let Some(ms) = sample.canopy_fog_ms {
+                        self.canopy_fog_samples_ms.push(ms);
+                    }
                 } else {
                     self.failed_samples = self.failed_samples.saturating_add(1);
                 }
@@ -1150,11 +1176,40 @@ impl GpuFrameProfiler {
             self.fg_prepare_samples_ms.sort_by(f64::total_cmp);
             self.ui_minimap_samples_ms.sort_by(f64::total_cmp);
             self.fg_finish_samples_ms.sort_by(f64::total_cmp);
+            self.canopy_shaft_samples_ms.sort_by(f64::total_cmp);
+            self.canopy_fog_samples_ms.sort_by(f64::total_cmp);
             let average =
                 |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
+            let mut canopy_timing = String::new();
+            if !self.canopy_shaft_samples_ms.is_empty() {
+                use std::fmt::Write;
+                write!(
+                    canopy_timing,
+                    "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
+                    average(&self.canopy_shaft_samples_ms),
+                    frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
+                    self.canopy_shaft_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
+            }
+            if !self.canopy_fog_samples_ms.is_empty() {
+                use std::fmt::Write;
+                write!(
+                    canopy_timing,
+                    "; canopy fog {:.2} avg / {:.2} p95 / {:.2} max",
+                    average(&self.canopy_fog_samples_ms),
+                    frame_percentile(&self.canopy_fog_samples_ms, 0.95),
+                    self.canopy_fog_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing canopy timing diagnostic is infallible");
+            }
             crate::diag!(
                 TimingFrame,
-                "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max; skipped {}, failed {}",
+                "GPU timestamps: queue {} samples {:.2} ms avg / {:.2} p95 / {:.2} p99 / {:.2} max (queue idle included); scene {:.2} avg / {:.2} p95 / {:.2} max; Raywatcher {:.2} avg / {:.2} p95 / {:.2} max; upscaler {:.2} avg / {:.2} p95 / {:.2} max; FG prepare {:.2} avg / {:.2} p95 / {:.2} max; UI/minimap {:.2} avg / {:.2} p95 / {:.2} max; FG finish/present {:.2} avg / {:.2} p95 / {:.2} max{canopy_timing}; skipped {}, failed {}",
                 self.queue_span_samples_ms.len(),
                 average(&self.queue_span_samples_ms),
                 frame_percentile(&self.queue_span_samples_ms, 0.95),
@@ -1196,6 +1251,8 @@ impl GpuFrameProfiler {
         self.fg_prepare_samples_ms.clear();
         self.ui_minimap_samples_ms.clear();
         self.fg_finish_samples_ms.clear();
+        self.canopy_shaft_samples_ms.clear();
+        self.canopy_fog_samples_ms.clear();
         self.skipped_samples = 0;
         self.failed_samples = 0;
         self.since = Instant::now();
@@ -1291,13 +1348,20 @@ struct MeshData {
     /// Layout signature of each streamed scenery page, in page order. An
     /// unchanged page is a page whose atlas and geometry the renderer can keep.
     local_page_keys: Vec<u64>,
+    /// Pre-pack signatures paired with local_page_keys. The next window update
+    /// uses these to avoid rebuilding atlas pixels and meshes for unchanged pages.
+    local_page_source_keys: Vec<u64>,
+    /// Stable pre-pack key for the current visible local scenery content.
+    local_scenery_key: u64,
+    /// True when the key matches the resident GPU pages and packing was skipped.
+    local_scenery_unchanged: bool,
     grass: crate::grass_instances::Data,
     center: (isize, isize),
     tree_center: (f32, f32),
     detail: DetailSettings,
     lod: LodState,
-    /// Resident terrain blocks and the index range each occupies.
-    spans: Vec<crate::terrain_residency::Span>,
+    /// Immutable terrain block snapshots shared with the renderer.
+    terrain_blocks: Vec<crate::terrain_residency::BlockSnapshot>,
     terrain_end: u32,
     object_start: u32,
     water_start: u32,
@@ -1567,6 +1631,177 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
     key.value()
 }
 
+/// Content signature for locally streamed scenery before atlas packing.
+/// Models and decoded textures are immutable for this loaded map, so a
+/// process-local key needs placement transforms, model/mesh identifiers and
+/// source texture identities. Avoid walking every mesh vertex and index during
+/// each terrain-window update merely to confirm that the GPU page is unchanged.
+fn local_page_source_key(
+    t: &Terrain,
+    ornament_ids: &[usize],
+    texture_slots: &HashMap<String, (usize, crate::texture_atlas::Slot)>,
+    page_index: usize,
+) -> u64 {
+    let mut key = crate::texture_atlas::LayoutKey::new();
+    let mut page_textures: Vec<_> = texture_slots
+        .iter()
+        .filter(|(_, (index, _))| *index == page_index)
+        .map(|(name, (_, slot))| (name.clone(), *slot))
+        .collect();
+    page_textures.sort_by(|a, b| a.0.cmp(&b.0));
+    key.usize(page_textures.len());
+    for (name, slot) in page_textures {
+        key.slot(&name, slot);
+        if let Some(content) = t.objects.texture_key(&name) {
+            key.byte(1);
+            key.bytes(&content.to_le_bytes());
+        } else {
+            key.byte(0);
+        }
+        if let Some(image) = t.objects.texture(&name) {
+            key.usize(image.width);
+            key.usize(image.height);
+        }
+    }
+
+    for &id in ornament_ids {
+        let Some(ornament) = t.objects.ornaments.get(id) else {
+            continue;
+        };
+        let Some(model) = t.objects.get(id) else {
+            continue;
+        };
+        let page_meshes: Vec<_> = model
+            .meshes
+            .iter()
+            .filter(|mesh| {
+                texture_slots
+                    .get(&mesh.texture.to_lowercase())
+                    .is_some_and(|(index, _)| *index == page_index)
+            })
+            .collect();
+        if page_meshes.is_empty() {
+            continue;
+        }
+        key.usize(id);
+        key.usize(ornament.export_id as usize);
+        key.usize(ornament.offset as usize);
+        key.usize(ornament.extra as usize);
+        key.bytes(ornament.path.as_bytes());
+        key.byte(0xfe);
+        key.bytes(ornament.map_id.as_bytes());
+        for value in ornament
+            .position
+            .into_iter()
+            .chain(ornament.direction)
+            .chain(ornament.up)
+            .chain(model.position)
+            .chain(model.direction)
+            .chain(model.up)
+            .chain(model.scale)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+        key.usize(page_meshes.len());
+        for mesh in page_meshes {
+            key.bytes(mesh.name.as_bytes());
+            key.byte(0xfd);
+            key.usize(mesh.version as usize);
+            let texture = mesh.texture.to_lowercase();
+            key.bytes(texture.as_bytes());
+            key.byte(0xfc);
+            key.byte(u8::from(
+                mesh.material
+                    .as_ref()
+                    .is_some_and(|material| material.two_sided),
+            ));
+            key.usize(mesh.vertices.len());
+            key.usize(mesh.indices.len());
+        }
+    }
+    key.value().max(1)
+}
+
+fn local_scenery_source_key(t: &Terrain, ornament_ids: &[usize]) -> u64 {
+    let mut key = crate::texture_atlas::LayoutKey::new();
+    key.usize(ornament_ids.len());
+    let mut hashed_models = HashSet::new();
+
+    for &id in ornament_ids {
+        key.usize(id);
+        let Some(ornament) = t.objects.ornaments.get(id) else {
+            key.byte(0);
+            continue;
+        };
+        key.byte(1);
+        key.usize(ornament.export_id as usize);
+        key.usize(ornament.offset as usize);
+        key.usize(ornament.extra as usize);
+        key.bytes(ornament.path.as_bytes());
+        key.byte(0xfe);
+        key.bytes(ornament.map_id.as_bytes());
+        for value in ornament
+            .position
+            .into_iter()
+            .chain(ornament.direction)
+            .chain(ornament.up)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+
+        let model_path = ornament.path.to_ascii_lowercase();
+        if !hashed_models.insert(model_path) {
+            key.byte(2);
+            continue;
+        }
+        let Some(model) = t.objects.get(id) else {
+            key.byte(0);
+            continue;
+        };
+        key.byte(3);
+        for value in model
+            .position
+            .into_iter()
+            .chain(model.direction)
+            .chain(model.up)
+            .chain(model.scale)
+        {
+            key.bytes(&value.to_bits().to_le_bytes());
+        }
+        key.usize(model.meshes.len());
+        for mesh in &model.meshes {
+            key.bytes(mesh.name.as_bytes());
+            key.byte(0xfd);
+            key.usize(mesh.version as usize);
+            let texture = mesh.texture.to_lowercase();
+            key.bytes(texture.as_bytes());
+            key.byte(0xfc);
+            let two_sided = mesh
+                .material
+                .as_ref()
+                .is_some_and(|material| material.two_sided);
+            key.byte(u8::from(two_sided));
+            match t.objects.texture_key(&texture) {
+                Some(content) => {
+                    key.byte(1);
+                    key.bytes(&content.to_le_bytes());
+                    if let Some(image) = t.objects.texture(&texture) {
+                        key.usize(image.width);
+                        key.usize(image.height);
+                    }
+                }
+                None => key.byte(0),
+            }
+            // The decoded model payload is immutable during this map session.
+            // Counts distinguish mesh layouts without rehashing the entire mesh.
+            key.usize(mesh.vertices.len());
+            key.usize(mesh.indices.len());
+        }
+    }
+    // Zero is reserved for "no valid local-scene cache".
+    key.value().max(1)
+}
+
 /// Rebuild the drawn world around `(cx, cz)`.
 ///
 /// `grass_atlas_hint` is the layout signature the renderer currently holds for
@@ -1575,6 +1810,20 @@ fn local_page_key(page: &crate::world_objects::Page, textures: &[(String, u64)])
 /// moves the camera by one block and almost always leaves the nearby grass
 /// materials identical, yet the atlas is 4096² RGBA with eight levels — the
 /// largest single upload in the streaming path.
+fn match_local_page_cache(
+    page_source_keys: &[u64],
+    cached_pages: &[(u64, u64)],
+) -> Vec<Option<u64>> {
+    let mut cached: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &(source_key, gpu_key) in cached_pages {
+        cached.entry(source_key).or_default().push(gpu_key);
+    }
+    page_source_keys
+        .iter()
+        .map(|source_key| cached.get_mut(source_key).and_then(|keys| keys.pop()))
+        .collect()
+}
+
 fn build(
     t: &mut Terrain,
     cx: f32,
@@ -1590,6 +1839,8 @@ fn build(
     // between a crossing that rebuilds a terrain mesh and one that also uploads
     // tens of megabytes of unused atlas.
     skip_local_scenery: bool,
+    local_scenery_hint: u64,
+    local_page_cache_hint: &[(u64, u64)],
 ) -> Result<MeshData, String> {
     if vegetation_authored_mips {
         static WARN: std::sync::Once = std::sync::Once::new();
@@ -1656,38 +1907,45 @@ fn build(
     };
     // The loader stores `grid` cells per block and drops each block's last row
     // and column (the neighbour re-supplies them), so a block's offset-`TILE`
-    // vertex clamps to the last stored cell at the world border.
-    let sample = |cell_x: usize, cell_y: usize| {
-        let x = cell_x.min(t.width - 1);
-        let y = cell_y.min(t.height - 1);
-        (x, y, y * t.width + x)
-    };
+    // vertex clamps to the last stored cell at the world border. The heights
+    // handle is cheap to clone (Arc-backed); each pooled worker owns its reader
+    // so disk-page cursor state is never shared between threads.
+    let levels = std::sync::Arc::new(levels);
+    let terrain_heights = t.heights.clone();
+    let terrain_width = t.width;
+    let terrain_height = t.height;
+    let terrain_spacing = t.grid_spacing;
+
     // `0x77e250`: the resident set follows the window. Blocks that enter are
     // meshed at the level `0x77e360` picked, blocks whose level changed are
-    // re-meshed, and blocks the window leaves release their geometry.
-    let mut terrain_reader = t.heights.reader();
-    let census = residency.update_stitched(
+    // re-meshed, and blocks the window leaves release their geometry. The
+    // persistent stitching pool keeps its worker threads between crossings.
+    let census = residency.update_stitched_parallel(
         &win,
-        |x, y| {
-            (
-                levels.level(x, y),
-                levels.cases[(y - win.y0) * (win.x1 - win.x0) + x - win.x0],
-            )
+        {
+            let levels = std::sync::Arc::clone(&levels);
+            move |x, y| {
+                (
+                    levels.level(x, y),
+                    levels.cases[(y - win.y0) * (win.x1 - win.x0) + x - win.x0],
+                )
+            }
         },
-        |x, y, level| {
-            let cases = levels.cases[(y - win.y0) * (win.x1 - win.x0) + (x - win.x0)];
-            let surface = crate::terrain_lod::block_surface(level, cases);
+        move |x, y, level, cases| {
+            let surface = crate::terrain_lod::block_surface_cached(level, cases);
+            let mut terrain_reader = terrain_heights.reader();
             let mut block_vertices = Vec::with_capacity(surface.grid.len());
             let mut low = [f32::INFINITY; 3];
             let mut high = [f32::NEG_INFINITY; 3];
             for g in &surface.grid {
-                let (cell_x, cell_y, at) =
-                    sample(x * TILE + g[0] as usize, y * TILE + g[1] as usize);
+                let cell_x = (x * TILE + g[0] as usize).min(terrain_width - 1);
+                let cell_y = (y * TILE + g[1] as usize).min(terrain_height - 1);
+                let at = cell_y * terrain_width + cell_x;
                 let (height, n) = terrain_reader.cell(at)?;
                 let pos = [
-                    (cell_x as f32 - t.width as f32 * 0.5) * t.grid_spacing,
+                    (cell_x as f32 - terrain_width as f32 * 0.5) * terrain_spacing,
                     height,
-                    (t.height as f32 * 0.5 - cell_y as f32) * t.grid_spacing,
+                    (terrain_height as f32 * 0.5 - cell_y as f32) * terrain_spacing,
                 ];
                 for axis in 0..3 {
                     low[axis] = low[axis].min(pos[axis]);
@@ -1705,12 +1963,14 @@ fn build(
             }
             Ok((
                 block_vertices,
-                surface.indices,
+                std::sync::Arc::clone(&surface.indices),
                 [low[0], low[1], low[2], high[0], high[1], high[2]],
             ))
         },
     )?;
-    let spans = residency.append(&win, &mut vertices, &mut indices);
+    // Share resident geometry with the renderer. Avoid concatenating every
+    // block into temporary CPU buffers just to upload a few changed slots.
+    let terrain_blocks = residency.snapshot(&win);
     // A channel line, not `eprintln!`: this runs on every block-window crossing,
     // and a synchronous console write per crossing costs more than the append it
     // reports. `TimingLoad` writes it to the log file when the Logging tab has
@@ -1724,7 +1984,7 @@ fn build(
         census.evicted,
         census.remeshed,
         census.triangles,
-        spans.len()
+        terrain_blocks.len()
     );
     let terrain_end = indices.len() as u32;
     // Trees are now entirely GPU-instanced at three runtime-generated LODs.
@@ -1779,6 +2039,10 @@ fn build(
     // than inventing a depth; `density_step` stays the single place that will
     // consume the recovered value.
     let grass_step = crate::grass_wind::density_step(None);
+    // Grass placement heights use the same paged/resident terrain reader as the
+    // terrain mesh builder. The pooled stitching refactor moved that reader into
+    // its worker closure; keep a separate reader for this sequential grass pass.
+    let mut terrain_reader = t.heights.reader();
     for area in &t.grass.areas {
         let half_x = area.width as f32 * area.grid * 0.5;
         let half_z = area.height as f32 * area.grid * 0.5;
@@ -2107,57 +2371,254 @@ fn build(
             t.scenery_residency.distance_culls
         );
     }
-    // Sort largest rectangles first, then use as many atlas pages as needed.
-    // Unlike the legacy 128px atlas, local BMDs keep their source dimensions.
-    let mut requested: HashMap<String, (usize, usize)> = HashMap::new();
-    for &id in &ornament_ids {
-        if let Some(model) = t.objects.get(id) {
+    let local_scenery_key = if skip_local_scenery {
+        0
+    } else {
+        local_scenery_source_key(t, &ornament_ids)
+    };
+    let local_scenery_unchanged =
+        !skip_local_scenery && local_scenery_hint != 0 && local_scenery_hint == local_scenery_key;
+    let mut local_pages = Vec::new();
+    let mut local_page_keys = Vec::new();
+    let mut local_page_source_keys = Vec::new();
+    if !skip_local_scenery && !local_scenery_unchanged {
+        // Sort largest rectangles first, then use as many atlas pages as needed.
+        // Unlike the legacy 128px atlas, local BMDs keep their source dimensions.
+        let mut requested: HashMap<String, (usize, usize)> = HashMap::new();
+        for &id in &ornament_ids {
+            if let Some(model) = t.objects.get(id) {
+                for mesh in &model.meshes {
+                    let key = mesh.texture.to_lowercase();
+                    // A reference the client resolves nowhere is an explicit
+                    // registered row (texture_resolution), not a skipped mesh: give
+                    // it a 1x1 white atlas slot and draw the actual geometry.
+                    let dims = t
+                        .objects
+                        .texture(&key)
+                        .map(|tex| (tex.width, tex.height))
+                        .unwrap_or((1, 1));
+                    requested.insert(key, dims);
+                }
+            }
+        }
+        let mut requested: Vec<_> = requested.into_iter().collect();
+        // Break equal-area ties by texture name as well. A randomized HashMap
+        // iteration order must never change atlas slot assignment: pre-pack reuse
+        // relies on the same inputs producing the same slot layout.
+        requested.sort_by(|(name_a, (wa, ha)), (name_b, (wb, hb))| {
+            let area_a = wa.next_power_of_two().max(TEX) * ha.next_power_of_two().max(TEX);
+            let area_b = wb.next_power_of_two().max(TEX) * hb.next_power_of_two().max(TEX);
+            area_b.cmp(&area_a).then_with(|| name_a.cmp(name_b))
+        });
+        let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> =
+            HashMap::new();
+        let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
+        for (key, (w, h)) in &requested {
+            let mut chosen = None;
+            for (i, (packing, _)) in pages.iter_mut().enumerate() {
+                if let Some(slot) = packing.allocate(*w, *h, 0, false) {
+                    chosen = Some((i, slot));
+                    break;
+                }
+            }
+            let (i, slot) = if let Some(s) = chosen {
+                s
+            } else {
+                let mut packing = crate::texture_atlas::Atlas::new();
+                let slot = packing
+                    .allocate(*w, *h, 0, false)
+                    .ok_or("local scenery texture exceeds maximum atlas size")?;
+                let i = pages.len();
+                pages.push((
+                    packing,
+                    crate::world_objects::Page {
+                        shared_atlas: None,
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        // Grown as rectangles are packed: a page usually uses a
+                        // fraction of the 4096 rows, and every block-window update
+                        // rebuilt these from scratch, so zero-filling all 64 MiB
+                        // per page per rebuild was pure memory traffic.
+                        atlas: Vec::new(),
+                        compressed_atlas: None,
+                        processed: 0,
+                        used_height: 0,
+                        mips: Vec::new(),
+                        placements: Vec::new(),
+                        bounds: Vec::new(),
+                        page_min: [f32::INFINITY; 3],
+                        page_max: [f32::NEG_INFINITY; 3],
+                        page_has_sdr: false,
+                    },
+                ));
+                (i, slot)
+            };
+            pages[i].1.used_height = pages[i].1.used_height.max(slot.y + slot.h);
+            reserve_page_atlas_rows(&mut pages[i].1, slot.y + slot.h);
+            texture_slots.insert(key.clone(), (i, slot));
+        }
+
+        // Compute a stable identity for each atlas page before copying its
+        // texture pixels or expanding any model vertices. Matching pages can
+        // therefore bypass both expensive packing stages, not just the final
+        // GPU upload.
+        let page_source_keys: Vec<u64> = (0..pages.len())
+            .map(|page_index| local_page_source_key(t, &ornament_ids, &texture_slots, page_index))
+            .collect();
+        let page_reuse_keys = match_local_page_cache(&page_source_keys, local_page_cache_hint);
+
+        // Only materialize pixels for pages whose source/layout signature
+        // changed. The old GPU page for a reused key remains the authoritative
+        // atlas and vertex/index payload.
+        for (key, (page_index, slot)) in &texture_slots {
+            if page_reuse_keys[*page_index].is_some() {
+                continue;
+            }
+            let tex = t.objects.texture(key);
+            for py in 0..slot.h {
+                for px in 0..slot.w {
+                    let sample = if let Some(tex) = tex {
+                        tex.sample_rgba(
+                            (px as f32 + 0.5) / slot.w as f32,
+                            (py as f32 + 0.5) / slot.h as f32,
+                        )
+                    } else {
+                        [255, 255, 255, 255]
+                    };
+                    let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
+                    pages[*page_index].1.atlas[o..o + 4].copy_from_slice(&sample);
+                }
+            }
+        }
+
+        let (available, unavailable, first_problems) = t.objects.model_census();
+        crate::diag!(
+            TimingLoad,
+            "Local scenery: {} source-resolution textures in {} GPU pages; {} ornament placement(s) in the map, {} selected here, {} drawable, {} names this client cannot resolve",
+            requested.len(),
+            pages.len(),
+            t.objects.ornaments.len(),
+            ornament_ids.len(),
+            available,
+            unavailable
+        );
+        // Name what is missing. A map whose buildings are absent because its archive
+        // is not indexed, or because every name resolves nowhere, reads exactly like
+        // a map that authors no buildings -- and this line is the difference.
+        for example in first_problems {
+            crate::diag!(TimingLoad, "Local scenery unresolved: {example}");
+        }
+        if !ornament_ids.is_empty() && available == 0 {
+            let line = format!(
+                "{} ornament placements are in view but none of their models resolved: {} distinct names unavailable",
+                ornament_ids.len(),
+                unavailable
+            );
+            crate::diag!(TimingLoad, "Local scenery: {line}");
+            eprintln!("{line}");
+        }
+        for id in ornament_ids {
+            let Some(model) = t.objects.get(id) else {
+                continue;
+            };
+            // EC-BSD +36 flags, recovered at 0x489f0b/0x489f12. Keep them on the
+            // page's index ranges; a hidden placement must not be submitted in a
+            // secondary view just because the page itself is resident.
+            let visibility = Visibility::from_extra(t.objects.ornaments[id].extra);
+            let z = basis(model.direction);
+            let y = basis(model.up);
+            let x = y.cross(z).normalize_or_zero();
             for mesh in &model.meshes {
                 let key = mesh.texture.to_lowercase();
-                // A reference the client resolves nowhere is an explicit
-                // registered row (texture_resolution), not a skipped mesh: give
-                // it a 1x1 white atlas slot and draw the actual geometry.
-                let dims = t
-                    .objects
-                    .texture(&key)
-                    .map(|tex| (tex.width, tex.height))
-                    .unwrap_or((1, 1));
-                requested.insert(key, dims);
+                let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
+                    continue;
+                };
+                if page_reuse_keys[page_id].is_some() {
+                    continue;
+                }
+                // v5 stores the client's no-cull flag in the material; the draw
+                // state (stage, alpha test, culling, kind) comes from one place.
+                let mut kind = match crate::bmd_baked::classify(
+                    mesh.version,
+                    !mesh.texture.trim().is_empty(),
+                    mesh.material.as_ref().is_some_and(|m| m.two_sided),
+                ) {
+                    Ok(state) => state.kind,
+                    Err(e) => {
+                        eprintln!("Skipping unsupported baked mesh {}: {e}", mesh.name);
+                        continue;
+                    }
+                };
+                if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
+                    .is_some_and(|a| a.tc_scroll[1] < 0.0)
+                {
+                    kind += 0.02;
+                }
+                let page = &mut pages[page_id].1;
+                let base = page.vertices.len() as u32;
+                let range_start = page.indices.len() as u32;
+                let ox = slot.x as f32 / ATLAS as f32;
+                let oy = slot.y as f32 / ATLAS as f32;
+                let sx = slot.w as f32 / ATLAS as f32;
+                let sy = slot.h as f32 / ATLAS as f32;
+                for vert in &mesh.vertices {
+                    let p = Vec3::from_array(model.position)
+                        + x * (vert.position[0] * model.scale[0])
+                        + y * (vert.position[1] * model.scale[1])
+                        + z * (vert.position[2] * model.scale[2]);
+                    let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
+                        .normalize_or_zero();
+                    page.vertices.push(Vertex {
+                        pos: p.to_array(),
+                        normal: n.to_array(),
+                        uv: [ox + vert.uv[0] * sx, oy + vert.uv[1] * sy],
+                        color: [ox, oy, sx, sy],
+                        kind,
+                        diffuse: vert.day_diffuse,
+                        night_diffuse: vert.night_diffuse,
+                    });
+                }
+                page.indices
+                    .extend(mesh.indices.iter().map(|n| base + *n as u32));
+                let range_end = page.indices.len() as u32;
+                if range_end > range_start {
+                    page.placements.push(crate::world_objects::PlacementRange {
+                        start: range_start,
+                        end: range_end,
+                        export_id: t.objects.ornaments[id].export_id,
+                        order: 0,
+                        visibility,
+                    });
+                }
             }
         }
-    }
-    let mut requested: Vec<_> = requested.into_iter().collect();
-    requested.sort_by_key(|(_, (w, h))| {
-        std::cmp::Reverse(w.next_power_of_two().max(TEX) * h.next_power_of_two().max(TEX))
-    });
-    let mut texture_slots: HashMap<String, (usize, crate::texture_atlas::Slot)> = HashMap::new();
-    let mut pages: Vec<(crate::texture_atlas::Atlas, crate::world_objects::Page)> = Vec::new();
-    for (key, (w, h)) in &requested {
-        let mut chosen = None;
-        for (i, (packing, _)) in pages.iter_mut().enumerate() {
-            if let Some(slot) = packing.allocate(*w, *h, 0, false) {
-                chosen = Some((i, slot));
-                break;
-            }
+        // One signature per page, in page order: the textures that feed its atlas
+        // rectangles (sorted, because the slot map is unordered) plus the geometry
+        // and submission metadata `Page::finish` froze. The renderer keeps a page
+        // whose signature it already uploaded and re-uploads only the rest, so a
+        // block-window update no longer re-sends every scenery atlas and buffer.
+        let mut page_textures: Vec<Vec<(String, u64)>> = Vec::new();
+        page_textures.resize_with(pages.len(), Vec::new);
+        for (key, (page_index, slot)) in &texture_slots {
+            let mut key_layout = crate::texture_atlas::LayoutKey::new();
+            key_layout.slot(key, *slot);
+            page_textures[*page_index].push((key.clone(), key_layout.value()));
         }
-        let (i, slot) = if let Some(s) = chosen {
-            s
-        } else {
-            let mut packing = crate::texture_atlas::Atlas::new();
-            let slot = packing
-                .allocate(*w, *h, 0, false)
-                .ok_or("local scenery texture exceeds maximum atlas size")?;
-            let i = pages.len();
-            pages.push((
-                packing,
-                crate::world_objects::Page {
+        for list in &mut page_textures {
+            list.sort();
+        }
+        for (index, (_, page)) in pages.into_iter().enumerate() {
+            if let Some(previous_gpu_key) = page_reuse_keys[index] {
+                // Renderer::update matches this placeholder to the old GPU page
+                // by its saved page key and discards the placeholder without
+                // uploading it. Its empty CPU payload keeps the page ordering
+                // stable while avoiding an atlas/mesh allocation.
+                local_page_keys.push(previous_gpu_key);
+                local_page_source_keys.push(page_source_keys[index]);
+                local_pages.push(crate::world_objects::Page {
                     shared_atlas: None,
                     vertices: Vec::new(),
                     indices: Vec::new(),
-                    // Grown as rectangles are packed: a page usually uses a
-                    // fraction of the 4096 rows, and every block-window update
-                    // rebuilt these from scratch, so zero-filling all 64 MiB
-                    // per page per rebuild was pure memory traffic.
                     atlas: Vec::new(),
                     compressed_atlas: None,
                     processed: 0,
@@ -2168,151 +2629,22 @@ fn build(
                     page_min: [f32::INFINITY; 3],
                     page_max: [f32::NEG_INFINITY; 3],
                     page_has_sdr: false,
-                },
-            ));
-            (i, slot)
-        };
-        pages[i].1.used_height = pages[i].1.used_height.max(slot.y + slot.h);
-        reserve_page_atlas_rows(&mut pages[i].1, slot.y + slot.h);
-        let tex = t.objects.texture(key);
-        for py in 0..slot.h {
-            for px in 0..slot.w {
-                let sample = if let Some(tex) = tex {
-                    tex.sample_rgba(
-                        (px as f32 + 0.5) / slot.w as f32,
-                        (py as f32 + 0.5) / slot.h as f32,
-                    )
-                } else {
-                    [255, 255, 255, 255]
-                };
-                let o = ((slot.y + py) * ATLAS + slot.x + px) * 4;
-                pages[i].1.atlas[o..o + 4].copy_from_slice(&sample);
-            }
-        }
-        texture_slots.insert(key.clone(), (i, slot));
-    }
-    let (available, unavailable, first_problems) = t.objects.model_census();
-    crate::diag!(
-        TimingLoad,
-        "Local scenery: {} source-resolution textures in {} GPU pages; {} ornament placement(s) in the map, {} selected here, {} drawable, {} names this client cannot resolve",
-        requested.len(),
-        pages.len(),
-        t.objects.ornaments.len(),
-        ornament_ids.len(),
-        available,
-        unavailable
-    );
-    // Name what is missing. A map whose buildings are absent because its archive
-    // is not indexed, or because every name resolves nowhere, reads exactly like
-    // a map that authors no buildings -- and this line is the difference.
-    for example in first_problems {
-        crate::diag!(TimingLoad, "Local scenery unresolved: {example}");
-    }
-    if !ornament_ids.is_empty() && available == 0 {
-        let line = format!(
-            "{} ornament placements are in view but none of their models resolved: {} distinct names unavailable",
-            ornament_ids.len(),
-            unavailable
-        );
-        crate::diag!(TimingLoad, "Local scenery: {line}");
-        eprintln!("{line}");
-    }
-    for id in ornament_ids {
-        let Some(model) = t.objects.get(id) else {
-            continue;
-        };
-        // EC-BSD +36 flags, recovered at 0x489f0b/0x489f12. Keep them on the
-        // page's index ranges; a hidden placement must not be submitted in a
-        // secondary view just because the page itself is resident.
-        let visibility = Visibility::from_extra(t.objects.ornaments[id].extra);
-        let z = basis(model.direction);
-        let y = basis(model.up);
-        let x = y.cross(z).normalize_or_zero();
-        for mesh in &model.meshes {
-            let key = mesh.texture.to_lowercase();
-            let Some((page_id, slot)) = texture_slots.get(&key).copied() else {
+                });
                 continue;
-            };
-            // v5 stores the client's no-cull flag in the material; the draw
-            // state (stage, alpha test, culling, kind) comes from one place.
-            let mut kind = match crate::bmd_baked::classify(
-                mesh.version,
-                !mesh.texture.trim().is_empty(),
-                mesh.material.as_ref().is_some_and(|m| m.two_sided),
-            ) {
-                Ok(state) => state.kind,
-                Err(e) => {
-                    eprintln!("Skipping unsupported baked mesh {}: {e}", mesh.name);
-                    continue;
-                }
-            };
-            if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
-                .is_some_and(|a| a.tc_scroll[1] < 0.0)
-            {
-                kind += 0.02;
             }
-            let page = &mut pages[page_id].1;
-            let base = page.vertices.len() as u32;
-            let range_start = page.indices.len() as u32;
-            let ox = slot.x as f32 / ATLAS as f32;
-            let oy = slot.y as f32 / ATLAS as f32;
-            let sx = slot.w as f32 / ATLAS as f32;
-            let sy = slot.h as f32 / ATLAS as f32;
-            for vert in &mesh.vertices {
-                let p = Vec3::from_array(model.position)
-                    + x * (vert.position[0] * model.scale[0])
-                    + y * (vert.position[1] * model.scale[1])
-                    + z * (vert.position[2] * model.scale[2]);
-                let n = (x * vert.normal[0] + y * vert.normal[1] + z * vert.normal[2])
-                    .normalize_or_zero();
-                page.vertices.push(Vertex {
-                    pos: p.to_array(),
-                    normal: n.to_array(),
-                    uv: [ox + vert.uv[0] * sx, oy + vert.uv[1] * sy],
-                    color: [ox, oy, sx, sy],
-                    kind,
-                    diffuse: vert.day_diffuse,
-                    night_diffuse: vert.night_diffuse,
-                });
+            let page = page.finish();
+            if page.indices.is_empty() {
+                continue;
             }
-            page.indices
-                .extend(mesh.indices.iter().map(|n| base + *n as u32));
-            let range_end = page.indices.len() as u32;
-            if range_end > range_start {
-                page.placements.push(crate::world_objects::PlacementRange {
-                    start: range_start,
-                    end: range_end,
-                    export_id: t.objects.ornaments[id].export_id,
-                    order: 0,
-                    visibility,
-                });
-            }
+            local_page_keys.push(local_page_key(&page, &page_textures[index]));
+            local_page_source_keys.push(page_source_keys[index]);
+            local_pages.push(page);
         }
-    }
-    // One signature per page, in page order: the textures that feed its atlas
-    // rectangles (sorted, because the slot map is unordered) plus the geometry
-    // and submission metadata `Page::finish` froze. The renderer keeps a page
-    // whose signature it already uploaded and re-uploads only the rest, so a
-    // block-window update no longer re-sends every scenery atlas and buffer.
-    let mut page_textures: Vec<Vec<(String, u64)>> = Vec::new();
-    page_textures.resize_with(pages.len(), Vec::new);
-    for (key, (page_index, slot)) in &texture_slots {
-        let mut key_layout = crate::texture_atlas::LayoutKey::new();
-        key_layout.slot(key, *slot);
-        page_textures[*page_index].push((key.clone(), key_layout.value()));
-    }
-    for list in &mut page_textures {
-        list.sort();
-    }
-    let mut local_pages = Vec::with_capacity(pages.len());
-    let mut local_page_keys = Vec::with_capacity(pages.len());
-    for (index, (_, page)) in pages.into_iter().enumerate() {
-        let page = page.finish();
-        if page.indices.is_empty() {
-            continue;
-        }
-        local_page_keys.push(local_page_key(&page, &page_textures[index]));
-        local_pages.push(page);
+    } else if local_scenery_unchanged {
+        crate::diag!(
+            TimingLoad,
+            "Local scenery: source key unchanged; skipped texture packing and mesh expansion"
+        );
     }
     // Keep opaque indices separate so water can sample reflected/refracted scene passes.
     let water_start = indices.len() as u32;
@@ -2515,11 +2847,14 @@ fn build(
         grass_atlas_key,
         grass_atlas_changed,
         local_page_keys,
+        local_page_source_keys,
+        local_scenery_key,
+        local_scenery_unchanged,
         center: (bx, by),
         tree_center: (cx, cz),
         detail,
         lod: lod_state,
-        spans,
+        terrain_blocks,
         terrain_end,
         object_start,
         water_start,
@@ -2581,6 +2916,31 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
 @fragment fn fs(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 @fragment fn fs_sdr(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if !sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 "#;
+/// Device-lifetime resources shared by map-specific renderer instances. Keeping
+/// these behind an Arc lets an in-process world replacement rebuild its
+/// scene buffers and targets without recompiling the core world pipelines.
+struct RendererShared {
+    format: wgpu::TextureFormat,
+    sampler: std::sync::Arc<wgpu::Sampler>,
+    layout: std::sync::Arc<wgpu::BindGroupLayout>,
+    pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    scenery_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    sdr_blend_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
+    /// Device-owned upload buffer reused by every map-specific TerrainGpu.
+    terrain_stager: std::sync::Arc<std::sync::Mutex<crate::terrain_upload::TextureStager>>,
+    /// Weak content-addressed model textures reused while the previous map
+    /// renderer is still alive during a replacement build.
+    model_texture_pool: std::sync::Arc<crate::world_models_gpu::TexturePool>,
+    /// Open models.pck directory and handles retained for the client session.
+    model_archive_pool: std::sync::Arc<crate::world_models_gpu::ModelArchivePool>,
+    /// Bounded local scenery atlas free-list shared across map renderers.
+    local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
+    /// Device-lifetime terrain material layouts and shader pipelines.
+    terrain_pipelines: std::sync::Arc<crate::terrain_gpu::TerrainGpuShared>,
+    /// Device-lifetime water layouts and pipelines; screen targets remain map-specific.
+    water_pipelines: std::sync::Arc<crate::water_gpu::WaterGpuShared>,
+}
+
 struct Renderer {
     /// Optional add-ons; default-disabled and absent from headless previews.
     modules: crate::modules::Modules,
@@ -2638,13 +2998,13 @@ struct Renderer {
     raywatcher_overrides: crate::modules::raywatcher::frame::RasterOverrides,
     module_format: wgpu::TextureFormat,
     models: Option<crate::world_models_gpu::World>,
+    /// GPU model/effect setup runs after the terrain renderer has produced its first frame.
+    models_init: Option<std::sync::mpsc::Receiver<crate::world_models_gpu::World>>,
     model_lights: std::sync::Arc<crate::scene_lights::SceneLights>,
     model_scene: std::sync::Arc<crate::scene::Scene>,
     device: std::sync::Arc<wgpu::Device>,
-    queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    scenery_pipeline: wgpu::RenderPipeline,
-    sdr_blend_pipeline: wgpu::RenderPipeline,
+    queue: std::sync::Arc<wgpu::Queue>,
+    shared: std::sync::Arc<RendererShared>,
     terrain_gpu: crate::terrain_gpu::TerrainGpu,
     sky: crate::sky_gpu::SkyGpu,
     weather: crate::weather_gpu::WeatherGpu,
@@ -2657,7 +3017,12 @@ struct Renderer {
     lod: LodState,
     /// Resident terrain blocks (`0x77e250`) and the runs submitted last frame.
     spans: Vec<crate::terrain_residency::Span>,
+    /// Last main-view matrix, restored after minimap/reflection views overwrite
+    /// the shared indirect command buffer.
+    main_view_matrix: Mat4,
     terrain_runs: Vec<(u32, u32)>,
+    /// Every resident near block, used by the full-world minimap view.
+    full_terrain_runs: Vec<(u32, u32)>,
     far_terrain_runs: Vec<(u32, u32)>,
     /// Visible runs for the water reflection's mirrored view. The mirror plane
     /// changes per water height, so this is rebuilt for each reflected submit.
@@ -2684,9 +3049,16 @@ struct Renderer {
     post: crate::post_gpu::PostGpu,
     object_start: u32,
     local_pages: Vec<crate::world_objects::GpuPage>,
+    /// Bounded pool of detached local-scene atlas textures for later page uploads.
+    local_atlas_pool: std::sync::Arc<std::sync::Mutex<crate::world_objects::AtlasPagePool>>,
     /// Layout signature of each element of `local_pages`, so an update can keep
     /// the pages whose content did not change instead of re-uploading them.
     local_page_keys: Vec<u64>,
+    /// Per-page signatures calculated before packing the source textures/meshes.
+    local_page_source_keys: Vec<u64>,
+    /// Pre-pack key for the current local scenery GPU pages (zero when whole-world
+    /// pages own the scenery or no local pages are resident).
+    local_scenery_key: u64,
     world_pages: Vec<crate::world_objects::GpuPage>,
     /// Whole-world page commands, one list per view slot (`GpuPage::world_view_slot`).
     world_draw_cmds: [crate::world_objects::WorldDrawList; crate::world_objects::WORLD_VIEWS],
@@ -2695,8 +3067,6 @@ struct Renderer {
     /// preload owns it. Unlike `world_done` this describes the *mesh*, so the
     /// streamer and the renderer can agree on what a rebuild should contain.
     local_scenery_skipped: bool,
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     water_start: u32,
     water_batches: Vec<WaterBatch>,
     visible_water_batches: Vec<WaterBatch>,
@@ -2930,6 +3300,34 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.post.resize(&renderer.device, w, h);
 }
 impl Renderer {
+    /// Rebuild map-specific GPU state while retaining the device, queue,
+    /// core pipelines, bind-group layout and sampler. The caller supplies a
+    /// fully prepared replacement terrain/mesh after its background load ends.
+    #[allow(dead_code)]
+    fn rebuild_for_world(
+        &mut self,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mesh: MeshData,
+        terrain: &mut Terrain,
+        vegetation_authored_mips: bool,
+    ) -> Result<(), String> {
+        let replacement = Self::new(
+            std::sync::Arc::clone(&self.device),
+            std::sync::Arc::clone(&self.queue),
+            format,
+            width,
+            height,
+            mesh,
+            terrain,
+            vegetation_authored_mips,
+            Some(std::sync::Arc::clone(&self.shared)),
+        )?;
+        *self = replacement;
+        Ok(())
+    }
+
     fn resident_bounds(&self) -> Option<[f32; 4]> {
         let win = self.lod.window;
         self.detail.terrain_cutoff.then(|| {
@@ -2942,16 +3340,43 @@ impl Renderer {
             )
         })
     }
+    fn poll_world_models(&mut self) -> bool {
+        let Some(receiver) = self.models_init.take() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(world) => {
+                self.models = Some(world);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.models_init = Some(receiver);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                eprintln!("World model GPU initialization worker disconnected before publishing its result");
+                false
+            }
+        }
+    }
+
     fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
         format: wgpu::TextureFormat,
         w: u32,
         h: u32,
         mut m: MeshData,
         t: &mut Terrain,
         vegetation_authored_mips: bool,
+        shared: Option<std::sync::Arc<RendererShared>>,
     ) -> Result<Self, String> {
+        if shared
+            .as_ref()
+            .is_some_and(|resources| resources.format != format)
+        {
+            return Err("cannot reuse renderer resources with a different surface format".into());
+        }
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("camera"),
@@ -3021,44 +3446,54 @@ impl Renderer {
             crate::mem_stats::Category::Other,
         );
         let view = atlas.create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 16,
-            ..Default::default()
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("world bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+        let (sampler, layout) = if let Some(resources) = shared.as_ref() {
+            (
+                std::sync::Arc::clone(&resources.sampler),
+                std::sync::Arc::clone(&resources.layout),
+            )
+        } else {
+            let sampler = std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                anisotropy_clamp: 16,
+                ..Default::default()
+            }));
+            let layout = std::sync::Arc::new(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("world bindings"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+            ));
+            (sampler, layout)
+        };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout,
@@ -3111,8 +3546,18 @@ impl Renderer {
                 }
             }
         });
-        let water =
-            crate::water_gpu::WaterGpu::new(&device, &queue, format, w, h, &t.water_normals);
+        let water = crate::water_gpu::WaterGpu::new_for_map_with_shared(
+            &device,
+            &queue,
+            format,
+            w,
+            h,
+            &t.water_normals,
+            true,
+            shared
+                .as_ref()
+                .map(|resources| std::sync::Arc::clone(&resources.water_pipelines)),
+        );
         let simple_water = crate::simple_water_gpu::SimpleWaterGpu::new(
             &device,
             &queue,
@@ -3164,7 +3609,15 @@ impl Renderer {
             .terrain_upload
             .take()
             .ok_or("initial terrain upload missing")?;
-        let terrain_gpu = crate::terrain_gpu::TerrainGpu::new(
+        let terrain_stager = shared
+            .as_ref()
+            .map(|resources| std::sync::Arc::clone(&resources.terrain_stager))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::terrain_upload::TextureStager::new(&device),
+                ))
+            });
+        let mut terrain_gpu = crate::terrain_gpu::TerrainGpu::new(
             &device,
             &queue,
             format,
@@ -3172,7 +3625,19 @@ impl Renderer {
             &terrain_upload,
             &uniform,
             &reflected_uniform,
+            std::sync::Arc::clone(&terrain_stager),
+            shared
+                .as_ref()
+                .map(|resources| std::sync::Arc::clone(&resources.terrain_pipelines)),
         )?;
+        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) =
+            terrain_gpu.update_block_arena(&device, &queue, &m.terrain_blocks)?;
+        crate::diag!(
+            TimingLoad,
+            "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
+            terrain_blocks_kept,
+            terrain_blocks_uploaded
+        );
         // Material masks and DDS buffers are no longer needed once uploaded.
         // Flush staging before adding native-size scenery pages to cap peak memory.
         drop(terrain_upload);
@@ -3180,174 +3645,212 @@ impl Renderer {
         t.heights.trim();
         queue.submit(std::iter::empty());
         device.poll(wgpu::Maintain::Wait);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        // Static scenery shares the client's single depth buffer with the
-        // terrain, which is submitted first (`terrain_end..local_end`). Under
-        // the reversed projection the client's fixed-point `LESSEQUAL` test
-        // becomes `Greater`/`GreaterEqual`, and the tie rule matters: a
-        // duplicate baked triangle submitted after an identical one must win,
-        // exactly as a second draw at equal depth passes `LESSEQUAL`. Nothing
-        // in the baked path changes `ZFUNC` or `ZBIAS` (the only `ZBIAS` writes
-        // are the effect path's 2/0 pair at 0x417453 and 0x417471). Only the
-        // comparand differs from `pipeline`; the shader and layout are the same.
-        let scenery_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scenery GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // Baked scenery is an alpha-test cutout, not a blend. The
-                    // 1.4.2 client enables `ALPHABLENDENABLE(1)` in all four
-                    // scenery passes (`0x42b5a5`, `0x42bc17`, `0x42c32e`,
-                    // `0x42c650`) and leaves `ZWRITEENABLE` on, so in the
-                    // client an alpha-0 texel still occupies the depth buffer.
-                    // Reproducing that here broke the viewer: the water pass is
-                    // depth-tested against this buffer, so a transparent lily
-                    // pad card occluded water as a solid square, and a canopy
-                    // card hid the canopy behind it through its transparent
-                    // gaps. The shared shader discards texels below the cutout
-                    // threshold (`tex.a < …`) so they write neither colour nor
-                    // depth; survivors are opaque and write depth as before.
-                    // Keeping a blend here would write depth for the surviving
-                    // partial-alpha texels against the pre-water colour, so the
-                    // pass stays unblended (as it was before the blend change).
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
-        });
-        // The client's baked-water law, for the one band the cutout above
-        // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
-        // scripts `瀑布`, `瀑布细长`, `青云山小瀑布`, `岩浆`, kind 2.02/2.12)
-        // are `ALPHABLENDENABLE(1)` with `SRCALPHA`/`INVSRCALPHA` and surface
-        // alpha `texture.a * diffuse.a` in the client (bmd_baked.rs header,
-        // `0x7a9785` `ALPHAOP(4)` = `MODULATE`), so their translucent texels
-        // show the scene through the sheet. The shared cutout draws them
-        // opaque instead — the reported "waterfalls are a white plain texture
-        // with no transparency". This pipeline draws JUST that band (the
-        // `fs_sdr` entry discards every other kind) with the client's blend,
-        // after the whole scenery range has finished. Depth write is off
-        // here: the client leaves `ZWRITEENABLE` on and gets away with it by
-        // mesh order, but this pass runs last, and a depth-writing translucent
-        // card is exactly the lily-pad/canopy failure the cutout exists to
-        // avoid (see the `scenery_pipeline` note). Depth *test* is unchanged,
-        // so nearer geometry still occludes the sheet.
-        let sdr_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sdr blend GPU pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &ATTR,
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_sdr",
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
+        let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
+            shared.as_ref()
+        {
+            (
+                std::sync::Arc::clone(&resources.pipeline),
+                std::sync::Arc::clone(&resources.scenery_pipeline),
+                std::sync::Arc::clone(&resources.sdr_blend_pipeline),
+            )
+        } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("world WGSL"),
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world GPU pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Greater,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            // Static scenery shares the client's single depth buffer with the
+            // terrain, which is submitted first (`terrain_end..local_end`). Under
+            // the reversed projection the client's fixed-point `LESSEQUAL` test
+            // becomes `Greater`/`GreaterEqual`, and the tie rule matters: a
+            // duplicate baked triangle submitted after an identical one must win,
+            // exactly as a second draw at equal depth passes `LESSEQUAL`. Nothing
+            // in the baked path changes `ZFUNC` or `ZBIAS` (the only `ZBIAS` writes
+            // are the effect path's 2/0 pair at 0x417453 and 0x417471). Only the
+            // comparand differs from `pipeline`; the shader and layout are the same.
+            let scenery_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scenery GPU pipeline"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs",
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &ATTR,
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        // Baked scenery is an alpha-test cutout, not a blend. The
+                        // 1.4.2 client enables `ALPHABLENDENABLE(1)` in all four
+                        // scenery passes (`0x42b5a5`, `0x42bc17`, `0x42c32e`,
+                        // `0x42c650`) and leaves `ZWRITEENABLE` on, so in the
+                        // client an alpha-0 texel still occupies the depth buffer.
+                        // Reproducing that here broke the viewer: the water pass is
+                        // depth-tested against this buffer, so a transparent lily
+                        // pad card occluded water as a solid square, and a canopy
+                        // card hid the canopy behind it through its transparent
+                        // gaps. The shared shader discards texels below the cutout
+                        // threshold (`tex.a < …`) so they write neither colour nor
+                        // depth; survivors are opaque and write depth as before.
+                        // Keeping a blend here would write depth for the surviving
+                        // partial-alpha texels against the pre-water colour, so the
+                        // pass stays unblended (as it was before the blend change).
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+            });
+            // The client's baked-water law, for the one band the cutout above
+            // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
+            // scripts `瀑布`, `瀑布细长`, `青云山小瀑布`, `岩浆`, kind 2.02/2.12)
+            // are `ALPHABLENDENABLE(1)` with `SRCALPHA`/`INVSRCALPHA` and surface
+            // alpha `texture.a * diffuse.a` in the client (bmd_baked.rs header,
+            // `0x7a9785` `ALPHAOP(4)` = `MODULATE`), so their translucent texels
+            // show the scene through the sheet. The shared cutout draws them
+            // opaque instead — the reported "waterfalls are a white plain texture
+            // with no transparency". This pipeline draws JUST that band (the
+            // `fs_sdr` entry discards every other kind) with the client's blend,
+            // after the whole scenery range has finished. Depth write is off
+            // here: the client leaves `ZWRITEENABLE` on and gets away with it by
+            // mesh order, but this pass runs last, and a depth-writing translucent
+            // card is exactly the lily-pad/canopy failure the cutout exists to
+            // avoid (see the `scenery_pipeline` note). Depth *test* is unchanged,
+            // so nearer geometry still occludes the sheet.
+            let sdr_blend_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("sdr blend GPU pipeline"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: "vs",
+                        buffers: &[wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &ATTR,
+                        }],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: "fs_sdr",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview: None,
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: false,
+                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview: None,
+                });
+            (
+                std::sync::Arc::new(pipeline),
+                std::sync::Arc::new(scenery_pipeline),
+                std::sync::Arc::new(sdr_blend_pipeline),
+            )
+        };
+        let shared = shared.unwrap_or_else(|| {
+            std::sync::Arc::new(RendererShared {
+                format,
+                sampler: std::sync::Arc::clone(&sampler),
+                layout: std::sync::Arc::clone(&layout),
+                pipeline: std::sync::Arc::clone(&pipeline),
+                scenery_pipeline: std::sync::Arc::clone(&scenery_pipeline),
+                sdr_blend_pipeline: std::sync::Arc::clone(&sdr_blend_pipeline),
+                terrain_stager: std::sync::Arc::clone(&terrain_stager),
+                model_texture_pool: std::sync::Arc::new(
+                    crate::world_models_gpu::TexturePool::default(),
+                ),
+                model_archive_pool: std::sync::Arc::new(
+                    crate::world_models_gpu::ModelArchivePool::default(),
+                ),
+                local_atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::world_objects::AtlasPagePool::default(),
+                )),
+                terrain_pipelines: terrain_gpu.shared_pipelines(),
+                water_pipelines: water.shared_pipelines(),
+            })
         });
-        // Sized once and kept: a block-window update rewrites the same geometry
-        // through `queue.write_buffer` and only reallocates when the mesh grows.
+        // Only non-terrain geometry (such as streamed water) lives in these
+        // buffers. Terrain blocks upload directly from snapshots into the arena.
         let vertex_capacity =
             world_buffer_capacity(m.vertices.len(), std::mem::size_of::<Vertex>());
         let vertex = crate::mem_stats::TrackedGpuBuffer::new(
@@ -3359,6 +3862,9 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
+        // Terrain vertices live in the persistent per-block arena. The shared
+        // world buffer starts at the first non-terrain vertex and is only written
+        // for scenery/water, leaving its unused terrain prefix untouched.
         if !m.vertices.is_empty() {
             queue.write_buffer(&vertex, 0, bytemuck::cast_slice(&m.vertices));
         }
@@ -3372,8 +3878,12 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
-        if !m.indices.is_empty() {
-            queue.write_buffer(&index, 0, bytemuck::cast_slice(&m.indices));
+        if (m.terrain_end as usize) < m.indices.len() {
+            queue.write_buffer(
+                &index,
+                m.terrain_end as u64 * std::mem::size_of::<u32>() as u64,
+                bytemuck::cast_slice(&m.indices[m.terrain_end as usize..]),
+            );
         }
         let count = m.indices.len() as u32;
         if m.grass_atlas_changed {
@@ -3393,11 +3903,16 @@ impl Renderer {
             object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
         let local_page_keys = m.local_page_keys;
+        let local_page_source_keys = m.local_page_source_keys;
+        let local_atlas_pool = std::sync::Arc::clone(&shared.local_atlas_pool);
+        let mut atlas_pool = local_atlas_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let local_pages = m
             .local_pages
             .into_iter()
             .map(|page| {
-                let mut uploaded = crate::world_objects::GpuPage::upload(
+                let mut uploaded = crate::world_objects::GpuPage::upload_reusing(
                     &device,
                     &queue,
                     &layout,
@@ -3405,11 +3920,13 @@ impl Renderer {
                     &uniform,
                     &reflected_uniform,
                     page,
+                    &mut atlas_pool,
                 );
                 uploaded.release_cpu_sources();
                 uploaded
             })
             .collect();
+        drop(atlas_pool);
         // The verified ordinary world queue is enabled by default. Unsupported
         // material/effect paths remain explicit instance failures, not stand-ins.
         // The world's effects must not depend on the map placing an EC model.
@@ -3418,41 +3935,84 @@ impl Renderer {
         // model assets. Only the opt-out and a genuinely missing archive decide
         // whether the object is built; the model queue inside it is skipped
         // lazily when there are no instances.
-        let models = if std::env::var_os("PW_DISABLE_WORLD_MODELS").is_none() {
-            let assets = std::mem::take(&mut t.models);
-            // `models.pck` holds the model textures; the effect roots come from
-            // `gfx.pck` below. A map that ships no EC model still gets its
-            // effects, so a missing model archive costs the model queue and
-            // never the waterfalls.
-            let mut world =
-                match crate::world_models_gpu::World::new(&device, format, assets, &t.element) {
-                    Ok(world) => world,
-                    Err(error) => {
-                        eprintln!("World models unavailable ({error}); world effects continue");
-                        crate::world_models_gpu::World::without_models(&device, format)
+        // Model geometry and the authored effect graph are optional for the
+        // first visible terrain frame. Build them on a worker and publish them
+        // into this renderer when ready; the terrain, water, sky and tree passes
+        // can be drawn while potentially large models.pck dependencies upload.
+        let models_init = if std::env::var_os("PW_DISABLE_WORLD_MODELS").is_none() {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let model_device = std::sync::Arc::clone(&device);
+            let model_format = format;
+            let model_element = t.element.clone();
+            let model_scene = std::sync::Arc::clone(&t.scene);
+            let texture_pool = std::sync::Arc::clone(&shared.model_texture_pool);
+            let archive_pool = std::sync::Arc::clone(&shared.model_archive_pool);
+            std::thread::Builder::new()
+                .name("world-model-gpu-init".into())
+                .spawn(move || {
+                    // Parse the EC model/skin/skeleton dependencies on this
+                    // same worker as their GPU uploads. They are optional for
+                    // the first terrain frame, so they must not hold up the
+                    // main map-preparation thread either.
+                    let placements: Vec<_> = model_scene
+                        .blocks
+                        .iter()
+                        .flat_map(|block| block.models.iter().cloned())
+                        .collect();
+                    let model_assets = match crate::world_models::Assets::open(
+                        &model_element,
+                        placements.clone(),
+                    ) {
+                        Ok(assets) => assets,
+                        Err(error) => {
+                            eprintln!("World model asset preparation failed: {error}");
+                            crate::world_models::Assets::load_with(
+                                placements,
+                                |_| Err(error.clone()),
+                            )
+                        }
+                    };
+                    eprintln!(
+                        "Prepared {} EC model assets for {} placements; {} unloaded",
+                        model_assets.assets.len(),
+                        model_assets.instances.len(),
+                        model_assets.unloaded.len()
+                    );
+                    for failure in &model_assets.failures {
+                        eprintln!("EC model dependency: {failure}");
                     }
-                };
-            // Actual world effect owners: the ECWLD placements and the hook-free
-            // ECM EventType-100 roots publish into the same scene-light grid the
-            // receiving models query, and the same owners now play their animated
-            // roots — the waterfalls, torch fire, mist and glows the map authors —
-            // into the world pass. A missing archive is a reported failure, not a
-            // silent removal of either half.
-            match world.attach_gfx_archive(&t.element) {
-                Ok(()) => {}
-                Err(e) => eprintln!("World FX light roots unavailable: {e}"),
-            }
-            // A placement the reader or the owner queue rejects is a reported
-            // absence on the status line, not a refused world.
-            let effects = world.install_scene_effects(&t.scene);
-            let events = world.install_model_events();
-            eprintln!(
-                "Installed {effects} scene effects and {events} model events (light producers and animated roots)"
-            );
-            for failure in world.gfx_failures() {
-                eprintln!("FX light: {failure}");
-            }
-            Some(world)
+                    let mut world = match crate::world_models_gpu::World::new_with_resources(
+                        &model_device,
+                        model_format,
+                        model_assets,
+                        &model_element,
+                        texture_pool,
+                        archive_pool,
+                    ) {
+                        Ok(world) => world,
+                        Err(error) => {
+                            eprintln!("World models unavailable ({error}); world effects continue");
+                            crate::world_models_gpu::World::without_models(
+                                &model_device,
+                                model_format,
+                            )
+                        }
+                    };
+                    if let Err(error) = world.attach_gfx_archive(&model_element) {
+                        eprintln!("World FX light roots unavailable: {error}");
+                    }
+                    let effects = world.install_scene_effects(&model_scene);
+                    let events = world.install_model_events();
+                    eprintln!(
+                        "Installed {effects} scene effects and {events} model events (light producers and animated roots)"
+                    );
+                    for failure in world.gfx_failures() {
+                        eprintln!("FX light: {failure}");
+                    }
+                    let _ = sender.send(world);
+                })
+                .map_err(|error| format!("could not start world model GPU worker: {error}"))?;
+            Some(receiver)
         } else {
             None
         };
@@ -3490,7 +4050,8 @@ impl Renderer {
             raywatcher_hw_probe_init: None,
             raywatcher_overrides: crate::modules::raywatcher::frame::RasterOverrides::NONE,
             module_format: format.remove_srgb_suffix(),
-            models,
+            models: None,
+            models_init,
             model_lights: t.scene_lights.clone(),
             model_scene: t.scene.clone(),
             terrain_gpu,
@@ -3505,11 +4066,9 @@ impl Renderer {
             world_width: t.width,
             world_height: t.height,
             world_spacing: t.grid_spacing,
-            device: std::sync::Arc::new(device),
+            device,
             queue,
-            pipeline,
-            scenery_pipeline,
-            sdr_blend_pipeline,
+            shared,
             uniform,
             reflected_uniform,
             bind,
@@ -3520,15 +4079,16 @@ impl Renderer {
             shore,
             object_start: m.object_start,
             local_pages,
+            local_atlas_pool,
             local_page_keys,
+            local_page_source_keys,
+            local_scenery_key: m.local_scenery_key,
             world_pages: Vec::new(),
             world_draw_cmds: std::array::from_fn(|_| {
                 crate::world_objects::WorldDrawList::default()
             }),
             world_done: false,
             local_scenery_skipped: m.local_scenery_skipped,
-            layout,
-            sampler,
             water_start: m.water_start,
             water_batches: m.water_batches,
             visible_water_batches: Vec::new(),
@@ -3564,8 +4124,10 @@ impl Renderer {
             object_coverage_view,
             center: m.center,
             lod: m.lod,
-            spans: m.spans,
+            spans,
+            main_view_matrix: Mat4::IDENTITY,
             terrain_runs: Vec::new(),
+            full_terrain_runs: Vec::new(),
             far_terrain_runs: Vec::new(),
             reflected_terrain_runs: Vec::new(),
             reflected_far_runs: Vec::new(),
@@ -4068,42 +4630,78 @@ impl Renderer {
             )?;
             upload.materials.release_gpu_source();
         }
+        let (terrain_blocks_kept, terrain_blocks_uploaded, spans) = self
+            .terrain_gpu
+            .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
+        crate::diag!(
+            TimingLoad,
+            "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
+            terrain_blocks_kept,
+            terrain_blocks_uploaded
+        );
         self.grass.update(&self.device, &self.queue, m.grass);
-        // A streamed scenery page is a deterministic function of the textures it
-        // packs and the ornaments it places, so most pages of a crossing are the
-        // pages the renderer already holds. Reusing them saves a 4096² atlas
-        // upload, eight mip uploads and the page's vertex and index buffers —
-        // the world-object half of the hitch at every block boundary.
-        let keys = std::mem::take(&mut m.local_page_keys);
-        let previous: Vec<crate::world_objects::GpuPage> = std::mem::take(&mut self.local_pages);
-        let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> = HashMap::new();
-        for (key, page) in self.local_page_keys.drain(..).zip(previous) {
-            reused.entry(key).or_default().push(page);
-        }
-        let mut local_pages = Vec::with_capacity(m.local_pages.len());
+        // A pre-pack source key lets unchanged local scenery bypass atlas
+        // allocation, pixel copies and world-space mesh expansion entirely.
+        // When it changes, retain the per-page key fallback so partial page
+        // overlap still reuses the GPU resources it can.
         let mut kept_pages = 0usize;
-        for (page, &key) in m.local_pages.into_iter().zip(keys.iter()) {
-            let kept = reused.get_mut(&key).and_then(|pages| pages.pop());
-            local_pages.push(match kept {
-                Some(page) => {
-                    kept_pages += 1;
-                    page
+        let mut uploaded_pages = 0usize;
+        if m.local_scenery_unchanged {
+            kept_pages = self.local_pages.len();
+        } else {
+            let keys = std::mem::take(&mut m.local_page_keys);
+            let previous: Vec<crate::world_objects::GpuPage> =
+                std::mem::take(&mut self.local_pages);
+            let mut reused: HashMap<u64, Vec<crate::world_objects::GpuPage>> = HashMap::new();
+            for (key, page) in self.local_page_keys.drain(..).zip(previous) {
+                reused.entry(key).or_default().push(page);
+            }
+            let mut local_pages: Vec<Option<crate::world_objects::GpuPage>> =
+                (0..m.local_pages.len()).map(|_| None).collect();
+            let mut pending_uploads = Vec::new();
+            for (index, (page, &key)) in m.local_pages.into_iter().zip(keys.iter()).enumerate() {
+                match reused.get_mut(&key).and_then(|pages| pages.pop()) {
+                    Some(page) => {
+                        kept_pages += 1;
+                        local_pages[index] = Some(page);
+                    }
+                    None => pending_uploads.push((index, page)),
                 }
-                None => crate::world_objects::GpuPage::upload(
+            }
+            // The free-list is shared with the old/new renderer during an in-process
+            // swap. Hold it only for this bounded page replacement batch.
+            let mut atlas_pool = self
+                .local_atlas_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for page in reused.into_values().flatten() {
+                atlas_pool.recycle(page);
+            }
+            for (index, page) in pending_uploads {
+                uploaded_pages += 1;
+                local_pages[index] = Some(crate::world_objects::GpuPage::upload_reusing(
                     &self.device,
                     &self.queue,
-                    &self.layout,
-                    &self.sampler,
+                    &self.shared.layout,
+                    &self.shared.sampler,
                     &self.uniform,
                     &self.reflected_uniform,
                     page,
-                ),
-            });
+                    &mut atlas_pool,
+                ));
+            }
+            self.local_pages = local_pages
+                .into_iter()
+                .map(|page| page.expect("every local scenery page was kept or uploaded"))
+                .collect();
+            self.local_page_keys = keys;
+            self.local_page_source_keys = std::mem::take(&mut m.local_page_source_keys);
         }
-        self.local_pages = local_pages;
-        // What a rebuild actually asked the GPU to do. With the layout keys in
-        // place a crossing normally uploads nothing here; a line that keeps
-        // reporting uploads is the one to look at.
+        self.local_scenery_key = if m.local_scenery_skipped {
+            0
+        } else {
+            m.local_scenery_key
+        };
         let grass_atlas_state = if m.grass_atlas_changed {
             "re-uploaded"
         } else {
@@ -4111,12 +4709,12 @@ impl Renderer {
         };
         crate::diag!(
             TimingLoad,
-            "world update: {} scenery pages kept, {} uploaded, grass atlas {}",
+            "world update: {} scenery pages kept, {} uploaded, pre-pack reuse={}, grass atlas {}",
             kept_pages,
-            keys.len() - kept_pages,
+            uploaded_pages,
+            m.local_scenery_unchanged,
             grass_atlas_state
         );
-        self.local_page_keys = keys;
         self.write_world_buffers(&m.vertices, &m.indices);
         self.count = m.indices.len() as u32;
         self.center = m.center;
@@ -4124,7 +4722,7 @@ impl Renderer {
         self.detail = m.detail;
         self.lod = m.lod;
         self.local_scenery_skipped = m.local_scenery_skipped;
-        self.spans = m.spans;
+        self.spans = spans;
         self.terrain_end = m.terrain_end;
         self.object_start = m.object_start;
         self.water_start = m.water_start;
@@ -4136,13 +4734,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Upload the rebuilt near-world geometry, growing the two buffers only when
-    /// the new mesh is larger than what they hold.
-    ///
-    /// Every block-window update rewrites these buffers in full: the vertices and
-    /// indices are the same size to within a block, so recreating them meant a
-    /// fresh allocation plus a full upload of the world's near geometry for a
-    /// change of one block.
+    /// Upload the non-terrain geometry, growing its buffers only when needed.
+    /// Terrain lives in its separate persistent per-block GPU arena.
     fn write_world_buffers(&mut self, vertices: &[Vertex], indices: &[u32]) {
         let vertex_bytes = std::mem::size_of_val(vertices) as u64;
         let index_bytes = std::mem::size_of_val(indices) as u64;
@@ -4233,7 +4826,7 @@ impl Renderer {
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
         let (runs, far_runs) = match view_runs {
-            ViewRuns::Full => (None, None),
+            ViewRuns::Full => (Some(self.full_terrain_runs.as_slice()), None),
             ViewRuns::Main => (
                 Some(self.terrain_runs.as_slice()),
                 Some(self.far_terrain_runs.as_slice()),
@@ -4251,15 +4844,7 @@ impl Renderer {
                 Some(self.map_far_runs.as_slice()),
             ),
         };
-        self.terrain_gpu.draw(
-            &mut p,
-            reflected,
-            &self.vertex,
-            &self.index,
-            self.terrain_end,
-            runs,
-            far_runs,
-        );
+        self.terrain_gpu.draw(&mut p, reflected, runs, far_runs);
         drop(p);
         if let Some(source) = terrain_depth_source {
             self.water.copy_terrain_depth(e, source);
@@ -4293,7 +4878,7 @@ impl Renderer {
         }
         self.grass
             .draw(&mut p, bind, Some(&self.terrain_gpu.grass_light_bind));
-        p.set_pipeline(&self.scenery_pipeline);
+        p.set_pipeline(&self.shared.scenery_pipeline);
         p.set_bind_group(0, bind, &[]);
         p.set_vertex_buffer(0, self.vertex.slice(..));
         p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -4332,7 +4917,7 @@ impl Renderer {
         // never drawn twice. Order is terrain/streamed, then pages, exactly as
         // the unblended pass above — the sheet blends over the whole world
         // once, the client's visible result for a curtain.
-        p.set_pipeline(&self.sdr_blend_pipeline);
+        p.set_pipeline(&self.shared.sdr_blend_pipeline);
         p.set_bind_group(0, bind, &[]);
         p.set_vertex_buffer(0, self.vertex.slice(..));
         p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -4578,6 +5163,7 @@ impl Renderer {
         // part of the world that can reach a map pixel. The full map shows the
         // whole range by definition and keeps the full index list.
         let view_runs = if full_world || range <= 0. {
+            self.queue_full_runs();
             ViewRuns::Full
         } else {
             self.queue_map_runs(matrix);
@@ -4646,7 +5232,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.shared.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.vertex.slice(..));
             pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -4659,7 +5245,7 @@ impl Renderer {
         // frame that also drew the minimap re-uploaded the main view's records
         // on the next frame for no reason.
         if !full_world {
-            self.queue_main_runs();
+            self.queue_main_runs(self.main_view_matrix);
         }
         if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             self.frame_budget.note(STAGE_MINIMAP, started);
@@ -4670,18 +5256,37 @@ impl Renderer {
     /// Every pass drawn through the main matrix (`Main`, `Fog` and both
     /// refraction passes) submits with these; the water reflection overwrites
     /// the buffer with its mirrored view, so each plane puts them back first.
-    fn queue_main_runs(&mut self) {
+    fn queue_main_runs(&mut self, matrix: Mat4) {
         self.terrain_gpu.prepare_runs(
             &self.device,
             &self.queue,
             Some(&self.terrain_runs),
             Some(&self.far_terrain_runs),
         );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
+    }
+    /// Queue every resident near block for the full-world minimap. Arena slots
+    /// are sparse by design, so a full draw must still use explicit block ranges.
+    fn queue_full_runs(&mut self) {
+        self.full_terrain_runs.clear();
+        self.full_terrain_runs.extend(
+            self.spans
+                .iter()
+                .filter(|span| span.count > 0)
+                .map(|span| (span.start, span.count)),
+        );
+        self.terrain_gpu.prepare_runs(
+            &self.device,
+            &self.queue,
+            Some(&self.full_terrain_runs),
+            None,
+        );
     }
     /// Culls both terrain meshes to the top-down map's window and queues those
     /// records. `matrix` is the map's orthographic projection.
     fn queue_map_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_runs_into(
+        crate::terrain_residency::visible_block_runs_into(
             &self.spans,
             matrix,
             &mut self.map_terrain_runs,
@@ -4694,6 +5299,8 @@ impl Renderer {
             Some(&self.map_terrain_runs),
             Some(&self.map_far_runs),
         );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
     }
     /// Queue only the terrain blocks the water surface can sample. This
     /// prevents water's small scissor rectangle from still submitting the
@@ -4705,7 +5312,7 @@ impl Renderer {
         scissor: Option<[u32; 4]>,
     ) {
         if let Some(rect) = water_scissor_ndc_rect(extent, scissor) {
-            crate::terrain_residency::visible_runs_rect_into(
+            crate::terrain_residency::visible_block_runs_rect_into(
                 &self.spans,
                 matrix,
                 rect,
@@ -4717,7 +5324,7 @@ impl Renderer {
                 &mut self.water_far_terrain_runs,
             );
         } else {
-            crate::terrain_residency::visible_runs_into(
+            crate::terrain_residency::visible_block_runs_into(
                 &self.spans,
                 matrix,
                 &mut self.water_terrain_runs,
@@ -4737,7 +5344,7 @@ impl Renderer {
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
     fn queue_reflected_runs(&mut self, matrix: Mat4) {
-        crate::terrain_residency::visible_runs_into(
+        crate::terrain_residency::visible_block_runs_into(
             &self.spans,
             matrix,
             &mut self.reflected_terrain_runs,
@@ -4750,6 +5357,8 @@ impl Renderer {
             Some(&self.reflected_terrain_runs),
             Some(&self.reflected_far_runs),
         );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -4937,6 +5546,12 @@ impl Renderer {
         // flag to avoid creating/submitting an empty Raywatcher command encoder.
         self.raywatcher_frame_plan = plan;
         if !plan.trace {
+            // The GPU object may have to stay alive while a detached DXR worker
+            // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
+            // cannot composite stale fog or reuse light maps from the old session.
+            if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                gpu.invalidate_canopy();
+            }
             // Holding the GPU state would keep a BVH and a dozen targets alive
             // for a module the user turned off. The harvester also signals any
             // detached CPU worker to cancel before dropping its receiver.
@@ -4996,10 +5611,11 @@ impl Renderer {
     /// Trace and filter this frame's rays, then write the result into the world
     /// target the upscaler reads.
     ///
-    /// Runs after the world pass and before the upscaler. Raywatcher never
-    /// changes the render extent, never disables upscaling and never touches
-    /// frame generation: the filtered ray image simply *is* the image the
-    /// upscaler reconstructs.
+    /// Runs once after the main world render and before the upscaler. The
+    /// world's reflection/refraction views have already completed inside
+    /// Renderer::render; this hook is not called from those per-view passes, so
+    /// Raywatcher's optional canopy dispatch is main-view only. Raywatcher never
+    /// changes the render extent, disables upscaling or touches frame generation.
     #[allow(clippy::too_many_arguments)]
     fn raywatcher_record(
         &mut self,
@@ -5012,8 +5628,11 @@ impl Renderer {
         reset_history: bool,
         map_space: Option<&crate::navigation::MapSpace>,
         destination: &wgpu::Texture,
+        timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
-        use crate::modules::raywatcher::frame::{FrameParams, LightingRecord, Sun};
+        use crate::modules::raywatcher::frame::{
+            CelestialShafts, FrameParams, LightingRecord, Sun,
+        };
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
             return;
@@ -5051,7 +5670,9 @@ impl Renderer {
             .raywatcher_gpu
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
-        let skip_cpu_bvh = hardware_mode && !hardware_failed;
+        // Canopy shafts still need the compute BVH for their fixed light-space
+        // transmittance maps when the main transport uses DXR.
+        let skip_cpu_bvh = hardware_mode && !hardware_failed && !settings.canopy_fog_enabled;
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
@@ -5595,9 +6216,6 @@ impl Renderer {
                 self.terrain_gpu.draw(
                     &mut rp,
                     false,
-                    &self.vertex,
-                    &self.index,
-                    self.terrain_end,
                     Some(self.map_terrain_runs.as_slice()),
                     Some(self.map_far_runs.as_slice()),
                 );
@@ -5639,6 +6257,33 @@ impl Renderer {
                 authored_rw,
                 region_light_rw.as_ref(),
             );
+        let celestial_shafts = crate::sky_time::evaluate(camera.time_of_day, authored_rw)
+            .map(|state| {
+                let (sun_visible, moon_visible) =
+                    crate::modules::raywatcher::frame::celestial_shaft_visibility(
+                        state.sun_elevation,
+                        state.moon_elevation,
+                    );
+                crate::modules::raywatcher::frame::CelestialShafts {
+                    sun_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.sun_elevation,
+                        state.azimuth,
+                    ))
+                    .normalize_or_zero(),
+                    moon_direction: Vec3::from_array(crate::sky_celestial::direction(
+                        state.moon_elevation,
+                        state.azimuth,
+                    ))
+                    .normalize_or_zero(),
+                    sun_visible,
+                    moon_visible,
+                }
+            })
+            .unwrap_or_else(CelestialShafts::default);
+        // Preserve the environment before surface-lighting darkening. Night GI
+        // intentionally approaches black, but ambient fog must remain isotropic
+        // instead of disappearing whenever the active source is Sun/Moon-gated.
+        let fog_ambient = lighting.environment();
         let mut lighting = lighting;
         lighting.direction = cel_dir;
         lighting.diffuse = cel_col;
@@ -5675,6 +6320,8 @@ impl Renderer {
             frame: self.modules.raywatcher().frame_index(),
             history_valid: u32::from(!reset_history),
             sun,
+            celestial_shafts,
+            fog_ambient,
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,
@@ -6165,6 +6812,8 @@ impl Renderer {
             encoder,
             &params,
             &plan,
+            &settings,
+            timestamp_queries,
             hardware_mode,
             &transport,
             &denoise,
@@ -6290,12 +6939,12 @@ impl Renderer {
             // more than running these small linear walks sequentially.
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs)
+                    crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs)
                 });
                 s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
             });
         } else {
-            crate::terrain_residency::visible_runs_into(spans, matrix, terrain_runs);
+            crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs);
             terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs);
         }
         // Snapshot counts before releasing the disjoint field borrows; the
@@ -6305,7 +6954,8 @@ impl Renderer {
         let span_count = spans.len();
         // One indirect record per run, so the terrain itself is one call per mesh
         // instead of one call per run.
-        self.queue_main_runs();
+        self.main_view_matrix = matrix;
+        self.queue_main_runs(matrix);
         lap(STAGE_VISIBILITY, &mut stage_ms, &mut lap_at);
         // Raywatcher's decision is already on `self.raywatcher_overrides`: it was
         // made before this call, because the world pass must know which effects
@@ -6887,7 +7537,7 @@ impl Renderer {
                     bounds,
                     &reflect_depth,
                     self.terrain_gpu.edge_mesh(),
-                    (&self.vertex, &self.index, self.terrain_end),
+                    self.terrain_gpu.near_mesh(),
                     refraction_scissor,
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
@@ -7607,13 +8257,11 @@ fn close_old_window_after_handoff_ready<T: 'static>(
     }
 }
 
-/// The loading UI the old window shows while a replacement world starts.
+/// The loading UI shown while a replacement world is prepared in-process.
 ///
-/// Changing worlds cannot reuse the standalone loading window: the replacement
-/// is a separate process and this window is still presenting the old world, so
-/// the picture has to be uploaded and drawn by the running viewer. Building the
-/// frame once per world change keeps the 25 fps animation cheap — only the bar
-/// and the status text change, and those are drawn over a retained texture.
+/// The current world stays visible behind this retained overlay while CPU-side
+/// map data and the initial terrain mesh are prepared on a worker. The overlay
+/// is built once per change; only its bar and status text animate per frame.
 struct WorldLoadingOverlay {
     /// The client's picture with the darkened strip already blended in.
     picture: Option<egui::TextureHandle>,
@@ -7732,7 +8380,7 @@ fn draw_world_loading_text(
 ) {
     let height = screen.height();
     let strip_top = screen.top() + (height - crate::loading_overlay::STRIP_HEIGHT as f32).max(0.0);
-    egui::Area::new(egui::Id::new("world-handoff-loading-text"))
+    egui::Area::new(egui::Id::new("world-swap-loading-text"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
         .interactable(false)
@@ -7876,9 +8524,138 @@ impl ThroughputSampler {
     }
 }
 
-/// Launch a replacement process for another map./// Launch a replacement process for another map. The old process remains the
+/// Worker channels for rebuilding the current map's resident terrain window.
 /// foreground owner and keeps its own files/focus state; the child only
 /// publishes progress, its HWND, and readiness after a usable frame.
+type StreamRequest = (f32, f32, DetailSettings, u64, bool, u64, Vec<(u64, u64)>);
+
+fn start_world_streamer(
+    mut terrain: crate::Terrain,
+    vegetation_authored_mips: bool,
+) -> Result<
+    (
+        std::sync::mpsc::Sender<StreamRequest>,
+        std::sync::mpsc::Receiver<Result<MeshData, String>>,
+    ),
+    String,
+> {
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<StreamRequest>();
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
+    std::thread::Builder::new()
+        .name("world-streaming".into())
+        .spawn(move || {
+            let mut residency = crate::terrain_residency::Residency::default();
+            while let Ok((
+                x,
+                z,
+                detail,
+                grass_atlas_key,
+                skip_local_scenery,
+                local_scenery_hint,
+                local_page_cache_hint,
+            )) = request_rx.recv()
+            {
+                let started = Instant::now();
+                let result = build(
+                    &mut terrain,
+                    x,
+                    z,
+                    detail,
+                    &mut residency,
+                    vegetation_authored_mips,
+                    grass_atlas_key,
+                    skip_local_scenery,
+                    local_scenery_hint,
+                    &local_page_cache_hint,
+                );
+                crate::diag!(
+                    TimingLoad,
+                    "Background terrain build at ({x:.1},{z:.1}) took {:.2}s",
+                    started.elapsed().as_secs_f32()
+                );
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start world streaming thread: {error}"))?;
+    Ok((request_tx, result_rx))
+}
+
+struct PreparedWorldSwap {
+    terrain: crate::Terrain,
+    renderer: Renderer,
+}
+
+fn spawn_world_swap(
+    client_root: std::path::PathBuf,
+    map_id: String,
+    all_to_vram: bool,
+    detail: DetailSettings,
+    vegetation_authored_mips: bool,
+    device: std::sync::Arc<wgpu::Device>,
+    queue: std::sync::Arc<wgpu::Queue>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    shared: std::sync::Arc<RendererShared>,
+) -> Result<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>, String> {
+    crate::world_catalog::validate_selection(&map_id)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(format!("world-load-{map_id}"))
+        .spawn(move || {
+            // The whole preparation is recoverable, not only terrain file loading:
+            // block stitching, model setup and GPU resource creation can also fail.
+            // Retry the main world after any returned error or worker panic while
+            // leaving the currently displayed renderer untouched.
+            let result = crate::world_load::load_with_main_world_fallback_notified(
+                &map_id,
+                |world_id, notice| {
+                    let mut terrain =
+                        crate::terrain(&client_root, all_to_vram, Some(world_id), notice)?;
+                    let spawn_camera = Camera::new(&terrain);
+                    let mut residency = crate::terrain_residency::Residency::default();
+                    let mesh = build(
+                        &mut terrain,
+                        spawn_camera.pos.x,
+                        spawn_camera.pos.z,
+                        detail,
+                        &mut residency,
+                        vegetation_authored_mips,
+                        0,
+                        false,
+                        0,
+                        &[],
+                    )?;
+                    // Renderer resource creation and GPU uploads are part of this
+                    // attempt too; an error here retries the main world just like
+                    // a malformed terrain source does.
+                    let renderer = Renderer::new(
+                        std::sync::Arc::clone(&device),
+                        std::sync::Arc::clone(&queue),
+                        format,
+                        width,
+                        height,
+                        mesh,
+                        &mut terrain,
+                        vegetation_authored_mips,
+                        Some(std::sync::Arc::clone(&shared)),
+                    )?;
+                    Ok(PreparedWorldSwap { terrain, renderer })
+                },
+            )
+            .map(|(prepared, _notice)| prepared);
+            if tx.send(result).is_err() {
+                eprintln!(
+                    "[WorldSwap] receiver closed before the replacement world finished loading"
+                );
+            }
+        })
+        .map_err(|error| format!("cannot start in-process world loader: {error}"))?;
+    Ok(rx)
+}
+
 fn spawn_world_handoff(
     client_root: &std::path::Path,
     map_id: &str,
@@ -8107,13 +8884,28 @@ pub enum RunExit {
 
 pub fn run(
     mut t: Terrain,
+    all_to_vram: bool,
     host_window: usize,
     #[cfg(windows)] loading: Option<crate::windows_setup::LoadingWindow>,
 ) -> Result<RunExit, String> {
     #[cfg(not(windows))]
     let _host_window = host_window;
-    let current_map = t.map.clone();
-    let map_dir = t.map_dir.clone();
+    let gpu_load_started = Instant::now();
+    let mut last_gpu_load_mark = gpu_load_started;
+    macro_rules! gpu_load_mark {
+        ($phase:literal) => {{
+            let now = Instant::now();
+            eprintln!(
+                "[LoadTiming][gpu] {}: +{:.3}s (total {:.3}s)",
+                $phase,
+                now.duration_since(last_gpu_load_mark).as_secs_f64(),
+                now.duration_since(gpu_load_started).as_secs_f64()
+            );
+            last_gpu_load_mark = now;
+        }};
+    }
+    let mut current_map = t.map.clone();
+    let mut map_dir = t.map_dir.clone();
     let client_root = t.client_root.clone();
     let startup_notice = t.startup_notice.clone();
     let mut catalog = crate::world_catalog::discover(&t.element);
@@ -8186,6 +8978,7 @@ pub fn run(
         }
     }
     let (adapter, device, queue) = adapter_result?;
+    gpu_load_mark!("window, surface, adapter, and device setup");
     let software_adapter = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     #[cfg(windows)]
     let adapter_luid = crate::fsr::raw_dx12(&device)
@@ -8269,17 +9062,24 @@ pub fn run(
         vegetation_authored_mips,
         0,
         false,
+        0,
+        &[],
     )?;
+    gpu_load_mark!("initial terrain mesh build");
+    let device = std::sync::Arc::new(device);
+    let queue = std::sync::Arc::new(queue);
     let mut renderer = Renderer::new(
-        device,
-        queue,
+        std::sync::Arc::clone(&device),
+        std::sync::Arc::clone(&queue),
         format,
         config.width,
         config.height,
         m,
         &mut t,
         vegetation_authored_mips,
+        None,
     )?;
+    gpu_load_mark!("renderer and GPU resource initialization");
     let mut gpu_frame_profiler = GpuFrameProfiler::new(&renderer.device, &renderer.queue);
     if gpu_frame_profiler.is_none() {
         crate::diag!(
@@ -8397,6 +9197,7 @@ pub fn run(
     // Frame generation takes the window over from wgpu, which presupposes
     // that wgpu has presented on it at least once.
     let mut presented_once = false;
+    let mut first_frame_timing_logged = false;
     let mut display_gamma: Option<crate::display_gamma::DisplayGamma> = None;
     // Only allocated for UNORM-only swapchains; None is the normal sRGB route.
     let mut present_encode: Option<crate::present_encode::PresentEncode> =
@@ -8410,8 +9211,8 @@ pub fn run(
         } else {
             None
         };
-    let zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
-    let ui_zones = crate::music::Zones::open(&zones_path).ok();
+    let mut zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
+    let mut ui_zones = crate::music::Zones::open(&zones_path).ok();
     let mut music = crate::music::MusicPlayer::new_for_map(&t.element, &zones_path);
     let mut ambience = crate::music::AmbiencePlayer::new_for_map(&t.element, &zones_path);
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
@@ -8428,8 +9229,8 @@ pub fn run(
     if crate::world_handoff::is_handoff_child() {
         crate::world_handoff::publish_progress("Preparing the first visible frame...");
     }
-    let water_areas = t.water.clone();
-    let environments = t.environments.clone();
+    let mut water_areas = t.water.clone();
+    let mut environments = t.environments.clone();
     let mut fog_transition =
         crate::environment::FogTransition::new(&environments, camera.pos.to_array());
     let mut regional_streaming = environments.streaming();
@@ -8440,14 +9241,14 @@ pub fn run(
             camera.pos.to_array(),
         )
     });
-    let whole_element = t.element.clone();
-    let map_space = crate::navigation::MapSpace {
+    let mut whole_element = t.element.clone();
+    let mut map_space = crate::navigation::MapSpace {
         width: t.width,
         height: t.height,
         spacing: t.grid_spacing,
         heights: t.heights.clone(),
     };
-    let whole_ornaments = t.objects.ornaments.clone();
+    let mut whole_ornaments = t.objects.ornaments.clone();
     renderer.modules = crate::modules::Modules::new(
         whole_element.clone(),
         map_dir.clone(),
@@ -8475,7 +9276,7 @@ pub fn run(
         models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
     }
     let destinations_path = crate::world_catalog::named_file(&map_dir, "world_targets.txt");
-    let destinations: Result<Vec<crate::navigation::Destination>, String> =
+    let mut destinations: Result<Vec<crate::navigation::Destination>, String> =
         match crate::navigation::destinations_for_world(
             &destinations_path,
             &current_map.instance_ids,
@@ -8533,7 +9334,7 @@ pub fn run(
         parse_world_upload_budget_ms(world_upload_budget_setting.as_deref());
     // The expensive atlas and scene rebuild runs off the UI thread. At most one
     // request is in flight; once it completes, the latest camera position is used.
-    let (width, height, spacing) = (t.width, t.height, t.grid_spacing);
+    let (mut width, mut height, mut spacing) = (t.width, t.height, t.grid_spacing);
     // The request carries the grass-atlas signature the renderer holds. The
     // worker is what decides whether the rebuilt atlas differs, and it can only
     // know that from the renderer: the pixels and their mip tiles are the
@@ -8543,37 +9344,8 @@ pub fn run(
     // the worker can leave the local half of the mesh out (see `build`).
     // Taken before `t` is moved into the streaming thread below, so the UI can
     // still find the client's fonts.
-    let element_dir = t.element.clone();
-    let (request_tx, request_rx) =
-        std::sync::mpsc::channel::<(f32, f32, DetailSettings, u64, bool)>();
-    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
-    std::thread::Builder::new()
-        .name("world-streaming".into())
-        .spawn(move || {
-            let mut residency = crate::terrain_residency::Residency::default();
-            while let Ok((x, z, detail, grass_atlas_key, skip_local_scenery)) = request_rx.recv() {
-                let started = Instant::now();
-                let result = build(
-                    &mut t,
-                    x,
-                    z,
-                    detail,
-                    &mut residency,
-                    vegetation_authored_mips,
-                    grass_atlas_key,
-                    skip_local_scenery,
-                );
-                crate::diag!(
-                    TimingLoad,
-                    "Background terrain build at ({x:.1},{z:.1}) took {:.2}s",
-                    started.elapsed().as_secs_f32()
-                );
-                if result_tx.send(result).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| format!("cannot start world streaming thread: {e}"))?;
+    let mut element_dir = t.element.clone();
+    let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
@@ -8628,12 +9400,12 @@ pub fn run(
     let terrain_aspect = (width as f32 / height.max(1) as f32).clamp(0.1, 10.);
     let catalog_aspect =
         (current_map.cols.max(1) as f32 / current_map.rows.max(1) as f32).clamp(0.1, 10.);
-    let map_aspect = if catalog_aspect.is_finite() {
+    let mut map_aspect = if catalog_aspect.is_finite() {
         catalog_aspect
     } else {
         terrain_aspect
     };
-    let (full_map_width, full_map_height) = if map_aspect >= 1. {
+    let (mut full_map_width, mut full_map_height) = if map_aspect >= 1. {
         (
             1408u32,
             ((1408f32 / map_aspect).round() as u32).clamp(256, 1408),
@@ -8644,7 +9416,7 @@ pub fn run(
             1408u32,
         )
     };
-    let full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+    let mut full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
         renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("selected-world overhead map"),
             size: wgpu::Extent3d {
@@ -8661,10 +9433,10 @@ pub fn run(
         }),
         crate::mem_stats::Category::RenderTarget,
     );
-    let full_map_view = full_map_texture.create_view(&Default::default());
-    let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-    let full_map_depth = full_depth_tex.create_view(&Default::default());
-    let full_map_id = egui_renderer.register_native_texture(
+    let mut full_map_view = full_map_texture.create_view(&Default::default());
+    let mut full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+    let mut full_map_depth = full_depth_tex.create_view(&Default::default());
+    let mut full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
         &full_map_view,
         wgpu::FilterMode::Linear,
@@ -8706,7 +9478,8 @@ pub fn run(
     let mut world_change_notice = startup_notice;
     let mut world_change_error: Option<String> = None;
     let mut selected_world_ui = current_map.id.clone();
-    let map_zone = current_map.id.clone();
+    let mut prefetch_selection = current_map.id.clone();
+    let mut map_zone = current_map.id.clone();
     let mut handoff_files: Option<crate::world_handoff::Files> = None;
     // The picture and DirectStorage readout the in-viewer loading overlay shows
     // while a replacement world starts. Built on the change, then only the bar
@@ -8714,6 +9487,8 @@ pub fn run(
     let mut world_loading_overlay: Option<WorldLoadingOverlay> = None;
     let mut world_loading_sampler = ThroughputSampler::new();
     let mut handoff_rx: Option<std::sync::mpsc::Receiver<crate::world_handoff::Message>> = None;
+    let mut world_swap_rx: Option<std::sync::mpsc::Receiver<Result<PreparedWorldSwap, String>>> =
+        None;
     let mut handoff_ready_signaled = false;
     let handoff_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handoff_completed_signal = handoff_completed.clone();
@@ -9524,6 +10299,12 @@ pub fn run(
                             settings.detail,
                             renderer.grass_atlas_key,
                             skip_local_scenery,
+                            renderer.local_scenery_key,
+                            renderer.local_page_source_keys
+                                .iter()
+                                .copied()
+                                .zip(renderer.local_page_keys.iter().copied())
+                                .collect(),
                         );
                         if request_tx.send(request).is_err() {
                             eprintln!("World streaming worker exited");
@@ -9591,8 +10372,8 @@ pub fn run(
                                 let uploaded = crate::world_objects::GpuPage::upload_world(
                                     &renderer.device,
                                     &renderer.queue,
-                                    &renderer.layout,
-                                    &renderer.sampler,
+                                    &renderer.shared.layout,
+                                    &renderer.shared.sampler,
                                     &renderer.uniform,
                                     &renderer.reflected_uniform,
                                     &renderer.world_pages,
@@ -10088,6 +10869,7 @@ pub fn run(
                                     camera_jumped,
                                     Some(&map_space),
                                     render_scale.texture(),
+                                    gpu_timestamp_queries,
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
                             }
@@ -10631,7 +11413,7 @@ pub fn run(
                                                 match settings_tab {
                                                     0=>{ui.heading("Graphics");let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;marked_slider(ui,egui::Slider::new(&mut settings.resolution_scale,10.0..=200.0).integer().suffix("%"),"Resolution scale",defaults.resolution_scale,10.,200.,false,upscaling_off);ui.label(egui::RichText::new("3D render resolution (10%–200% of the window). Applies only when Upscaling is Off; UI stays at native resolution.").small().weak());egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscaling==method,method.label()));if available && response.clicked() {settings.upscaling=method;}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscale_quality==quality,quality.label_for(settings.upscaling)));if available && response.clicked() {settings.upscale_quality=quality;}if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_generation==method,method.label()));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support_for_refresh(settings.frame_generation,multiplier,&gpu_facts,&sdk_report,window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz())).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_multiplier==multiplier,multiplier.label()));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame. DLSS Multi Frame Generation uses NGX MultiFrameCount and presents each real/generated frame at sync interval 1; its high multipliers can queue refresh intervals and increase latency. NVIDIA documents x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; because this UI has no x5 option, x6 is enabled only above 75 Hz (unknown refresh is treated conservatively as 60 Hz). XeSS 3 supports x2 on compatible non-Intel GPUs and Intel-only Multi Frame Generation up to x4; the SDK confirms its device maximum. FSR interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let available=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.latency==mode,mode.label()));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Xell] {if let Some(note)=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report).note() {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("VSync is the default and lets the active swapchain pace presentation. The former experimental Reflex option was removed: it was not NVIDIA Reflex/Streamline; it added a guessed 60 Hz CPU sleep after a VSync-paced present and could miss refreshes or conflict with frame-generation pacing. Old settings using the “reflex” token now migrate to VSync. XeLL (Intel Xe Low Latency, libxell.dll) keeps sync interval 1, as Intel requires, but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. Standalone XeLL is available on Intel Arc when Frame Generation is Off. Non-Intel devices use XeLL only through a supported XeSS Frame Generation context, which owns the mandatory low-latency instance. XeLL is deliberately disabled with FSR or DLSS Frame Generation because Intel requires other wait-based limiters to be disabled while XeLL is active. Windows + DX12 only; runtime-unverified here.").small().weak());
 if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=crate::FrameGenMethod::Off {ui.label(egui::RichText::new("FSR 1 is in-tree spatial EASU + RCAS (AMD, NVIDIA and Intel GPUs; no SDK). FSR 2/3.1/4.1 render through the FFX upscaler from the vendored AMD SDK (Windows+DX12; camera-motion only; runtime-unverified). XeSS renders through the XeSS SDK (libxess.dll, SM 6.4) the same way. DLSS renders through the NGX DLLs from the vendored NVIDIA SDK (nvngx_dlss.dll; Windows+DX12, RTX GPU). FSR, XeSS and DLSS frame generation are synthesised natively on Windows+DX12 through each vendor's frame-generation interface and work with any upscaler or Off (XeSS FG with XeSS or Off only; DLSS FG with Upscaling Off or any upscaler on an RTX 40 series or later GPU).").small().weak());}ui.checkbox(&mut settings.all_to_vram,"All to VRAM (maximum speed, uses more memory)").on_hover_text("Keep the whole world resident instead of paging it. Restores the pre-optimisation residency as an option: the complete terrain height/normal grid stays decoded in memory (no disk paging, no per-block decode), the decoded scenery/model texture caches stop evicting, and the whole-world, tree and model preloads keep every page they build. Load time, block-window rebuilds and revisiting areas are much faster; steady-state memory is much higher (the recovered whole-world texture corpus is about 5.4 GiB of sources before geometry, terrain and models). The terrain half is applied when the world loads, so a change takes effect after Load World; the in-viewer caches follow the checkbox live. Leave it off to keep the bounded paged caches, which is the default.");ui.checkbox(&mut settings.fullscreen,"Fullscreen (borderless)");ui.checkbox(&mut settings.bloom,"Bloom");ui.checkbox(&mut settings.sharpen,"Client fullscreen sharpen");marked_slider(ui,egui::Slider::new(&mut settings.bloom_strength,0.0..=4.0),"Bloom strength",defaults.bloom_strength,0.,4.,false,settings.bloom);egui::ComboBox::from_label("Bloom mode").selected_text(match settings.bloom_mode {4=>"Client special 4 (mono)",5=>"Client special 5 (low glow)",_=>"Automatic"}).show_ui(ui,|ui| {ui.selectable_value(&mut settings.bloom_mode,0,"Automatic");ui.selectable_value(&mut settings.bloom_mode,4,"Client special 4 (mono)");ui.selectable_value(&mut settings.bloom_mode,5,"Client special 5 (low glow)");});ui.label("Client glow caller tint / opacity (preview)");let mut tint=[((settings.bloom_tint>>16)&255)as f32/255.,((settings.bloom_tint>>8)&255)as f32/255.,(settings.bloom_tint&255)as f32/255.,(settings.bloom_tint>>24)as f32/255.];if ui.color_edit_button_rgba_unmultiplied(&mut tint).changed() {let c=tint.map(|v|(v.clamp(0.,1.)*255.).round()as u32);settings.bloom_tint=(c[3]<<24)|(c[0]<<16)|(c[1]<<8)|c[2];}marked_slider(ui,egui::Slider::new(&mut settings.bloom_brightness_fade,0.0..=1.0),"Glow fade target (1s transition)",0.,0.,1.,false,settings.bloom);marked_slider(ui,egui::Slider::new(&mut settings.bloom_opacity_fade,0.0..=1.0),"Glow opacity fade (preview)",0.,0.,1.,false,settings.bloom);ui.checkbox(&mut settings.client_gamma,"Client gamma (fullscreen only)");marked_slider(ui,egui::Slider::new(&mut settings.gamma_setting,0.0..=100.0),"Gamma",defaults.gamma_setting,0.,100.,false,settings.client_gamma);}
-                                                    1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) and the sun also draws the client's whole flare chain: the fifteen quads `0x4b6270` pre-builds from `textures/nature/flares.bmp` (a 4x4 atlas, six vertices each, `add ebx,0xc0` per sprite and `cmp ebp,0x3c`), with the builder's own size, offset and UV tables. Sprite i sits `offset[i]` pixels from the sun along the line from the sun through the screen centre - the direction `0x450b30` computes - and its half extent is `metric * size[i]`, where the metric is the viewport height: `0x4360a0` hands `0x4b6270` a host block, the builder copies six dwords of it from `+0x14` and reads the fifth (`+0x24`) as an integer (`fild qword [esp+0x5c]`), which is the height of the viewport rectangle that block carries. The sprite colour is the disc's, so the chain shares the disc's half colour and the region light tint. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
+                                                    1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if renderer.models.is_none()&&renderer.models_init.is_some(){ui.label("Preparing world models and effects in the background...");}if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) and the sun also draws the client's whole flare chain: the fifteen quads `0x4b6270` pre-builds from `textures/nature/flares.bmp` (a 4x4 atlas, six vertices each, `add ebx,0xc0` per sprite and `cmp ebp,0x3c`), with the builder's own size, offset and UV tables. Sprite i sits `offset[i]` pixels from the sun along the line from the sun through the screen centre - the direction `0x450b30` computes - and its half extent is `metric * size[i]`, where the metric is the viewport height: `0x4360a0` hands `0x4b6270` a host block, the builder copies six dwords of it from `+0x14` and reads the fifth (`+0x24`) as an integer (`fild qword [esp+0x5c]`), which is the height of the viewport rectangle that block carries. The sprite colour is the disc's, so the chain shares the disc's half colour and the region light tint. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
                                                     2=>{ui.heading("Sound");ui.checkbox(&mut settings.music_enabled,"Play music from current zone");marked_slider(ui,egui::Slider::new(&mut settings.music_volume,0.0..=1.0),"Music volume",defaults.music_volume,0.,1.,false,true);ui.label(music.status());let audio_diagnostic=music.diagnostic();if !audio_diagnostic.is_empty(){ui.label(audio_diagnostic);}ui.checkbox(&mut settings.ambience_enabled,"Play zone ambience (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.sound_volume,0.0..=1.0),"Ambience volume",defaults.sound_volume,0.,1.,false,true);ui.label(ambience.status());ui.checkbox(&mut settings.effects_enabled,"Play world effect sounds (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.effects_volume,0.0..=1.0),"Effects volume",defaults.effects_volume,0.,1.,false,true);ui.label(world_audio.status());if let Some(error)=world_audio.diagnostic(){ui.label(error);}ui.label("Zone selection, world sound timing and spatialization are approximations. Gameplay, combat and weather effects are not implemented.");}
                                                     3=>{ui.heading("Interface");ui.checkbox(&mut settings.show_zone_entry,"Show entering zone notification");ui.checkbox(&mut settings.show_minimap,"Show minimap");marked_slider(ui,egui::Slider::new(&mut settings.minimap_range,100.0..=600.0),"Minimap half-width (world units)",defaults.minimap_range,100.,600.,false,settings.show_minimap);ui.separator();egui::ComboBox::from_label("Minimap style").selected_text(settings.minimap_style.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.minimap_style,MapStyle::Realistic,"Realistic");ui.selectable_value(&mut settings.minimap_style,MapStyle::Original,"Original");});ui.label(egui::RichText::new("Realistic renders the world from above each frame; Original shows the client's own minimap tiles (surfaces/minimaps/world) at their native resolution.").small().weak());egui::ComboBox::from_label("Minimap shape").selected_text(settings.minimap_shape.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.minimap_shape,MinimapShape::Square,"Square");ui.selectable_value(&mut settings.minimap_shape,MinimapShape::Circular,"Circular");});egui::ComboBox::from_label("World map style").selected_text(settings.world_map_style.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.world_map_style,MapStyle::Realistic,"Realistic");ui.selectable_value(&mut settings.world_map_style,MapStyle::Original,"Original");});ui.label(egui::RichText::new("Realistic renders the whole world from above; Original shows the client's map tiles (surfaces/maps).").small().weak());ui.separator();ui.heading("Camera controls");marked_slider(ui,egui::Slider::new(&mut settings.camera_speed,10.0..=3000.0).logarithmic(true),"Flight speed",defaults.camera_speed,10.,3000.,true,true);marked_slider(ui,egui::Slider::new(&mut settings.boost,1.0..=10.0),"Shift multiplier",defaults.boost,1.,10.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.sensitivity,0.0005..=0.01).logarithmic(true),"Mouse sensitivity",defaults.sensitivity,0.0005,0.01,true,true);}
                                                     _=>{ui.heading("Logging");ui.label(egui::RichText::new("Tick a channel, or click the capture for a report that is already filed, and the viewer writes the files below while you look at the artefact. F8 drops a marker with the camera pose into the log, so a report can name the spot instead of describing it.").small().weak());let mut mask=settings.logging_mask;let mut directory=settings.logging_dir.clone();let changed=crate::diagnostics::ui(ui,&mut mask,&mut directory);if mask!=settings.logging_mask{settings.logging_mask=mask;crate::diagnostics::set_mask(mask);}if directory!=settings.logging_dir{settings.logging_dir=directory;crate::diagnostics::apply_dir(&settings.logging_dir);}}
@@ -10675,49 +11457,62 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         );
                                                     }
                                                 });
+                                            if !selected_world_ui.eq_ignore_ascii_case(&prefetch_selection) {
+                                                prefetch_selection = selected_world_ui.clone();
+                                                if !prefetch_selection.eq_ignore_ascii_case(&current_map.id) {
+                                                    if let Err(error) = crate::request_terrain_prefetch(
+                                                        client_root.clone(),
+                                                        prefetch_selection.clone(),
+                                                    ) {
+                                                        eprintln!("[TerrainPrefetch] {error}");
+                                                    }
+                                                } else {
+                                                    crate::cancel_terrain_prefetch();
+                                                }
+                                            }
                                             let change_requested = ui.button("Change world").clicked();
                                             if change_requested {
                                                 if selected_world_ui.eq_ignore_ascii_case(&current_map.id) {
                                                     world_change_error = Some(format!("{} is already the active world.", current_map.display_name));
                                                 } else {
-                                                    match spawn_world_handoff(&client_root, &selected_world_ui, window_focused, host_window) {
-                                                        Ok((files, rx)) => {
+                                                    match spawn_world_swap(
+                                                        client_root.clone(),
+                                                        selected_world_ui.clone(),
+                                                        all_to_vram,
+                                                        settings.detail,
+                                                        vegetation_authored_mips,
+                                                        std::sync::Arc::clone(&renderer.device),
+                                                        std::sync::Arc::clone(&renderer.queue),
+                                                        format,
+                                                        config.width,
+                                                        config.height,
+                                                        std::sync::Arc::clone(&renderer.shared),
+                                                    ) {
+                                                        Ok(rx) => {
                                                             settings.selected_world = selected_world_ui.to_ascii_lowercase();
                                                             if let Err(error) = settings.save() {
-                                                                eprintln!("Settings save before world handoff: {error}");
+                                                                eprintln!("Settings save before in-process world swap: {error}");
                                                             } else {
                                                                 saved_settings = settings.clone();
                                                             }
-                                                            handoff_files = Some(files);
-                                                            handoff_rx = Some(rx);
+                                                            world_swap_rx = Some(rx);
                                                             world_loading_active = true;
                                                             world_change_error = None;
                                                             world_change_notice = None;
-                                                            // Match the loading picture to the
-                                                            // destination the user picked, before
-                                                            // the replacement process has loaded
-                                                            // anything of its own.
                                                             world_loading_sampler = ThroughputSampler::new();
                                                             let destination = catalog
                                                                 .maps
                                                                 .iter()
-                                                                .find(|map| {
-                                                                    map.id.eq_ignore_ascii_case(
-                                                                        &selected_world_ui,
-                                                                    )
-                                                                });
+                                                                .find(|map| map.id.eq_ignore_ascii_case(&selected_world_ui));
                                                             match destination {
                                                                 Some(destination) => {
-                                                                    let element = destination
-                                                                        .element
-                                                                        .clone();
                                                                     let size = (
                                                                         window.inner_size().width,
                                                                         window.inner_size().height,
                                                                     );
                                                                     let (overlay, status) = build_world_loading_overlay(
                                                                         &egui_ctx,
-                                                                        &element,
+                                                                        &destination.element,
                                                                         destination,
                                                                         size,
                                                                     );
@@ -10726,10 +11521,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                                 }
                                                                 None => {
                                                                     world_loading_overlay = None;
-                                                                    world_loading_status = format!(
-                                                                        "Starting {}...",
-                                                                        selected_world_ui
-                                                                    );
+                                                                    world_loading_status = format!("Loading {}...", selected_world_ui);
                                                                 }
                                                             }
                                                             menu_page = MenuPage::Closed;
@@ -10745,7 +11537,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                         Err(error) => {
                                                             settings.selected_world = current_map.id.clone();
                                                             if let Err(save_error) = settings.save() {
-                                                                eprintln!("Settings save after world handoff launch failure: {save_error}");
+                                                                eprintln!("Settings save after world swap launch failure: {save_error}");
                                                             } else {
                                                                 saved_settings = settings.clone();
                                                             }
@@ -11013,6 +11805,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 presented_once = true;
                             }
                             if presented_once {
+                                if !first_frame_timing_logged {
+                                    eprintln!(
+                                        "[LoadTiming][gpu] first presented frame: {:.3}s after gpu::run began",
+                                        gpu_load_started.elapsed().as_secs_f64()
+                                    );
+                                    first_frame_timing_logged = true;
+                                }
                                 #[cfg(windows)]
                                 {
                                     if let Ok(hwnd) = window_hwnd(&window) {
@@ -11102,6 +11901,292 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                     crate::mem_stats::report_dynamic_reallocations();
                     last_mem_report = Instant::now();
                 }
+                // Publish the optional model/effect GPU state as soon as its
+                // worker is ready. The first terrain frame does not wait for it.
+                if renderer.poll_world_models() {
+                    if let Some(models) = &mut renderer.models {
+                        renderer
+                            .modules
+                            .set_effect_catalog(models.effect_catalog().clone());
+                        let heights = map_space.clone();
+                        models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
+                    }
+                }
+                // A selected map is prepared off-thread, then its map-specific
+                // renderer state is swapped into the existing window/device.
+                // The old world remains drawable until the replacement mesh and
+                // all required CPU assets are ready; a failed rebuild leaves it
+                // untouched and reports the error in the current UI.
+                if let Some(rx) = world_swap_rx.take() {
+                    match rx.try_recv() {
+                        Ok(Ok(prepared)) => {
+                            let mut replacement = prepared.terrain;
+                            let replacement_map = replacement.map.clone();
+                            let replacement_dir = replacement.map_dir.clone();
+                            let replacement_element = replacement.element.clone();
+                            let replacement_startup_notice = replacement.startup_notice.clone();
+                            // The replacement was fully constructed on the worker;
+                            // this is the single atomic renderer hand-off on the
+                            // event-loop thread.
+                            renderer = prepared.renderer;
+                            // The old renderer's TerrainGpu just returned its
+                            // detached texture arrays to the device-scoped pool.
+                            // Poll without waiting so completed backend references
+                            // can retire before a later map asks to reuse them.
+                            renderer.device.poll(wgpu::Maintain::Poll);
+                            {
+                                    // Stop any whole-world object preload tied to
+                                    // the old map before replacing its scene.
+                                    if let Some(cancel) = world_cancel.take() {
+                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    world_rx = None;
+                                    world_enabled = false;
+                                    world_started_at = None;
+                                    world_status = String::from("Off");
+                                    world_last_logged_pages = 0;
+                                    world_last_log_at = Instant::now();
+
+                                    current_map = replacement_map;
+                                    map_dir = replacement_dir;
+                                    catalog = crate::world_catalog::discover(&replacement_element);
+                                    catalog.maps.retain(|map| crate::world_catalog::valid_world_id(&map.id));
+                                    if crate::world_catalog::valid_world_id(&current_map.id)
+                                        && !catalog.maps.iter().any(|map| map.id.eq_ignore_ascii_case(&current_map.id))
+                                    {
+                                        catalog.maps.push(current_map.clone());
+                                    }
+                                    width = replacement.width;
+                                    height = replacement.height;
+                                    spacing = replacement.grid_spacing;
+                                    element_dir = replacement_element.clone();
+                                    whole_element = replacement_element.clone();
+                                    water_areas = replacement.water.clone();
+                                    environments = replacement.environments.clone();
+                                    map_space = crate::navigation::MapSpace {
+                                        width,
+                                        height,
+                                        spacing,
+                                        heights: replacement.heights.clone(),
+                                    };
+                                    whole_ornaments = replacement.objects.ornaments.clone();
+                                    camera = Camera::new(&replacement);
+                                    camera.underwater_fog = environments.underwater(
+                                        camera.pos.to_array(),
+                                        camera.time_of_day,
+                                    );
+                                    camera.air_fog = environments.atmosphere(
+                                        camera.pos.to_array(),
+                                        camera.time_of_day,
+                                    );
+                                    camera_cut_tracker = CameraCutTracker::new(
+                                        camera.pos,
+                                        camera.direction(),
+                                    );
+                                    fog_transition = crate::environment::FogTransition::new(
+                                        &environments,
+                                        camera.pos.to_array(),
+                                    );
+                                    regional_streaming = environments.streaming();
+                                    streamed_transition = regional_streaming.as_mut().map(|active| {
+                                        crate::environment::FogTransition::new_streamed(
+                                            &environments,
+                                            active,
+                                            camera.pos.to_array(),
+                                        )
+                                    });
+
+                                    zones_path = crate::world_catalog::named_file(&map_dir, "precinct.clt");
+                                    ui_zones = crate::music::Zones::open(&zones_path).ok();
+                                    music = crate::music::MusicPlayer::new_for_map(&whole_element, &zones_path);
+                                    ambience = crate::music::AmbiencePlayer::new_for_map(&whole_element, &zones_path);
+                                    world_audio = crate::world_audio::WorldAudio::new(
+                                        &whole_element,
+                                        &replacement.scene,
+                                    );
+                                    renderer.modules = crate::modules::Modules::new(
+                                        whole_element.clone(),
+                                        map_dir.clone(),
+                                        map_space.clone(),
+                                        water_areas.clone(),
+                                        &replacement.scene,
+                                        whole_ornaments.to_vec(),
+                                    );
+                                    renderer.modules.raywatcher_mut().sync_sdk_dir(&settings.upscale_sdk_dir);
+                                    if let Some(models) = &mut renderer.models {
+                                        renderer.modules.set_effect_catalog(models.effect_catalog().clone());
+                                        let heights = map_space.clone();
+                                        models.set_terrain(move |x: f32, z: f32| Some(heights.ground(x, z)));
+                                    }
+
+                                    let destinations_path = crate::world_catalog::named_file(&map_dir, "world_targets.txt");
+                                    destinations = match crate::navigation::destinations_for_world(
+                                        &destinations_path,
+                                        &current_map.instance_ids,
+                                    ) {
+                                        Ok(mut list) => {
+                                            if list.is_empty() {
+                                                if let Some(zones) = &ui_zones {
+                                                    let mut fallback_id = 90_000u32;
+                                                    for zone in &zones.zones {
+                                                        let name = zone.name.trim();
+                                                        let Some(position) = zone.fallback_position() else {
+                                                            continue;
+                                                        };
+                                                        if name.is_empty() {
+                                                            continue;
+                                                        }
+                                                        list.push(crate::navigation::Destination {
+                                                            id: fallback_id,
+                                                            name: crate::world_place_names::english(name).to_string(),
+                                                            position,
+                                                        });
+                                                        fallback_id += 1;
+                                                    }
+                                                }
+                                            }
+                                            if list.is_empty() {
+                                                list.push(crate::navigation::Destination {
+                                                    id: 0,
+                                                    name: format!("{} centre", current_map.display_name),
+                                                    position: [0., map_space.ground(0., 0.) + 3., 0.],
+                                                });
+                                            }
+                                            Ok(list)
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+
+                                    let catalog_aspect = (current_map.cols.max(1) as f32
+                                        / current_map.rows.max(1) as f32).clamp(0.1, 10.);
+                                    let terrain_aspect = (width as f32 / height.max(1) as f32).clamp(0.1, 10.);
+                                    map_aspect = if catalog_aspect.is_finite() { catalog_aspect } else { terrain_aspect };
+                                    let (new_map_width, new_map_height) = if map_aspect >= 1. {
+                                        (1408u32, ((1408f32 / map_aspect).round() as u32).clamp(256, 1408))
+                                    } else {
+                                        (((1408f32 * map_aspect).round() as u32).clamp(256, 1408), 1408u32)
+                                    };
+                                    if full_map_id != egui::TextureId::Managed(0) {
+                                        egui_renderer.free_texture(&full_map_id);
+                                    }
+                                    full_map_width = new_map_width;
+                                    full_map_height = new_map_height;
+                                    full_map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
+                                        renderer.device.create_texture(&wgpu::TextureDescriptor {
+                                            label: Some("selected-world overhead map"),
+                                            size: wgpu::Extent3d {
+                                                width: full_map_width,
+                                                height: full_map_height,
+                                                depth_or_array_layers: 1,
+                                            },
+                                            mip_level_count: 1,
+                                            sample_count: 1,
+                                            dimension: wgpu::TextureDimension::D2,
+                                            format,
+                                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                                            view_formats: &[],
+                                        }),
+                                        crate::mem_stats::Category::RenderTarget,
+                                    );
+                                    full_map_view = full_map_texture.create_view(&Default::default());
+                                    full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+                                    full_map_depth = full_depth_tex.create_view(&Default::default());
+                                    full_map_id = egui_renderer.register_native_texture(
+                                        &renderer.device,
+                                        &full_map_view,
+                                        wgpu::FilterMode::Linear,
+                                    );
+
+                                    original_map_id = None;
+                                    original_map_error = None;
+                                    original_map_rx = None;
+                                    original_map_requested = false;
+                                    original_minimap_id = None;
+                                    original_minimap_error = None;
+                                    original_minimap_rx = None;
+                                    original_minimap_requested = false;
+                                    map_refresh = Instant::now() - std::time::Duration::from_secs(10);
+                                    last_minimap_key = None;
+                                    map_zone = current_map.id.clone();
+                                    last_zone = None;
+                                    zone_initialized = false;
+                                    zone_check = Instant::now() - std::time::Duration::from_secs(1);
+                                    zone_banner = None;
+                                    teleport_query.clear();
+                                    selected_world_ui = current_map.id.clone();
+                                    prefetch_selection = current_map.id.clone();
+                                    world_change_notice = replacement_startup_notice.clone();
+                                    world_change_error = None;
+                                    // A failed selected map falls back to the main
+                                    // world for this session, but keep the user's
+                                    // requested selection persisted so it can be retried
+                                    // on the next launch (same rule as startup fallback).
+                                    if replacement_startup_notice.is_none() {
+                                        settings.selected_world = current_map.id.to_ascii_lowercase();
+                                    }
+                                    if let Err(error) = settings.save() {
+                                        eprintln!("Settings save after in-process world swap: {error}");
+                                    } else {
+                                        saved_settings = settings.clone();
+                                    }
+                                    let (new_request_tx, new_result_rx) =
+                                        start_world_streamer(replacement, vegetation_authored_mips)
+                                            .map_err(|error| {
+                                                world_change_error = Some(error.clone());
+                                                error
+                                            })
+                                            .unwrap_or_else(|error| {
+                                                eprintln!("[WorldSwap] {error}");
+                                                // The previous sender/receiver have already
+                                                // been dropped; an inert channel keeps the
+                                                // frame loop alive while the error is shown.
+                                                let (tx, _rx) = std::sync::mpsc::channel::<StreamRequest>();
+                                                let (_tx, rx) = std::sync::mpsc::sync_channel::<Result<MeshData, String>>(1);
+                                                (tx, rx)
+                                            });
+                                    request_tx = new_request_tx;
+                                    result_rx = new_result_rx;
+                                    region_tick_ms = renderer.started.elapsed().as_millis() as u64;
+                                    world_loading_active = false;
+                                    world_loading_overlay = None;
+                                    world_loading_status = format!("Loaded {}.", current_map.display_name);
+                                    menu_page = MenuPage::Main;
+                                    keys.clear();
+                                    eprintln!("[WorldSwap] now displaying {} ({}) in the existing window and GPU device", current_map.display_name, current_map.id);
+                                }
+                            }
+                        Ok(Err(error)) => {
+                            settings.selected_world = current_map.id.clone();
+                            if let Err(save_error) = settings.save() {
+                                eprintln!("Settings save after world load failure: {save_error}");
+                            } else {
+                                saved_settings = settings.clone();
+                            }
+                            selected_world_ui = current_map.id.clone();
+                            world_change_error = Some(error);
+                            world_loading_active = false;
+                            world_loading_overlay = None;
+                            menu_page = MenuPage::Main;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            world_swap_rx = Some(rx);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            settings.selected_world = current_map.id.clone();
+                            if let Err(save_error) = settings.save() {
+                                eprintln!("Settings save after world loader disconnect: {save_error}");
+                            } else {
+                                saved_settings = settings.clone();
+                            }
+                            selected_world_ui = current_map.id.clone();
+                            world_change_error = Some("The in-process world loader stopped without returning a result.".into());
+                            world_loading_active = false;
+                            world_loading_overlay = None;
+                            menu_page = MenuPage::Main;
+                        }
+                    }
+                }
+
                 // Handoff/recovery messages are polled outside egui, so the
                 // non-interactive loading overlay cannot swallow them.
                 if let Some(rx) = handoff_rx.take() {
@@ -11395,10 +12480,22 @@ pub fn preview(
         // The preview renders one frame of the local window; it never runs the
         // whole-world preload, so the scenery half stays in the mesh.
         false,
+        0,
+        &[],
     )?;
     let (width, height) = (960u32, 720u32);
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = Renderer::new(device, queue, fmt, width, height, mesh, &mut t, false)?;
+    let mut renderer = Renderer::new(
+        std::sync::Arc::new(device),
+        std::sync::Arc::new(queue),
+        fmt,
+        width,
+        height,
+        mesh,
+        &mut t,
+        false,
+        None,
+    )?;
     if std::env::var_os("PW_PREVIEW_WORLD_TEST").is_some() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let root = t.element.clone();
@@ -11421,8 +12518,8 @@ pub fn preview(
                     let uploaded = crate::world_objects::GpuPage::upload_world(
                         &renderer.device,
                         &renderer.queue,
-                        &renderer.layout,
-                        &renderer.sampler,
+                        &renderer.shared.layout,
+                        &renderer.shared.sampler,
                         &renderer.uniform,
                         &renderer.reflected_uniform,
                         &renderer.world_pages,
@@ -11977,7 +13074,7 @@ mod frame_snapshot_tests {
         assert!(SHADER.contains("!sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5)"));
         let src = source();
         assert!(src.contains("entry_point: \"fs_sdr\""));
-        assert!(src.contains("p.set_pipeline(&self.sdr_blend_pipeline);"));
+        assert!(src.contains("p.set_pipeline(&self.shared.sdr_blend_pipeline);"));
     }
 }
 
@@ -12056,6 +13153,23 @@ mod world_stream_tests {
             page_max: [1.; 3],
             page_has_sdr: false,
         }
+    }
+
+    #[test]
+    fn unchanged_page_sources_skip_packing_on_the_next_window_update() {
+        let first_sources = [0x11u64, 0x22, 0x33];
+        let uploaded_gpu_keys = [(0x11, 0xa1), (0x22, 0xa2), (0x33, 0xa3)];
+        let second_sources = [0x11u64, 0x22, 0x44];
+
+        let matched = match_local_page_cache(&second_sources, &uploaded_gpu_keys);
+        assert_eq!(matched, [Some(0xa1), Some(0xa2), None]);
+        let packer_calls = matched.iter().filter(|entry| entry.is_none()).count();
+        assert_eq!(packer_calls, 1);
+
+        let unchanged = match_local_page_cache(&first_sources, &uploaded_gpu_keys);
+        assert_eq!(unchanged, [Some(0xa1), Some(0xa2), Some(0xa3)]);
+        let second_update_packer_calls = unchanged.iter().filter(|entry| entry.is_none()).count();
+        assert_eq!(second_update_packer_calls, 0);
     }
 
     /// The renderer keeps a streamed scenery page only when its signature is
@@ -12860,7 +13974,9 @@ mod gpu_timestamp_tests {
 
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
-        let timestamps = [10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250];
+        let timestamps = [
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330,
+        ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
         assert_eq!(sample.scene_ms, 0.00002);
@@ -12869,6 +13985,8 @@ mod gpu_timestamp_tests {
         assert_eq!(sample.fg_prepare_ms, 0.00004);
         assert_eq!(sample.ui_minimap_ms, 0.00003);
         assert_eq!(sample.fg_finish_ms, 0.00004);
+        assert_eq!(sample.canopy_shaft_ms, Some(0.00002));
+        assert_eq!(sample.canopy_fog_ms, Some(0.00003));
     }
 
     #[test]
@@ -12909,5 +14027,30 @@ mod vendor_frame_time_delta_tests {
         assert_eq!(vendor_frame_time_delta_ms(-1.0), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::NAN), 0.1);
         assert_eq!(vendor_frame_time_delta_ms(f32::INFINITY), 0.1);
+    }
+}
+
+#[cfg(test)]
+mod raywatcher_canopy_lifecycle_tests {
+    #[test]
+    fn turning_the_whole_module_off_invalidates_retained_canopy_before_gpu_retention() {
+        let source = include_str!("gpu.rs");
+        let disabled = source
+            .split("if !plan.trace {")
+            .nth(1)
+            .expect("Raywatcher disabled branch")
+            .split("return RasterOverrides::NONE;")
+            .next()
+            .expect("disabled branch body");
+        let invalidation = disabled
+            .find("gpu.invalidate_canopy();")
+            .expect("retained GPU Canopy state must be invalidated while Raywatcher is off");
+        let retention_check = disabled
+            .find("discard_completed_background_work()")
+            .expect("the GPU may be retained while its worker completes");
+        assert!(
+            invalidation < retention_check,
+            "Canopy must be invalidated before deciding whether GPU state can be dropped"
+        );
     }
 }

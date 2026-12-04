@@ -33,6 +33,7 @@
 //! silently drawing nothing, and the tab says so.
 
 pub mod bvh;
+pub mod canopy;
 pub mod denoise;
 pub mod dxr;
 pub mod frame;
@@ -170,6 +171,15 @@ impl Raywatcher {
             || settings.replace_raster != self.settings.replace_raster
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
+            || settings.canopy_fog_enabled != self.settings.canopy_fog_enabled
+            || settings.canopy_sun_quality != self.settings.canopy_sun_quality
+            || settings.canopy_moon_shafts != self.settings.canopy_moon_shafts
+            || settings.canopy_resolution_scale != self.settings.canopy_resolution_scale
+            || settings.canopy_fog_density != self.settings.canopy_fog_density
+            || settings.canopy_fog_top_height != self.settings.canopy_fog_top_height
+            || settings.canopy_fog_distance != self.settings.canopy_fog_distance
+            || settings.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
+            || settings.canopy_shaft_strength != self.settings.canopy_shaft_strength
         {
             self.pending_reset = true;
         }
@@ -489,6 +499,88 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
+        ui.heading("Canopy-transmittance volumetric fog");
+        ui.checkbox(
+            &mut settings.canopy_fog_enabled,
+            "Enable canopy volumetric fog and sun/moon shafts",
+        )
+        .on_hover_text(
+            "Optional compute-BVH shaft maps and temporal fog. Requires Raywatcher mode Software or Hardware; it does not replace the core RT mode.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Sun shaft quality");
+            egui::ComboBox::from_id_source("raywatcher_canopy_quality")
+                .selected_text(settings.canopy_sun_quality.label())
+                .show_ui(ui, |ui| {
+                    for quality in canopy::ShaftQuality::ALL {
+                        ui.selectable_value(
+                            &mut settings.canopy_sun_quality,
+                            quality,
+                            quality.label(),
+                        );
+                    }
+                });
+        });
+        ui.checkbox(&mut settings.canopy_moon_shafts, "Moon shafts at night");
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=3.0)
+                .text("Fog density (×0.001)"),
+        );
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
+                .text("Fog top height"),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut settings.canopy_fog_distance,
+                plan::CANOPY_FOG_DISTANCE_RANGE.0..=plan::CANOPY_FOG_DISTANCE_RANGE.1,
+            )
+            .text("Fog max distance (world units)")
+            .step_by(16.0),
+        )
+        .on_hover_text(
+            "Maximum camera-to-sample distance. The march still stops at visible geometry and the camera far plane.",
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut settings.canopy_fog_start_distance,
+                plan::CANOPY_FOG_START_DISTANCE_RANGE.0..=plan::CANOPY_FOG_START_DISTANCE_RANGE.1,
+            )
+            .text("Fog start distance (world units)")
+            .step_by(8.0),
+        )
+        .on_hover_text(
+            "Minimum distance from the camera before fog begins. Increase it to keep nearby objects and the immediate camera space clear; it is capped by the fog max distance.",
+        );
+        ui.add(
+            egui::Slider::new(&mut settings.canopy_shaft_strength, 0.0..=8.0)
+                .text("Ray strength / occlusion contrast"),
+        )
+        .on_hover_text(
+            "0 disables shafts; 1 preserves the neutral visibility response. Higher values increase contrast between open light paths and partially occluded paths instead of multiplying brightness. Static scene maps are combined with current-frame Walker and nearby NPC depth silhouettes, so moving actors can visibly block the shafts.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Fog resolution");
+            egui::ComboBox::from_id_source("raywatcher_canopy_resolution")
+                .selected_text(match settings.canopy_resolution_scale {
+                    1 => "Full (1:1)",
+                    2 => "Half (1/2)",
+                    8 => "Eighth (1/8)",
+                    _ => "Quarter (1/4)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.canopy_resolution_scale, 1, "Full (1:1)");
+                    ui.selectable_value(&mut settings.canopy_resolution_scale, 2, "Half (1/2)");
+                    ui.selectable_value(&mut settings.canopy_resolution_scale, 4, "Quarter (1/4)");
+                    ui.selectable_value(&mut settings.canopy_resolution_scale, 8, "Eighth (1/8)");
+                });
+        });
+        ui.label(
+            egui::RichText::new("Sun map refresh: Low every 2 frames; Medium/High every frame. Moon map every 2 frames. Temporal history now gives twice the weight to new frames. High uses 16 fog steps.")
+                .small()
+                .weak(),
+        );
+        ui.separator();
         ui.heading("Quality");
         ui.add(
             egui::Slider::new(&mut settings.bounces, BOUNCES_RANGE.0..=BOUNCES_RANGE.1)
@@ -694,6 +786,62 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "debug_view={}", self.settings.debug_view.token())
             .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_enabled={}",
+            u8::from(self.settings.canopy_fog_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_sun_quality={}",
+            self.settings.canopy_sun_quality.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_moon_shafts={}",
+            u8::from(self.settings.canopy_moon_shafts)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_density={}",
+            self.settings.canopy_fog_density
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_fog_density_v2=1")
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_top_height={}",
+            self.settings.canopy_fog_top_height
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_distance={}",
+            self.settings.canopy_fog_distance
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_start_distance={}",
+            self.settings.canopy_fog_start_distance
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_shaft_strength={}",
+            self.settings.canopy_shaft_strength
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_resolution_scale={}",
+            self.settings.canopy_resolution_scale
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         let effects = self.settings.effects;
         for (name, on) in [
             ("shadows", effects.shadows),
@@ -780,6 +928,49 @@ impl Raywatcher {
         if let Some(v) = get("debug_view").and_then(|v| DebugView::parse(&v)) {
             s.debug_view = v;
         }
+        if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
+            s.canopy_fog_enabled = v;
+        }
+        if let Some(v) = get("canopy_sun_quality").and_then(|v| canopy::ShaftQuality::parse(&v)) {
+            s.canopy_sun_quality = v;
+        }
+        if let Some(v) = get("canopy_moon_shafts").and_then(parse_flag) {
+            s.canopy_moon_shafts = v;
+        }
+        let density_uses_new_units = get("canopy_fog_density_v2")
+            .and_then(parse_flag)
+            .unwrap_or(false);
+        if let Some(v) = get("canopy_fog_density").and_then(|v| v.parse::<f32>().ok()) {
+            // Older files stored the physical coefficient directly. Convert
+            // those values to the new slider units (1.0 == 0.001). Preserve
+            // the old default as the new preferred default rather than turning
+            // every previously-defaulted profile up to the new slider maximum.
+            s.canopy_fog_density = if density_uses_new_units {
+                v
+            } else if (v - 0.035).abs() <= 1e-6 {
+                1.0
+            } else {
+                v * 1000.0
+            };
+        }
+        if let Some(v) = get("canopy_fog_top_height").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_top_height = v;
+        }
+        if let Some(v) = get("canopy_fog_distance").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_distance = v;
+        }
+        if let Some(v) = get("canopy_fog_start_distance").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_start_distance = v;
+        }
+        if let Some(v) = get("canopy_shaft_strength")
+            .or_else(|| get("canopy_shaft_intensity"))
+            .and_then(|v| v.parse().ok())
+        {
+            s.canopy_shaft_strength = v;
+        }
+        if let Some(v) = get("canopy_resolution_scale").and_then(|v| v.parse().ok()) {
+            s.canopy_resolution_scale = v;
+        }
         let mut effects = s.effects;
         for (name, slot) in [
             ("shadows", &mut effects.shadows),
@@ -817,7 +1008,16 @@ impl Raywatcher {
             || s.samples != self.settings.samples
             || s.replace_raster != self.settings.replace_raster
             || s.point_light_shadows != self.settings.point_light_shadows
-            || s.debug_view != self.settings.debug_view;
+            || s.debug_view != self.settings.debug_view
+            || s.canopy_fog_enabled != self.settings.canopy_fog_enabled
+            || s.canopy_sun_quality != self.settings.canopy_sun_quality
+            || s.canopy_moon_shafts != self.settings.canopy_moon_shafts
+            || s.canopy_resolution_scale != self.settings.canopy_resolution_scale
+            || s.canopy_fog_density != self.settings.canopy_fog_density
+            || s.canopy_fog_top_height != self.settings.canopy_fog_top_height
+            || s.canopy_fog_distance != self.settings.canopy_fog_distance
+            || s.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
+            || s.canopy_shaft_strength != self.settings.canopy_shaft_strength;
         self.settings = s;
         if reset {
             self.pending_reset = true;
@@ -1130,6 +1330,15 @@ mod tests {
         s.effects.reflections = false;
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
+        s.canopy_fog_enabled = true;
+        s.canopy_sun_quality = canopy::ShaftQuality::High;
+        s.canopy_moon_shafts = false;
+        s.canopy_fog_density = 0.082;
+        s.canopy_fog_top_height = 730.0;
+        s.canopy_fog_distance = 1536.0;
+        s.canopy_fog_start_distance = 96.0;
+        s.canopy_shaft_strength = 2.5;
+        s.canopy_resolution_scale = 8;
         s.sun_radius_degrees = 1.5;
         m.set_settings(s.clone());
         let mut text = String::new();
@@ -1146,6 +1355,48 @@ mod tests {
     }
 
     #[test]
+    fn changing_canopy_fog_distance_invalidates_temporal_history() {
+        let mut m = module();
+        assert!(m.take_history_reset());
+        let mut settings = m.settings().clone();
+        settings.canopy_fog_distance = 768.0;
+        m.set_settings(settings);
+        assert!(m.take_history_reset());
+    }
+
+    #[test]
+    fn changing_canopy_fog_start_distance_invalidates_temporal_history() {
+        let mut m = module();
+        assert!(m.take_history_reset());
+        let mut settings = m.settings().clone();
+        settings.canopy_fog_start_distance = 96.0;
+        m.set_settings(settings);
+        assert!(m.take_history_reset());
+    }
+
+    #[test]
+    fn legacy_shaft_intensity_setting_is_loaded_as_visibility_strength() {
+        let mut m = module();
+        m.decode(|key| match key {
+            "canopy_shaft_intensity" => Some("2.5".into()),
+            _ => None,
+        });
+        assert_eq!(m.settings().canopy_shaft_strength, 2.5);
+    }
+
+    #[test]
+    fn legacy_canopy_density_is_migrated_to_thousandth_slider_units() {
+        let mut m = module();
+        m.decode(|key| match key {
+            "canopy_fog_density" => Some("0.001".into()),
+            "canopy_resolution_scale" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(m.settings().canopy_fog_density, 1.0);
+        assert_eq!(m.settings().canopy_resolution_scale, 1);
+    }
+
+    #[test]
     fn a_corrupt_settings_file_keeps_defaults_and_is_clamped() {
         let mut m = module();
         m.configure(true, (true, true));
@@ -1157,6 +1408,12 @@ mod tests {
             "sun_radius" => Some("NaN".into()),
             "shadows" => Some("maybe".into()),
             "ambient_strength" => Some("1e9".into()),
+            "canopy_fog_density" => Some("NaN".into()),
+            "canopy_fog_top_height" => Some("90000".into()),
+            "canopy_fog_distance" => Some("NaN".into()),
+            "canopy_fog_start_distance" => Some("NaN".into()),
+            "canopy_shaft_strength" => Some("-1".into()),
+            "canopy_resolution_scale" => Some("3".into()),
             _ => None,
         });
         let s = m.settings();
@@ -1167,6 +1424,13 @@ mod tests {
         assert_eq!(s.sun_radius_degrees, 0.6);
         assert!(s.effects.shadows, "an unparseable flag keeps the default");
         assert_eq!(s.ambient_strength, 2.);
+        assert_eq!(s.canopy_fog_density, 1.0);
+        assert_eq!(s.canopy_fog_top_height, 8192.0);
+        assert_eq!(s.canopy_fog_distance, plan::DEFAULT_CANOPY_FOG_DISTANCE);
+        assert_eq!(s.canopy_fog_start_distance, 0.0);
+        assert_eq!(s.canopy_shaft_strength, 0.0);
+        assert_eq!(s.canopy_resolution_scale, 4);
+        assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
     }
 
     #[test]
