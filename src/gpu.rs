@@ -6533,53 +6533,98 @@ impl Renderer {
         let active_point_lights = &mut self.raywatcher_active_point_lights;
         active_point_lights.clear();
         if need_point_lights {
-                // Boost #30: Pre-size light list + fast 1D XZ reject before 3D distance.
-                let night = crate::environment::night_factor(camera.time_of_day);
-                for l in &self.model_lights.lights {
-                    // Retail flag 1 (`l.flags & 1 != 0`) marks night-only lamps/lanterns
-                    // (see `SceneLights::query`); skip them completely during daytime so
-                    // turned-off lamps never light or reflect in water at noon.
-                    let time_scale = if l.flags & 1 != 0 { night } else { 1.0 };
-                    if time_scale <= 0.02 {
-                        continue;
-                    }
-                    let radius = l.range.max(0.0);
+            // Boost #30: Pre-size light list + fast 1D XZ reject before 3D distance.
+            let night = crate::environment::night_factor(camera.time_of_day);
+            for l in &self.model_lights.lights {
+                // Retail flag 1 (`l.flags & 1 != 0`) marks night-only lamps/lanterns
+                // (see `SceneLights::query`); skip them completely during daytime so
+                // turned-off lamps never light or reflect in water at noon.
+                let time_scale = if l.flags & 1 != 0 { night } else { 1.0 };
+                if time_scale <= 0.02 {
+                    continue;
+                }
+                let radius = l.range.max(0.0);
+                if radius <= 0.05 {
+                    continue;
+                }
+                let max_d = params.far + radius;
+                let dx = l.position[0] - camera.pos.x;
+                if dx.abs() > max_d {
+                    continue;
+                }
+                let dz = l.position[2] - camera.pos.z;
+                if dz.abs() > max_d {
+                    continue;
+                }
+                let dy = l.position[1] - camera.pos.y;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq > max_d * max_d {
+                    continue;
+                }
+                let colour = glam::Vec3::new(
+                    l.diffuse[0].max(0.0),
+                    l.diffuse[1].max(0.0),
+                    l.diffuse[2].max(0.0),
+                ) * time_scale;
+                if colour.length_squared() <= 1e-5 {
+                    continue;
+                }
+                let raw_int = l.diffuse[3];
+                let base_int = if raw_int > 0.01 {
+                    raw_int.clamp(0.65, 8.0)
+                } else {
+                    1.6
+                };
+                let intensity = base_int * time_scale;
+                point_lights.push((
+                    dist_sq,
+                    crate::modules::raywatcher::frame::PointLight {
+                        position: glam::Vec3::from_array(l.position),
+                        radius,
+                        colour,
+                        intensity,
+                        casts_shadow: true,
+                    },
+                ));
+            }
+            if let Some(models) = &self.models {
+                for dl in models.dynamic_lights() {
+                    let radius = dl.radius.max(0.0);
                     if radius <= 0.05 {
                         continue;
                     }
                     let max_d = params.far + radius;
-                    let dx = l.position[0] - camera.pos.x;
+                    let dx = dl.position[0] - camera.pos.x;
                     if dx.abs() > max_d {
                         continue;
                     }
-                    let dz = l.position[2] - camera.pos.z;
+                    let dz = dl.position[2] - camera.pos.z;
                     if dz.abs() > max_d {
                         continue;
                     }
-                    let dy = l.position[1] - camera.pos.y;
+                    let dy = dl.position[1] - camera.pos.y;
                     let dist_sq = dx * dx + dy * dy + dz * dz;
                     if dist_sq > max_d * max_d {
                         continue;
                     }
                     let colour = glam::Vec3::new(
-                        l.diffuse[0].max(0.0),
-                        l.diffuse[1].max(0.0),
-                        l.diffuse[2].max(0.0),
-                    ) * time_scale;
+                        dl.color[0].max(0.0),
+                        dl.color[1].max(0.0),
+                        dl.color[2].max(0.0),
+                    );
                     if colour.length_squared() <= 1e-5 {
                         continue;
                     }
-                    let raw_int = l.diffuse[3];
-                    let base_int = if raw_int > 0.01 {
+                    let raw_int = dl.color[3];
+                    let intensity = if raw_int > 0.01 {
                         raw_int.clamp(0.65, 8.0)
                     } else {
                         1.6
                     };
-                    let intensity = base_int * time_scale;
                     point_lights.push((
                         dist_sq,
                         crate::modules::raywatcher::frame::PointLight {
-                            position: glam::Vec3::from_array(l.position),
+                            position: glam::Vec3::from_array(dl.position),
                             radius,
                             colour,
                             intensity,
@@ -6587,310 +6632,265 @@ impl Renderer {
                         },
                     ));
                 }
+            }
+            // Reserve up to 24 slots for static/dynamic point lights and leave 24..48
+            // slots for active world effects (Archosaur ring beams, wandering lights,
+            // dungeon entry circles, portals, torches, and 3D effect models).
+            // Opt #29: O(N) partial selection when > 48 lights (avoids full O(N log N) sort).
+            if point_lights.len() > 48 {
+                point_lights.select_nth_unstable_by(48, |a, b| a.0.total_cmp(&b.0));
+                point_lights.truncate(48);
+            }
+            let eff_slots = 128usize.saturating_sub(point_lights.len());
+            if eff_slots > 0 {
                 if let Some(models) = &self.models {
-                    for dl in models.dynamic_lights() {
-                        let radius = dl.radius.max(0.0);
-                        if radius <= 0.05 {
-                            continue;
-                        }
-                        let max_d = params.far + radius;
-                        let dx = dl.position[0] - camera.pos.x;
-                        if dx.abs() > max_d {
-                            continue;
-                        }
-                        let dz = dl.position[2] - camera.pos.z;
-                        if dz.abs() > max_d {
-                            continue;
-                        }
-                        let dy = dl.position[1] - camera.pos.y;
-                        let dist_sq = dx * dx + dy * dy + dz * dz;
-                        if dist_sq > max_d * max_d {
-                            continue;
-                        }
-                        let colour = glam::Vec3::new(
-                            dl.color[0].max(0.0),
-                            dl.color[1].max(0.0),
-                            dl.color[2].max(0.0),
-                        );
-                        if colour.length_squared() <= 1e-5 {
-                            continue;
-                        }
-                        let raw_int = dl.color[3];
-                        let intensity = if raw_int > 0.01 {
-                            raw_int.clamp(0.65, 8.0)
-                        } else {
-                            1.6
-                        };
-                        point_lights.push((
-                            dist_sq,
-                            crate::modules::raywatcher::frame::PointLight {
-                                position: glam::Vec3::from_array(dl.position),
-                                radius,
-                                colour,
-                                intensity,
-                                casts_shadow: true,
-                            },
-                        ));
-                    }
-                }
-                // Reserve up to 24 slots for static/dynamic point lights and leave 24..48
-                // slots for active world effects (Archosaur ring beams, wandering lights,
-                // dungeon entry circles, portals, torches, and 3D effect models).
-                // Opt #29: O(N) partial selection when > 48 lights (avoids full O(N log N) sort).
-                if point_lights.len() > 48 {
-                    point_lights.select_nth_unstable_by(48, |a, b| a.0.total_cmp(&b.0));
-                    point_lights.truncate(48);
-                }
-                let eff_slots = 128usize.saturating_sub(point_lights.len());
-                if eff_slots > 0 {
-                    if let Some(models) = &self.models {
-                        // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
-                        let grid = &mut self.raywatcher_eff_light_clusters;
-                        grid.clear();
-                        let seen_cells = &mut self.raywatcher_eff_light_seen;
-                        seen_cells.clear();
-                        let max_eff_d = params.far + 64.0;
-                        let max_eff_d_sq = max_eff_d * max_eff_d;
-                        for q in models.effect_quads() {
-                            // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
-                            // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
-                            let is_additive = q.destination_blend == 2
-                                || q.source_blend == 2
-                                || q.destination_blend == 4;
-                            let is_alpha_emissive = !is_additive;
+                    // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
+                    let grid = &mut self.raywatcher_eff_light_clusters;
+                    grid.clear();
+                    let seen_cells = &mut self.raywatcher_eff_light_seen;
+                    seen_cells.clear();
+                    let max_eff_d = params.far + 64.0;
+                    let max_eff_d_sq = max_eff_d * max_eff_d;
+                    for q in models.effect_quads() {
+                        // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
+                        // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
+                        let is_additive = q.destination_blend == 2
+                            || q.source_blend == 2
+                            || q.destination_blend == 4;
+                        let is_alpha_emissive = !is_additive;
 
-                            let (center, extent, vert_rgba, tex_name, mat_emissive) =
-                                if let Some(ref mesh) = q.mesh {
-                                    if mesh.vertices.is_empty() {
-                                        continue;
-                                    }
-                                    let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                                    let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                                    // Stride large meshes so centroid/bounds stay O(1).
-                                    let step = (mesh.vertices.len() / 24).max(1);
-                                    let mut idx = 0usize;
-                                    while idx < mesh.vertices.len() {
-                                        let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                        vmin = vmin.min(p);
-                                        vmax = vmax.max(p);
-                                        idx += step;
-                                    }
-                                    let c = (vmin + vmax) * 0.5;
-                                    let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                                    let em = mesh
-                                        .material
-                                        .map(|m| {
-                                            glam::Vec3::new(
-                                                m.emissive[0].max(0.0),
-                                                m.emissive[1].max(0.0),
-                                                m.emissive[2].max(0.0),
-                                            )
-                                        })
-                                        .unwrap_or(glam::Vec3::ZERO);
-                                    (c, ext, q.color, mesh.texture.as_str(), em)
-                                } else {
-                                    let p0 = glam::Vec3::from_array(q.positions[0]);
-                                    if (p0.x - camera.pos.x).abs() > max_eff_d
-                                        || (p0.z - camera.pos.z).abs() > max_eff_d
-                                    {
-                                        continue;
-                                    }
-                                    let p1 = glam::Vec3::from_array(q.positions[1]);
-                                    let p2 = glam::Vec3::from_array(q.positions[2]);
-                                    let p3 = glam::Vec3::from_array(q.positions[3]);
-                                    let c = (p0 + p1 + p2 + p3) * 0.25;
-                                    let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                    // Read per-corner vertex_colors when present (A3DGridDecalEx
-                                    // beams, rings, curtains, dungeon entry circles).
-                                    let rgba = if let Some(vc) = q.vertex_colors {
-                                        [
-                                            (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                            (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                            (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                            (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
-                                        ]
-                                    } else {
-                                        q.color
-                                    };
-                                    (c, ext, rgba, q.texture.as_str(), glam::Vec3::ZERO)
-                                };
-
-                            if !center.is_finite() {
-                                continue;
-                            }
-                            if center.distance_squared(camera.pos) > max_eff_d_sq {
-                                continue;
-                            }
-                            let is_mesh = q.mesh.is_some();
-                            let a = if is_mesh {
-                                vert_rgba[3].clamp(0.45, 1.0)
-                            } else {
-                                vert_rgba[3].clamp(0.0, 1.0)
-                            };
-                            if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
-                                continue;
-                            }
-                            let raw_tex =
-                                glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
-                            let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
-                                glam::Vec3::ONE
-                            } else {
-                                raw_tex
-                            };
-                            let v_rgb = glam::Vec3::new(
-                                vert_rgba[0].max(0.0),
-                                vert_rgba[1].max(0.0),
-                                vert_rgba[2].max(0.0),
-                            );
-                            let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
-                            if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
-                                col += tex_rgb * 0.55;
-                            }
-                            // Use peak chromatic channel (not Rec.709 luma) so vivid blue/cyan/violet/red
-                            // lamps and 3D effect models are never filtered out.
-                            let peak = col.x.max(col.y).max(col.z);
-                            let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
-                            if peak < min_peak {
-                                continue;
-                            }
-                            if is_alpha_emissive {
-                                col *= 0.85;
-                            }
-                            let lum = peak;
-                            let radius = (extent * 4.2).clamp(18.0, 60.0);
-                            let cell = (
-                                (center.x / 8.0).floor() as i32,
-                                (center.y / 8.0).floor() as i32,
-                                (center.z / 8.0).floor() as i32,
-                            );
-                            let entry = grid.entry(cell).or_insert((
-                                glam::Vec3::ZERO,
-                                glam::Vec3::splat(f32::INFINITY),
-                                glam::Vec3::splat(f32::NEG_INFINITY),
-                                glam::Vec3::ZERO,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0,
-                            ));
-                            let w_col = lum * extent.sqrt();
-                            entry.0 += center;
-                            entry.1 = entry.1.min(center);
-                            entry.2 = entry.2.max(center);
-                            entry.3 += col * w_col;
-                            entry.4 += w_col;
-                            entry.5 = entry.5.max(radius);
-                            entry.6 = entry.6.max(lum);
-                            entry.7 += 1;
-                        }
-                        // Temporally smooth & holdover effect lights so particle spawn/despawn
-                        // gaps and animated flame pulses never cause strobing or flickering.
-                        let night_boost =
-                            if crate::environment::night_factor(camera.time_of_day) > 0.4 {
-                                1.30
-                            } else {
-                                1.0
-                            };
-                        for (
-                            &cell,
-                            &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt),
-                        ) in grid.iter()
-                        {
-                            if cnt == 0 || col_w <= 1e-5 {
-                                continue;
-                            }
-                            let pos = pos_sum / cnt as f32;
-                            let span = (bmax - bmin).length();
-                            let radius = (max_rad + span * 0.85).clamp(18.0, 68.0);
-                            let mut colour = col_sum / col_w;
-                            let peak = colour.x.max(colour.y).max(colour.z).max(1e-4);
-                            if peak > 1.0 {
-                                colour /= peak;
-                            } else if peak < 0.75 {
-                                colour *= (0.75 / peak).min(2.2);
-                            }
-                            let size_boost = (1.0 + span * 0.03).min(1.45);
-                            let intensity = ((1.60 + max_lum * 2.00) * size_boost * night_boost)
-                                .clamp(1.60, 5.0);
-                            seen_cells.insert(cell);
-                            self.raywatcher_eff_light_cache
-                                .entry(cell)
-                                .and_modify(|c| {
-                                    c.pos = c.pos.lerp(pos, 0.18);
-                                    c.colour = c.colour.lerp(colour, 0.18);
-                                    c.radius = c.radius + (radius - c.radius) * 0.18;
-                                    c.intensity = c.intensity + (intensity - c.intensity) * 0.18;
-                                    c.miss_frames = 0;
-                                })
-                                .or_insert(CachedEffectLight {
-                                    pos,
-                                    colour,
-                                    radius,
-                                    intensity: intensity * 0.40,
-                                    miss_frames: 0,
-                                });
-                        }
-                        let prune_d = params.far + 128.0;
-                        let prune_d_sq = prune_d * prune_d;
-                        self.raywatcher_eff_light_cache.retain(|cell, c| {
-                            if !seen_cells.contains(cell) {
-                                c.miss_frames += 1;
-                                c.intensity *= 0.86;
-                            }
-                            c.miss_frames < 10
-                                && c.intensity >= 0.08
-                                && c.pos.distance_squared(camera.pos) <= prune_d_sq
-                        });
-                        let eff_lights = &mut self.raywatcher_effect_light_candidates;
-                        eff_lights.clear();
-                        eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(
-                            |c| {
-                                let dist_sq = c.pos.distance_squared(camera.pos);
-                                let max_d = params.far + c.radius;
-                                if dist_sq > max_d * max_d {
-                                    return None;
+                        let (center, extent, vert_rgba, tex_name, mat_emissive) =
+                            if let Some(ref mesh) = q.mesh {
+                                if mesh.vertices.is_empty() {
+                                    continue;
                                 }
-                                Some((
-                                    dist_sq,
-                                    crate::modules::raywatcher::frame::PointLight {
-                                        position: c.pos,
-                                        radius: c.radius,
-                                        colour: c.colour,
-                                        intensity: c.intensity,
-                                        casts_shadow: true,
-                                    },
-                                ))
-                            },
+                                let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                                let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                                // Stride large meshes so centroid/bounds stay O(1).
+                                let step = (mesh.vertices.len() / 24).max(1);
+                                let mut idx = 0usize;
+                                while idx < mesh.vertices.len() {
+                                    let p = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                    vmin = vmin.min(p);
+                                    vmax = vmax.max(p);
+                                    idx += step;
+                                }
+                                let c = (vmin + vmax) * 0.5;
+                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
+                                let em = mesh
+                                    .material
+                                    .map(|m| {
+                                        glam::Vec3::new(
+                                            m.emissive[0].max(0.0),
+                                            m.emissive[1].max(0.0),
+                                            m.emissive[2].max(0.0),
+                                        )
+                                    })
+                                    .unwrap_or(glam::Vec3::ZERO);
+                                (c, ext, q.color, mesh.texture.as_str(), em)
+                            } else {
+                                let p0 = glam::Vec3::from_array(q.positions[0]);
+                                if (p0.x - camera.pos.x).abs() > max_eff_d
+                                    || (p0.z - camera.pos.z).abs() > max_eff_d
+                                {
+                                    continue;
+                                }
+                                let p1 = glam::Vec3::from_array(q.positions[1]);
+                                let p2 = glam::Vec3::from_array(q.positions[2]);
+                                let p3 = glam::Vec3::from_array(q.positions[3]);
+                                let c = (p0 + p1 + p2 + p3) * 0.25;
+                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                // Read per-corner vertex_colors when present (A3DGridDecalEx
+                                // beams, rings, curtains, dungeon entry circles).
+                                let rgba = if let Some(vc) = q.vertex_colors {
+                                    [
+                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
+                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
+                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
+                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                    ]
+                                } else {
+                                    q.color
+                                };
+                                (c, ext, rgba, q.texture.as_str(), glam::Vec3::ZERO)
+                            };
+
+                        if !center.is_finite() {
+                            continue;
+                        }
+                        if center.distance_squared(camera.pos) > max_eff_d_sq {
+                            continue;
+                        }
+                        let is_mesh = q.mesh.is_some();
+                        let a = if is_mesh {
+                            vert_rgba[3].clamp(0.45, 1.0)
+                        } else {
+                            vert_rgba[3].clamp(0.0, 1.0)
+                        };
+                        if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
+                            continue;
+                        }
+                        let raw_tex =
+                            glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
+                        let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                            glam::Vec3::ONE
+                        } else {
+                            raw_tex
+                        };
+                        let v_rgb = glam::Vec3::new(
+                            vert_rgba[0].max(0.0),
+                            vert_rgba[1].max(0.0),
+                            vert_rgba[2].max(0.0),
+                        );
+                        let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
+                        if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
+                            col += tex_rgb * 0.55;
+                        }
+                        // Use peak chromatic channel (not Rec.709 luma) so vivid blue/cyan/violet/red
+                        // lamps and 3D effect models are never filtered out.
+                        let peak = col.x.max(col.y).max(col.z);
+                        let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
+                        if peak < min_peak {
+                            continue;
+                        }
+                        if is_alpha_emissive {
+                            col *= 0.85;
+                        }
+                        let lum = peak;
+                        let radius = (extent * 4.2).clamp(18.0, 60.0);
+                        let cell = (
+                            (center.x / 8.0).floor() as i32,
+                            (center.y / 8.0).floor() as i32,
+                            (center.z / 8.0).floor() as i32,
+                        );
+                        let entry = grid.entry(cell).or_insert((
+                            glam::Vec3::ZERO,
+                            glam::Vec3::splat(f32::INFINITY),
+                            glam::Vec3::splat(f32::NEG_INFINITY),
+                            glam::Vec3::ZERO,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0,
                         ));
-                        eff_lights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                        eff_lights.truncate(eff_slots);
-                        point_lights.extend(eff_lights.drain(..));
+                        let w_col = lum * extent.sqrt();
+                        entry.0 += center;
+                        entry.1 = entry.1.min(center);
+                        entry.2 = entry.2.max(center);
+                        entry.3 += col * w_col;
+                        entry.4 += w_col;
+                        entry.5 = entry.5.max(radius);
+                        entry.6 = entry.6.max(lum);
+                        entry.7 += 1;
                     }
-                }
-                active_point_lights.extend(point_lights.drain(..).map(|(_, light)| light));
-                // Dynamic RT Camera Light (Hotkey: L): always placed at slot 0 so it never gets culled.
-                if settings.camera_light_enabled {
-                    let cam_int = settings.camera_light_intensity.clamp(0.5, 100.0);
-                    // When Walker is active, place the camera light slightly ahead and above the
-                    // third-person character so it lights the world instead of blasting the
-                    // character's back into a glowing silhouette.
-                    let cam_light_pos = if self.modules.walker_active() {
-                        camera.pos + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
-                    } else {
-                        camera.pos + camera.direction() * 1.2
-                    };
-                    let cam_light = crate::modules::raywatcher::frame::PointLight {
-                        position: cam_light_pos,
-                        radius: (18.0 + cam_int * 2.4).clamp(22.0, 180.0),
-                        colour: crate::modules::raywatcher::plan::camera_light_rgb(
-                            settings.camera_light_warmness,
-                        ),
-                        intensity: cam_int,
-                        casts_shadow: true,
-                    };
-                    active_point_lights.insert(0, cam_light);
+                    // Temporally smooth & holdover effect lights so particle spawn/despawn
+                    // gaps and animated flame pulses never cause strobing or flickering.
+                    let night_boost =
+                        if crate::environment::night_factor(camera.time_of_day) > 0.4 {
+                            1.30
+                        } else {
+                            1.0
+                        };
+                    for (
+                        &cell,
+                        &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt),
+                    ) in grid.iter()
+                    {
+                        if cnt == 0 || col_w <= 1e-5 {
+                            continue;
+                        }
+                        let pos = pos_sum / cnt as f32;
+                        let span = (bmax - bmin).length();
+                        let radius = (max_rad + span * 0.85).clamp(18.0, 68.0);
+                        let mut colour = col_sum / col_w;
+                        let peak = colour.x.max(colour.y).max(colour.z).max(1e-4);
+                        if peak > 1.0 {
+                            colour /= peak;
+                        } else if peak < 0.75 {
+                            colour *= (0.75 / peak).min(2.2);
+                        }
+                        let size_boost = (1.0 + span * 0.03).min(1.45);
+                        let intensity = ((1.60 + max_lum * 2.00) * size_boost * night_boost)
+                            .clamp(1.60, 5.0);
+                        seen_cells.insert(cell);
+                        self.raywatcher_eff_light_cache
+                            .entry(cell)
+                            .and_modify(|c| {
+                                c.pos = c.pos.lerp(pos, 0.18);
+                                c.colour = c.colour.lerp(colour, 0.18);
+                                c.radius = c.radius + (radius - c.radius) * 0.18;
+                                c.intensity = c.intensity + (intensity - c.intensity) * 0.18;
+                                c.miss_frames = 0;
+                            })
+                            .or_insert(CachedEffectLight {
+                                pos,
+                                colour,
+                                radius,
+                                intensity: intensity * 0.40,
+                                miss_frames: 0,
+                            });
+                    }
+                    let prune_d = params.far + 128.0;
+                    let prune_d_sq = prune_d * prune_d;
+                    self.raywatcher_eff_light_cache.retain(|cell, c| {
+                        if !seen_cells.contains(cell) {
+                            c.miss_frames += 1;
+                            c.intensity *= 0.86;
+                        }
+                        c.miss_frames < 10
+                            && c.intensity >= 0.08
+                            && c.pos.distance_squared(camera.pos) <= prune_d_sq
+                    });
+                    let eff_lights = &mut self.raywatcher_effect_light_candidates;
+                    eff_lights.clear();
+                    eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(
+                        |c| {
+                            let dist_sq = c.pos.distance_squared(camera.pos);
+                            let max_d = params.far + c.radius;
+                            if dist_sq > max_d * max_d {
+                                return None;
+                            }
+                            Some((
+                                dist_sq,
+                                crate::modules::raywatcher::frame::PointLight {
+                                    position: c.pos,
+                                    radius: c.radius,
+                                    colour: c.colour,
+                                    intensity: c.intensity,
+                                    casts_shadow: true,
+                                },
+                            ))
+                        },
+                    ));
+                    eff_lights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    eff_lights.truncate(eff_slots);
+                    point_lights.extend(eff_lights.drain(..));
                 }
             }
+            active_point_lights.extend(point_lights.drain(..).map(|(_, light)| light));
+            // Dynamic RT Camera Light (Hotkey: L): always placed at slot 0 so it never gets culled.
+            if settings.camera_light_enabled {
+                let cam_int = settings.camera_light_intensity.clamp(0.5, 100.0);
+                // When Walker is active, place the camera light slightly ahead and above the
+                // third-person character so it lights the world instead of blasting the
+                // character's back into a glowing silhouette.
+                let cam_light_pos = if self.modules.walker_active() {
+                    camera.pos + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
+                } else {
+                    camera.pos + camera.direction() * 1.2
+                };
+                let cam_light = crate::modules::raywatcher::frame::PointLight {
+                    position: cam_light_pos,
+                    radius: (18.0 + cam_int * 2.4).clamp(22.0, 180.0),
+                    colour: crate::modules::raywatcher::plan::camera_light_rgb(
+                        settings.camera_light_warmness,
+                    ),
+                    intensity: cam_int,
+                    casts_shadow: true,
+                };
+                active_point_lights.insert(0, cam_light);
+            }
+        }
         let walker_pos = self.modules.walker_world_pos();
         self.raywatcher_dyn_rt_verts.clear();
         if walker_pos.is_some() {
