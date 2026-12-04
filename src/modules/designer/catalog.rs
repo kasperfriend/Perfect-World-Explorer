@@ -1864,7 +1864,7 @@ mod tests {
             ("fly_mode", TestValue::Int(0)),
             ("character_combo_id", TestValue::Int(i64::from(Class::Blademaster.bit()))),
         ];
-        if !old_fields {
+        if matches!(version, 127 | 190) {
             flight_values.push(("file_model2", TestValue::Text("models/test_flight_alt.ecm")));
         }
         let flight = elements_config::synthetic_record(
@@ -1912,7 +1912,7 @@ mod tests {
         assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
         assert_eq!(catalog.flights[0].normal_speed, (1.0, 1.5));
         assert_eq!(catalog.flights[0].rush_speed, Some((2.0, 2.5)));
-        assert_eq!(catalog.flights[0].secondary_model, "models/test_flight_alt.ecm");
+        assert!(catalog.flights[0].secondary_model.is_empty());
         assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
     }
 
@@ -1956,6 +1956,7 @@ mod tests {
         let rus = configured_mount_and_flight(29, "PW_1.4.2_v29", false);
         assert_eq!(rus.mounts[0].name, "Test mount");
         assert_eq!(rus.flights[0].normal_speed, (1.0, 1.5));
+        assert!(rus.flights[0].secondary_model.is_empty());
 
         let later = configured_mount_and_flight(127, "PW_1.5.2_v127", false);
         assert_eq!(later.mounts[0].sound_type, 2);
