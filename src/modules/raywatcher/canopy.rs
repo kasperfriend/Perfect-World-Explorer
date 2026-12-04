@@ -2245,7 +2245,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
 
         // Directional light is integrated into its own additive radiance layer.
         // Its density and brightness are independent of the fog controls.
-        if shaft_density > 1e-6 {
+        if shaft_energy_density > 1e-6 {
             var directional_source = vec3<f32>(0.0);
             if sun_on {
                 let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
@@ -2943,6 +2943,7 @@ mod tests {
         assert!(loop_body.contains("fog.shaft.x * height, shafts_contribute"));
         assert!(!loop_body.contains("shaft_transmittance"));
         assert!(loop_body.contains("1.0 - neighborhood_visibility) * 4.0"));
+        assert!(loop_body.contains("if shaft_energy_density > 1e-6"));
         assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
         assert!(loop_body.contains("textureStore(out_raw_fog"));
