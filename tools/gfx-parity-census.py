@@ -52,7 +52,7 @@ UNREAD = {
     # its separate screen-space projection and `2DBackLayer` scheduling remain open.
     'root': [('2DBackLayer', True), ('PhysExist', True)],
     'any': [
-        ('NoDownSample', True), ('DummyEle', None), ('BindEle', None),
+        ('NoDownSample', True), ('DummyEle', None),
     ],
     'sprite': [('MaxExtent', None)],
     'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
@@ -89,7 +89,7 @@ DEFAULTS = {
     # `AlphaSeg`/`BetaSeg` default to the client's 10, not to zero: 6,604 of the
     # 6,641 records that write the key write 10, and only 37 (all id 123, the
     # `IsAvgGen` population) write anything else.
-    'DummyEle': '', 'BindEle': '', 'MaxExtent': '0.000000', 'AlphaSeg': '10', 'BetaSeg': '10',
+    'DummyEle': '', 'MaxExtent': '0.000000', 'AlphaSeg': '10', 'BetaSeg': '10',
     'IsAvgGen': '0', 'AvgGenSeg': '0', 'IsAvgGenSeq': '0', 'LightType': '1',
     'FallOff': '0.000000', 'Attenuation0': '0.000000', 'Attenuation1': '0.000000',
     'Attenuation2': '0.000000', 'Phi': '0.000000', 'Theta': '0.000000',
@@ -127,48 +127,6 @@ def fields(text):
             out[key.strip()].append(value.strip())
     return out
 
-
-def binding_census(pairs):
-    """Count named sibling attachments the runtime player does not resolve."""
-    records = [fields(body) for _, body in pairs]
-    name_indices = defaultdict(set)
-    for index, record in enumerate(records):
-        names = record.get('Name', [])
-        if names and names[0]:
-            name_indices[names[0]].add(index)
-
-    authored = resolved = unresolved = 0
-    for index, record in enumerate(records):
-        targets = record.get('BindEle', [])
-        target = targets[0] if targets else ''
-        if not target:
-            continue
-        authored += 1
-        siblings = name_indices.get(target, ())
-        if any(other != index for other in siblings):
-            resolved += 1
-        else:
-            unresolved += 1
-    return {
-        'elements_with_bind': authored,
-        'resolvable_sibling_targets': resolved,
-        'unresolved_targets': unresolved,
-    }
-
-
-def _self_test():
-    newline = chr(10)
-    sample = [
-        ('100', newline.join(('Name: emitter', 'BindEle: target'))),
-        ('100', newline.join(('Name: target', 'BindEle: '))),
-        ('100', newline.join(('Name: orphan', 'BindEle: missing'))),
-        ('100', newline.join(('Name: empty', 'BindEle: '))),
-    ]
-    assert binding_census(sample) == {
-        'elements_with_bind': 2,
-        'resolvable_sibling_targets': 1,
-        'unresolved_targets': 1,
-    }
 
 def authored(fields_map, key, flag_only):
     values = fields_map.get(key)
@@ -225,8 +183,6 @@ def main():
     union = Counter()
     blocked_sets = []
     visual_elements = 0
-    binding_totals = Counter()
-    binding_roots = 0
 
     key_sets = Counter()
     mixed = Counter()        # how many distinct class groups per root
@@ -245,10 +201,6 @@ def main():
             continue
         roots += 1
         root_fields = fields(root_text)
-        root_binding = binding_census(pairs)
-        for key, value in root_binding.items():
-            binding_totals[key] += value
-        binding_roots += bool(root_binding['elements_with_bind'])
         for entry_key, flag_only in UNREAD['root']:
             hit = authored(root_fields, entry_key, flag_only)
             unread_roots[entry_key] += hit[0]
@@ -338,12 +290,6 @@ def main():
         'faithful_elements': faithful_elements,
         'visual_roots': visual_roots,
         'visual_elements': visual_elements,
-        'binding': {
-            'elements_with_bind': binding_totals['elements_with_bind'],
-            'resolvable_sibling_targets': binding_totals['resolvable_sibling_targets'],
-            'unresolved_targets': binding_totals['unresolved_targets'],
-            'roots_affected': binding_roots,
-        },
 
         'recovery_greedy': recovery(blocked_sets, visual_roots, roots),
         'unresolved_alone': {k: alone[k] for k in sorted(union, key=lambda k: -union[k])},
@@ -371,8 +317,4 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--self-test']:
-        _self_test()
-        print('binding census self-test passed')
-    else:
-        main()
+    main()
