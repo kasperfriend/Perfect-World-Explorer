@@ -13199,10 +13199,6 @@ mod tests {
         );
     }
 
-    /// `0x714620`: only element 152's trail override zeroes its accumulator
-    /// (+0x314), laid count (+0x318) and live count (+0x328) when its own
-    /// `ResumeLoop` runs. This test pins the separate explicit `Player::reset()`
-    /// path; the next tests pin per-element repeat boundaries.
     /// 150 and 152 share a Rust runtime variant, but not the native
     /// ResumeLoop override: only 152 owns a persistent trail ring.
     #[test]
@@ -13247,6 +13243,10 @@ mod tests {
         assert_eq!(trail.offsets, vec![Vec3::X]);
     }
 
+    /// `0x714620`: the trail override zeroes its accumulator (+0x314), laid
+    /// count (+0x318) and live count (+0x328) when the element's own
+    /// `ResumeLoop` runs. This test pins the separate explicit `Player::reset()`
+    /// path; the next tests pin per-element repeat boundaries.
     #[test]
     fn reset_loop_end_empties_the_trail_ring_on_explicit_player_reset() {
         let source =
