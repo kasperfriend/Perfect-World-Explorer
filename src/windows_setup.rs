@@ -1634,6 +1634,8 @@ impl LoadingWindow {
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
+        // The startup thread and the parent message pump both need to be able to stop the worker.
+        let wait_flag = stop.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (status_tx, status_rx) = std::sync::mpsc::channel::<String>();
         if let Ok(mut guard) = LOADING_SENDER
@@ -1870,7 +1872,7 @@ impl LoadingWindow {
                     // its parent. Keep the host's owning thread pumping while
                     // the loading thread attaches its child.
                     if !pump_host_messages() || !host_window_exists(host_window) {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        wait_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
                 }
@@ -2090,6 +2092,32 @@ fn present_scan(hwnd: Hwnd, scan: &crate::client_detect::Scan) {
     );
     eprintln!("{}", scan.report());
 }
+/// The launcher starts with a compact fixed layout. Once the client is selected,
+/// promote the same HWND to the normal resizable app frame used by the viewer.
+const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000; // WS_OVERLAPPEDWINDOW
+
+fn prepare_host_windowed_style(hwnd: Hwnd) {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+        return;
+    }
+    unsafe {
+        SetWindowLongW(
+            hwnd,
+            -16, // GWL_STYLE
+            (HOST_WINDOWED_STYLE | 0x1000_0000) as i32, // WS_VISIBLE
+        );
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0004 | 0x0020, // NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
+        );
+    }
+}
+
 /// Create the same persistent host without showing the client picker. This is
 /// used by explicit command-line launches; the loading and render stages still
 /// become children of this one top-level HWND.
@@ -2421,31 +2449,5 @@ mod tests {
             (Err(_), Err(_)) => { /* no staged client; nothing to key on */ }
             other => panic!("one map keyed and the other did not: {other:?}"),
         }
-    }
-}
-
-/// The launcher starts with a compact fixed layout. Once the client is selected,
-/// promote the same HWND to the normal resizable app frame used by the viewer.
-const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000; // WS_OVERLAPPEDWINDOW
-
-fn prepare_host_windowed_style(hwnd: Hwnd) {
-    if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
-        return;
-    }
-    unsafe {
-        SetWindowLongW(
-            hwnd,
-            -16, // GWL_STYLE
-            (HOST_WINDOWED_STYLE | 0x1000_0000) as i32, // WS_VISIBLE
-        );
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            0x0001 | 0x0002 | 0x0004 | 0x0020, // NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
-        );
     }
 }
