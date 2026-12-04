@@ -3691,7 +3691,8 @@ fn apply_uv_flips(uv: &mut [[f32; 2]; 4], common: &Common) {
 }
 
 /// The static decal path proved this gate: before version 76 the client always
-/// depth tests, from 76 on `ZEnable` decides.
+/// depth tests, from 76 on `ZEnable` decides. The root's `Set2DRender(true)`
+/// setter overrides that state by setting its own Z-test enable to false.
 fn depth_test(common: &Common, version: u32, root_render_2d: bool) -> bool {
     !root_render_2d && (version < 76 || common.depth_test)
 }
@@ -12486,6 +12487,20 @@ mod tests {
         assert!(depth_test(&common, 37, false));
         assert!(!depth_test(&common, 24, true), "2DRender overrides the old-version force-on rule");
         assert!(!depth_test(&common, 79, true), "2DRender overrides authored ZEnable");
+    }
+
+    #[test]
+    fn two_d_render_root_forces_depth_test_off_on_its_elements() {
+        let sprite = SPRITE.replace("ZEnable: 0", "ZEnable: 1");
+        let header = header79(1).replace(
+            "ShakeCam: 0\\r\\n",
+            "ShakeCam: 0\\r\\n2DRender: 1\\r\\n2DBackLayer: 0\\r\\n",
+        );
+        let source = header + &sprite;
+        let mut player = build(&source);
+        step(&mut player, 16.);
+        let quad = player.quads().first().expect("the sprite is emitted");
+        assert!(!quad.depth_test, "root 2DRender overrides element ZEnable");
     }
 
     /// A child that names its own parent must not recurse: the depth cap and the
