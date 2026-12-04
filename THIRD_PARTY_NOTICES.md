@@ -264,3 +264,11 @@ validated layouts in `mur1ll0/pw-universal-server`.
 - License text: `licenses/pw-universal-server-MIT.txt`
 
 The Walker-specific parser implementation is original to this repository.
+
+## DataTranslator layout metadata
+
+The compact `elements.data` schemas in `src/modules/designer/elements_layouts*.tsv` are derived from the configuration files in [Kn1fe/DataTranslator](https://github.com/Kn1fe/DataTranslator), distributed under the Apache License, Version 2.0.
+
+The imported metadata is limited to table order, per-table skip lengths, record sizes, and the offsets/types of fields consumed by Walker. The Rust parser in this repository is independently implemented; DataTranslator source code is not copied.
+
+The full Apache-2.0 license is included at `licenses/DataTranslator-APACHE-2.0.txt`.
