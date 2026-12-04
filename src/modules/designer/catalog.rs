@@ -1662,4 +1662,118 @@ mod tests {
         assert!(catalog.face_texture(15776).is_none());
         assert!(catalog.face_texture(100).is_some());
     }
+    fn put_i32(record: &mut [u8], offset: usize, value: i32) {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(record: &mut [u8], offset: usize, value: f32) {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_wide(record: &mut [u8], offset: usize, size: usize, value: &str) {
+        for (index, unit) in value.encode_utf16().take(size / 2).enumerate() {
+            let start = offset + index * 2;
+            record[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    fn put_gbk(record: &mut [u8], offset: usize, size: usize, value: &str) {
+        let bytes = value.as_bytes();
+        let count = bytes.len().min(size);
+        record[offset..offset + count].copy_from_slice(&bytes[..count]);
+    }
+
+    fn versioned_mount_and_flight(version: u32) -> Catalog {
+        let (pet_size, pet_speed, flight_size, flight_model2, flight_level, flight_speed, class_size) =
+            if version == 7 {
+                (476, 380, 516, None, 464, 468, 160)
+            } else {
+                (684, 384, 776, Some(196), 592, 596, 208)
+            };
+
+        let mut pet = vec![0; pet_size];
+        put_i32(&mut pet, 0, 500);
+        put_i32(&mut pet, 4, 8781);
+        put_wide(&mut pet, 8, 64, "Test mount");
+        put_gbk(&mut pet, 72, 128, "models/test_mount.ecm");
+        put_i32(&mut pet, 328, Class::Blademaster.bit() as i32);
+        put_i32(&mut pet, 332, 50);
+        put_i32(&mut pet, 336, 1);
+        if version != 7 {
+            put_i32(&mut pet, 340, 2);
+        }
+        put_f32(&mut pet, pet_speed, 8.0);
+        put_f32(&mut pet, pet_speed + 4, 0.25);
+
+        let mut flight = vec![0; flight_size];
+        put_i32(&mut flight, 0, 600);
+        put_wide(&mut flight, 4, 64, "Test flight");
+        put_gbk(&mut flight, 68, 128, "models/test_flight.ecm");
+        if let Some(offset) = flight_model2 {
+            put_gbk(&mut flight, offset, 128, "models/test_flight_alt.ecm");
+        }
+        put_i32(&mut flight, flight_level, 1);
+        put_f32(&mut flight, flight_speed, 1.0);
+        put_f32(&mut flight, flight_speed + 4, 1.5);
+        put_f32(&mut flight, flight_speed + 8, 2.0);
+        put_f32(&mut flight, flight_speed + 12, 2.5);
+        put_f32(&mut flight, flight_speed + 16, 30.0);
+        put_f32(&mut flight, flight_speed + 20, 40.0);
+        put_f32(&mut flight, flight_speed + 24, 0.5);
+        put_i32(&mut flight, flight_speed + 28, 0);
+        put_i32(&mut flight, flight_speed + 32, Class::Blademaster.bit() as i32);
+
+        let mut class = vec![0; class_size];
+        put_i32(&mut class, 68, Class::Blademaster.index() as i32);
+        put_f32(&mut class, 96, 1.25);
+        put_f32(&mut class, 100, 5.25);
+        put_f32(&mut class, 104, 3.0);
+        put_f32(&mut class, 108, 5.0);
+
+        let bytes = elements_layout::synthetic_file(
+            version,
+            &[
+                ("PET_ESSENCE", vec![pet]),
+                ("FLYSWORD_ESSENCE", vec![flight]),
+                ("CHARRACTER_CLASS_CONFIG", vec![class]),
+            ],
+        );
+        Catalog::parse(&bytes).expect("synthetic versioned catalog")
+    }
+
+    #[test]
+    fn parses_old_v7_mounts_flights_and_class_speeds() {
+        let catalog = versioned_mount_and_flight(7);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 0);
+        assert_eq!(catalog.mounts[0].speed_a, 8.0);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.flights[0].normal_speed, (1.0, 1.5));
+        assert_eq!(catalog.flights[0].rush_speed, Some((2.0, 2.5)));
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_v156_mounts_flights_and_class_speeds() {
+        let catalog = versioned_mount_and_flight(156);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.mounts[0].model, "models/test_mount.ecm");
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(
+            catalog.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn dispatches_all_known_layout_versions() {
+        for version in [7, 156, 159] {
+            let bytes = elements_layout::synthetic_file(version, &[]);
+            assert!(Catalog::parse(&bytes).is_ok(), "v{version}");
+        }
+    }
+
 }
