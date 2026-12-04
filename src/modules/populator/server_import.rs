@@ -549,20 +549,22 @@ pub fn model_fingerprint(model: &str) -> u64 {
     }
     hash
 }
-fn find_elements_file(root: &Path) -> Option<PathBuf> {
+fn find_elements_file(root: &Path) -> Result<Option<PathBuf>, String> {
     for candidate in ["elements.data", "data/elements.data", "element/data/elements.data", "config/elements.data"] {
         let path = root.join(candidate);
-        if path.is_file() { return Some(path); }
+        if path.is_file() { return Ok(Some(path)); }
     }
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        if !entry.file_type().ok()?.is_dir() { continue; }
+    let entries = fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
+        let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        if !kind.is_dir() { continue; }
         for candidate in ["config/elements.data", "elements.data"] {
             let path = entry.path().join(candidate);
-            if path.is_file() { return Some(path); }
+            if path.is_file() { return Ok(Some(path)); }
         }
     }
-    None
+    Ok(None)
 }
 
 fn safe_label(label: &str) -> Result<String, String> {
@@ -588,21 +590,48 @@ fn user_populator_root() -> PathBuf {
     #[cfg(not(windows))]
     let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    base.or_else(|| std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("PerfectWorldExplorer/Populator")
+    let fallback = match std::env::current_exe() {
+        Ok(executable) => executable.parent().map(Path::to_path_buf).unwrap_or_else(|| {
+            match std::env::current_dir() {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("[Populator] unable to resolve current directory: {error}");
+                    PathBuf::from(".")
+                }
+            }
+        }),
+        Err(error) => {
+            eprintln!("[Populator] unable to resolve executable directory: {error}");
+            match std::env::current_dir() {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("[Populator] unable to resolve current directory: {error}");
+                    PathBuf::from(".")
+                }
+            }
+        }
+    };
+    base.unwrap_or(fallback).join("PerfectWorldExplorer/Populator")
 }
 
 fn directory_is_writable(path: &Path) -> bool {
-    if fs::create_dir_all(path).is_err() { return false; }
+    if let Err(error) = fs::create_dir_all(path) {
+        eprintln!("[Populator] cannot create placement directory {}: {error}", path.display());
+        return false;
+    }
     let probe = path.join(format!(".pwe-write-test-{}", std::process::id()));
     match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(file) => {
             drop(file);
-            let _ = fs::remove_file(probe);
+            if let Err(error) = fs::remove_file(&probe) {
+                eprintln!("[Populator] cannot remove write-test file {}: {error}", probe.display());
+            }
             true
         }
-        Err(_) => false,
+        Err(error) => {
+            eprintln!("[Populator] placement directory {} is not writable: {error}", path.display());
+            false
+        },
     }
 }
 
@@ -620,11 +649,22 @@ pub fn placement_store_root() -> PathBuf {
 /// Read-only datasets shipped alongside the application (or in the repository
 /// data directory when running from a development checkout).
 pub fn bundled_placement_store_root() -> PathBuf {
-    let current = std::env::current_dir().unwrap_or_default()
-        .join("data/populator/placements");
+    let current_dir = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("[Populator] unable to resolve current directory for bundled data: {error}");
+            PathBuf::from(".")
+        }
+    };
+    let current = current_dir.join("data/populator/placements");
     if current.join("README.md").is_file() { return current; }
-    let executable_dir = std::env::current_exe().ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let executable_dir = match std::env::current_exe() {
+        Ok(path) => path.parent().map(Path::to_path_buf),
+        Err(error) => {
+            eprintln!("[Populator] unable to resolve executable for bundled data: {error}");
+            None
+        }
+    };
     if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data/populator/placements").is_dir()) {
         return dir.join("data/populator/placements");
     }
@@ -632,7 +672,13 @@ pub fn bundled_placement_store_root() -> PathBuf {
 }
 
 pub fn find_release_dir(label: &str) -> Option<PathBuf> {
-    let slug = release_slug(label).ok()?;
+    let slug = match release_slug(label) {
+        Ok(slug) => slug,
+        Err(error) => {
+            eprintln!("[Populator] invalid selected placement release {label:?}: {error}");
+            return None;
+        }
+    };
     let mut roots = vec![placement_store_root()];
     let user_root = user_populator_root().join("placements");
     let bundled_root = bundled_placement_store_root();
@@ -640,7 +686,15 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
     if !roots.contains(&bundled_root) { roots.push(bundled_root); }
     for root in roots {
         let candidate = root.join(&slug);
-        let Ok(marker) = fs::read_to_string(candidate.join("release.txt")) else { continue; };
+        let marker_path = candidate.join("release.txt");
+        let marker = match fs::read_to_string(&marker_path) {
+            Ok(marker) => marker,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                eprintln!("[Populator] cannot read {}: {error}", marker_path.display());
+                continue;
+            }
+        };
         if marker.lines().any(|line| line.strip_prefix("release=").is_some_and(|value| value.trim() == label)) {
             return Some(candidate);
         }
@@ -649,9 +703,15 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
 }
 
 pub fn load_selected_release(_output_root: &Path) -> String {
-    fs::read_to_string(user_populator_root().join("selected_release.txt"))
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default()
+    let path = user_populator_root().join("selected_release.txt");
+    match fs::read_to_string(&path) {
+        Ok(value) => value.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            eprintln!("[Populator] cannot read {}: {error}", path.display());
+            String::new()
+        }
+    }
 }
 pub fn save_selected_release(_output_root: &Path, release: &str) -> Result<(), String> {
     let parent = user_populator_root();
@@ -673,11 +733,30 @@ pub fn save_selected_release(_output_root: &Path, release: &str) -> Result<(), S
 pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
     let exact = release_dir.join(map_id).join("placements.pwp");
     if exact.is_file() { return Some(exact); }
-    let entries = fs::read_dir(release_dir).ok()?;
-    for entry in entries.flatten() {
-        if entry.file_type().ok()?.is_dir()
-            && entry.file_name().to_string_lossy().eq_ignore_ascii_case(map_id)
-        {
+    let entries = match fs::read_dir(release_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[Populator] cannot enumerate {}: {error}", release_dir.display());
+            return None;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                eprintln!("[Populator] cannot read an entry in {}: {error}", release_dir.display());
+                continue;
+            }
+        };
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                eprintln!("[Populator] cannot inspect {}: {error}", entry.path().display());
+                continue;
+            }
+        };
+        if kind.is_dir() && entry.file_name().to_string_lossy().eq_ignore_ascii_case(map_id) {
             let candidate = entry.path().join("placements.pwp");
             if candidate.is_file() { return Some(candidate); }
         }
@@ -754,7 +833,7 @@ fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 /// cannot leave a half-imported release behind.
 pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Result<ImportReport, String> {
     let label = safe_label(release_label)?;
-    let elements_path = find_elements_file(root).ok_or_else(|| format!(
+    let elements_path = find_elements_file(root)?.ok_or_else(|| format!(
         "server elements.data was not found in {}; select the realm config folder containing elements.data and the map folders",
         root.display()
     ))?;
@@ -819,7 +898,9 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         Ok(())
     })();
     if let Err(error) = write_result {
-        let _ = fs::remove_dir_all(&staging);
+        if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
+            eprintln!("[Populator] cannot clean failed import staging directory {}: {cleanup_error}", staging.display());
+        }
         return Err(error);
     }
     fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))?;
