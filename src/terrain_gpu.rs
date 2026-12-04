@@ -1869,8 +1869,8 @@ impl TerrainGpu {
     /// remain zero-index draws; adapters without multi-draw keep the CPU path.
     pub fn prepare_gpu_culled_near(
         &mut self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         spans: &[crate::terrain_residency::Span],
         matrix: glam::Mat4,
     ) -> bool {
@@ -1907,9 +1907,6 @@ impl TerrainGpu {
             return false;
         };
         let workgroups = count.div_ceil(64) as u32;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("terrain GPU culling and indirect compaction"),
-        });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("clear terrain indirect commands"),
@@ -1928,7 +1925,6 @@ impl TerrainGpu {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
-        queue.submit(Some(encoder.finish()));
         self.near_records = count as u32;
         self.gpu_culled_near = true;
         true
