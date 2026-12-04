@@ -408,7 +408,7 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
     Ok(routes)
 }
 
-fn model_fingerprint(model: &str) -> u64 {
+pub fn model_fingerprint(model: &str) -> u64 {
     let normalized = model.replace('\\', "/").to_ascii_lowercase();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in normalized.bytes() {
