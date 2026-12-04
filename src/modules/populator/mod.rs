@@ -2469,13 +2469,23 @@ impl Populator {
             return;
         }
         if self.population.is_none() && self.load_error.is_none() {
-            let release_dir = if self.placement_version.is_empty() {
+            let selected_release = self.placement_version.clone();
+            let release_dir = if selected_release.is_empty() {
                 None
             } else {
-                server_import::find_release_dir(&self.placement_version)
+                server_import::find_release_dir(&selected_release)
             };
+            let missing_release = !selected_release.is_empty() && release_dir.is_none();
             match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
-                Ok(population) => {
+                Ok(mut population) => {
+                    if missing_release {
+                        let message = format!(
+                            "Selected placement release {} is not installed. Client placements are shown; no other server release was substituted.",
+                            selected_release
+                        );
+                        population.mob_placement = message.clone();
+                        population.provenance.push(message);
+                    }
                     eprintln!(
                         "Populator: {} client/server placements, {} task NPCs without client positions, {} unresolved templates",
                         population.spawns.len(),
