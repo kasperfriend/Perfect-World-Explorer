@@ -14069,6 +14069,30 @@ mod handoff_exit_tests {
     }
 
     #[test]
+    fn loading_art_refits_never_block_the_loading_window_thread() {
+        let windows = include_str!("windows_setup.rs");
+        let start = windows
+            .find("pub fn start_for(")
+            .expect("the embedded loading window entry point");
+        let end = windows[start..]
+            .find("impl Drop for LoadingWindow")
+            .map(|offset| start + offset)
+            .expect("the end of the loading window runtime");
+        let loading = &windows[start..end];
+        assert!(
+            !loading.contains("art.refit("),
+            "neither initial sizing nor a later WM_SIZE may refit on the host/UI thread"
+        );
+        assert!(loading.contains("name(\"loading-art-resize\""));
+        assert!(loading.contains("resize_result_rx.try_recv()"));
+        assert!(loading.contains("resize_request_tx.try_send(request)"));
+        assert!(
+            loading.contains("std::sync::Arc::clone(&art.source)"),
+            "the worker must share the decoded source instead of copying it on the UI thread"
+        );
+    }
+
+    #[test]
     fn initial_loading_restores_the_windowed_placement_before_applying_fullscreen() {
         let windows = include_str!("windows_setup.rs");
         let code = windows
