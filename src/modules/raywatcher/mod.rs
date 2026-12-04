@@ -1377,6 +1377,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_combined_canopy_toggle_migrates_without_overriding_new_choice() {
+        let mut legacy = module();
+        legacy.decode(|key| match key {
+            "canopy_fog_enabled" => Some("1".into()),
+            _ => None,
+        });
+        assert!(legacy.settings().canopy_fog_enabled);
+        assert!(legacy.settings().canopy_shafts_enabled);
+
+        let mut current = module();
+        current.decode(|key| match key {
+            "canopy_fog_enabled" => Some("1".into()),
+            "canopy_shafts_enabled" => Some("0".into()),
+            _ => None,
+        });
+        assert!(current.settings().canopy_fog_enabled);
+        assert!(!current.settings().canopy_shafts_enabled);
+    }
+
+    #[test]
     fn changing_canopy_fog_distance_invalidates_temporal_history() {
         let mut m = module();
         assert!(m.take_history_reset());
