@@ -6277,7 +6277,9 @@ impl Renderer {
                     // third-person character so it lights the world instead of blasting the
                     // character's back into a glowing silhouette.
                     let cam_light_pos = if self.modules.walker_active() {
-                        camera.view_position() + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
+                        camera.view_position()
+                            + camera.direction() * 6.2
+                            + glam::Vec3::new(0.0, 1.35, 0.0)
                     } else {
                         camera.view_position() + camera.direction() * 1.2
                     };
