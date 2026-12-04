@@ -5,11 +5,13 @@
 use std::{
     collections::HashMap,
     fs,
+    ops::{Deref, DerefMut},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 static NEXT_STATIC_GRID_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCENE_LIGHT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneLight {
@@ -24,9 +26,58 @@ pub struct SceneLight {
     pub bounds_max: [f32; 3],
     pub flags: u32,
 }
+/// Vec-compatible scene-light storage with an exact mutation revision.
+/// Scene lights are immutable after world load in the viewer, but the public
+/// Vec-style operations remain available to tools and tests. Any mutable access
+/// invalidates the revision, including same-length element replacement.
+#[derive(Debug, Clone)]
+pub struct SceneLightRecords {
+    records: Vec<SceneLight>,
+    revision: u64,
+}
+
+impl Default for SceneLightRecords {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            revision: 0,
+        }
+    }
+}
+
+impl From<Vec<SceneLight>> for SceneLightRecords {
+    fn from(records: Vec<SceneLight>) -> Self {
+        Self {
+            records,
+            revision: NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl SceneLightRecords {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl Deref for SceneLightRecords {
+    type Target = Vec<SceneLight>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl DerefMut for SceneLightRecords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed);
+        &mut self.records
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SceneLights {
-    pub lights: Vec<SceneLight>,
+    pub lights: SceneLightRecords,
 }
 fn u32_at(b: &[u8], p: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(
@@ -90,7 +141,9 @@ impl SceneLights {
             }
             lights.push(light);
         }
-        Ok(Self { lights })
+        Ok(Self {
+            lights: lights.into(),
+        })
     }
 }
 /// Runtime effect light fields read by 0x42592f–0x425b09.
@@ -199,6 +252,7 @@ pub struct StaticGrid {
     center: [f32; 3],
     initialized: bool,
     static_records: Vec<SceneLight>,
+    static_source_revision: Option<u64>,
     cells: [Vec<usize>; 100],
     dynamic_cells: [Vec<usize>; 100],
     dynamic: Vec<DynamicLight>,
@@ -212,6 +266,7 @@ impl Default for StaticGrid {
             center: [0.; 3],
             initialized: false,
             static_records: Vec::new(),
+            static_source_revision: None,
             cells: std::array::from_fn(|_| Vec::new()),
             dynamic_cells: std::array::from_fn(|_| Vec::new()),
             dynamic: Vec::new(),
@@ -228,17 +283,20 @@ impl StaticGrid {
         // rebuilt anyway — on each of those frames. The corpus test only has to
         // answer "did the map change under a camera that did not", which cannot
         // matter while the camera is moving.
+        let source_revision = lights.lights.revision();
         if self.initialized
             && (center[0] - self.center[0]).abs() < 12.
             && (center[2] - self.center[2]).abs() < 12.
-            && self.static_records == lights.lights
+            && self.static_source_revision == Some(source_revision)
         {
             return;
         }
-        // A replacement scene corpus invalidates cached indices even if the
-        // camera did not move. Stable client data retains the retail threshold.
+        // A Vec-style mutation bumps the source revision, so even a same-length
+        // replacement invalidates captured indices without an O(N) comparison
+        // on every stationary frame.
         self.revision = self.revision.wrapping_add(1);
         self.static_records.clone_from(&lights.lights);
+        self.static_source_revision = Some(source_revision);
         self.center = center;
         self.initialized = true;
         for cell in &mut self.cells {
