@@ -2939,6 +2939,34 @@ mod tests {
     }
 
     #[test]
+    fn cached_terrain_cull_spans_preserve_bounds_and_draw_slots() {
+        let spans = [
+            crate::terrain_residency::Span {
+                block: (4, 7),
+                start: 128,
+                count: 96,
+                vertex_start: 256,
+                vertex_count: 64,
+                bounds: [-10.0, -2.0, 1.0, 10.0, 8.0, 21.0],
+            },
+            crate::terrain_residency::Span {
+                block: (5, 7),
+                start: 224,
+                count: 0,
+                vertex_start: 320,
+                vertex_count: 0,
+                bounds: [10.0, 0.0, 1.0, 30.0, 4.0, 21.0],
+            },
+        ];
+        let packed = terrain_cull_spans(&spans);
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].min, [-10.0, -2.0, 1.0, 0.0]);
+        assert_eq!(packed[0].max, [10.0, 8.0, 21.0, 0.0]);
+        assert_eq!(packed[0].draw, [96, 128, 256, 0]);
+        assert_eq!(packed[1].draw, [0, 224, 320, 0]);
+    }
+
+    #[test]
     fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
         let instance = wgpu::Instance::default();
         let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
@@ -2997,14 +3025,7 @@ mod tests {
         crate::terrain_residency::visible_block_runs_into(&spans, matrix, &mut cpu_runs);
         assert_eq!(cpu_runs.len(), 2);
 
-        let gpu_spans: Vec<_> = spans
-            .iter()
-            .map(|span| TerrainCullSpan {
-                min: [span.bounds[0], span.bounds[1], span.bounds[2], 0.0],
-                max: [span.bounds[3], span.bounds[4], span.bounds[5], 0.0],
-                draw: [span.count, span.start, span.vertex_start, 0],
-            })
-            .collect();
+        let gpu_spans = terrain_cull_spans(&spans);
         let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("culling parity spans"),
             contents: bytemuck::cast_slice(&gpu_spans),
