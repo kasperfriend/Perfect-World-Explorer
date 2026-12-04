@@ -5550,8 +5550,7 @@ fn emit_particles(
         for _ in 0..count {
             let mut state = spawn(particle, path, rng, average, context);
             if snap_to_ground {
-                state.position =
-                    snap_particle_position(state.position, context.placement, ground);
+                state.position = snap_particle_position(state.position, context.placement, ground);
                 state.previous = state.position;
                 state.origin = state.position;
             }
@@ -15077,7 +15076,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod particle_ground_snap_tests {
     use super::*;
@@ -15117,7 +15115,13 @@ mod particle_ground_snap_tests {
             height: &height_miss,
             near_ground: false,
         };
-        assert_eq!(snap_particle_position(position, Mat4::IDENTITY, Some(ground)), position);
-        assert_eq!(snap_particle_position(position, Mat4::IDENTITY, None), position);
+        assert_eq!(
+            snap_particle_position(position, Mat4::IDENTITY, Some(ground)),
+            position
+        );
+        assert_eq!(
+            snap_particle_position(position, Mat4::IDENTITY, None),
+            position
+        );
     }
 }
