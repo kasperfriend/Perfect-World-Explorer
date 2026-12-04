@@ -2090,7 +2090,7 @@ impl Default for Populator {
             library_error: None,
             renderer: None,
             live: Vec::new(),
-            occupied_scratch: Vec::with_capacity(MAX_VISIBLE),
+            occupied_scratch: Vec::new(),
             eye: Vec3::ZERO,
             reload_pending: false,
             camera_request: None,
@@ -2769,6 +2769,7 @@ impl Populator {
         // The cache is borrowed from `self` while `self.live` is reconciled, so
         // copy the indices out first: the search result is at most `limit` long.
         let nearest: Vec<(usize, f32)> = cache.nearest.clone();
+        let selected_count = nearest.len();
         // Reconcile by spawn index rather than by scanning the old actor list
         // for every placement: a full 96-actor set used to be a quadratic scan
         // on every frame, before any rig work was done.
@@ -2800,7 +2801,7 @@ impl Populator {
                 next.push(live);
             }
         }
-        let reconciled = next.len() == nearest.len();
+        let reconciled = next.len() == selected_count;
         self.live = next;
         if let Some(cache) = self.stream_cache.as_mut() {
             cache.reconciled = reconciled;
