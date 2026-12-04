@@ -8,6 +8,7 @@ use crate::{
 };
 use glam::Vec3;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -222,10 +223,114 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
+#[derive(Clone, Debug)]
+struct WorldVisibleRuns {
+    frustum: [[f32; 4]; 6],
+    sdr_only: bool,
+    runs: Vec<(usize, u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+struct PageVisibleRuns {
+    frustum: [[f32; 4]; 6],
+    view: Pass,
+    sdr_only: bool,
+    runs: Vec<(u32, u32)>,
+}
+
+fn selected_visible_runs(
+    count: u32,
+    placements: &[PlacementRange],
+    bounds: &[PlacementBounds],
+    page_min: [f32; 3],
+    page_max: [f32; 3],
+    page_has_sdr: bool,
+    view: Pass,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(u32, u32)> {
+    if count == 0
+        || (sdr_only && !page_has_sdr)
+        || !aabb_in_frustum(frustum, page_min, page_max)
+    {
+        return Vec::new();
+    }
+    if placements.is_empty() {
+        return vec![(0, count)];
+    }
+
+    let mut runs = Vec::new();
+    let mut cursor: Option<(u32, u32)> = None;
+    for (range, bound) in placements.iter().zip(bounds) {
+        if (sdr_only && !bound.has_sdr)
+            || !allows_with_context(view, range.visibility, RenderContext::default())
+            || !aabb_in_frustum(frustum, bound.min, bound.max)
+        {
+            continue;
+        }
+        let start = range.start.min(count);
+        let end = range.end.min(count);
+        if start >= end {
+            continue;
+        }
+        match &mut cursor {
+            Some((_, previous_end)) if *previous_end == start => *previous_end = end,
+            Some((previous_start, previous_end)) => {
+                runs.push((*previous_start, *previous_end));
+                cursor = Some((start, end));
+            }
+            None => cursor = Some((start, end)),
+        }
+    }
+    if let Some(run) = cursor {
+        runs.push(run);
+    }
+    runs
+}
+
+fn world_visible_runs(
+    list: &WorldDrawList,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(usize, u32, u32)> {
+    let mut runs = Vec::new();
+    let mut pending: Option<(usize, u32, u32)> = None;
+    for chunk in &list.chunks {
+        if (sdr_only && !chunk.has_sdr)
+            || !aabb_in_frustum(frustum, chunk.min, chunk.max)
+        {
+            continue;
+        }
+        for command in &list.cmds[chunk.start..chunk.end] {
+            if (sdr_only && !command.has_sdr)
+                || !aabb_in_frustum(frustum, command.min, command.max)
+            {
+                continue;
+            }
+            match pending {
+                Some((page, start, end)) if page == command.page && end == command.start => {
+                    pending = Some((page, start, command.end));
+                }
+                Some(run) => {
+                    runs.push(run);
+                    pending = Some((command.page, command.start, command.end));
+                }
+                None => pending = Some((command.page, command.start, command.end)),
+            }
+        }
+    }
+    if let Some(run) = pending {
+        runs.push(run);
+    }
+    runs
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
+    /// Immutable commands are visibility-tested once per distinct view matrix.
+    visible_cache: RefCell<Option<WorldVisibleRuns>>,
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1808,6 +1913,8 @@ pub struct GpuPage {
     page_has_sdr: bool,
     rt_triangles: Arc<[RtMeshTriangle]>,
     rt_diag: RtPageDiag,
+    /// Static placement bounds are re-tested only when this page's view changes.
+    visible_cache: RefCell<Option<PageVisibleRuns>>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2308,6 +2415,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
+            visible_cache: RefCell::new(None),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -2440,54 +2548,37 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        let mut bound = None;
-        let mut pending: Option<(usize, u32, u32)> = None;
-        let mut counters = PlacementCounters::default();
-        for chunk in &list.chunks {
-            if (sdr_only && !chunk.has_sdr) || !aabb_in_frustum(frustum, chunk.min, chunk.max) {
-                counters.culled_by_frustum += 1;
-                continue;
-            }
-            for cmd in &list.cmds[chunk.start..chunk.end] {
-                if sdr_only && !cmd.has_sdr {
-                    counters.culled_by_sdr += 1;
-                    continue;
-                }
-                if !aabb_in_frustum(frustum, cmd.min, cmd.max) {
-                    counters.culled_by_frustum += 1;
-                    continue;
-                }
-                counters.drawn += 1;
-                if let Some((cur_page, cur_start, cur_end)) = pending {
-                    if cur_page == cmd.page && cur_end == cmd.start {
-                        pending = Some((cur_page, cur_start, cmd.end));
-                        counters.merged_contiguous += 1;
-                        continue;
-                    }
-                    if bound != Some(cur_page) {
-                        let p = &pages[cur_page];
-                        pass.set_bind_group(
-                            0,
-                            if reflected { &p.reflected } else { &p.normal },
-                            &[],
-                        );
-                        pass.set_vertex_buffer(0, p.vertex.slice(..));
-                        pass.set_index_buffer(p.index.slice(..), p.index_format);
-                        bound = Some(cur_page);
-                    }
-                    pass.draw_indexed(cur_start..cur_end, 0, 0..1);
-                }
-                pending = Some((cmd.page, cmd.start, cmd.end));
+        {
+            let mut cache = list.visible_cache.borrow_mut();
+            let refresh = cache.as_ref().is_none_or(|cached| {
+                cached.frustum != *frustum || cached.sdr_only != sdr_only
+            });
+            if refresh {
+                *cache = Some(WorldVisibleRuns {
+                    frustum: *frustum,
+                    sdr_only,
+                    runs: world_visible_runs(list, frustum, sdr_only),
+                });
             }
         }
-        if let Some((cur_page, cur_start, cur_end)) = pending {
-            if bound != Some(cur_page) {
-                let p = &pages[cur_page];
-                pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
-                pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), p.index_format);
+        let cache = list.visible_cache.borrow();
+        let Some(visible) = cache.as_ref() else {
+            return;
+        };
+        let mut bound = None;
+        for &(page_index, start, end) in &visible.runs {
+            if bound != Some(page_index) {
+                let page = &pages[page_index];
+                pass.set_bind_group(
+                    0,
+                    if reflected { &page.reflected } else { &page.normal },
+                    &[],
+                );
+                pass.set_vertex_buffer(0, page.vertex.slice(..));
+                pass.set_index_buffer(page.index.slice(..), page.index_format);
+                bound = Some(page_index);
             }
-            pass.draw_indexed(cur_start..cur_end, 0, 0..1);
+            pass.draw_indexed(start..end, 0, 0..1);
         }
     }
 
@@ -2499,13 +2590,37 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        if self.count == 0 {
-            return;
+        {
+            let mut cache = self.visible_cache.borrow_mut();
+            let refresh = cache.as_ref().is_none_or(|cached| {
+                cached.frustum != *frustum
+                    || cached.view != view
+                    || cached.sdr_only != sdr_only
+            });
+            if refresh {
+                *cache = Some(PageVisibleRuns {
+                    frustum: *frustum,
+                    view,
+                    sdr_only,
+                    runs: selected_visible_runs(
+                        self.count,
+                        &self.placements,
+                        &self.bounds,
+                        self.page_min,
+                        self.page_max,
+                        self.page_has_sdr,
+                        view,
+                        frustum,
+                        sdr_only,
+                    ),
+                });
+            }
         }
-        if sdr_only && !self.page_has_sdr {
+        let cache = self.visible_cache.borrow();
+        let Some(visible) = cache.as_ref() else {
             return;
-        }
-        if !aabb_in_frustum(frustum, self.page_min, self.page_max) {
+        };
+        if visible.runs.is_empty() {
             return;
         }
         pass.set_bind_group(
@@ -2519,42 +2634,7 @@ impl GpuPage {
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
-        if self.placements.is_empty() {
-            pass.draw_indexed(0..self.count, 0, 0..1);
-            return;
-        }
-        let mut cursor = None::<(u32, u32)>;
-        let mut counters = PlacementCounters::default();
-        for (r, b) in self.placements.iter().zip(&self.bounds) {
-            if sdr_only && !b.has_sdr {
-                counters.culled_by_sdr += 1;
-                continue;
-            }
-            if !allows_with_context(view, r.visibility, RenderContext::default()) {
-                counters.hidden_by_view += 1;
-                continue;
-            }
-            if !aabb_in_frustum(frustum, b.min, b.max) {
-                counters.culled_by_frustum += 1;
-                continue;
-            }
-            let start = r.start.min(self.count);
-            let end = r.end.min(self.count);
-            if start >= end {
-                counters.empty_span += 1;
-                continue;
-            }
-            counters.drawn += 1;
-            match &mut cursor {
-                Some((_, prev_end)) if *prev_end == start => *prev_end = end,
-                Some((prev_start, prev_end)) => {
-                    pass.draw_indexed(*prev_start..*prev_end, 0, 0..1);
-                    cursor = Some((start, end));
-                }
-                None => cursor = Some((start, end)),
-            }
-        }
-        if let Some((start, end)) = cursor {
+        for &(start, end) in &visible.runs {
             pass.draw_indexed(start..end, 0, 0..1);
         }
     }
@@ -2680,7 +2760,11 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 end,
             });
         }
-        WorldDrawList { cmds: out, chunks }
+        WorldDrawList {
+            cmds: out,
+            chunks,
+            visible_cache: RefCell::new(None),
+        }
     };
     [
         build(Pass::Main),
