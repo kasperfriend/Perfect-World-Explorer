@@ -1984,6 +1984,7 @@ struct StreamCache {
     distance: f32,
     limit: usize,
     nearest: Vec<(usize, f32)>,
+    reconciled: bool,
 }
 
 pub struct Populator {
@@ -2180,6 +2181,7 @@ impl Populator {
         // Disabling drops every rig, draw and actor; the archives and the
         // placement tables stay for an instant re-enable.
         self.live.clear();
+        self.stream_cache = None;
         // Test the labels on the first frame back instead of up to
         // `NAME_VISIBILITY_INTERVAL` later.
         self.name_clock = NAME_VISIBILITY_INTERVAL;
@@ -2749,11 +2751,18 @@ impl Populator {
                 distance,
                 limit,
                 nearest,
+                reconciled: false,
             });
         }
         let Some(cache) = self.stream_cache.as_ref() else {
             return;
         };
+        if cache.reconciled {
+            // The nearest set and actor order are stable until the search cache
+            // expires. Keep all rigs and vector allocations untouched rather
+            // than rebuilding a temporary HashMap and Vec on every render frame.
+            return;
+        }
         // The cache is borrowed from `self` while `self.live` is reconciled, so
         // copy the indices out first: the search result is at most `limit` long.
         let nearest: Vec<(usize, f32)> = cache.nearest.clone();
@@ -2788,7 +2797,11 @@ impl Populator {
                 next.push(live);
             }
         }
+        let reconciled = next.len() == nearest.len();
         self.live = next;
+        if let Some(cache) = self.stream_cache.as_mut() {
+            cache.reconciled = reconciled;
+        }
     }
 
     fn spawn_instance(&mut self, index: usize, floors: Option<&dyn FloorSource>) -> Option<Live> {
