@@ -2340,6 +2340,7 @@ impl World {
         frame: Frame,
         night: f32,
         advance: bool,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
     ) {
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
@@ -2485,6 +2486,7 @@ impl World {
                 textures,
                 content_textures.as_ref(),
                 receivers,
+                encoder.as_deref_mut(),
             );
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
@@ -2898,6 +2900,7 @@ fn draw_one(
     >,
     content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
+    mut encoder: Option<&mut wgpu::CommandEncoder>,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
         Some(Ok(posed)) => posed,
@@ -2946,7 +2949,11 @@ fn draw_one(
     }
     if let Some(draw) = &mut slot.draw {
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            draw.update_posed(queue, asset, &posed.meshes, f)?;
+            if let Some(encoder) = encoder.as_deref_mut() {
+                draw.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+            } else {
+                draw.update_posed(queue, asset, &posed.meshes, f)?;
+            }
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else {
@@ -2954,7 +2961,7 @@ fn draw_one(
         }
         return Ok(());
     }
-    let created = Draw::with_textures(
+    let mut created = Draw::with_textures(
         device,
         queue,
         format,
@@ -2994,6 +3001,9 @@ fn draw_one(
             Ok((texture, alpha))
         },
     )?;
+    if let Some(encoder) = encoder {
+        created.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+    }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
