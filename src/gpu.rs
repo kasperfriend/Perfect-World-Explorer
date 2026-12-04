@@ -9258,7 +9258,7 @@ pub fn run(
     let mut ambience = crate::music::AmbiencePlayer::new_for_map(&t.element, &zones_path);
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
     #[cfg(windows)]
-    let mut loading = loading;
+    let loading = loading;
     window.set_visible(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window_hwnd(&window) {
@@ -12167,7 +12167,12 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     // The renderer now owns the visible surface;
                                     // release the loading image child only after
                                     // the swapchain has produced a complete frame.
-                                    drop(loading.take());
+                                                                        // Ask the loading child to close, but do not join its UI thread inside
+                                    // this event-loop callback. The captured handle is released when the
+                                    // renderer event loop exits.
+                                    if let Some(loading) = loading.as_ref() {
+                                        loading.request_stop();
+                                    }
                                 }
                                 signal_handoff_first_frame(
                                     &mut handoff_ready_signaled,
