@@ -3057,6 +3057,91 @@ mod page_tests {
     }
 
     #[test]
+    fn selected_visibility_refills_the_existing_run_allocation() {
+        let placements = [PlacementRange {
+            start: 0,
+            end: 10,
+            export_id: 1,
+            order: 0,
+            visibility: Visibility {
+                reflect: true,
+                refract: true,
+            },
+        }];
+        let bounds = [PlacementBounds {
+            min: [-5.; 3],
+            max: [5.; 3],
+            has_sdr: true,
+        }];
+        let frustum = broad_test_frustum();
+        let mut runs = Vec::with_capacity(2);
+        let allocation = runs.as_ptr();
+
+        selected_visible_runs_into(
+            10,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            true,
+            Pass::Main,
+            &frustum,
+            false,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+
+        selected_visible_runs_into(
+            10,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            true,
+            Pass::Main,
+            &frustum,
+            false,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn world_visibility_refills_the_existing_run_allocation() {
+        let frustum = broad_test_frustum();
+        let list = WorldDrawList {
+            cmds: vec![WorldDrawCmd {
+                page: 0,
+                start: 0,
+                end: 10,
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            }],
+            chunks: vec![WorldDrawChunk {
+                min: [-10.; 3],
+                max: [10.; 3],
+                has_sdr: true,
+                start: 0,
+                end: 1,
+            }],
+            visible_cache: RefCell::new([None, None]),
+        };
+        let mut runs = Vec::with_capacity(2);
+        let allocation = runs.as_ptr();
+
+        world_visible_runs_into(&list, &frustum, false, &mut runs);
+        assert_eq!(runs, vec![(0, 0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+
+        world_visible_runs_into(&list, &frustum, false, &mut runs);
+        assert_eq!(runs, vec![(0, 0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+    }
+
+    #[test]
     fn index_format_is_selected_per_page_vertex_count() {
         assert_eq!(page_index_format(0), wgpu::IndexFormat::Uint16);
         assert_eq!(page_index_format(65_535), wgpu::IndexFormat::Uint16);
