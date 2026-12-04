@@ -13069,6 +13069,41 @@ mod tests {
         );
     }
 
+    /// The same loop boundary when the completed play ended on keypoint 1
+    /// and the resumed play begins on keypoint 0. The native `ResumeLoop`
+    /// belongs to the element play counter, not to a same-index keypoint change.
+    #[test]
+    fn reset_loop_end_survives_a_keypoint_index_change_at_the_repeat_boundary() {
+        fn run(reset: bool) -> (usize, usize) {
+            let source = trail(4, true, false, 100_000., 50.)
+                .replace("RepeatCount: -1", "RepeatCount: 2")
+                .replace("KEYPOINTCOUNT: 1", "KEYPOINTCOUNT: 2")
+                .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8))
+                .replace(
+                    "CtrlMethodCount: 1",
+                    "InterpolateMode: 0\\r\\nTimeSpan: 50\\r\\nPosition: 0, 0, 0\\r\\nColor: -1\\r\\nScale: 1.000000\\r\\nDirection: 0, 0, 0, 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 1",
+                );
+            let mut player = build(&source);
+            // Three 30 ms steps leave the first play at 90 ms, in its second
+            // 50 ms keypoint (index 1), with the entire three-quad strip laid.
+            let mut before = 0;
+            for _ in 0..3 {
+                before = trail_quads(&mut player, 30.);
+            }
+            assert_eq!(before, 3, "the first play ends with its whole strip laid");
+            let after = trail_quads(&mut player, 30.);
+            (before, after)
+        }
+
+        let (flagged_before, flagged_after) = run(true);
+        let (unflagged_before, unflagged_after) = run(false);
+        assert_eq!(flagged_before, 3);
+        assert!(flagged_after < flagged_before,
+            "the new play starts at keypoint 0 and must still reset the ring");
+        assert_eq!(unflagged_after, unflagged_before,
+            "without ResetLoopEnd the keypoint change must not clear the ring");
+    }
+
     /// A ground normal tilted `degrees` away from world up, in the XY plane.
     fn tilted_normal(degrees: f32) -> Vec3 {
         let radians = degrees.to_radians();
