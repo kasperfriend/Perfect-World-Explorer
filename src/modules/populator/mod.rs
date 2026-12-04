@@ -3445,6 +3445,70 @@ impl Populator {
         ui.label(egui::RichText::new(self.status()).small().weak());
         ui.separator();
 
+        ui.heading("Server placement dataset");
+        let placement_root = std::env::current_dir()
+            .unwrap_or_default()
+            .join("data/populator/placements");
+        if let Ok(versions) = server_import::available_releases(&placement_root) {
+            self.available_placement_versions = versions;
+        }
+        let selected_label = if self.placement_version.is_empty() {
+            "Client placements only"
+        } else {
+            self.placement_version.as_str()
+        };
+        egui::ComboBox::from_id_source("populator-placement-release")
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(self.placement_version.is_empty(), "Client placements only").clicked() {
+                    self.placement_version.clear();
+                    self.reload_pending = true;
+                }
+                for version in self.available_placement_versions.clone() {
+                    if ui.selectable_label(self.placement_version == version, &version).clicked() {
+                        self.placement_version = version;
+                        self.reload_pending = true;
+                    }
+                }
+            });
+        ui.label(
+            egui::RichText::new("Placement release is independent of the selected client build. Only converted datasets installed in this folder are listed; no other release is used as a fallback.")
+                .small().weak(),
+        );
+        ui.label("Server config folder (the folder containing map folders):");
+        ui.text_edit_singleline(&mut self.server_config_path);
+        ui.label("Server release label (for example 1.4.2):");
+        ui.text_edit_singleline(&mut self.server_release_label);
+        if ui.button("Convert server placement files").clicked() {
+            let source = Path::new(self.server_config_path.trim());
+            match server_import::import_config(source, &self.server_release_label, &placement_root) {
+                Ok(report) => {
+                    self.available_placement_versions =
+                        server_import::available_releases(&placement_root).unwrap_or_default();
+                    self.placement_version = report.release_label.clone();
+                    self.reload_pending = true;
+                    self.server_import_status = Some(format!(
+                        "Imported {} maps for {}: {} placements. Output: {}",
+                        report.maps.len(),
+                        report.release_label,
+                        report.maps.iter().map(|map| map.spawns.len()).sum::<usize>(),
+                        report.output_dir.display()
+                    ));
+                }
+                Err(error) => self.server_import_status = Some(format!("Import failed: {error}")),
+            }
+        }
+        if let Some(status) = &self.server_import_status {
+            ui.label(egui::RichText::new(status).small().color(
+                if status.starts_with("Import failed") {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    egui::Color32::LIGHT_GREEN
+                }
+            ));
+        }
+        ui.separator();
+
         ui.heading("Real population");
         let mut go_to_nearest = false;
         match (&self.population, &self.load_error) {
