@@ -97,6 +97,27 @@ struct DrawVisibilityKey {
     keep_unbounded: bool,
 }
 
+/// Per-view model candidates. A stationary view keeps this small index list and
+/// its cull counts, rather than walking every loaded model in every water pass.
+struct DrawVisibilityCache {
+    key: DrawVisibilityKey,
+    candidates: Vec<usize>,
+    outside_bounds: usize,
+    frustum_culled: usize,
+    /// Slot::visible is consumed by main-view alpha ordering. A cache first
+    /// encountered by a secondary view has not populated that flag yet.
+    main_visibility_ready: bool,
+}
+
+const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
+
+fn draw_visibility_cache_index(
+    caches: &[DrawVisibilityCache],
+    key: DrawVisibilityKey,
+) -> Option<usize> {
+    caches.iter().position(|cache| cache.key == key)
+}
+
 #[derive(Clone, Copy)]
 struct CachedPointLight {
     ambient: [f32; 4],
@@ -542,6 +563,9 @@ pub struct World {
     frustum: Option<[[f32; 4]; 6]>,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
     scratch_failures: Vec<(usize, String)>,
+    /// A few exact main/reflection/refraction frusta retain compact candidate
+    /// lists. The cache is bounded because individual water planes add views.
+    draw_visibility: Vec<DrawVisibilityCache>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
     alpha_key: Vec<u64>,
@@ -709,6 +733,7 @@ impl World {
             alpha: Vec::new(),
             reported: Vec::new(),
             frustum: None,
+            draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             alpha_key: Vec::new(),
@@ -1332,7 +1357,7 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, frame, night);
+        self.draw_models(device, queue, frame, night, advance);
         if advance {
             self.rebuild_alpha_order(center);
         }
@@ -1898,10 +1923,13 @@ impl World {
         queue: &wgpu::Queue,
         frame: Frame,
         night: f32,
+        advance: bool,
     ) {
-        let bounds = self.resident_bounds;
-        let frustum = self.frustum;
-        let keep_unbounded = self.keep_unbounded;
+        let visibility_key = DrawVisibilityKey {
+            bounds: self.resident_bounds,
+            frustum: self.frustum,
+            keep_unbounded: self.keep_unbounded,
+        };
         let Self {
             assets,
             slots,
@@ -1914,49 +1942,113 @@ impl World {
             grid,
             reported,
             counters,
+            draw_visibility,
             ..
         } = self;
-        let visibility_key = DrawVisibilityKey {
-            bounds,
-            frustum,
-            keep_unbounded,
-        };
-        for (instance, slot) in assets.instances.iter().zip(slots.iter_mut()) {
-            if slot.draw_visibility_key != Some(visibility_key) {
+
+        // Retain the common main/reflection/refraction views. In a static world,
+        // the complete model census is built once per distinct frustum; later
+        // passes visit only models that can actually be drawn.
+        if let Some(index) = draw_visibility_cache_index(draw_visibility, visibility_key) {
+            if index + 1 != draw_visibility.len() {
+                let cache = draw_visibility.remove(index);
+                draw_visibility.push(cache);
+            }
+        } else {
+            let mut candidates = Vec::with_capacity(assets.instances.len());
+            let mut outside_bounds = 0usize;
+            let mut frustum_culled = 0usize;
+            for (index, (instance, slot)) in
+                assets.instances.iter().zip(slots.iter_mut()).enumerate()
+            {
                 slot.draw_visibility_key = Some(visibility_key);
-                slot.in_resident_bounds =
-                    cutoff_residency::contains(bounds, instance.placement.position);
+                slot.in_resident_bounds = cutoff_residency::contains(
+                    visibility_key.bounds,
+                    instance.placement.position,
+                );
                 slot.in_view_frustum = None;
-            }
-            if !slot.in_resident_bounds {
-                slot.visible = false;
-                if !keep_unbounded {
-                    slot.draw = None;
-                    slot.posed = None;
+                if !slot.in_resident_bounds {
+                    if advance {
+                        slot.visible = false;
+                    }
+                    if !visibility_key.keep_unbounded {
+                        slot.draw = None;
+                        slot.posed = None;
+                    }
+                    outside_bounds += 1;
+                    continue;
                 }
-                counters
-                    .draw_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
+                // Preserve the original gate order: failed models are counted
+                // before the frustum test and checked in the candidate loop.
+                if slot.failed {
+                    if advance {
+                        slot.visible = false;
+                    }
+                    candidates.push(index);
+                    continue;
+                }
+                let in_frustum = if let Some(planes) = visibility_key.frustum {
+                    *slot.in_view_frustum.get_or_insert_with(|| {
+                        sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                    })
+                } else {
+                    true
+                };
+                if !in_frustum {
+                    if advance {
+                        slot.visible = false;
+                    }
+                    frustum_culled += 1;
+                    continue;
+                }
+                if advance {
+                    slot.visible = true;
+                }
+                candidates.push(index);
             }
-            if slot.failed {
+            if draw_visibility.len() == DRAW_VISIBILITY_CACHE_LIMIT {
+                draw_visibility.remove(0);
+            }
+            draw_visibility.push(DrawVisibilityCache {
+                key: visibility_key,
+                candidates,
+                outside_bounds,
+                frustum_culled,
+                main_visibility_ready: advance,
+            });
+        }
+
+        let cache = draw_visibility.last_mut().expect("visibility cache was inserted");
+        if advance && !cache.main_visibility_ready {
+            // A cache can first be built by a secondary view. Restore the main
+            // view's alpha-order flags once when it becomes the advancing view.
+            for slot in slots.iter_mut() {
                 slot.visible = false;
+            }
+            for &index in &cache.candidates {
+                if !slots[index].failed {
+                    slots[index].visible = true;
+                }
+            }
+            cache.main_visibility_ready = true;
+        }
+        counters
+            .draw_outside_bounds_skips
+            .fetch_add(cache.outside_bounds, Ordering::Relaxed);
+        counters
+            .draw_frustum_culls
+            .fetch_add(cache.frustum_culled, Ordering::Relaxed);
+
+        for &index in &cache.candidates {
+            let instance = &assets.instances[index];
+            let slot = &mut slots[index];
+            if slot.failed {
+                if advance {
+                    slot.visible = false;
+                }
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let in_frustum = if let Some(planes) = frustum {
-                *slot.in_view_frustum.get_or_insert_with(|| {
-                    sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                })
-            } else {
-                true
-            };
-            if !in_frustum {
-                slot.visible = false;
-                counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            slot.visible = true;
             let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
@@ -1982,6 +2074,9 @@ impl World {
                 ));
                 slot.failed = true;
                 slot.draw = None;
+                if advance {
+                    slot.visible = false;
+                }
             }
         }
     }
