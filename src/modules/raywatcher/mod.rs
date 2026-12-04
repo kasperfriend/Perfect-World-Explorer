@@ -502,20 +502,20 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
-        ui.heading("Volumetric lighting (Raywatcher only)");
+        ui.heading("Volumetric fog and god rays (Raywatcher only)");
         ui.checkbox(&mut settings.canopy_fog_enabled, "Enable volumetric fog")
             .on_hover_text(
                 "Ambient/environment fog only. This can be enabled or disabled independently of celestial light shafts.",
             );
         ui.checkbox(
             &mut settings.canopy_shafts_enabled,
-            "Enable volumetric Sun/Moon light shafts",
+            "Enable Sun/Moon god rays",
         )
         .on_hover_text(
             "Adds direct Sun/Moon beams only where illuminated light paths border scene occlusion. Fully open air contributes no glow or haze; fog remains a separate toggle.",
         );
         ui.horizontal(|ui| {
-            ui.label("Sun shaft quality");
+            ui.label("God-ray quality");
             egui::ComboBox::from_id_source("raywatcher_canopy_quality")
                 .selected_text(settings.canopy_sun_quality.label())
                 .show_ui(ui, |ui| {
@@ -528,7 +528,7 @@ impl Raywatcher {
                     }
                 });
         });
-        ui.checkbox(&mut settings.canopy_moon_shafts, "Moon shafts at night");
+        ui.checkbox(&mut settings.canopy_moon_shafts, "Moon god rays at night");
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_density, 0.0..=3.0)
                 .text("Fog density (×0.001)"),
@@ -542,7 +542,7 @@ impl Raywatcher {
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_brightness, 0.0..=32.0)
-                .text("Shaft brightness"),
+                .text("God-ray brightness"),
         )
         .on_hover_text(
             "Scales direct Sun/Moon beam radiance only. It cannot increase fog or illuminate fully open air.",
