@@ -13955,7 +13955,8 @@ mod handoff_exit_tests {
                 < block.find("set_host_fullscreen(handle, true);").unwrap()
         );
         assert!(
-            block.contains("ShowWindow(handle as Hwnd, 3); // SW_MAXIMIZE"),
+            block.contains("ShowWindow(handle as Hwnd, 3)")
+                && block.contains("SW_MAXIMIZE"),
             "windowed startup must preserve the viewer's original maximized mode"
         );
     }
