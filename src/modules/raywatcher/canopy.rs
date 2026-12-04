@@ -2573,9 +2573,12 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     var shaft_scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
+    var shaft_weight_sum = 0.0;
     var best_error = 1e20;
     var best_fog_value = vec4<f32>(0.0);
-    var best_shaft_value = vec3<f32>(0.0);
+    var best_shaft_value = vec4<f32>(0.0);
+    let center_shaft = textureLoad(shaft_layer, clamp(base, vec2<i32>(0), fog_dim - vec2<i32>(1)), 0);
+    let center_has_beam = center_shaft.a > 1e-4;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
@@ -2585,7 +2588,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 if depth_error < best_error {
                     best_error = depth_error;
                     best_fog_value = textureLoad(fog_layer, tap, 0);
-                    best_shaft_value = textureLoad(shaft_layer, tap, 0).rgb;
+                    best_shaft_value = textureLoad(shaft_layer, tap, 0);
                 }
                 if depth_error > 0.02 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
@@ -2603,7 +2606,11 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let fog_value = textureLoad(fog_layer, tap, 0);
             let shaft_value = textureLoad(shaft_layer, tap, 0);
             fog_scatter += fog_value.rgb * weight;
-            shaft_scatter += shaft_value.rgb * weight;
+            if center_has_beam && shaft_value.a > 1e-4 {
+                let shaft_weight = weight * clamp(shaft_value.a, 0.0, 1.0);
+                shaft_scatter += shaft_value.rgb * shaft_weight;
+                shaft_weight_sum += shaft_weight;
+            }
             transmittance += fog_value.a * weight;
             weight_sum += weight;
         }
@@ -2611,15 +2618,18 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     if weight_sum <= 1e-5 {
         // Reuse the nearest valid-depth pair from the primary 3x3 scan.
         if center_depth > 0.0 && best_error < 1e19 {
+            let fallback_shafts = select(vec3<f32>(0.0), best_shaft_value.rgb, center_has_beam && best_shaft_value.a > 1e-4);
             return vec4<f32>(
-                best_fog_value.rgb + best_shaft_value,
+                best_fog_value.rgb + fallback_shafts,
                 clamp(1.0 - best_fog_value.a, 0.0, 1.0)
             );
         }
         return vec4<f32>(0.0);
     }
     let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);
-    let radiance = (fog_scatter + shaft_scatter) / weight_sum;
+    let fog_radiance = fog_scatter / weight_sum;
+    let shaft_radiance = select(vec3<f32>(0.0), shaft_scatter / max(shaft_weight_sum, 1e-5), center_has_beam && shaft_weight_sum > 1e-5);
+    let radiance = fog_radiance + shaft_radiance;
     // ONE / ONE_MINUS_SRC_ALPHA applies fog transmittance to the scene while
     // adding both premultiplied fog scatter and independent shaft radiance.
     return vec4<f32>(radiance, fog_opacity);
@@ -2909,7 +2919,9 @@ mod tests {
         assert!(source.contains("shaft_flags: [u32; 4]"));
         assert!(gpu::CANOPY_SHADER.contains("temporal.shaft_flags.x"));
         assert!(gpu::CANOPY_SHADER.contains("if fog_history_enabled {"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("shaft_scatter += shaft_value.rgb * weight"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("shaft_scatter += shaft_value.rgb * shaft_weight"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let center_has_beam = center_shaft.a > 1e-4;"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let radiance = fog_radiance + shaft_radiance;"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("fog_value.rgb + shaft_value.rgb"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER
             .contains("let fog_opacity = clamp(1.0 - transmittance / weight_sum, 0.0, 1.0);"));
