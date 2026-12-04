@@ -274,7 +274,7 @@ pub fn path_ids(bytes: &[u8]) -> Result<HashSet<i32>, String> {
         let points = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
         r.skip(points.checked_mul(24).ok_or("path point size overflow")?)?;
         let segments = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
-        r.skip(segments.checked_mul(44).ok_or("path segment size overflow")?)?;
+        r.skip(segments.checked_mul(36).ok_or("path segment size overflow")?)?;
         if !ids.insert(id) { return Err(format!("path.sev contains duplicate curve id {id}")); }
     }
     if r.remaining() != 0 { return Err(format!("path.sev has {} trailing bytes", r.remaining())); }
@@ -340,13 +340,13 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
             let ids = path_ids(&path_bytes).map_err(|e| format!("{}: {e}", path_path.display()))?;
             let mut missing = HashSet::new();
             for spawn in &parsed.spawns {
-                if spawn.path_id >= 0 && !ids.contains(&spawn.path_id) { missing.insert(spawn.path_id); }
+                if spawn.path_id > 0 && !ids.contains(&spawn.path_id) { missing.insert(spawn.path_id); }
             }
             parsed.missing_paths = missing.into_iter().collect();
             parsed.missing_paths.sort_unstable();
         } else {
             let mut missing = HashSet::new();
-            for spawn in &parsed.spawns { if spawn.path_id >= 0 { missing.insert(spawn.path_id); } }
+            for spawn in &parsed.spawns { if spawn.path_id > 0 { missing.insert(spawn.path_id); } }
             parsed.missing_paths = missing.into_iter().collect();
             parsed.missing_paths.sort_unstable();
         }
@@ -419,7 +419,7 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>), String> {
     let version = r.u32()?;
     let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
     if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
-    const RECORD_SIZE: usize = 4 + 12*4 + 4*2 + 4*6 + 1 + 4*3;
+    const RECORD_SIZE: usize = 4 + 12*4 + 4*10 + 1 + 4*2;
     let expected = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
     if expected != bytes.len() { return Err(format!("{} has {} bytes; expected {expected}", path.display(), bytes.len())); }
     let mut spawns = Vec::with_capacity(count);
