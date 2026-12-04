@@ -2032,6 +2032,7 @@ impl World {
                         let mut failed_skips = 0usize;
                         let mut playback_errors = 0usize;
                         let mut unchanged_skips = 0usize;
+                        let mut has_active_animation = false;
                         for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
                             if !cutoff_residency::contains(bounds, instance.placement.position) {
                                 outside_bounds_skips += 1;
@@ -2052,7 +2053,7 @@ impl World {
                                         }
                                     }
                                     if !clock.stopped() {
-                                        active_animations.store(true, Ordering::Relaxed);
+                                        has_active_animation = true;
                                     }
                                     clock.sample()
                                 }
@@ -2106,6 +2107,9 @@ impl World {
                             slot.pose_stale = false;
                             slot.posed = Some(result);
                         }
+                        if has_active_animation {
+                            active_animations.store(true, Ordering::Relaxed);
+                        }
                         counters
                             .pose_outside_bounds_skips
                             .fetch_add(outside_bounds_skips, Ordering::Relaxed);
@@ -2128,6 +2132,7 @@ impl World {
         let mut failed_skips = 0usize;
         let mut playback_errors = 0usize;
         let mut unchanged_skips = 0usize;
+        let mut has_active_animation = false;
         for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 outside_bounds_skips += 1;
@@ -2148,7 +2153,7 @@ impl World {
                         }
                     }
                     if !clock.stopped() {
-                        self.active_animations.store(true, Ordering::Relaxed);
+                        has_active_animation = true;
                     }
                     clock.sample()
                 }
@@ -2195,6 +2200,7 @@ impl World {
             slot.pose_stale = false;
             slot.posed = Some(result);
         }
+        self.active_animations.store(has_active_animation, Ordering::Relaxed);
         self.counters
             .pose_outside_bounds_skips
             .fetch_add(outside_bounds_skips, Ordering::Relaxed);
