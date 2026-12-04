@@ -172,6 +172,7 @@ impl Raywatcher {
             || settings.point_light_shadows != self.settings.point_light_shadows
             || settings.debug_view != self.settings.debug_view
             || settings.canopy_fog_enabled != self.settings.canopy_fog_enabled
+            || settings.canopy_shafts_enabled != self.settings.canopy_shafts_enabled
             || settings.canopy_sun_quality != self.settings.canopy_sun_quality
             || settings.canopy_moon_shafts != self.settings.canopy_moon_shafts
             || settings.canopy_resolution_scale != self.settings.canopy_resolution_scale
@@ -499,13 +500,20 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
-        ui.heading("Canopy-transmittance volumetric fog");
+        ui.heading("Volumetric atmosphere and direct light shafts");
         ui.checkbox(
             &mut settings.canopy_fog_enabled,
-            "Enable canopy volumetric fog and sun/moon shafts",
+            "Enable volumetric fog",
         )
         .on_hover_text(
-            "Optional compute-BVH shaft maps and temporal fog. Requires Raywatcher mode Software or Hardware; it does not replace the core RT mode.",
+            "Adds atmospheric extinction and ambient in-scattering. Independent of direct sun/moon shafts.",
+        );
+        ui.checkbox(
+            &mut settings.canopy_shafts_enabled,
+            "Enable world-space sun/moon shafts",
+        )
+        .on_hover_text(
+            "Adds direct, light-space-occluded shafts without enabling atmospheric fog. Uses the scene BVH and current dynamic occluders; it is not a camera-centered radial screen effect.",
         );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
@@ -794,6 +802,12 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
+            "canopy_shafts_enabled={}",
+            u8::from(self.settings.canopy_shafts_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
             "canopy_sun_quality={}",
             self.settings.canopy_sun_quality.token()
         )
@@ -930,6 +944,9 @@ impl Raywatcher {
         }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;
+        }
+        if let Some(v) = get("canopy_shafts_enabled").and_then(parse_flag) {
+            s.canopy_shafts_enabled = v;
         }
         if let Some(v) = get("canopy_sun_quality").and_then(|v| canopy::ShaftQuality::parse(&v)) {
             s.canopy_sun_quality = v;
