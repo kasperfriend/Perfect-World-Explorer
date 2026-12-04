@@ -619,7 +619,7 @@ struct LoadingArt {
     /// cropped frame crops it a second time and the picture looks zoomed in and
     /// clipped on every side. The initial decode does not know the real client
     /// area yet, so this is the only way a later fit can be correct.
-    source: image::RgbaImage,
+    source: std::sync::Arc<image::RgbaImage>,
     width: u32,
     height: u32,
     /// Archive path of the picture, shown in the window so a screenshot names
@@ -630,14 +630,14 @@ struct LoadingArt {
 impl LoadingArt {
     /// Fit `image` to `width` x `height` as a top-down BGRA DIB.
     fn new(
-        image: &image::RgbaImage,
+        image: std::sync::Arc<image::RgbaImage>,
         width: u32,
         height: u32,
         label: String,
     ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
-        let fitted = crate::loading_screen::fill(image, width, height)?;
+        let fitted = crate::loading_screen::fill(&image, width, height)?;
         // The status strip is blended here, once, because GDI cannot alpha-blend
         // a drawn rectangle over a bitmap.
         let blended = crate::loading_screen::overlay_strip(
@@ -659,7 +659,7 @@ impl LoadingArt {
         bits.extend_from_slice(&crate::loading_screen::to_bgra(&blended));
         Ok(Self {
             bits,
-            source: image.clone(),
+            source: image,
             width,
             height,
             label,
@@ -682,23 +682,6 @@ impl LoadingArt {
                 .add(std::mem::size_of::<BitmapInfo>())
                 .cast()
         }
-    }
-
-    /// Re-fit the original picture to a new client size.
-    ///
-    /// Fitting from `self.source` rather than from the current `bits` is what
-    /// keeps a resize from compounding the cover crop: `fill` always crops the
-    /// source to the target's aspect, so feeding it the previous, already
-    /// cropped result would zoom in once per resize event.
-    fn refit(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let width = width.max(MIN_ART_WIDTH);
-        let height = height.max(MIN_ART_HEIGHT);
-        if self.matches(width, height) {
-            return Ok(());
-        }
-        let replacement = Self::new(&self.source, width, height, self.label.clone())?;
-        *self = replacement;
-        Ok(())
     }
 
     /// True when the fitted surface already covers a `width` x `height` client
@@ -1373,6 +1356,8 @@ struct LoadingWindowState {
     note: String,
     /// Latest client size awaiting a settled resize before expensive image fitting.
     pending_resize: Option<(u32, u32, std::time::Instant)>,
+    /// A background worker is fitting a replacement for the current client size.
+    resize_in_flight: bool,
     /// Bar sweep angle in radians, advanced on the overlay timer.
     phase: f32,
 }
@@ -1512,7 +1497,7 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
         .and_then(|guard| {
             guard
                 .as_ref()
-                .map(|state| state.pending_resize.is_some())
+                .map(|state| state.pending_resize.is_some() || state.resize_in_flight)
         })
         .unwrap_or(false);
     let mut buffer = match back_buffer().lock() {
@@ -1670,7 +1655,7 @@ unsafe extern "system" fn loading_window_proc(
                     state.pending_resize = if state
                         .art
                         .as_ref()
-                        .map_or(true, |art| !art.matches(width, height))
+                        .is_some_and(|art| !art.matches(width, height))
                     {
                         Some((width, height, std::time::Instant::now()))
                     } else {
@@ -1821,7 +1806,7 @@ fn loading_background(
         "Loading screen: {label} from {}, fitted to {width}x{height}",
         element.join(crate::loading_screen::ARCHIVE_NAME).display()
     );
-    match LoadingArt::new(&image, width, height, label.clone()) {
+    match LoadingArt::new(std::sync::Arc::new(image), width, height, label.clone()) {
         Ok(art) => (Some(art), label),
         Err(error) => {
             eprintln!("Loading screen artwork could not be fitted: {error}");
@@ -1907,12 +1892,6 @@ impl LoadingWindow {
                 fit_loading_window_size(host_window, source_size.0, source_size.1);
             resize_host_for_loading(host_window, loading_width, loading_height);
         }
-        let (client_width, client_height) = host_client_size(host_window);
-        if let Some(art) = art.as_mut() {
-            if let Err(error) = art.refit(client_width, client_height) {
-                eprintln!("[LoadingWindow] could not fit artwork to the host client area: {error}");
-            }
-        }
         let host = host_window;
         // Raw Win32 handles are not Send. Transfer the opaque handle value
         // across the thread boundary, then reconstruct the pointer on its owner.
@@ -1936,6 +1915,16 @@ impl LoadingWindow {
             if RegisterClassW(&wc) == 0 {
                 eprintln!("Loading window: cannot register its window class");
             }
+            if !host_window_exists(host) {
+                eprintln!("[LoadingWindow] the host window was closed before loading could start");
+                let _ = ready_tx.send(());
+                return;
+            }
+            let (width, height) = host_client_size(host);
+            let pending_resize = art
+                .as_ref()
+                .filter(|art| !art.matches(width, height))
+                .map(|_| (width, height, std::time::Instant::now()));
             if let Some(mut guard) = lock_loading_state() {
                 *guard = Some(LoadingWindowState {
                     art,
@@ -1946,16 +1935,11 @@ impl LoadingWindow {
                         "DirectStorage: 0 reads / 0 MiB | attempts: 0 | fallback: 0 | active: 0"
                             .into(),
                     note,
-                    pending_resize: None,
+                    pending_resize,
+                    resize_in_flight: false,
                     phase: 0.0,
                 });
             }
-            if !host_window_exists(host) {
-                eprintln!("[LoadingWindow] the host window was closed before loading could start");
-                let _ = ready_tx.send(());
-                return;
-            }
-            let (width, height) = host_client_size(host);
             let hwnd = CreateWindowExW(
                 WS_EX_NOPARENTNOTIFY,
                 class.as_ptr(),
@@ -1996,6 +1980,27 @@ impl LoadingWindow {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
+            let (resize_request_tx, resize_request_rx) =
+                std::sync::mpsc::sync_channel::<(
+                    u32,
+                    u32,
+                    std::sync::Arc<image::RgbaImage>,
+                    String,
+                )>(1);
+            let (resize_result_tx, resize_result_rx) =
+                std::sync::mpsc::channel::<(u32, u32, Result<LoadingArt, String>)>();
+            let _resize_worker = std::thread::Builder::new()
+                .name("loading-art-resize".into())
+                .spawn(move || {
+                    while let Ok((width, height, source, label)) = resize_request_rx.recv() {
+                        let result = LoadingArt::new(source, width, height, label);
+                        if resize_result_tx.send((width, height, result)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+
             let mut samples = std::collections::VecDeque::<f64>::with_capacity(32);
             let mut previous_bytes = 0u64;
             let mut last_sample = std::time::Instant::now();
@@ -2027,31 +2032,70 @@ impl LoadingWindow {
                     }
                 }
                 let now = std::time::Instant::now();
-                let resize_settled = if let Some(mut guard) = lock_loading_state() {
-                    if let Some(state) = guard.as_mut() {
+                // Install a completed fit only if it still matches the live
+                // client size. A newer drag wins over an older worker result.
+                if let Ok((width, height, result)) = resize_result_rx.try_recv() {
+                    if let Some(mut guard) = lock_loading_state() {
+                        if let Some(state) = guard.as_mut() {
+                            state.resize_in_flight = false;
+                            if state.pending_resize.is_none()
+                                && client_size(hwnd) == (width, height)
+                            {
+                                match result {
+                                    Ok(art) => state.art = Some(art),
+                                    Err(error) => {
+                                        eprintln!("[LoadingWindow] background artwork resize failed: {error}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+
+                // Crop/compose the archive image away from the UI thread. The
+                // previous frame remains stretched to cover the window while the
+                // replacement is built, so WM_PAINT never waits for image work.
+                let resize_request = if let Some(mut guard) = lock_loading_state() {
+                    guard.as_mut().and_then(|state| {
+                        if state.resize_in_flight {
+                            return None;
+                        }
                         match state.pending_resize {
                             Some((width, height, requested_at))
                                 if now.duration_since(requested_at)
                                     >= std::time::Duration::from_millis(220) =>
                             {
                                 state.pending_resize = None;
-                                if let Some(art) = state.art.as_mut() {
-                                    if let Err(error) = art.refit(width, height) {
-                                        eprintln!("[LoadingWindow] could not refit artwork after resize: {error}");
-                                    }
-                                }
-                                true
+                                let art = state.art.as_ref()?;
+                                state.resize_in_flight = true;
+                                Some((
+                                    width,
+                                    height,
+                                    std::sync::Arc::clone(&art.source),
+                                    art.label.clone(),
+                                ))
                             }
-                            _ => false,
+                            _ => None,
                         }
-                    } else {
-                        false
-                    }
+                    })
                 } else {
-                    false
+                    None
                 };
-                if resize_settled {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                if let Some(request) = resize_request {
+                    if let Err(error) = resize_request_tx.try_send(request) {
+                        if let Some(mut guard) = lock_loading_state() {
+                            if let Some(state) = guard.as_mut() {
+                                state.resize_in_flight = false;
+                                if let std::sync::mpsc::TrySendError::Full((width, height, _, _)) = error {
+                                    state.pending_resize =
+                                        Some((width, height, std::time::Instant::now()));
+                                } else {
+                                    eprintln!("[LoadingWindow] background artwork worker stopped");
+                                }
+                            }
+                        }
+                    }
                 }
                 let stats = crate::pck::direct_storage::read_stats();
                 let ds_state = directstorage_state(stats);
