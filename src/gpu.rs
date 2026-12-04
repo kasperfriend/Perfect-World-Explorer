@@ -7,22 +7,22 @@ use crate::scenery_visibility::{
 use crate::Terrain;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+#[cfg(windows)]
+use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
 use wgpu::util::DeviceExt;
+#[cfg(not(windows))]
+use winit::window::Fullscreen;
 use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, WindowBuilder},
 };
-#[cfg(not(windows))]
-use winit::window::Fullscreen;
-#[cfg(windows)]
-use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 const TILE: usize = 32;
 use crate::view_settings::{DetailSettings, MapStyle, MinimapShape, ViewSettings};
 
@@ -8951,11 +8951,7 @@ pub fn run(
     };
     #[cfg(not(windows))]
     let builder = builder.with_maximized(true);
-    let window = Arc::new(
-        builder
-            .build(&event_loop)
-            .map_err(|e| e.to_string())?,
-    );
+    let window = Arc::new(builder.build(&event_loop).map_err(|e| e.to_string())?);
     let mut instance = make_instance();
     let mut surface = instance
         .create_surface(window.clone())

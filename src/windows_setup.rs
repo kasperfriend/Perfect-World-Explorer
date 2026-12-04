@@ -487,7 +487,15 @@ extern "system" {
     fn DispatchMessageW(msg: *const WinMessage) -> isize;
     fn DestroyWindow(window: Hwnd) -> i32;
     fn FindWindowExW(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd;
-    fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    fn SetWindowPos(
+        window: Hwnd,
+        after: Hwnd,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
     fn IsWindow(window: Hwnd) -> i32;
     fn PostMessageW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
@@ -582,7 +590,6 @@ struct MonitorInfo {
     work: WindowRect,
     flags: u32,
 }
-
 
 #[link(name = "user32")]
 extern "system" {
@@ -754,7 +761,15 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         let x = ((screen_width - outer_width) / 2).max(0);
         let y = ((screen_height - outer_height) / 2).max(0);
         // SWP_NOZORDER | SWP_NOACTIVATE. The host stays the same HWND.
-        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, outer_width, outer_height, 0x0004 | 0x0010);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            outer_width,
+            outer_height,
+            0x0004 | 0x0010,
+        );
     }
 }
 
@@ -801,7 +816,10 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
                     placement.length,
                 );
                 if let Err(error) = fs::write(&path, snapshot) {
-                    eprintln!("[Window] could not save windowed placement {}: {error}", path.display());
+                    eprintln!(
+                        "[Window] could not save windowed placement {}: {error}",
+                        path.display()
+                    );
                 }
             }
             let monitor = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
@@ -838,18 +856,37 @@ pub fn set_host_fullscreen(handle: usize, fullscreen: bool) {
             if let Some((placement, saved_style, saved_ex_style)) = snapshot {
                 SetWindowLongW(hwnd, -16, saved_style);
                 SetWindowLongW(hwnd, -20, saved_ex_style);
-                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x0001 | 0x0002 | 0x0004 | 0x0020,
+                );
                 SetWindowPlacement(hwnd, &placement);
                 if let Err(error) = fs::remove_file(&path) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("[HostWindow] could not remove saved placement {}: {error}", path.display());
+                        eprintln!(
+                            "[HostWindow] could not remove saved placement {}: {error}",
+                            path.display()
+                        );
                     }
                 }
             } else {
                 // No snapshot is expected only for an externally supplied host
                 // window. Give it a conventional, usable windowed rectangle.
                 SetWindowLongW(hwnd, -16, 0x00ca_0000);
-                SetWindowPos(hwnd, std::ptr::null_mut(), 80, 80, 1280, 800, 0x0004 | 0x0020);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    80,
+                    80,
+                    1280,
+                    800,
+                    0x0004 | 0x0020,
+                );
                 ShowWindow(hwnd, 9);
             }
         }
@@ -870,8 +907,14 @@ fn parse_host_window_snapshot(value: &str) -> Option<(HostWindowPlacement, i32, 
             length: fields[12] as u32,
             flags: fields[0] as u32,
             show_cmd: fields[1] as u32,
-            min_position: Point { x: fields[2], y: fields[3] },
-            max_position: Point { x: fields[4], y: fields[5] },
+            min_position: Point {
+                x: fields[2],
+                y: fields[3],
+            },
+            max_position: Point {
+                x: fields[4],
+                y: fields[5],
+            },
             normal_position: WindowRect {
                 left: fields[6],
                 top: fields[7],
@@ -938,7 +981,8 @@ pub fn pump_host_messages() -> bool {
     unsafe {
         let mut message: WinMessage = std::mem::zeroed();
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, 1) != 0 {
-            if message.message == 0x0012 { // WM_QUIT
+            if message.message == 0x0012 {
+                // WM_QUIT
                 return false;
             }
             TranslateMessage(&message);
@@ -990,8 +1034,12 @@ fn resize_child_windows(parent: Hwnd) {
         // child and winit 0.29's default Windows "Window Class" child.
         for class_name in ["PerfectWorldExplorerLoading", "Window Class"] {
             let class = wide(class_name);
-            let mut child =
-                FindWindowExW(parent, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            let mut child = FindWindowExW(
+                parent,
+                std::ptr::null_mut(),
+                class.as_ptr(),
+                std::ptr::null(),
+            );
             while !child.is_null() {
                 SetWindowPos(
                     child,
@@ -1752,7 +1800,9 @@ impl LoadingWindow {
             ShowWindow(hwnd, 5); // SW_SHOW
             UpdateWindow(hwnd);
             if ready_tx.send(()).is_err() {
-                eprintln!("[LoadingWindow] startup receiver disconnected; closing its child window");
+                eprintln!(
+                    "[LoadingWindow] startup receiver disconnected; closing its child window"
+                );
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
@@ -1760,9 +1810,7 @@ impl LoadingWindow {
             let mut previous_bytes = 0u64;
             let mut last_sample = std::time::Instant::now();
             let mut last_repaint = std::time::Instant::now();
-            while !flag.load(std::sync::atomic::Ordering::Relaxed)
-                && host_window_exists(host)
-            {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) && host_window_exists(host) {
                 let mut msg: WinMessage = std::mem::zeroed();
                 while PeekMessageW(&mut msg, hwnd, 0, 0, 1) != 0 {
                     TranslateMessage(&msg);
@@ -1996,7 +2044,10 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             let path = host_placement_path(hwnd as usize);
             if let Err(error) = fs::remove_file(&path) {
                 if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[HostWindow] could not remove saved placement {}: {error}", path.display());
+                    eprintln!(
+                        "[HostWindow] could not remove saved placement {}: {error}",
+                        path.display()
+                    );
                 }
             }
             PostQuitMessage(0);
@@ -2103,7 +2154,7 @@ fn prepare_host_windowed_style(hwnd: Hwnd) {
     unsafe {
         SetWindowLongW(
             hwnd,
-            -16, // GWL_STYLE
+            -16,                                        // GWL_STYLE
             (HOST_WINDOWED_STYLE | 0x1000_0000) as i32, // WS_VISIBLE
         );
         SetWindowPos(

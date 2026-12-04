@@ -5052,8 +5052,7 @@ fn main() {
                         .parse::<f32>()
                         .map_err(|_| "invalid camera number")?;
                 }
-                gpu::preview(t, Path::new(&args[8]), Some(coords))
-                    .map(|_| gpu::RunExit::CloseHost)
+                gpu::preview(t, Path::new(&args[8]), Some(coords)).map(|_| gpu::RunExit::CloseHost)
             }
             9 if args[2] == "--preview-at" => {
                 let mut coords = [0f32; 5];
