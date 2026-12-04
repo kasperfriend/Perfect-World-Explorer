@@ -4,7 +4,7 @@ Bundled converted server placements are discovered here by release label. User-i
 
 ```text
 placements/
-  1-4-2/
+  1.4.2/
     release.txt
     world/
       placements.pwp
