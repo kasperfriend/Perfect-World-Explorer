@@ -2317,10 +2317,7 @@ fn advance_element(
         // `ResetLoopEnd` is set. This is an element-loop boundary, not just
         // a whole-player Stop/Start, so perform the same reset when the
         // per-element play counter advances.
-        if runtime.seeded == index as isize
-            && runtime.play != play
-            && element.common.reset_loop_end
-        {
+        if runtime.seeded >= 0 && runtime.play != play && element.common.reset_loop_end {
             reset_at_loop_end(&mut runtime.runtime);
         }
         runtime.seeded = index as isize;
@@ -13044,7 +13041,7 @@ mod tests {
     #[test]
     fn reset_loop_end_clears_the_trail_at_each_element_repeat_boundary() {
         fn run(reset: bool) -> (usize, usize) {
-            let mut source = trail(4, true, false, 100_000., 100.)
+            let source = trail(4, true, false, 100_000., 100.)
                 .replace("RepeatCount: -1", "RepeatCount: 2")
                 .replace(
                     "ResetLoopEnd: 0",
