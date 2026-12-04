@@ -70,7 +70,7 @@ impl ProducerActivationKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProducerAttenuationKey {
-    eye: [u32; 3],
+    eye_xz: [u32; 2],
     distance: u32,
     producers: usize,
 }
@@ -78,7 +78,8 @@ struct ProducerAttenuationKey {
 impl ProducerAttenuationKey {
     fn new(eye: [f32; 3], distance: f32, producers: usize) -> Self {
         Self {
-            eye: eye.map(f32::to_bits),
+            // Retail distance fade is horizontal; altitude cannot affect it.
+            eye_xz: [eye[0].to_bits(), eye[2].to_bits()],
             distance: distance.to_bits(),
             producers,
         }
@@ -237,6 +238,7 @@ mod draw_visibility_cache_tests {
         let eye = [1.0, 2.0, 3.0];
         let key = ProducerAttenuationKey::new(eye, 60.0, 40);
         assert_eq!(key, ProducerAttenuationKey::new(eye, 60.0, 40));
+        assert_eq!(key, ProducerAttenuationKey::new([1.0, 999.0, 3.0], 60.0, 40));
         assert_ne!(key, ProducerAttenuationKey::new([1.0, 2.0, 4.0], 60.0, 40));
         assert_ne!(key, ProducerAttenuationKey::new(eye, 120.0, 40));
         assert_ne!(key, ProducerAttenuationKey::new(eye, 60.0, 41));
