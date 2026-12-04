@@ -118,7 +118,8 @@ pub fn choose_server_config() -> Result<Option<PathBuf>, String> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null_mut(), 2);
         let initialized = hr >= 0;
-        let title = wide("Select the server config folder containing map folders (world, a01, a02, ...)");
+        let title =
+            wide("Select the server config folder containing map folders (world, a01, a02, ...)");
         let mut info = BrowseInfo {
             owner: std::ptr::null_mut(),
             root: std::ptr::null(),
@@ -131,7 +132,9 @@ pub fn choose_server_config() -> Result<Option<PathBuf>, String> {
         };
         let pidl = SHBrowseForFolderW(&mut info);
         if pidl.is_null() {
-            if initialized { CoUninitialize(); }
+            if initialized {
+                CoUninitialize();
+            }
             return Ok(None);
         }
         let mut raw: *mut u16 = std::ptr::null_mut();
@@ -141,12 +144,20 @@ pub fn choose_server_config() -> Result<Option<PathBuf>, String> {
             Err("Unable to obtain selected server config folder".into())
         } else {
             let mut n = 0usize;
-            while n < 32768 && *raw.add(n) != 0 { n += 1; }
+            while n < 32768 && *raw.add(n) != 0 {
+                n += 1;
+            }
             let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, n)));
             CoTaskMemFree(raw.cast());
-            if n == 32768 { Err("Selected path is too long".into()) } else { Ok(Some(path)) }
+            if n == 32768 {
+                Err("Selected path is too long".into())
+            } else {
+                Ok(Some(path))
+            }
         };
-        if initialized { CoUninitialize(); }
+        if initialized {
+            CoUninitialize();
+        }
         result
     }
 }
