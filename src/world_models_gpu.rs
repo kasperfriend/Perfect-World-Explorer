@@ -1167,27 +1167,22 @@ impl World {
             return;
         }
         let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
+        let bounds = self.resident_bounds;
         let mut census = [0usize; 4];
-        let updates: Vec<(u64, bool)> = self
-            .producers
-            .iter()
-            .map(|producer| {
-                let dx = producer.position[0] - x;
-                let dz = producer.position[2] - z;
-                let near = dx * dx + dz * dz <= radius * radius;
-                let resident = cutoff_residency::contains(self.resident_bounds, producer.position);
-                let visible = match producer.valid_time {
-                    Some(mode) => crate::scene::effect_visible(mode, night),
-                    None => true,
-                };
-                crate::effect_census::record(&mut census, near, resident, visible);
-                (producer.identity, near && resident && visible)
-            })
-            .collect();
-        self.census = census;
-        for (identity, active) in updates {
-            self.owners.set_active(identity, active);
+        let owners = &mut self.owners;
+        for producer in &self.producers {
+            let dx = producer.position[0] - x;
+            let dz = producer.position[2] - z;
+            let near = dx * dx + dz * dz <= radius * radius;
+            let resident = cutoff_residency::contains(bounds, producer.position);
+            let visible = match producer.valid_time {
+                Some(mode) => crate::scene::effect_visible(mode, night),
+                None => true,
+            };
+            crate::effect_census::record(&mut census, near, resident, visible);
+            owners.set_active(producer.identity, near && resident && visible);
         }
+        self.census = census;
         self.apply_attenuation(delta_ms, eye);
     }
     /// Ramp every attenuating root's alpha toward "visible inside the retail
@@ -1214,24 +1209,23 @@ impl World {
     /// here would hold that root invisible for the rest of the session.
     fn apply_attenuation(&mut self, delta_ms: u32, eye: [f32; 3]) {
         let off = self.effect_distance <= 0.;
-        let mut updates: Vec<(u64, f32)> = Vec::new();
-        for producer in self.producers.iter_mut().filter(|p| p.attenuation) {
+        let distance = self.effect_distance;
+        let owners = &mut self.owners;
+        let counters = &self.counters;
+        for producer in self.producers.iter_mut().filter(|producer| producer.attenuation) {
             if off {
                 if producer.fade != 1. {
                     producer.fade = 1.;
-                    updates.push((producer.identity, 1.));
+                    owners.set_attenuation(producer.identity, 1.);
                 }
-                self.counters
+                counters
                     .producer_attenuation_off_skips
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let target = attenuation_target(self.effect_distance, producer.position, eye);
+            let target = attenuation_target(distance, producer.position, eye);
             producer.fade = attenuation_step(producer.fade, target, delta_ms);
-            updates.push((producer.identity, producer.fade));
-        }
-        for (identity, fade) in updates {
-            self.owners.set_attenuation(identity, fade);
+            owners.set_attenuation(producer.identity, producer.fade);
         }
     }
     pub fn update(
@@ -1763,62 +1757,61 @@ impl World {
     /// a destroyed parent all surface as recorded failures instead of leaving a
     /// light attached to a stale or invented transform.
     fn resolve_attachments(&mut self) {
-        let mut resolved: Vec<(u64, Result<Option<[f32; 16]>, String>)> = Vec::new();
-        for producer in &self.producers {
+        // The model/pose and owner stores are separate fields, so resolve and
+        // apply each attachment in one pass. The former two temporary vectors
+        // allocated and copied once per producer on every rendered frame.
+        let Self {
+            producers,
+            slots,
+            assets,
+            owners,
+            publications,
+            counters,
+            reported,
+            ..
+        } = self;
+        producers.retain_mut(|producer| {
             let Some(binding) = &producer.hook else {
-                self.counters
+                counters
                     .producer_unhooked_skips
                     .fetch_add(1, Ordering::Relaxed);
-                continue;
+                return true;
             };
-            let origin = format!("producer {}", producer.identity);
             let outcome = (|| -> Result<Option<[f32; 16]>, String> {
-                let slot = self
-                    .slots
+                let slot = slots
                     .get(binding.instance)
-                    .ok_or_else(|| format!("{origin}: parent slot is gone"))?;
-                let parent = self
-                    .assets
+                    .ok_or_else(|| "parent slot is gone".to_string())?;
+                let parent = assets
                     .instances
                     .get(binding.instance)
-                    .ok_or_else(|| format!("{origin}: parent instance is gone"))?;
+                    .ok_or_else(|| "parent instance is gone".to_string())?;
                 let posed = match &slot.posed {
                     Some(Ok(posed)) => posed,
-                    Some(Err(e)) => return Err(format!("{origin}: parent pose failed: {e}")),
-                    None => return Err(format!("{origin}: parent has no pose")),
+                    Some(Err(error)) => {
+                        return Err(format!("parent pose failed: {error}"));
+                    }
+                    None => return Err("parent has no pose".into()),
                 };
-                let asset = self
-                    .assets
+                let asset = assets
                     .assets
                     .get(parent.asset)
-                    .ok_or_else(|| format!("{origin}: parent asset is gone"))?;
+                    .ok_or_else(|| "parent asset is gone".to_string())?;
                 let hook = asset.hook_matrix(&posed.pose, &binding.record.hook)?;
                 let composed = model_attachment::world(hook, binding.local)?;
                 Ok(Some(composed.to_cols_array()))
             })();
-            resolved.push((producer.identity, outcome));
-        }
-        let mut detached = Vec::new();
-        for (identity, outcome) in resolved {
             match outcome {
-                Ok(parent) => {
-                    if !self.owners.set_attachment(identity, parent) {
-                        detached.push(identity);
-                    }
-                }
-                Err(e) => {
-                    self.counters
+                Ok(parent) => owners.set_attachment(producer.identity, parent),
+                Err(error) => {
+                    counters
                         .effect_runtime_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    self.reported.push(e);
-                    self.owners.remove(identity, &mut self.publications);
-                    detached.push(identity);
+                    reported.push(format!("producer {}: {error}", producer.identity));
+                    owners.remove(producer.identity, publications);
+                    false
                 }
             }
-        }
-        // A producer whose owner is gone or whose hook cannot be resolved is
-        // dropped instead of retrying against a stale parent every frame.
-        self.producers.retain(|p| !detached.contains(&p.identity));
+        });
     }
     /// Upload this frame's already-evaluated poses. Runs for every pass without
     /// touching playback, producer clocks or publications.
