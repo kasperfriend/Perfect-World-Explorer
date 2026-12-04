@@ -1556,7 +1556,9 @@ mod tests {
         assert!(names.iter().any(|name| name == "first.t2bk"));
         assert!(names.iter().any(|name| name == "second.t2bk"));
         assert!(
-            names.iter().all(|name| !name.ends_with(".stamp") && !name.ends_with(".tmp")),
+            names
+                .iter()
+                .all(|name| !name.ends_with(".stamp") && !name.ends_with(".tmp")),
             "cancelled prefetch left derived files behind: {names:?}"
         );
     }
@@ -1839,11 +1841,21 @@ mod tests {
         let one = source_identity(header, &sub, &names).unwrap();
         assert_eq!(one.len(), 64, "sha-256 as hex");
         assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(source_identity(header, &sub, &names).unwrap(), one,
-            "an unchanged metadata stamp must reuse the full source identity");
-        assert!(fs::read_dir(&sub).unwrap().any(|entry| {
-            entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
-        }), "the fast identity stamp must be persisted beside the source");
+        assert_eq!(
+            source_identity(header, &sub, &names).unwrap(),
+            one,
+            "an unchanged metadata stamp must reuse the full source identity"
+        );
+        assert!(
+            fs::read_dir(&sub).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
+            }),
+            "the fast identity stamp must be persisted beside the source"
+        );
         write(b"second payload");
         let two = source_identity(header, &sub, &names).unwrap();
         assert_ne!(one, two, "the subterrain bytes must change the identity");
@@ -1871,18 +1883,25 @@ mod tests {
         fs::write(source.0.join("a.t2bk"), b"terrain payload").unwrap();
         let names = vec!["a".to_string()];
 
-        let identity =
-            source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap();
+        let identity = source_identity_with_stamp_dir(header, &source.0, &names, &cache.0).unwrap();
         assert_eq!(identity.len(), 64);
         assert!(
             cache.0.read_dir().unwrap().any(|entry| {
-                entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
             }),
             "the stamp must live beside the cache index"
         );
         assert!(
             !source.0.read_dir().unwrap().any(|entry| {
-                entry.unwrap().path().extension().is_some_and(|extension| extension == "stamp")
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "stamp")
             }),
             "production identity stamps must not be written beside client terrain files"
         );
@@ -1921,7 +1940,11 @@ mod tests {
                         .iter()
                         .map(|(bx, by, heights, normals)| {
                             let (bx, by) = (*bx, *by);
-                            (bx, by, scope.spawn(move || encode_block(heights, normals, 4)))
+                            (
+                                bx,
+                                by,
+                                scope.spawn(move || encode_block(heights, normals, 4)),
+                            )
                         })
                         .collect();
                     jobs.into_iter()
@@ -1948,7 +1971,10 @@ mod tests {
                 .unwrap()
                 .map(|entry| {
                     let path = entry.unwrap().path();
-                    (path.file_name().unwrap().to_os_string(), fs::read(path).unwrap())
+                    (
+                        path.file_name().unwrap().to_os_string(),
+                        fs::read(path).unwrap(),
+                    )
                 })
                 .collect();
             files.sort_by(|left, right| left.0.cmp(&right.0));
