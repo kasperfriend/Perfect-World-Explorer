@@ -12,7 +12,7 @@ Reviewed the current `main` snapshot at `7cf9eebfc3cfec45fdb2fd277e54bc8f59a5fcb
 
 **Impact:** The user cannot enable direct sun/moon shafts without also introducing the canopy fog layer. This matches the reported blue/white fog wash when shafts are enabled. The ordinary environment/post fog path is separately controlled, so multiple atmosphere systems can also stack.
 
-**Required correction:** Separate shaft enablement from canopy fog enablement at the settings, resource scheduling, shader accumulation and composite layers. Shaft radiance must be additive and must not alter fog transmittance/opacity. Fog must remain independently switchable. Keep the world-space light-map occlusion path; do not replace it with a camera-centered radial screen-space effect. Add independent GPU/CPU regressions for all four combinations (neither, shafts only, fog only, both), and verify sun/moon transitions and moving occluders.
+**Fix on this branch:** Added independent `canopy_shafts_enabled` and retained `canopy_fog_enabled` as the fog-only switch. The GPU pass now runs when either is enabled; the shader integrates fog extinction/ambient scattering separately from direct shaft scattering, and only fog transmittance contributes composite alpha. Shaft-only therefore produces additive light without fog opacity. Sun/moon light-space maps and dynamic occluders remain the source of shaft visibility; no radial screen-space replacement was introduced. Added a shader regression and settings persistence/default coverage. **Still required:** execute the four combinations on a real GPU and compare against the retail client; this environment cannot perform that visual acceptance.
 
 ### EFX-02 — Effect coverage metrics overstate runtime parity
 
@@ -77,7 +77,7 @@ Reviewed the current `main` snapshot at `7cf9eebfc3cfec45fdb2fd277e54bc8f59a5fcb
 
 ## Fix order
 
-1. Split canopy shafts from fog (EFX-01); add four-way combination tests and independent compositing.
+1. [x] Split canopy shafts from fog (EFX-01); add independent compositing and source-level regression. Real-GPU four-way visual validation remains open.
 2. Verify and repair effect ordering across texture/state batches (EFX-04).
 3. Add diagnostics/corpus checks for particle/ribbon caps (EFX-03).
 4. Resolve or explicitly classify the remaining GFX dependency/key gaps (EFX-02).
