@@ -757,7 +757,15 @@ pub(super) fn starter_design(
     let (weapon, armor) = starter_loadout(class);
     let Some(weapon_record) = assets.catalog.weapon(weapon) else {
         // No item table for this client revision: preserve its own default INI
-        // and let native default skins render without fabricated item IDs.
+        // and use the class's native default armor skins without fake item IDs.
+        for slot in [
+            ArmorSlot::Upper,
+            ArmorSlot::Wrist,
+            ArmorSlot::Lower,
+            ArmorSlot::Foot,
+        ] {
+            design.equipment.set_native_default_armor(slot, true);
+        }
         return Ok(design);
     };
     if weapon_record.item_level != 0
@@ -784,6 +792,14 @@ pub(super) fn starter_design(
     })
     .collect();
     let Some(armor_items) = armor_items else {
+        for slot in [
+            ArmorSlot::Upper,
+            ArmorSlot::Wrist,
+            ArmorSlot::Lower,
+            ArmorSlot::Foot,
+        ] {
+            design.equipment.set_native_default_armor(slot, true);
+        }
         return Ok(design);
     };
 
