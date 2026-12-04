@@ -155,7 +155,7 @@ struct SlotPose {
     meshes: Vec<crate::model_asset::PosedMesh>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DrawVisibilityKey {
     bounds: Option<[f32; 4]>,
     frustum: Option<[[f32; 4]; 6]>,
