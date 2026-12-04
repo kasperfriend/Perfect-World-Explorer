@@ -9650,6 +9650,7 @@ pub fn run(
     let mut last_mem_sample = Instant::now();
     let mut last_mem_report = Instant::now();
     let mut last_process_cpu_sample = Instant::now();
+    let mut process_cpu_timing_was_enabled = false;
     let mut region_tick_ms = renderer.started.elapsed().as_millis() as u64;
     let mut last_minimap_key: Option<MinimapKey> = None;
     // NVAPI is optional. A positive result is used only in Auto mode; if the
@@ -12361,18 +12362,22 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                 camera.pitch = (camera.pitch - delta.1 as f32 * settings.sensitivity).clamp(-1.5, 1.5);
             }
             Event::AboutToWait => {
-                if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
-                    && last_process_cpu_sample.elapsed() >= std::time::Duration::from_secs(1)
-                {
-                    if let Some(cpu) = process_cpu_sampler.sample() {
-                        crate::diag!(
-                            TimingFrame,
-                            "Process CPU: {:.2}% of available logical processors ({:.3} logical-core equivalents)",
-                            cpu.system_percent,
-                            cpu.core_equivalents,
-                        );
+                if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+                    process_cpu_timing_was_enabled = true;
+                    if last_process_cpu_sample.elapsed() >= std::time::Duration::from_secs(1) {
+                        if let Some(cpu) = process_cpu_sampler.sample() {
+                            crate::diag!(
+                                TimingFrame,
+                                "Process CPU: {:.2}% of available logical processors ({:.3} logical-core equivalents)",
+                                cpu.system_percent,
+                                cpu.core_equivalents,
+                            );
+                        }
+                        last_process_cpu_sample = Instant::now();
                     }
-                    last_process_cpu_sample = Instant::now();
+                } else if process_cpu_timing_was_enabled {
+                    process_cpu_sampler.reset();
+                    process_cpu_timing_was_enabled = false;
                 }
                 if last_mem_sample.elapsed() >= std::time::Duration::from_secs(1) {
                     memory_monitor.sample();
