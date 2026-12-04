@@ -231,14 +231,6 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     u.powf(1.65)
 }
 
-/// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
-pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
-    let g = g.clamp(-0.95, 0.95);
-    let c = cos_theta.clamp(-1.0, 1.0);
-    let denom = (1.0 + g * g - 2.0 * g * c).max(1e-5).powf(1.5);
-    (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom)
-}
-
 pub const fn sun_term_enabled(sun_visible: bool) -> bool {
     sun_visible
 }
@@ -2033,12 +2025,6 @@ fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_moon, vec2<i32>(id.xy), trace_shaft(origin));
 }
 
-fn phase_hg(cos_theta: f32, g: f32) -> f32 {
-    let c = clamp(cos_theta, -1.0, 1.0);
-    let d = pow(max(1.0 + g * g - 2.0 * g * c, 1e-5), 1.5);
-    return (1.0 - g * g) / (4.0 * 3.14159265 * d);
-}
-
 fn hash_noise(p: vec3<f32>, frame_index: u32) -> f32 {
     let phase = f32(frame_index & 255u) * 0.013;
     let wave = sin(p.x * 0.0021 + phase) * sin(p.z * 0.0017 - phase * 0.7)
@@ -2201,9 +2187,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_shafts, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }
-    // A forward-peaked phase lobe makes the directional layer read as distinct
-    // sunlight/moonlight beams instead of a uniformly tinted volume. The fog
-    // layer remains isotropic and independent of this angular response.
+    // God rays are generated solely from light-space visibility contrast;
+    // ambient fog remains a separate isotropic layer.
     var sun_phase = 0.0;
     if sun_on {
         // Shafts are defined by world-space direct-light visibility, not by
@@ -2627,24 +2612,6 @@ mod tests {
             [f32::NAN, 0.0, 0.0],
             direction
         ));
-    }
-
-    #[test]
-    fn phase_function_matches_isotropic_and_forward_scattering_values() {
-        let isotropic = phase_hg(0.0, 0.0);
-        assert!((isotropic - 1.0 / (4.0 * std::f32::consts::PI)).abs() < 1e-6);
-        assert!(phase_hg(1.0, 0.6) > phase_hg(-1.0, 0.6));
-        assert!(phase_hg(1.0, 0.3) > phase_hg(-1.0, 0.3));
-        let sun_forward_to_side = phase_hg(1.0, 0.6) / phase_hg(0.0, 0.6);
-        let moon_forward_to_side = phase_hg(1.0, 0.3) / phase_hg(0.0, 0.3);
-        assert!(
-            sun_forward_to_side > 20.0,
-            "Sun scattering should form a focused beam: {sun_forward_to_side}"
-        );
-        assert!(
-            moon_forward_to_side > 3.0,
-            "Moon scattering should remain directional: {moon_forward_to_side}"
-        );
     }
 
     #[test]
