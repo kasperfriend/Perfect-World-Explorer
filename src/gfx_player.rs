@@ -12997,7 +12997,9 @@ mod tests {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
-        for _ in 0..4 {
+        // Stop before the 100 ms element-repeat boundary: this test isolates
+        // the explicit Player::reset() path from ResumeLoop's own reset.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
