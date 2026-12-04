@@ -456,13 +456,15 @@ fn slug(label: &str) -> String {
 /// development; otherwise datasets live beside the executable.
 pub fn placement_store_root() -> PathBuf {
     let current = std::env::current_dir().unwrap_or_default();
+    let executable_dir = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    if let Some(dir) = executable_dir.as_ref().filter(|dir| dir.join("data").is_dir()) {
+        return dir.join("data/populator/placements");
+    }
     if current.join("data").is_dir() {
         return current.join("data/populator/placements");
     }
-    std::env::current_exe().ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .unwrap_or(current)
-        .join("data/populator/placements")
+    executable_dir.unwrap_or(current).join("data/populator/placements")
 }
 
 pub fn load_selected_release(output_root: &Path) -> String {
