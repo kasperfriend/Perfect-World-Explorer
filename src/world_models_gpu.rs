@@ -849,6 +849,9 @@ pub struct World {
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
+    /// Cached from the last main-view update so the event loop can sleep when
+    /// every resident model clock is stopped, without walking model slots.
+    active_animations: std::sync::atomic::AtomicBool,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -1023,6 +1026,7 @@ impl World {
             alpha_cached_invisible: 0,
             alpha_cached_unready: 0,
             pose_culling: false,
+            active_animations: std::sync::atomic::AtomicBool::new(false),
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -1980,10 +1984,17 @@ impl World {
         self.owners.effect_warnings().to_vec()
     }
 
+    /// O(1) event-loop hint; the expensive clock scan happens in the existing
+    /// model update and is reduced to one atomic flag for idle-frame policy.
+    pub fn needs_continuous_redraw(&self) -> bool {
+        self.active_animations.load(Ordering::Relaxed) || self.owners.needs_continuous_update()
+    }
+
     /// Tick every resident playback clock once and evaluate poses needed by
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
     fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool) {
+        self.active_animations.store(false, Ordering::Relaxed);
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         // Hook-attached effects need their parent bone matrices even when the
@@ -1996,6 +2007,7 @@ impl World {
         if threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
+            let active_animations = &self.active_animations;
             let chunk_size = (len + threads - 1) / threads;
             std::thread::scope(|s| {
                 for (inst_chunk, slot_chunk) in self
@@ -2030,6 +2042,9 @@ impl World {
                                             slot.posed = Some(Err(e));
                                             continue;
                                         }
+                                    }
+                                    if !clock.stopped() {
+                                        active_animations.store(true, Ordering::Relaxed);
                                     }
                                     clock.sample()
                                 }
@@ -2123,6 +2138,9 @@ impl World {
                             slot.posed = Some(Err(e));
                             continue;
                         }
+                    }
+                    if !clock.stopped() {
+                        self.active_animations.store(true, Ordering::Relaxed);
                     }
                     clock.sample()
                 }
