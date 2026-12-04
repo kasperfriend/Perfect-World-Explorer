@@ -290,7 +290,7 @@ fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
     const SPEED: f32 = 8.0;
     if curve.segments.is_empty() || curve.points.is_empty() { return; }
     let duration = |i: usize| (curve.segments[i].length * (1000.0 / SPEED)) as i32;
-    let total: i32 = (0..curve.segments.len()).map(duration).sum();
+    let total: i32 = (0..curve.segments.len()).map(duration).fold(0i32, i32::saturating_add);
     let mut elapsed = 0i32;
     let mut segment = 0usize;
     let mut segment_start = 0i32;
@@ -349,7 +349,9 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         let point_count = checked_count(r.i32()?, "path point", MAX_OUTPUT_SPAWNS)?;
         let mut points = Vec::with_capacity(point_count);
         for _ in 0..point_count {
-            points.push(r.vec3()?);
+            let point = r.vec3()?;
+            if !point.iter().all(|v| v.is_finite()) { return Err(format!("path.sev curve {id} has a non-finite point")); }
+            points.push(point);
             r.skip(12)?; // tangent direction stored alongside each point
         }
         let segment_count = checked_count(r.i32()?, "path segment", MAX_OUTPUT_SPAWNS)?;
@@ -357,6 +359,7 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         for _ in 0..segment_count {
             let control_a = r.vec3()?;
             let control_b = r.vec3()?;
+            if !control_a.iter().chain(control_b.iter()).all(|v| v.is_finite()) { return Err(format!("path.sev curve {id} has non-finite Bezier controls")); }
             let start = checked_count(r.i32()?, "path segment start index", point_count.saturating_sub(1).max(1))?;
             let end = checked_count(r.i32()?, "path segment end index", point_count.saturating_sub(1).max(1))?;
             let length = r.f32()?;
@@ -368,6 +371,12 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         curves.push(Curve { id, global, next_global, points, segments });
     }
     if r.remaining() != 0 { return Err(format!("path.sev has {} trailing bytes", r.remaining())); }
+    let mut global_ids = HashSet::new();
+    for curve in &curves {
+        if curve.global > 0 && !global_ids.insert(curve.global) {
+            return Err(format!("path.sev contains duplicate global curve id {}", curve.global));
+        }
+    }
     let by_global: HashMap<i32, usize> = curves.iter().enumerate()
         .filter(|(_, curve)| curve.global > 0)
         .map(|(index, curve)| (curve.global, index)).collect();
@@ -638,6 +647,73 @@ mod tests {
         bytes.push(0);
         assert!(parse_npcgen(&bytes, "world").is_err());
     }
+    fn path_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // path file version
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // curve count
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // curve version
+        bytes.extend_from_slice(&77i32.to_le_bytes()); // curve id
+        bytes.extend_from_slice(&2i32.to_le_bytes()); // point count
+        for point in [[0.0f32,0.0,0.0],[40.0,0.0,0.0]] {
+            for v in point { bytes.extend_from_slice(&v.to_le_bytes()); }
+            for v in [0.0f32,0.0,0.0] { bytes.extend_from_slice(&v.to_le_bytes()); }
+        }
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // segment count
+        for v in [40.0f32/3.0,0.0,0.0,80.0/3.0,0.0,0.0] { bytes.extend_from_slice(&v.to_le_bytes()); }
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&40.0f32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn path_sev_decodes_server_sampled_bezier_waypoints() {
+        let routes = parse_paths(&path_fixture()).unwrap();
+        let points = routes.get(&77).unwrap();
+        let xs: Vec<i32> = points.iter().map(|p| p[0].round() as i32).collect();
+        assert_eq!(xs, vec![0, 8, 16, 24, 32]);
+    }
+
+    #[test]
+    fn converted_map_round_trips_spawn_metadata_and_routes() {
+        let path = std::env::temp_dir().join(format!("pwe-populator-{}.pwp", std::process::id()));
+        let mut map = MapImport {
+            map_id: "world".into(),
+            npcgen_version: 11,
+            ..Default::default()
+        };
+        map.spawns.push(ImportedSpawn {
+            template_id: 12345,
+            position: [1.0, 2.0, 3.0],
+            direction: [0.0, 0.0, 1.0],
+            area_center: [1.0, 2.0, 3.0],
+            area_extents: [10.0, 0.0, 10.0],
+            area_type: 0,
+            group_type: 0,
+            area_index: 7,
+            generator_index: 2,
+            respawn_seconds: 30,
+            dead_seconds: 60,
+            aggressive: 1,
+            path_id: 77,
+            path_loop: 2,
+            path_runs: true,
+            ground_offset: 0.5,
+            water_offset: 0.0,
+            respawn_lower: 15,
+        });
+        map.routes.insert(77, vec![[0.0,0.0,0.0],[8.0,0.0,0.0]]);
+        write_map(&path, &map).unwrap();
+        let (version, spawns, routes) = read_map(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(version, 11);
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].template_id, 12345);
+        assert_eq!(spawns[0].direction, [0.0, 0.0, 1.0]);
+        assert_eq!(spawns[0].path_id, 77);
+        assert_eq!(routes.get(&77).unwrap().len(), 2);
+    }
+
     #[test]
     fn positions_are_stable_and_spread_inside_extents() {
         let center = [100., 20., -50.];
