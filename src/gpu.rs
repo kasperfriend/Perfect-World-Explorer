@@ -8181,6 +8181,7 @@ fn normal_input_allowed(window_focused: bool, menu_open: bool, loading: bool) ->
 /// window that cannot currently be seen. None means this platform cannot
 /// report minimized state, so it retains the normal rendering cadence.
 const MINIMIZED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const MONITOR_INFO_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn should_render_window(is_minimized: Option<bool>) -> bool {
     is_minimized != Some(true)
@@ -9522,6 +9523,11 @@ pub fn run(
     #[cfg(windows)]
     let mut nvapi_vrr_detector = crate::framegen_pacing::NvidiaVrrDetector::new();
     let mut last_auto_vrr_report: Option<(String, Option<bool>)> = None;
+    // Display metadata changes rarely; avoid querying the OS and allocating a
+    // fresh monitor-name String on every rendered frame.
+    let mut monitor_info_checked = Instant::now() - MONITOR_INFO_REFRESH_INTERVAL;
+    let mut monitor_refresh_millihertz: Option<u32> = None;
+    let mut monitor_display_name: Option<String> = None;
     let mut automatic_cap_log_pending: Option<(f64, u32, u32, bool)> = None;
     event_loop
         .run(move |event, target| match event {
@@ -9629,6 +9635,11 @@ pub fn run(
                         eprintln!("Could not capture mouse: {:?}", result.err());
                     }
                 }
+                WindowEvent::Moved(_) => {
+                    // A move can cross onto a different monitor. Refresh its
+                    // pacing metadata on the next frame instead of waiting a second.
+                    monitor_info_checked = Instant::now() - MONITOR_INFO_REFRESH_INTERVAL;
+                }
                 WindowEvent::Focused(focused) => {
                     window_focused = focused;
                     // Clear on both gain and loss: a key released in another
@@ -9671,12 +9682,15 @@ pub fn run(
                     // Refresh is supplied by winit for the monitor containing
                     // this window. The selected/effective multiplier is the
                     // same one passed to the vendor FG context below.
-                    let current_monitor = window.current_monitor();
-                    let monitor_refresh_millihertz = current_monitor
-                        .as_ref()
-                        .and_then(|monitor| monitor.refresh_rate_millihertz());
-                    let monitor_display_name =
-                        current_monitor.as_ref().and_then(|monitor| monitor.name());
+                    if monitor_info_checked.elapsed() >= MONITOR_INFO_REFRESH_INTERVAL {
+                        let current_monitor = window.current_monitor();
+                        monitor_refresh_millihertz = current_monitor
+                            .as_ref()
+                            .and_then(|monitor| monitor.refresh_rate_millihertz());
+                        monitor_display_name =
+                            current_monitor.as_ref().and_then(|monitor| monitor.name());
+                        monitor_info_checked = Instant::now();
+                    }
                     #[cfg(windows)]
                     let nvapi_vrr_enabled = nvapi_vrr_detector.as_mut().and_then(|detector| {
                         detector.is_vrr_enabled(monitor_display_name.as_deref())
