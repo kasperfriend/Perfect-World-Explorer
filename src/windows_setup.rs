@@ -1091,8 +1091,6 @@ pub fn close_host_window(handle: usize) {
     }
 }
 
-const WM_APP_LOADING_RESIZE: u32 = 0x8001;
-
 fn resize_child_windows(parent: Hwnd) {
     unsafe {
         let (width, height) = client_size(parent);
@@ -1108,32 +1106,21 @@ fn resize_child_windows(parent: Hwnd) {
                 std::ptr::null(),
             );
             while !child.is_null() {
-                if class_name == "PerfectWorldExplorerLoading" {
-                    // The loading child owns a different UI thread. SetWindowPos
-                    // would synchronously wait for that thread from the host's
-                    // WM_SIZE handler, freezing the host and its progress bar.
-                    if PostMessageW(
-                        child,
-                        WM_APP_LOADING_RESIZE,
-                        width as usize,
-                        height as isize,
-                    ) == 0
-                    {
-                        eprintln!("[Window] could not queue a loading-child resize request");
-                    }
-                } else {
-                    // A renderer child can belong to a replacement process and
-                    // therefore a different UI thread. Never make the host's
-                    // WM_SIZE handler wait synchronously for that event loop.
-                    SetWindowPos(
-                        child,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
-                    );
+                // SWP_ASYNCWINDOWPOS makes Windows queue this resize to a child
+                // owned by another UI thread. Do not make the loading thread call
+                // SetWindowPos on itself: that can synchronously re-enter the
+                // parent while its owner is no longer pumping during GPU setup.
+                if SetWindowPos(
+                    child,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
+                ) == 0
+                {
+                    eprintln!("[Window] could not queue a child-window resize request");
                 }
                 child = FindWindowExW(parent, child, class.as_ptr(), std::ptr::null());
             }
@@ -1611,22 +1598,6 @@ unsafe extern "system" fn loading_window_proc(
     lparam: isize,
 ) -> isize {
     match msg {
-        WM_APP_LOADING_RESIZE => {
-            // Resize on the loading child’s own thread. The host only posts this
-            // request and never waits for image refitting or painting.
-            let width = (wparam as u32).max(MIN_ART_WIDTH);
-            let height = (lparam as u32).max(MIN_ART_HEIGHT);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                0x0004 | 0x0010,
-            );
-            0
-        }
         0x000f => {
             // WM_PAINT
             paint_loading_window(hwnd);
