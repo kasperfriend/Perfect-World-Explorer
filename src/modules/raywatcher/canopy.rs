@@ -2524,6 +2524,10 @@ mod tests {
         assert!(first < 0.01);
         assert!(second - first < last - middle);
         assert_eq!(last, 1.0, "the final sample must cover the ray endpoint");
+        assert!(
+            include_str!("canopy.rs").contains("step + 1u == steps"),
+            "the WGSL march must also integrate the exact far boundary"
+        );
     }
 
     #[test]
