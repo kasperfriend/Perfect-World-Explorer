@@ -3510,9 +3510,6 @@ impl Populator {
                     self.available_placement_versions =
                         server_import::available_releases(&placement_root).unwrap_or_default();
                     self.placement_version = report.release_label.clone();
-                    if let Err(error) = server_import::save_selected_release(&placement_root, &self.placement_version) {
-                        self.server_import_status = Some(format!("Import succeeded, but selection could not be saved: {error}"));
-                    }
                     self.reload_pending = true;
                     let imported_spawns = report.maps.iter().map(|map| map.spawns.len()).sum::<usize>();
                     let imported_routes = report.maps.iter().map(|map| map.routes.len()).sum::<usize>();
