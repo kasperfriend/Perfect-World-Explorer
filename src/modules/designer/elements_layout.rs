@@ -41,6 +41,7 @@ pub(crate) enum FieldValue {
 
 pub(crate) type Record = HashMap<&'static str, FieldValue>;
 
+#[derive(Debug)]
 pub(crate) struct ParsedTables {
     tables: HashMap<&'static str, Vec<Record>>,
 }
