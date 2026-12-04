@@ -217,7 +217,9 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
         let stride = if version >= 8 { 199 } else { 195 };
         let already = 4 + 4 + 128 + 1;
         r.skip(stride - already)?;
-        controller_active.insert(id, active);
+        if controller_active.insert(id, active).is_some() {
+            return Err(format!("npcgen.data v{version} contains duplicate controller id {id}"));
+        }
     }
     if r.remaining() != 0 {
         return Err(format!("npcgen.data v{version} has {} unexplained trailing bytes", r.remaining()));
@@ -902,6 +904,13 @@ mod tests {
             assert_eq!(parsed.spawns.len(), 0);
             assert_eq!(parsed.areas, 0);
         }
+    }
+
+    #[test]
+    fn release_labels_keep_their_version_identity_in_storage_paths() {
+        assert_eq!(release_slug("1.4.2").unwrap(), "1.4.2");
+        assert_eq!(release_slug("PW 1.5.5").unwrap(), "pw-1.5.5");
+        assert!(release_slug("../1.4.2").is_err());
     }
 
     #[test]
