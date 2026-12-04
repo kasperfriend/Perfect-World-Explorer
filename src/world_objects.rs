@@ -236,7 +236,7 @@ struct PageVisibleRuns {
     runs: Vec<(u32, u32)>,
 }
 
-fn selected_visible_runs(
+fn selected_visible_runs_into(
     count: u32,
     placements: &[PlacementRange],
     bounds: &[PlacementBounds],
@@ -246,15 +246,17 @@ fn selected_visible_runs(
     view: Pass,
     frustum: &[[f32; 4]; 6],
     sdr_only: bool,
-) -> Vec<(u32, u32)> {
+    runs: &mut Vec<(u32, u32)>,
+) {
+    runs.clear();
     if count == 0 || (sdr_only && !page_has_sdr) || !aabb_in_frustum(frustum, page_min, page_max) {
-        return Vec::new();
+        return;
     }
     if placements.is_empty() {
-        return vec![(0, count)];
+        runs.push((0, count));
+        return;
     }
 
-    let mut runs = Vec::new();
     let mut cursor: Option<(u32, u32)> = None;
     for (range, bound) in placements.iter().zip(bounds) {
         if (sdr_only && !bound.has_sdr)
@@ -280,15 +282,33 @@ fn selected_visible_runs(
     if let Some(run) = cursor {
         runs.push(run);
     }
+}
+
+fn selected_visible_runs(
+    count: u32,
+    placements: &[PlacementRange],
+    bounds: &[PlacementBounds],
+    page_min: [f32; 3],
+    page_max: [f32; 3],
+    page_has_sdr: bool,
+    view: Pass,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    selected_visible_runs_into(
+        count, placements, bounds, page_min, page_max, page_has_sdr, view, frustum, sdr_only, &mut runs,
+    );
     runs
 }
 
-fn world_visible_runs(
+fn world_visible_runs_into(
     list: &WorldDrawList,
     frustum: &[[f32; 4]; 6],
     sdr_only: bool,
-) -> Vec<(usize, u32, u32)> {
-    let mut runs = Vec::new();
+    runs: &mut Vec<(usize, u32, u32)>,
+) {
+    runs.clear();
     let mut pending: Option<(usize, u32, u32)> = None;
     for chunk in &list.chunks {
         if (sdr_only && !chunk.has_sdr) || !aabb_in_frustum(frustum, chunk.min, chunk.max) {
@@ -314,6 +334,15 @@ fn world_visible_runs(
     if let Some(run) = pending {
         runs.push(run);
     }
+}
+
+fn world_visible_runs(
+    list: &WorldDrawList,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(usize, u32, u32)> {
+    let mut runs = Vec::new();
+    world_visible_runs_into(list, frustum, sdr_only, &mut runs);
     runs
 }
 
@@ -2549,10 +2578,17 @@ impl GpuPage {
                 .as_ref()
                 .is_none_or(|cached| cached.frustum != *frustum);
             if refresh {
-                *entry = Some(WorldVisibleRuns {
-                    frustum: *frustum,
-                    runs: world_visible_runs(list, frustum, sdr_only),
-                });
+                if let Some(cached) = entry.as_mut() {
+                    cached.frustum = *frustum;
+                    world_visible_runs_into(list, frustum, sdr_only, &mut cached.runs);
+                } else {
+                    let mut runs = Vec::new();
+                    world_visible_runs_into(list, frustum, sdr_only, &mut runs);
+                    *entry = Some(WorldVisibleRuns {
+                        frustum: *frustum,
+                        runs,
+                    });
+                }
             }
         }
         let cache = list.visible_cache.borrow();
@@ -2596,10 +2632,10 @@ impl GpuPage {
                 .as_ref()
                 .is_none_or(|cached| cached.frustum != *frustum || cached.view != view);
             if refresh {
-                *entry = Some(PageVisibleRuns {
-                    frustum: *frustum,
-                    view,
-                    runs: selected_visible_runs(
+                if let Some(cached) = entry.as_mut() {
+                    cached.frustum = *frustum;
+                    cached.view = view;
+                    selected_visible_runs_into(
                         self.count,
                         &self.placements,
                         &self.bounds,
@@ -2609,8 +2645,28 @@ impl GpuPage {
                         view,
                         frustum,
                         sdr_only,
-                    ),
-                });
+                        &mut cached.runs,
+                    );
+                } else {
+                    let mut runs = Vec::new();
+                    selected_visible_runs_into(
+                        self.count,
+                        &self.placements,
+                        &self.bounds,
+                        self.page_min,
+                        self.page_max,
+                        self.page_has_sdr,
+                        view,
+                        frustum,
+                        sdr_only,
+                        &mut runs,
+                    );
+                    *entry = Some(PageVisibleRuns {
+                        frustum: *frustum,
+                        view,
+                        runs,
+                    });
+                }
             }
         }
         let cache = self.visible_cache.borrow();
