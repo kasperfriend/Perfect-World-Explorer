@@ -2364,7 +2364,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     shaft_coverage = max(shaft_coverage, beam);
                 }
             }
-            let ray_energy = 1.0 - exp(-ray_energy_per_unit * segment);
+            let ray_segment = path_length / f32(steps);
+            let ray_energy = 1.0 - exp(-ray_energy_per_unit * ray_segment);
             shaft_scatter += ray_energy * directional_source * fog.shaft.y;
         }
         if fog_contributes && fog_transmittance < 0.01 && !shafts_contribute {
@@ -3000,12 +3001,15 @@ mod tests {
         ));
         assert!(loop_body.contains("fog.shaft.x * shaft_height, shafts_contribute"));
         assert!(!loop_body.contains("shaft_transmittance"));
-        assert!(loop_body.contains("fn map_aperture("));
+        assert!(shader.contains("fn map_aperture("));
         assert!(loop_body.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(loop_body.contains("let direct_visibility = aperture.x * dynamic_visibility;"));
         assert!(loop_body.contains("aperture.z - sun_sample_depth"));
         assert!(loop_body.contains("fog.shaft.w"));
+        assert!(loop_body.contains("let shaft_u = (f32(step) + 0.5) / f32(steps);"));
+        assert!(loop_body.contains("let shaft_segment = path_length / f32(steps);"));
         assert!(loop_body.contains("shaft_scatter += ray_energy * directional_source"));
+        assert!(!loop_body.contains("hash_noise(shaft_world"));
         assert!(loop_body.contains("fog_scatter += fog_transmittance"));
         assert!(loop_body.contains("textureStore(out_raw_fog"));
         assert!(loop_body.contains("textureStore(out_shafts"));
@@ -3015,6 +3019,7 @@ mod tests {
         assert!(shader.contains("let aperture = map_aperture(sun_map"));
         assert!(shader.contains("let aperture = map_aperture(moon_map"));
         assert!(shader.contains("return vec3<f32>(map_visibility(map_tex, uv, sample_depth), blocked * 0.125, source_depth);"));
+        assert!(shader.contains("const MAX_GOD_RAY_LENGTH: f32 = 128.0;"));
         assert!(shader.contains("if aperture.x > 1e-4 && aperture.y >= 0.125"));
         assert!(shader.contains("let sun_on = fog.celestial.x != 0u && shafts_enabled;"));
         assert!(shader.contains(
