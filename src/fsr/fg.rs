@@ -139,7 +139,6 @@ pub(crate) const FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUI
     0x00030002;
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12: u64 =
     0x0003000b;
-const FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA: u32 = 1 << 0;
 const FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING: u32 = 1 << 1;
@@ -685,8 +684,7 @@ impl FrameGeneration {
             });
             let mut fg_desc = FfxCreateContextDescFrameGeneration {
                 header: FfxApiHeader::new(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION),
-                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
-                    | FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT,
+                flags: FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED,
                 display_size: FfxApiDimensions2D { width, height },
                 max_render_size: FfxApiDimensions2D { width, height },
                 back_buffer_format: ffx_backbuffer_format,
@@ -1115,7 +1113,7 @@ impl FrameGeneration {
                 as *const FfxFrameGenerationCallbackContext)
                 as *mut c_void,
             frame_generation_enabled: enabled,
-            allow_async_workloads: true,
+            allow_async_workloads: false,
             // The scene without the UI. FFX extracts the UI as the difference
             // between it and `presentColor` (the presented frame, which does
             // contain it) and composites that extraction onto generated
