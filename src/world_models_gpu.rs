@@ -88,6 +88,14 @@ struct SlotPose {
     meshes: Vec<crate::model_asset::PosedMesh>,
 }
 
+#[derive(Clone, Copy)]
+struct CachedPointLight {
+    ambient: [f32; 4],
+    diffuse: [f32; 4],
+    position: [f32; 3],
+    attenuation: [f32; 3],
+}
+
 struct Slot {
     draw: Option<Draw>,
     /// Changes when an alpha-bound-bearing Draw is installed or replaced.
@@ -102,6 +110,14 @@ struct Slot {
     pose_stale: bool,
     vertex_fog: Option<f32>,
     visible: bool,
+    /// Nearest point light only changes when the light grid, model location or
+    /// night factor changes. Static world models otherwise repeated the same
+    /// cell search on every frame.
+    light_cache_valid: bool,
+    light_cache_revision: u64,
+    light_cache_night: u32,
+    light_cache_position: [u32; 3],
+    light_cache: Option<CachedPointLight>,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -630,6 +646,11 @@ impl World {
                 pose_stale: false,
                 vertex_fog: None,
                 visible: true,
+                light_cache_valid: false,
+                light_cache_revision: 0,
+                light_cache_night: 0,
+                light_cache_position: [0; 3],
+                light_cache: None,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2252,7 +2273,29 @@ fn draw_one(
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let point = grid.query(position, night);
+    let point_position = position.map(f32::to_bits);
+    let grid_revision = grid.revision();
+    let night_bits = night.to_bits();
+    let point = if slot.light_cache_valid
+        && slot.light_cache_revision == grid_revision
+        && slot.light_cache_night == night_bits
+        && slot.light_cache_position == point_position
+    {
+        slot.light_cache
+    } else {
+        let point = grid.query(position, night).map(|point| CachedPointLight {
+            ambient: point.ambient,
+            diffuse: point.diffuse,
+            position: point.position,
+            attenuation: point.stored_attenuation,
+        });
+        slot.light_cache_valid = true;
+        slot.light_cache_revision = grid_revision;
+        slot.light_cache_night = night_bits;
+        slot.light_cache_position = point_position;
+        slot.light_cache = point;
+        point
+    };
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
@@ -2267,7 +2310,7 @@ fn draw_one(
         f.lighting.point_ambient = point.ambient;
         f.lighting.point_diffuse = point.diffuse;
         f.point_position = point.position;
-        f.attenuation = point.stored_attenuation;
+        f.attenuation = point.attenuation;
     }
     if let Some(draw) = &mut slot.draw {
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
