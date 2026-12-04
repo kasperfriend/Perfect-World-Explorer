@@ -9561,7 +9561,10 @@ pub fn run(
                     // Walker's GFX player advances during the previous render. Apply
                     // its resulting shake to this frame's view only; never mutate the
                     // camera's persistent position or feed shake back into movement.
-                    let world_shake = renderer.models.as_ref().map_or(Vec3::ZERO, |world| world.camera_shake());
+                    let world_shake = renderer
+                        .models
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |world| world.camera_shake());
                     camera.shake_offset = renderer.modules.camera_shake() + world_shake;
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
                     if input_allowed && addon_camera.is_some() {
