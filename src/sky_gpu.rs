@@ -598,7 +598,7 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
   if abs(q.x)>1.0 || abs(q.y)>1.0 {continue;}
   let uv=flare_uv_origin(i)+vec2<f32>(q.x*0.5+0.5,q.y*0.5+0.5)*flare_uv_size(i);
   let tex=textureSampleLevel(skies,smp,uv,flare,0.);
-  out=clamp(out+tex.rgb*tex.a*(w*disc_brightness())*p.tint.rgb,vec3<f32>(0.0),vec3<f32>(1.0));
+  out=clamp(out+tex.rgb*tex.a*(weight*disc_brightness())*p.tint.rgb,vec3<f32>(0.0),vec3<f32>(1.0));
  }
  return out;
 }
