@@ -932,3 +932,8 @@ Added by the field census, in the order the corpus says they matter:
 * `IsStartOnGrnd`, `Force2D`, `Use3DCam` and `NoDownSample` are parsed and inert,
   but every corpus line has them at their default, so nothing is lost until a
   modded file appears.
+
+
+## 2026-12-04 follow-up
+
+The viewer now also restores A3DSkySphere's independent X/Y rotation at 0.018 radians/second, while preserving the roof texture matrix's 0.003 drift and leaving celestial overlays on their unrotated directions. The flare shader consumes the recovered signed 15-entry axis-offset table for its sprite centres. These changes do not close the native flare viewport-metric, camera-view-vector, 54-point occlusion or off-screen accumulation paths. The current branch's ResetLoopEnd implementation is trail-only (element 152); ribbon, child and emitter overrides remain open pending their own call-site gates.
