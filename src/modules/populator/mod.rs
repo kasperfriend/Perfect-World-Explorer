@@ -2461,7 +2461,7 @@ impl Populator {
             match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
                 Ok(population) => {
                     eprintln!(
-                        "Populator: {} client-placed NPCs, {} server-placed records, {} skipped",
+                        "Populator: {} client/server placements, {} task NPCs without client positions, {} unresolved templates",
                         population.spawns.len(),
                         population.unplaced,
                         population.skipped
@@ -3521,12 +3521,11 @@ impl Populator {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
             (Some(population), None) => {
-                let npcs = self.authored_spawn_count;
-                let monsters = population
-                    .spawns
-                    .iter()
-                    .filter(|spawn| spawn.kind == TemplateKind::Monster)
-                    .count();
+                let client_npcs = self.authored_spawn_count.saturating_sub(
+                    population.server_npc_placements + population.server_monster_placements
+                );
+                let server_npcs = population.server_npc_placements;
+                let server_monsters = population.server_monster_placements;
                 let linked = population
                     .spawns
                     .iter()
@@ -3534,12 +3533,12 @@ impl Populator {
                     .count();
                 let records = self.authored_spawn_count + population.unplaced + population.skipped;
                 ui.label(format!(
-                    "{npcs} client-placed NPCs, {monsters} monster placements, {linked} with task links, {} server-placed, {} skipped",
-                    population.unplaced, population.skipped
+                    "{client_npcs} client-placed NPCs, {server_npcs} server NPCs, {server_monsters} server monsters, {linked} task-linked; {} task NPCs have no client position, {} templates unresolved",
+                    population.unplaced, population.server_unresolved_templates
                 ));
                 ui.label(
                     egui::RichText::new(format!(
-                        "task_npc.data: {} bytes, timestamp 0x{:08x}, {records} records",
+                        "task_npc.data: {} bytes, timestamp 0x{:08x}, {records} combined source records",
                         population.table_size, population.table_timestamp
                     ))
                     .small()
@@ -3578,7 +3577,7 @@ impl Populator {
                     ui.colored_label(
                         egui::Color32::from_rgb(240, 190, 80),
                         format!(
-                            "Nothing is placed within {:.0} units of the camera. {server_placed:.0}% of this table is server-placed, and the client's own placements cluster in towns: widen the spawn distance, or use the button below.",
+                            "Nothing is placed within {:.0} units of the camera. {server_placed:.0}% of task_npc.data entries have no client position; use a matching server placement release for those NPCs and monsters.",
                             self.settings.spawn_distance
                         ),
                     );
