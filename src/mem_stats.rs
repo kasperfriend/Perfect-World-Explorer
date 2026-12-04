@@ -306,7 +306,7 @@ impl ProcessCpuSampler {
             return None;
         }
 
-        let ticks = |time: &_| {
+        let ticks = |time| {
             (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
         };
         let total = ticks(&kernel).saturating_add(ticks(&user));
