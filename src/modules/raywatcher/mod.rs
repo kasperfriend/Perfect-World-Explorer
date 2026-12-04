@@ -512,7 +512,7 @@ impl Raywatcher {
             "Enable volumetric Sun/Moon light shafts",
         )
         .on_hover_text(
-            "Adds visible warm sunlight or cool moonlight beams through the participating medium. Works with fog or on its own; blockers shape the beams but do not provide their brightness.",
+            "Adds direct Sun/Moon beams only where illuminated light paths border scene occlusion. Fully open air contributes no glow or haze; fog remains a separate toggle.",
         );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
@@ -535,17 +535,17 @@ impl Raywatcher {
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_density, 0.0..=3.0)
-                .text("Shaft medium density (×0.001)"),
+                .text("Ray energy (×0.001)"),
         )
         .on_hover_text(
-            "Independent scattering-medium density for the Sun/Moon beams; it does not change the ambient fog density.",
+            "Controls radiance accumulated along occlusion-defined beams only. It never creates haze or changes ambient fog.",
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_brightness, 0.0..=32.0)
                 .text("Shaft brightness"),
         )
         .on_hover_text(
-            "Scales directional in-scattered sunlight/moonlight only. Increase this to make warm/cold beams clearly visible without thickening the fog.",
+            "Scales direct Sun/Moon beam radiance only. It cannot increase fog or illuminate fully open air.",
         );
         ui.add(
             egui::Slider::new(&mut settings.canopy_fog_top_height, -512.0..=4096.0)
