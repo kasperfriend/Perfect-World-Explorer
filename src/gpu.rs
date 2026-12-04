@@ -3088,9 +3088,6 @@ struct Renderer {
     lod: LodState,
     /// Resident terrain blocks (`0x77e250`) and the runs submitted last frame.
     spans: Vec<crate::terrain_residency::Span>,
-    /// Last main-view matrix, restored after minimap/reflection views overwrite
-    /// the shared indirect command buffer.
-    main_view_matrix: Mat4,
     terrain_runs: Vec<(u32, u32)>,
     /// Every resident near block, used by the full-world minimap view.
     full_terrain_runs: Vec<(u32, u32)>,
@@ -4200,7 +4197,6 @@ impl Renderer {
             center: m.center,
             lod: m.lod,
             spans,
-            main_view_matrix: Mat4::IDENTITY,
             terrain_runs: Vec::new(),
             full_terrain_runs: Vec::new(),
             far_terrain_runs: Vec::new(),
@@ -7072,7 +7068,6 @@ impl Renderer {
         let span_count = spans.len();
         // One indirect record per run, so the terrain itself is one call per mesh
         // instead of one call per run.
-        self.main_view_matrix = matrix;
         self.queue_main_runs(matrix, &mut e);
         lap(STAGE_VISIBILITY, &mut stage_ms, &mut lap_at);
         // Raywatcher's decision is already on `self.raywatcher_overrides`: it was
