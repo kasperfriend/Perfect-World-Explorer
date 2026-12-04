@@ -2854,15 +2854,29 @@ mod page_tests {
         let frustum = broad_test_frustum();
         assert_eq!(
             selected_visible_runs(
-                40, &placements, &bounds, [-10.; 3], [10.; 3],
-                true, Pass::Reflection, &frustum, false
+                40,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Reflection,
+                &frustum,
+                false
             ),
             vec![(0, 20)]
         );
         assert_eq!(
             selected_visible_runs(
-                40, &placements, &bounds, [-10.; 3], [10.; 3],
-                true, Pass::Refraction, &frustum, false
+                40,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Refraction,
+                &frustum,
+                false
             ),
             vec![(20, 30)]
         );
@@ -2893,21 +2907,44 @@ mod page_tests {
             },
         ];
         let bounds = [
-            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
-            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: false },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: false,
+            },
         ];
         let frustum = broad_test_frustum();
         assert_eq!(
             selected_visible_runs(
-                20, &placements, &bounds, [-10.; 3], [10.; 3],
-                true, Pass::Main, &frustum, true
+                20,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Main,
+                &frustum,
+                true
             ),
             vec![(0, 10)]
         );
         assert!(selected_visible_runs(
-            20, &placements, &bounds, [-10.; 3], [10.; 3],
-            false, Pass::Main, &frustum, true
-        ).is_empty());
+            20,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            false,
+            Pass::Main,
+            &frustum,
+            true
+        )
+        .is_empty());
     }
 
     #[test]
@@ -2916,8 +2953,12 @@ mod page_tests {
         let list = WorldDrawList {
             cmds: vec![
                 WorldDrawCmd {
-                    page: 0, start: 0, end: 10,
-                    min: [-5.; 3], max: [5.; 3], has_sdr: true,
+                    page: 0,
+                    start: 0,
+                    end: 10,
+                    min: [-5.; 3],
+                    max: [5.; 3],
+                    has_sdr: true,
                 },
                 WorldDrawCmd {
                     page: 0, start: 10, end: 20,
