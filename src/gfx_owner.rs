@@ -1964,13 +1964,19 @@ mod tests {
             CtrlType: 112\nStartTime: 0\nEndTime: -1\nBufLen: 256\nAmplitude: 1\n\
             WaveLen: 1\nPersistence: 0.25\nOctaveNum: 5\nGFXELEMENTCOUNT: 0\n";
         let mut manager = Manager::with_reader(root("gfx/scene/shake.gfx", source));
-        manager.insert(request_path(1, true, "gfx/scene/shake.gfx")).unwrap();
+        manager
+            .insert(request_path(1, true, "gfx/scene/shake.gfx"))
+            .unwrap();
         let mut publications = LightPublications::default();
         manager.update(16, &mut publications); // admit and build the root
         manager.effect_quads(16, &camera()); // advance its GFX clock and shake
         let shake = manager.camera_shake();
         assert!(shake.is_finite());
-        assert_ne!(shake, glam::Vec3::ZERO, "the active owner is within 30 units");
+        assert_ne!(
+            shake,
+            glam::Vec3::ZERO,
+            "the active owner is within 30 units"
+        );
     }
 
     #[test]

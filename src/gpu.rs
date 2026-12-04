@@ -4072,7 +4072,12 @@ impl Renderer {
             camera.tree_wind_strength,
             camera.client_tree_wind_preview,
         );
-        let tree_bounds = [camera.view_position().x, camera.view_position().z, tree_blend, elapsed];
+        let tree_bounds = [
+            camera.view_position().x,
+            camera.view_position().z,
+            tree_blend,
+            elapsed,
+        ];
         let (region_ambient, region_diffuse, mut region_direction) = camera.region_uniform();
         if self.raywatcher_overrides.suppress_baked_shadows {
             region_direction = [
@@ -4509,7 +4514,11 @@ impl Renderer {
         let light = camera.regional_light.or(self.retained_regional_light);
         let resident_bounds = self.resident_bounds();
         if let Some(models) = &mut self.models {
-            models.set_view_center(camera.view_position().x, camera.view_position().z, world_radius);
+            models.set_view_center(
+                camera.view_position().x,
+                camera.view_position().z,
+                world_radius,
+            );
             models.set_resident_bounds(resident_bounds);
             models.set_effects_enabled(camera.world_effects);
             models.set_effect_distance(camera.effect_distance);
@@ -5360,7 +5369,10 @@ impl Renderer {
                     let bmax = Vec3::from_array(pmax);
                     let center = (bmin + bmax) * 0.5;
                     let half = (bmax - bmin) * 0.5;
-                    let dist_sq = (camera.view_position() - center).abs().max(half).distance_squared(half);
+                    let dist_sq = (camera.view_position() - center)
+                        .abs()
+                        .max(half)
+                        .distance_squared(half);
                     if dist_sq <= detail_radius_sq {
                         Some((dist_sq, idx))
                     } else {
@@ -13147,6 +13159,8 @@ mod camera_shake_view_tests {
             .next()
             .expect("view-position body");
         assert!(view_position.contains("self.pos + self.shake_offset"));
-        assert!(source.contains("camera.shake_offset = renderer.modules.camera_shake() + world_shake;"));
+        assert!(
+            source.contains("camera.shake_offset = renderer.modules.camera_shake() + world_shake;")
+        );
     }
 }

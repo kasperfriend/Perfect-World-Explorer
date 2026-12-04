@@ -12479,14 +12479,26 @@ mod tests {
             "the oldest accepted root is forced"
         );
         assert!(depth_test(&common, 37, false));
-        assert!(depth_test(&common, 75, false), "one below the boundary is forced");
-        assert!(!depth_test(&common, 76, false), "at 76 the authored value decides");
+        assert!(
+            depth_test(&common, 75, false),
+            "one below the boundary is forced"
+        );
+        assert!(
+            !depth_test(&common, 76, false),
+            "at 76 the authored value decides"
+        );
         assert!(!depth_test(&common, 79, false));
         common.depth_test = true;
         assert!(depth_test(&common, 79, false));
         assert!(depth_test(&common, 37, false));
-        assert!(!depth_test(&common, 24, true), "2DRender overrides the old-version force-on rule");
-        assert!(!depth_test(&common, 79, true), "2DRender overrides authored ZEnable");
+        assert!(
+            !depth_test(&common, 24, true),
+            "2DRender overrides the old-version force-on rule"
+        );
+        assert!(
+            !depth_test(&common, 79, true),
+            "2DRender overrides authored ZEnable"
+        );
     }
 
     #[test]
