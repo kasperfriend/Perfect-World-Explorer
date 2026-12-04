@@ -1397,20 +1397,32 @@ impl WaterGpu {
     }
 }
 
-    #[cfg(test)]
-    mod edge_alpha_tests {
-        use super::*;
+#[cfg(test)]
+mod edge_alpha_tests {
+    use super::*;
 
-        #[test]
-        fn edge_shader_starts_uncovered_pixels_at_neutral_coverage() {
-            assert!(EDGE_SHADER.contains("fn clear_fs()->@location(0) vec4<f32>"));
-            assert!(EDGE_SHADER.contains("vec4<f32>(0.0,0.0,0.0,1.0)"));
-            assert!(EDGE_SHADER.contains("write_mask: wgpu::ColorWrites::ALPHA"));
-            let clear = EDGE_SHADER.find("fn clear_fs").unwrap();
-            let edge = EDGE_SHADER.find("@fragment fn fs").unwrap();
-            assert!(clear > edge);
-        }
+    #[test]
+    fn edge_shader_starts_uncovered_pixels_at_neutral_coverage() {
+        assert!(EDGE_SHADER.contains("fn clear_fs()->@location(0) vec4<f32>"));
+        assert!(EDGE_SHADER.contains("vec4<f32>(0.0,0.0,0.0,1.0)"));
+        let clear = EDGE_SHADER.find("fn clear_fs").unwrap();
+        let edge = EDGE_SHADER.find("@fragment fn fs").unwrap();
+        assert!(clear > edge);
+
+        // The alpha-only clear lives in the Rust pipeline descriptor, not WGSL.
+        let source = include_str!("water_gpu.rs");
+        assert!(source.contains("write_mask: wgpu::ColorWrites::ALPHA"));
+        assert!(source.contains("entry_point: \"clear_fs\""));
+        assert!(source.contains("depth_compare: wgpu::CompareFunction::Always"));
+        let clear_draw = source
+            .find("pass.set_pipeline(&self.edge_clear)")
+            .expect("neutral alpha clear draw");
+        let edge_draw = source[clear_draw..]
+            .find("pass.set_pipeline(&self.edge_far)")
+            .expect("terrain edge draw");
+        assert!(edge_draw > 0);
     }
+}
 
 #[cfg(test)]
 mod animation_tests {

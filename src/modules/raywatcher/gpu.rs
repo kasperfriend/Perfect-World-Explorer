@@ -7505,9 +7505,12 @@ mod shader_optimization_regression_tests {
         assert!(shader.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(shader.contains("p.moon_glow.z>0.5"));
         assert!(shader.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
-        assert!(shader.contains("flare_chain("));
-        assert!(shader.contains("textureSampleLevel(skies,smp,sunflare_uv,ring,0.)"));
-        assert!(shader.contains("textureSampleLevel(skies,smp,uv,flare,0.)"));
+        // The off-axis lens-flare chain previously orbited with incorrect screen
+        // coordinates. Keep the native sun/moon discs and shine, but do not draw
+        // guessed flare ghosts until their projection and occlusion are recovered.
+        assert!(!shader.contains("flare_chain("));
+        assert!(!shader.contains("sunflare_uv"));
+        assert!(!shader.contains("flare_offset"));
     }
 
     #[test]
