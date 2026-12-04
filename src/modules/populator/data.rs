@@ -146,6 +146,10 @@ pub struct Spawn {
     pub anchor: [f32; 2],
     /// Authored absolute height, or `None` when the placement says "terrain".
     pub height: Option<f32>,
+    /// Server-authored offset above the sampled terrain/floor.
+    pub height_offset: f32,
+    /// Server-authored area direction. None means the source has no facing data.
+    pub direction: Option<[f32; 3]>,
     pub task_count: u16,
     /// Index into [`Population::routes`], or `None` for a standing actor. The
     /// client's own placement table carries no waypoints, so this is always
@@ -229,6 +233,8 @@ impl Population {
                 model: npc.model.clone(),
                 anchor: [entry.x as f32, entry.z as f32],
                 height: (entry.height > 0).then_some(entry.height as f32),
+                height_offset: 0.0,
+                direction: None,
                 task_count: entry.task_count,
                 route: None,
             });
@@ -259,6 +265,72 @@ impl Population {
                            server npcgen.data"
                 .to_string(),
         }
+    }
+
+    /// Load the selected converted server dataset on top of the client's own
+    /// task-NPC placements. The selected release directory is explicit; no
+    /// fallback to another server version is ever attempted.
+    pub fn open_with_server(
+        element: &Path,
+        map_dir: &Path,
+        release_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut population = Self::open(element)?;
+        let Some(release_dir) = release_dir else { return Ok(population); };
+        let map_id = map_dir.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| format!("cannot determine map id from {}", map_dir.display()))?;
+        let placement_file = release_dir.join(map_id).join("placements.pwp");
+        if !placement_file.is_file() {
+            population.mob_placement = format!(
+                "Selected placement release has no converted map {}; client placements remain active.",
+                map_id
+            );
+            return Ok(population);
+        }
+        let elements_path = element.join("data/elements.data");
+        let bytes = fs::read(&elements_path)
+            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let catalog = Catalog::parse_v27(&bytes)
+            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let (npcgen_version, imported) = super::server_import::read_map(&placement_file)?;
+        let mut unresolved = 0usize;
+        let mut appended = 0usize;
+        for record in imported {
+            let template = if record.template_id >= 10_000 {
+                catalog.npc(record.template_id).filter(|item| item.is_spawnable())
+                    .map(|item| (TemplateKind::Npc, item.name.clone(), item.model.clone()))
+            } else {
+                catalog.monster(record.template_id).filter(|item| item.is_spawnable())
+                    .map(|item| (TemplateKind::Monster, item.name.clone(), item.model.clone()))
+            };
+            let Some((kind, name, model)) = template else {
+                unresolved += 1;
+                continue;
+            };
+            population.spawns.push(Spawn {
+                kind,
+                id: record.template_id,
+                name,
+                model,
+                anchor: [record.position[0], record.position[2]],
+                height: (record.area_type == 1).then_some(record.position[1]),
+                height_offset: record.ground_offset,
+                direction: Some(record.direction),
+                task_count: 0,
+                route: None,
+            });
+            appended += 1;
+        }
+        population.skipped += unresolved;
+        population.provenance.push(format!(
+            "{}: npcgen format v{}, {} placements joined, {} unresolved templates",
+            placement_file.display(), npcgen_version, appended, unresolved
+        ));
+        population.mob_placement = format!(
+            "Server placements from selected release: {} NPC/monster instances loaded; {} templates could not be matched to this client. Patrol path references are retained and validated during import.",
+            appended, unresolved
+        );
+        Ok(population)
     }
 
     /// Number of real placements within `radius` of `camera`, for the status
@@ -415,6 +487,8 @@ mod tests {
             model: "models/npcs/npc/example/example.ecm".into(),
             anchor,
             height: None,
+            height_offset: 0.0,
+            direction: None,
             task_count: 0,
             route: None,
         }
