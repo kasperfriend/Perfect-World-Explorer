@@ -12631,6 +12631,46 @@ mod tests {
     }
 
     #[test]
+    fn base_flipbook_clock_survives_repeats_unless_reset_loop_end_is_set() {
+        fn uv_after_two_plays(reset: bool) -> [[f32; 2]; 4] {
+            let source = SPRITE
+                .replace("RepeatCount: 1", "RepeatCount: 2")
+                .replace("TexRow: 1", "TexRow: 2")
+                .replace("TexCol: 1", "TexCol: 2")
+                .replace("TimeSpan: -1", "TimeSpan: 100")
+                .replace(
+                    "TexInterval: 50",
+                    &format!(
+                        "TexInterval: 50\\r\\nResetLoopEnd: {}",
+                        reset as u8
+                    ),
+                );
+            let mut player = build(&(header37(1) + &source));
+            step(&mut player, 60.);
+            assert_eq!(
+                player.quads()[0].uv[0],
+                [0.5, 0.0],
+                "the first play reaches flipbook cell 2"
+            );
+            step(&mut player, 60.);
+            player.quads()[0].uv
+        }
+
+        let persistent = uv_after_two_plays(false);
+        let rewound = uv_after_two_plays(true);
+        assert_eq!(
+            persistent[0],
+            [0.0, 0.5],
+            "without ResetLoopEnd the texture clock continues to 120 ms"
+        );
+        assert_eq!(
+            rewound[0],
+            [0.0, 0.0],
+            "with ResetLoopEnd the native base hook rewinds to the first cell"
+        );
+    }
+
+    #[test]
     fn base_texture_resume_loop_gate_requires_flag_and_multiple_cells() {
         let mut common = Common::default();
         common.tex_row = 2;
