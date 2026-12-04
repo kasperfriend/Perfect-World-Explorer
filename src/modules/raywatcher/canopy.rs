@@ -1158,9 +1158,10 @@ mod gpu {
                 .previous_eye
                 .is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+            let sun_active = settings.canopy_shafts_enabled
+                && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = moon_term_enabled(
+            let moon_active = settings.canopy_shafts_enabled && moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
             ) && moon_dir.y
@@ -1258,7 +1259,7 @@ mod gpu {
                     0.0,
                 ],
                 fog: [
-                    fog_extinction_coefficient(settings.canopy_fog_density),
+                    if settings.canopy_fog_enabled { fog_extinction_coefficient(settings.canopy_fog_density) } else { 0.0 },
                     settings.canopy_fog_top_height,
                     settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
@@ -1921,7 +1922,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     var previous_t = start_distance;
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
-    // Strength zero produces no shaft radiance, so avoid all map work in that case.
+    var shaft_transmittance = 1.0;
+    var shaft_scatter = vec3<f32>(0.0);
+    // Fog extinction and direct shaft radiance are independent. The shaft
+    // medium has a fixed world-space scattering coefficient and never changes
+    // the fog transmittance/alpha used by the composite.
     let shaft_enabled = fog.fog.z > 0.0;
     let sun_on = fog.celestial.x != 0u && shaft_enabled;
     let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;
@@ -1943,11 +1948,13 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         previous_t = t;
         let world = fog.eye.xyz + ray_dir * t;
         let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
-        let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
-        if density <= 1e-6 { continue; }
-        // Ambient/environment in-scattering is isotropic and always present.
-        // Directional Sun/Moon terms add shafts but never gate the base fog.
+        let noise = hash_noise(world, fog.quality.x);
+        let density = fog.fog.x * height * noise;
+        let shaft_density = select(0.0, 0.0008 * height * noise, shaft_enabled);
+        if density <= 1e-6 && shaft_density <= 1e-6 { continue; }
+        // Ambient/environment scattering belongs only to the fog layer.
         var source = fog.ambient_colour.rgb;
+        var shaft_source = vec3<f32>(0.0);
         if sun_on {
             let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
             let sun_origin = fog.sun_map_center.xyz
@@ -1959,7 +1966,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
                 max(fog.fog.z, 0.001),
             );
-            source += fog.sun_colour.rgb * sun_phase * visibility;
+            shaft_source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
             let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
@@ -1972,14 +1979,23 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
                 max(fog.fog.z, 0.001),
             );
-            source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+            shaft_source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
         }
-        let attenuation = exp(-density * segment);
-        scatter += transmittance * (1.0 - attenuation) * source;
-        transmittance *= attenuation;
-        if transmittance < 0.01 { break; }
+        if density > 1e-6 {
+            let attenuation = exp(-density * segment);
+            scatter += transmittance * (1.0 - attenuation) * source;
+            transmittance *= attenuation;
+        }
+        if shaft_density > 1e-6 {
+            let shaft_attenuation = exp(-shaft_density * segment);
+            shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation) * shaft_source;
+            shaft_transmittance *= shaft_attenuation;
+        }
+        if transmittance < 0.01 && shaft_transmittance < 0.01 { break; }
     }
-    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(scatter, transmittance));
+    // Alpha contains fog opacity only. With fog disabled it stays zero, so
+    // shafts composite additively without washing the entire scene in fog.
+    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(scatter + shaft_scatter, transmittance));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2351,6 +2367,16 @@ mod tests {
         assert!(host.contains("walker_rt_triangles"));
         assert!(host.contains("populator_rt_triangles"));
         assert!(host.contains("raywatcher_dyn_rt_verts"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_shafts_do_not_contribute_to_fog_extinction_or_alpha() {
+        let shader = gpu::CANOPY_SHADER;
+        assert!(shader.contains("let shaft_density = select(0.0, 0.0008 * height * noise, shaft_enabled);"));
+        assert!(shader.contains("shaft_scatter += shaft_transmittance * (1.0 - shaft_attenuation) * shaft_source;"));
+        assert!(shader.contains("vec4<f32>(scatter + shaft_scatter, transmittance)"));
+        assert!(shader.contains("Alpha contains fog opacity only"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
