@@ -1679,9 +1679,8 @@ mod reflection_tests {
         // 0x4b6270's 15 entries; the non-monotonic signs are important:
         // several ghosts sit on the far side of the sun, not in a uniform row
         // from the sun to the viewport centre.
-        assert!(SHADER.contains(
-            "if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}"
-        ));
+        assert!(SHADER
+            .contains("if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}"));
         assert!(SHADER.contains("if i==7 {return 4.0;}"));
         assert!(SHADER.contains("if i==8 {return -2.5;}"));
         assert!(SHADER.contains("if i==9 {return -4.0;}"));
@@ -1724,8 +1723,7 @@ mod reflection_tests {
         // stay on the unrotated view ray.
         let direction = Vec3::new(0.2, 0.4, 0.8).normalize();
         let angles = [0.31, 0.17];
-        let rotated = (Mat4::from_rotation_x(-angles[0])
-            * Mat4::from_rotation_y(-angles[1]))
+        let rotated = (Mat4::from_rotation_x(-angles[0]) * Mat4::from_rotation_y(-angles[1]))
             .transform_vector3(direction);
         assert!(rotated.is_finite());
         assert!((rotated.length() - 1.0).abs() < 1e-6);
