@@ -465,21 +465,21 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         let mut parsed = parse_npcgen(&bytes, &map_id)
             .map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
         let path_path = map_dir.join("path.sev");
-        if path_path.exists() {
+        let routes = if path_path.exists() {
             let path_bytes = fs::read(&path_path).map_err(|e| format!("{}: {e}", path_path.display()))?;
-            let ids = path_ids(&path_bytes).map_err(|e| format!("{}: {e}", path_path.display()))?;
-            let mut missing = HashSet::new();
-            for spawn in &parsed.spawns {
-                if spawn.path_id > 0 && !ids.contains(&spawn.path_id) { missing.insert(spawn.path_id); }
-            }
-            parsed.missing_paths = missing.into_iter().collect();
-            parsed.missing_paths.sort_unstable();
+            parse_paths(&path_bytes).map_err(|e| format!("{}: {e}", path_path.display()))?
         } else {
-            let mut missing = HashSet::new();
-            for spawn in &parsed.spawns { if spawn.path_id > 0 { missing.insert(spawn.path_id); } }
-            parsed.missing_paths = missing.into_iter().collect();
-            parsed.missing_paths.sort_unstable();
+            HashMap::new()
+        };
+        let mut missing = HashSet::new();
+        for spawn in &parsed.spawns {
+            if spawn.path_id > 0 && !routes.contains_key(&spawn.path_id) {
+                missing.insert(spawn.path_id);
+            }
         }
+        parsed.missing_paths = missing.into_iter().collect();
+        parsed.missing_paths.sort_unstable();
+        parsed.routes = routes;
         maps.push(parsed);
     }
 
@@ -541,6 +541,17 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
         bytes.extend_from_slice(&s.ground_offset.to_le_bytes());
         bytes.extend_from_slice(&s.water_offset.to_le_bytes());
         bytes.extend_from_slice(&s.respawn_lower.to_le_bytes());
+    }
+    let mut route_ids: Vec<_> = map.routes.keys().copied().collect();
+    route_ids.sort_unstable();
+    bytes.extend_from_slice(&(route_ids.len() as i32).to_le_bytes());
+    for id in route_ids {
+        let points = &map.routes[&id];
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&(points.len() as i32).to_le_bytes());
+        for point in points {
+            for value in point { bytes.extend_from_slice(&value.to_le_bytes()); }
+        }
     }
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
