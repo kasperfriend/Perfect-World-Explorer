@@ -1061,7 +1061,8 @@ fn resize_child_windows(parent: Hwnd) {
                         WM_APP_LOADING_RESIZE,
                         width as usize,
                         height as isize,
-                    ) == 0 {
+                    ) == 0
+                    {
                         eprintln!("[Window] could not queue a loading-child resize request");
                     }
                 } else {
