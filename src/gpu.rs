@@ -5229,11 +5229,16 @@ impl Renderer {
         // the same conservative block test the main view uses keeps only the
         // part of the world that can reach a map pixel. The full map shows the
         // whole range by definition and keeps the full index list.
+        let mut e = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("minimap"),
+            });
         let view_runs = if full_world || range <= 0. {
             self.queue_full_runs();
             ViewRuns::Full
         } else {
-            self.queue_map_runs(matrix);
+            self.queue_map_runs(matrix, &mut e);
             ViewRuns::Map
         };
         let frame = self.frame;
@@ -5252,11 +5257,6 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
-        let mut e = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("minimap"),
-            });
         self.draw_opaque(
             &mut e,
             "minimap top down",
@@ -5306,15 +5306,7 @@ impl Renderer {
             pass.draw_indexed(self.water_start..self.count, 0, 0..1);
         }
         self.queue.submit(Some(e.finish()));
-        // The map's records above overwrote the shared argument buffer, so put
-        // the main view's back before the next submit reads it. `prepare_runs`
-        // compares against the last list it uploaded, and without this every
-        // frame that also drew the minimap re-uploaded the main view's records
-        // on the next frame for no reason.
-        if !full_world {
-            self.queue_main_runs(self.main_view_matrix);
-        }
-        if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+                if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             self.frame_budget.note(STAGE_MINIMAP, started);
             self.frame_budget.passes += 1;
         }
@@ -5323,7 +5315,7 @@ impl Renderer {
     /// Every pass drawn through the main matrix (`Main`, `Fog` and both
     /// refraction passes) submits with these; the water reflection overwrites
     /// the buffer with its mirrored view, so each plane puts them back first.
-    fn queue_main_runs(&mut self, matrix: Mat4) {
+    fn queue_main_runs(&mut self, matrix: Mat4, encoder: &mut wgpu::CommandEncoder) {
         let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         self.terrain_gpu.prepare_runs(
             &self.device,
@@ -5332,7 +5324,7 @@ impl Renderer {
             Some(&self.far_terrain_runs),
         );
         self.terrain_gpu
-            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
+            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
     }
     /// Queue every resident near block for the full-world minimap. Arena slots
     /// are sparse by design, so a full draw must still use explicit block ranges.
@@ -5353,7 +5345,7 @@ impl Renderer {
     }
     /// Culls both terrain meshes to the top-down map's window and queues those
     /// records. `matrix` is the map's orthographic projection.
-    fn queue_map_runs(&mut self, matrix: Mat4) {
+    fn queue_map_runs(&mut self, matrix: Mat4, encoder: &mut wgpu::CommandEncoder) {
         let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         if !gpu_culling {
             crate::terrain_residency::visible_block_runs_into(
@@ -5371,7 +5363,7 @@ impl Renderer {
             Some(&self.map_far_runs),
         );
         self.terrain_gpu
-            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
+            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
     }
     /// Queue only the terrain blocks the water surface can sample. This
     /// prevents water's small scissor rectangle from still submitting the
@@ -5414,7 +5406,7 @@ impl Renderer {
     /// Culls both terrain meshes for the water reflection's mirrored view
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
-    fn queue_reflected_runs(&mut self, matrix: Mat4) {
+    fn queue_reflected_runs(&mut self, matrix: Mat4, encoder: &mut wgpu::CommandEncoder) {
         let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         if !gpu_culling {
             crate::terrain_residency::visible_block_runs_into(
@@ -5432,7 +5424,7 @@ impl Renderer {
             Some(&self.reflected_far_runs),
         );
         self.terrain_gpu
-            .prepare_gpu_culled_near(&self.device, &self.queue, &self.spans, matrix);
+            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -6247,7 +6239,7 @@ impl Renderer {
                 az,
                 crate::modules::raywatcher::gpu::TERRAIN_MAP_HALF_EXTENT,
             );
-            self.queue_map_runs(tmat);
+            self.queue_map_runs(tmat, encoder);
             let mut tframe = self.frame;
             tframe.daylight = 1.0;
             tframe.sun = [0.0, 1.0, 0.0, -1.0];
@@ -6996,6 +6988,7 @@ impl Renderer {
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
+        let mut e = self.device.create_command_encoder(&Default::default());
         self.scene_passes = 1;
         self.water_scissored = 0;
         self.water_scissor_cover = 0.;
@@ -7041,7 +7034,7 @@ impl Renderer {
         // One indirect record per run, so the terrain itself is one call per mesh
         // instead of one call per run.
         self.main_view_matrix = matrix;
-        self.queue_main_runs(matrix);
+        self.queue_main_runs(matrix, &mut e);
         lap(STAGE_VISIBILITY, &mut stage_ms, &mut lap_at);
         // Raywatcher's decision is already on `self.raywatcher_overrides`: it was
         // made before this call, because the world pass must know which effects
@@ -7212,7 +7205,6 @@ impl Renderer {
         // the caller derives its own `unjittered_vp` from, so the vectors agree
         // with the ones the reprojection pass writes.
         let unjittered_vp = camera.matrix(w, h, camera.far);
-        let mut e = self.device.create_command_encoder(&Default::default());
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_START);
         }
@@ -7792,8 +7784,8 @@ impl Renderer {
             };
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
-            self.queue_reflected_runs(matrix * flip);
             let mut e = self.device.create_command_encoder(&Default::default());
+            self.queue_reflected_runs(matrix * flip, &mut e);
             self.draw_opaque(
                 &mut e,
                 "reflection",
