@@ -3069,10 +3069,8 @@ struct Renderer {
     raywatcher_eff_light_seen: std::collections::HashSet<(i32, i32, i32)>,
     /// Reusable Raywatcher visibility and point-light staging buffers.
     raywatcher_water_scratch: Vec<crate::modules::raywatcher::harvest::WaterSurface>,
-    raywatcher_point_light_candidates:
-        Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
-    raywatcher_effect_light_candidates:
-        Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
+    raywatcher_point_light_candidates: Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
+    raywatcher_effect_light_candidates: Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
     raywatcher_active_point_lights: Vec<crate::modules::raywatcher::frame::PointLight>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
@@ -6785,16 +6783,14 @@ impl Renderer {
                     }
                     // Temporally smooth & holdover effect lights so particle spawn/despawn
                     // gaps and animated flame pulses never cause strobing or flickering.
-                    let night_boost =
-                        if crate::environment::night_factor(camera.time_of_day) > 0.4 {
-                            1.30
-                        } else {
-                            1.0
-                        };
-                    for (
-                        &cell,
-                        &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt),
-                    ) in grid.iter()
+                    let night_boost = if crate::environment::night_factor(camera.time_of_day) > 0.4
+                    {
+                        1.30
+                    } else {
+                        1.0
+                    };
+                    for (&cell, &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt)) in
+                        grid.iter()
                     {
                         if cnt == 0 || col_w <= 1e-5 {
                             continue;
@@ -6810,8 +6806,8 @@ impl Renderer {
                             colour *= (0.75 / peak).min(2.2);
                         }
                         let size_boost = (1.0 + span * 0.03).min(1.45);
-                        let intensity = ((1.60 + max_lum * 2.00) * size_boost * night_boost)
-                            .clamp(1.60, 5.0);
+                        let intensity =
+                            ((1.60 + max_lum * 2.00) * size_boost * night_boost).clamp(1.60, 5.0);
                         seen_cells.insert(cell);
                         self.raywatcher_eff_light_cache
                             .entry(cell)
@@ -6843,25 +6839,23 @@ impl Renderer {
                     });
                     let eff_lights = &mut self.raywatcher_effect_light_candidates;
                     eff_lights.clear();
-                    eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(
-                        |c| {
-                            let dist_sq = c.pos.distance_squared(camera.pos);
-                            let max_d = params.far + c.radius;
-                            if dist_sq > max_d * max_d {
-                                return None;
-                            }
-                            Some((
-                                dist_sq,
-                                crate::modules::raywatcher::frame::PointLight {
-                                    position: c.pos,
-                                    radius: c.radius,
-                                    colour: c.colour,
-                                    intensity: c.intensity,
-                                    casts_shadow: true,
-                                },
-                            ))
-                        },
-                    ));
+                    eff_lights.extend(self.raywatcher_eff_light_cache.values().filter_map(|c| {
+                        let dist_sq = c.pos.distance_squared(camera.pos);
+                        let max_d = params.far + c.radius;
+                        if dist_sq > max_d * max_d {
+                            return None;
+                        }
+                        Some((
+                            dist_sq,
+                            crate::modules::raywatcher::frame::PointLight {
+                                position: c.pos,
+                                radius: c.radius,
+                                colour: c.colour,
+                                intensity: c.intensity,
+                                casts_shadow: true,
+                            },
+                        ))
+                    }));
                     eff_lights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                     eff_lights.truncate(eff_slots);
                     point_lights.extend(eff_lights.drain(..));
