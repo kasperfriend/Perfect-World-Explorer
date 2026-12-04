@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn replacing_static_corpus_invalidates_cells_without_camera_motion() {
         let mut lights = SceneLights {
-            lights: vec![fixture([0.; 3], 10.)],
+            lights: vec![fixture([0.; 3], 10.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0.; 3]);
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn grid_revision_tracks_static_and_dynamic_rebuilds() {
         let lights = SceneLights {
-            lights: vec![fixture([0.; 3], 10.)],
+            lights: vec![fixture([0.; 3], 10.)].into(),
         };
         let mut grid = StaticGrid::default();
         let initial = grid.revision();
@@ -679,7 +679,7 @@ mod tests {
         second.flags = 0;
         second.diffuse = [1.; 4];
         let lights = SceneLights {
-            lights: vec![first.clone(), second],
+            lights: vec![first.clone(), second].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn runtime_light_replaces_static_only_when_strictly_closer() {
         let lights = SceneLights {
-            lights: vec![fixture([8., 100., 0.], 20.)],
+            lights: vec![fixture([8., 100., 0.], 20.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn query_bounds_are_inclusive_and_edge_indices_are_clamped() {
         let lights = SceneLights {
-            lights: vec![fixture([0., 100., 0.], 1.)],
+            lights: vec![fixture([0., 100., 0.], 1.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -797,7 +797,7 @@ mod tests {
             }
         }
         let lights = SceneLights {
-            lights: vec![light(0., 20., 1), light(30., 5., 0)],
+            lights: vec![light(0., 20., 1), light(30., 5., 0)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
