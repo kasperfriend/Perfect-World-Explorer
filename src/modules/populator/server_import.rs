@@ -776,7 +776,14 @@ pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
             let entry = entry.map_err(|e| e.to_string())?;
             if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
             let marker = entry.path().join("release.txt");
-            let Ok(contents) = fs::read_to_string(&marker) else { continue; };
+            let contents = match fs::read_to_string(&marker) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    eprintln!("[Populator] cannot read {}: {error}", marker.display());
+                    continue;
+                }
+            };
             if let Some(label) = contents.lines().find_map(|line| line.strip_prefix("release=")) {
                 if !label.trim().is_empty() { releases.push(label.trim().to_string()); }
             }
