@@ -1031,25 +1031,43 @@ pub fn source_identity_with_cancel_and_stamp_dir(
         return Err("terrain prefetch superseded".into());
     }
     let identity = hex(hash.finalize().as_slice());
+    if cancelled() {
+        return Err("terrain prefetch superseded".into());
+    }
     if metadata_ok {
         let mut stamp = Vec::with_capacity(96);
         stamp.extend_from_slice(stamp_signature.as_slice());
         stamp.extend_from_slice(identity.as_bytes());
-        if let Err(error) = fs::create_dir_all(stamp_dir) {
-            eprintln!(
-                "[TerrainStore] creating source identity stamp directory {} failed: {error}",
-                stamp_dir.display()
-            );
-        } else {
-            let temp = stamp_dir.join(format!("{stamp_id}-{}.stamp.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
-        if fs::write(&temp, &stamp).is_ok() {
-            if let Err(error) = fs::rename(&temp, &stamp_path) {
-                let _ = fs::remove_file(&temp);
-                if error.kind() != std::io::ErrorKind::AlreadyExists {
-                    eprintln!("[TerrainStore] publishing source identity stamp {} failed: {error}", stamp_path.display());
+        match fs::create_dir_all(stamp_dir) {
+            Ok(()) => {
+                let temp = stamp_dir.join(format!(
+                    "{stamp_id}-{}.stamp.tmp",
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let write_result = (|| -> std::io::Result<()> {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp)?;
+                    file.write_all(&stamp)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&temp, &stamp_path)
+                })();
+                if let Err(error) = write_result {
+                    let _ = fs::remove_file(&temp);
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        eprintln!(
+                            "[TerrainStore] publishing source identity stamp {} failed: {error}",
+                            stamp_path.display()
+                        );
+                    }
                 }
             }
-            }
+            Err(error) => eprintln!(
+                "[TerrainStore] creating source identity stamp directory {} failed: {error}",
+                stamp_dir.display()
+            ),
         }
     }
     Ok(identity)
