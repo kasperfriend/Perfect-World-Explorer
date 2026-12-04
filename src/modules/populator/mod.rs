@@ -1009,9 +1009,15 @@ impl Live {
 /// placements carry an area direction vector; only those records rotate from
 /// it, while client-authored records keep the model's original forward axis.
 fn initial_yaw(spawn: &Spawn) -> f32 {
-    let Some(direction) = spawn.direction else { return 0.0; };
+    let Some(direction) = spawn.direction else {
+        return 0.0;
+    };
     let direction = Vec3::new(direction[0], 0.0, direction[2]);
-    if direction.length_squared() < 1e-8 { 0.0 } else { patrol::yaw_towards(direction) }
+    if direction.length_squared() < 1e-8 {
+        0.0
+    } else {
+        patrol::yaw_towards(direction)
+    }
 }
 
 /// Model-to-world matrix with the actor's local `+Z` as forward, matching
@@ -1082,7 +1088,11 @@ fn resolved_spawn_height(
     enabled: bool,
 ) -> f32 {
     let height = spot_height(spawn.height, anchor, terrain, floors, enabled);
-    let height = if spawn.clamp_height_to_terrain { height.max(terrain) } else { height };
+    let height = if spawn.clamp_height_to_terrain {
+        height.max(terrain)
+    } else {
+        height
+    };
     height + spawn.height_offset
 }
 
@@ -1161,13 +1171,8 @@ fn resolve_placement(
             let x = anchor[0] + angle.cos() * ring;
             let z = anchor[1] + angle.sin() * ring;
             let terrain = map.ground(x, z);
-            let height = resolved_spawn_height(
-                spawn,
-                [x, z],
-                terrain,
-                Some(floors),
-                stand_on_objects,
-            );
+            let height =
+                resolved_spawn_height(spawn, [x, z], terrain, Some(floors), stand_on_objects);
             if (height - placement.position.y).abs() > WALL_RING_LIFT {
                 continue;
             }
@@ -2476,7 +2481,8 @@ impl Populator {
                 server_import::find_release_dir(&selected_release)
             };
             let missing_release = !selected_release.is_empty() && release_dir.is_none();
-            match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref()) {
+            match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref())
+            {
                 Ok(mut population) => {
                     if missing_release {
                         let message = format!(
@@ -3476,11 +3482,16 @@ impl Populator {
             Ok(versions) => {
                 self.available_placement_versions = versions;
                 if !self.placement_version.is_empty()
-                    && !self.available_placement_versions.iter().any(|version| version == &self.placement_version)
+                    && !self
+                        .available_placement_versions
+                        .iter()
+                        .any(|version| version == &self.placement_version)
                 {
                     self.placement_version.clear();
                     if let Err(error) = server_import::save_selected_release(&placement_root, "") {
-                        self.server_import_status = Some(format!("Could not clear missing placement selection: {error}"));
+                        self.server_import_status = Some(format!(
+                            "Could not clear missing placement selection: {error}"
+                        ));
                     } else {
                         self.server_import_status = Some("The previously selected placement release is no longer installed; using client placements only.".into());
                     }
@@ -3488,7 +3499,9 @@ impl Populator {
                 }
             }
             Err(error) => {
-                self.server_import_status = Some(format!("Could not scan installed placement datasets: {error}"));
+                self.server_import_status = Some(format!(
+                    "Could not scan installed placement datasets: {error}"
+                ));
             }
         }
         let selected_label = if self.placement_version.is_empty() {
@@ -3499,18 +3512,29 @@ impl Populator {
         egui::ComboBox::from_id_source("populator-placement-release")
             .selected_text(selected_label)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(self.placement_version.is_empty(), "Client placements only").clicked() {
+                if ui
+                    .selectable_label(self.placement_version.is_empty(), "Client placements only")
+                    .clicked()
+                {
                     self.placement_version.clear();
                     if let Err(error) = server_import::save_selected_release(&placement_root, "") {
-                        self.server_import_status = Some(format!("Could not save placement selection: {error}"));
+                        self.server_import_status =
+                            Some(format!("Could not save placement selection: {error}"));
                     }
                     self.reload_pending = true;
                 }
                 for version in self.available_placement_versions.clone() {
-                    if ui.selectable_label(self.placement_version == version, &version).clicked() {
+                    if ui
+                        .selectable_label(self.placement_version == version, &version)
+                        .clicked()
+                    {
                         self.placement_version = version;
-                        if let Err(error) = server_import::save_selected_release(&placement_root, &self.placement_version) {
-                            self.server_import_status = Some(format!("Could not save placement selection: {error}"));
+                        if let Err(error) = server_import::save_selected_release(
+                            &placement_root,
+                            &self.placement_version,
+                        ) {
+                            self.server_import_status =
+                                Some(format!("Could not save placement selection: {error}"));
                         }
                         self.reload_pending = true;
                     }
@@ -3527,23 +3551,40 @@ impl Populator {
             match crate::windows_setup::choose_server_config() {
                 Ok(Some(path)) => self.server_config_path = path.to_string_lossy().into_owned(),
                 Ok(None) => {}
-                Err(error) => self.server_import_status = Some(format!("Folder selection failed: {error}")),
+                Err(error) => {
+                    self.server_import_status = Some(format!("Folder selection failed: {error}"))
+                }
             }
         }
         ui.label("Server release label (for example 1.4.2):");
         ui.text_edit_singleline(&mut self.server_release_label);
         if ui.button("Convert server placement files").clicked() {
             let source = Path::new(self.server_config_path.trim());
-            match server_import::import_config(source, &self.server_release_label, &placement_root) {
+            match server_import::import_config(source, &self.server_release_label, &placement_root)
+            {
                 Ok(report) => {
                     self.available_placement_versions =
                         server_import::available_releases(&placement_root).unwrap_or_default();
                     self.placement_version = report.release_label.clone();
                     self.reload_pending = true;
-                    let imported_spawns = report.maps.iter().map(|map| map.spawns.len()).sum::<usize>();
-                    let imported_routes = report.maps.iter().map(|map| map.routes.len()).sum::<usize>();
-                    let missing_paths = report.maps.iter().map(|map| map.missing_paths.len()).sum::<usize>();
-                    let unresolved_server_templates = report.maps.iter()
+                    let imported_spawns = report
+                        .maps
+                        .iter()
+                        .map(|map| map.spawns.len())
+                        .sum::<usize>();
+                    let imported_routes = report
+                        .maps
+                        .iter()
+                        .map(|map| map.routes.len())
+                        .sum::<usize>();
+                    let missing_paths = report
+                        .maps
+                        .iter()
+                        .map(|map| map.missing_paths.len())
+                        .sum::<usize>();
+                    let unresolved_server_templates = report
+                        .maps
+                        .iter()
                         .flat_map(|map| map.spawns.iter())
                         .filter(|spawn| spawn.model_fingerprint == 0)
                         .count();
@@ -3557,10 +3598,17 @@ impl Populator {
                         unresolved_server_templates,
                         report.output_dir.display()
                     );
-                    self.server_import_status = Some(match server_import::save_selected_release(&placement_root, &self.placement_version) {
-                        Ok(()) => summary,
-                        Err(error) => format!("{summary} Selection could not be saved: {error}"),
-                    });
+                    self.server_import_status = Some(
+                        match server_import::save_selected_release(
+                            &placement_root,
+                            &self.placement_version,
+                        ) {
+                            Ok(()) => summary,
+                            Err(error) => {
+                                format!("{summary} Selection could not be saved: {error}")
+                            }
+                        },
+                    );
                 }
                 Err(error) => self.server_import_status = Some(format!("Import failed: {error}")),
             }
@@ -3571,7 +3619,7 @@ impl Populator {
                     egui::Color32::LIGHT_RED
                 } else {
                     egui::Color32::LIGHT_GREEN
-                }
+                },
             ));
         }
         ui.separator();
@@ -3584,7 +3632,7 @@ impl Populator {
             }
             (Some(population), None) => {
                 let client_npcs = self.authored_spawn_count.saturating_sub(
-                    population.server_npc_placements + population.server_monster_placements
+                    population.server_npc_placements + population.server_monster_placements,
                 );
                 let server_npcs = population.server_npc_placements;
                 let server_monsters = population.server_monster_placements;
