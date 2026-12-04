@@ -9259,6 +9259,8 @@ pub fn run(
     let mut world_audio = crate::world_audio::WorldAudio::new(&t.element, &t.scene);
     #[cfg(windows)]
     let loading = loading;
+    #[cfg(windows)]
+    let mut loading_stop_requested = false;
     window.set_visible(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window_hwnd(&window) {
@@ -12170,8 +12172,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                                         // Ask the loading child to close, but do not join its UI thread inside
                                     // this event-loop callback. The captured handle is released when the
                                     // renderer event loop exits.
-                                    if let Some(loading) = loading.as_ref() {
-                                        loading.request_stop();
+                                    if !loading_stop_requested {
+                                        if let Some(loading) = loading.as_ref() {
+                                            loading.request_stop();
+                                        }
+                                        loading_stop_requested = true;
                                     }
                                 }
                                 signal_handoff_first_frame(
@@ -13936,6 +13941,32 @@ mod handoff_exit_tests {
             "the child must not synchronously notify the host while Drop joins its owner thread"
         );
         assert!(code.contains("const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;"));
+
+        // The child is stopped asynchronously after the first frame. Its
+        // JoinHandle stays captured by the event loop until that loop exits.
+        let gpu = include_str!("gpu.rs");
+        assert!(gpu.contains("loading.request_stop();"));
+        assert!(!gpu.contains("drop(loading.take());"));
+    }
+
+    #[test]
+    fn host_resize_does_not_wait_synchronously_for_the_loading_thread() {
+        let windows = include_str!("windows_setup.rs");
+        let start = windows
+            .find("fn resize_child_windows(parent: Hwnd)")
+            .expect("the persistent host resize handler");
+        let end = windows[start..]
+            .find("fn paint_loading_art(")
+            .map(|offset| start + offset)
+            .expect("the end of the host resize handler");
+        let block = &windows[start..end];
+        assert!(block.contains("PostMessageW("));
+        assert!(block.contains("WM_APP_LOADING_RESIZE"));
+        assert!(block.contains("class_name == \"PerfectWorldExplorerLoading\""));
+        assert!(
+            windows.contains("WM_APP_LOADING_RESIZE =>"),
+            "the loading child must apply the queued resize on its own thread"
+        );
     }
 
     #[test]
