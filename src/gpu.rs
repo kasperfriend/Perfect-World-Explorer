@@ -14051,7 +14051,7 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn host_resize_does_not_wait_synchronously_for_the_loading_thread() {
+    fn host_resize_uses_native_async_window_position_for_loading_child() {
         let windows = include_str!("windows_setup.rs");
         let start = windows
             .find("fn resize_child_windows(parent: Hwnd)")
@@ -14061,13 +14061,16 @@ mod handoff_exit_tests {
             .map(|offset| start + offset)
             .expect("the end of the host resize handler");
         let block = &windows[start..end];
-        assert!(block.contains("PostMessageW("));
-        assert!(block.contains("WM_APP_LOADING_RESIZE"));
-        assert!(block.contains("class_name == \"PerfectWorldExplorerLoading\""));
+        assert!(block.contains("SetWindowPos("));
         assert!(
-            windows.contains("WM_APP_LOADING_RESIZE =>"),
-            "the loading child must apply the queued resize on its own thread"
+            block.contains("0x4000"),
+            "the host must use SWP_ASYNCWINDOWPOS for cross-thread child windows"
         );
+        assert!(
+            !block.contains("PostMessageW("),
+            "resizing must use the native asynchronous window-position operation"
+        );
+        assert!(!windows.contains("WM_APP_LOADING_RESIZE"));
     }
 
     #[test]
