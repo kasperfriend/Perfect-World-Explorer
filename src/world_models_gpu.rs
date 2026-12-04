@@ -1213,7 +1213,7 @@ impl World {
         let bounds = self.resident_bounds;
         let mut census = [0usize; 4];
         let owners = &mut self.owners;
-        for producer in &self.producers {
+        for producer in &mut self.producers {
             let dx = producer.position[0] - x;
             let dz = producer.position[2] - z;
             let near = dx * dx + dz * dz <= radius * radius;
@@ -1823,7 +1823,7 @@ impl World {
     fn resolve_attachments(&mut self, has_hooked_producers: bool) {
         if !has_hooked_producers {
             self.counters.producer_unhooked_skips.fetch_add(
-                self.producers.len() as u64,
+                self.producers.len(),
                 Ordering::Relaxed,
             );
             return;
