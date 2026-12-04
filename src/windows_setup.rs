@@ -497,6 +497,7 @@ extern "system" {
         flags: u32,
     ) -> i32;
     fn IsWindow(window: Hwnd) -> i32;
+    fn IsWindowVisible(window: Hwnd) -> i32;
     fn PostMessageW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
     fn SetWindowLongW(window: Hwnd, index: i32, value: i32) -> i32;
@@ -2204,7 +2205,13 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             // asynchronously so both the initial renderer and a replacement
             // process receive movement input without blocking the host pump.
             let class = wide("Window Class");
-            let renderer = FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            let mut renderer =
+                FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            // A hand-off briefly leaves the old renderer HWND alive but hidden.
+            // Skip it so input reaches the visible replacement process instead.
+            while !renderer.is_null() && IsWindowVisible(renderer) == 0 {
+                renderer = FindWindowExW(hwnd, renderer, class.as_ptr(), std::ptr::null());
+            }
             if !renderer.is_null() {
                 if PostMessageW(renderer, msg, wparam, lparam) == 0 {
                     eprintln!("[Input] could not forward keyboard input to the renderer child");
