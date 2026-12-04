@@ -357,13 +357,23 @@ impl TexturePool {
     fn get(
         &self,
         digest: &[u8; 32],
-    ) -> Option<(std::sync::Arc<crate::model_texture_gpu::TrackedTexture>, bool)> {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ) -> Option<(
+        std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
+        bool,
+    )> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.clock = state.clock.wrapping_add(1);
         let clock = state.clock;
         let (previous, texture, alpha) = {
             let entry = state.entries.get(digest)?;
-            (entry.last_used, std::sync::Arc::clone(&entry.texture), entry.alpha)
+            (
+                entry.last_used,
+                std::sync::Arc::clone(&entry.texture),
+                entry.alpha,
+            )
         };
         state.lru.remove(&(previous, *digest));
         if let Some(entry) = state.entries.get_mut(digest) {
@@ -387,7 +397,10 @@ impl TexturePool {
         if bytes == 0 || bytes > MODEL_TEXTURE_POOL_BUDGET {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = state.entries.get(&digest).map(|entry| entry.last_used) {
             state.lru.remove(&(previous, digest));
             state.clock = state.clock.wrapping_add(1);

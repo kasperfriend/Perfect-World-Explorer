@@ -176,9 +176,14 @@ impl Hot {
         self.newest = Some(id);
     }
     fn pop_lru(&mut self) -> Option<Entry> {
-        let id = self.oldest?; let entry = self.pages.remove(&id)?;
+        let id = self.oldest?;
+        let entry = self.pages.remove(&id)?;
         self.oldest = entry.next;
-        if let Some(n) = self.oldest { self.pages.get_mut(&n).unwrap().previous = None; } else { self.newest = None; }
+        if let Some(n) = self.oldest {
+            self.pages.get_mut(&n).unwrap().previous = None;
+        } else {
+            self.newest = None;
+        }
         Some(entry)
     }
 }
@@ -361,7 +366,9 @@ impl Reader {
         ZlibDecoder::new(&packed[..])
             .take((cells * 7 + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|error| format!("terrain cache block {id}: {error}; restart to rebuild cache"))?;
+            .map_err(|error| {
+                format!("terrain cache block {id}: {error}; restart to rebuild cache")
+            })?;
         if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
@@ -1021,7 +1028,8 @@ pub fn source_identity_with_cancel_and_stamp_dir(
         if cancelled() {
             return Err("terrain prefetch superseded".into());
         }
-        let bytes = fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
+        let bytes =
+            fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         hash.update((bytes.len() as u64).to_le_bytes());
@@ -1418,10 +1426,12 @@ mod tests {
     }
     #[test]
     fn intrusive_lru_keeps_the_same_oldest_first_eviction_order() {
-        let page = |id: usize| Arc::new(Page {
-            heights: vec![id as f32],
-            normals: vec![[0, 127, 0]],
-        });
+        let page = |id: usize| {
+            Arc::new(Page {
+                heights: vec![id as f32],
+                normals: vec![[0, 127, 0]],
+            })
+        };
         let mut hot = Hot {
             pages: HashMap::new(),
             oldest: None,
@@ -1511,13 +1521,9 @@ mod tests {
     #[test]
     fn source_identity_cancellation_returns_before_touching_map_files() {
         let dir = Temp::new();
-        let error = source_identity_with_cancel(
-            b"header",
-            &dir.0,
-            &["not-present".to_string()],
-            || true,
-        )
-        .unwrap_err();
+        let error =
+            source_identity_with_cancel(b"header", &dir.0, &["not-present".to_string()], || true)
+                .unwrap_err();
         assert_eq!(error, "terrain prefetch superseded");
     }
 

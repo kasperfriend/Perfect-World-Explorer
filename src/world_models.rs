@@ -42,32 +42,50 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
 
     // ECM descriptor and all string/action/event backing allocations.
     bytes = bytes
-        .saturating_add(asset.descriptor.actions.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::CombinedAction>(),
-        ))
-        .saturating_add(asset.descriptor.events.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::EcmEvent>(),
-        ))
-        .saturating_add(asset.descriptor.additional_skins.capacity().saturating_mul(
-            std::mem::size_of::<String>(),
-        ));
+        .saturating_add(
+            asset
+                .descriptor
+                .actions
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::CombinedAction>()),
+        )
+        .saturating_add(
+            asset
+                .descriptor
+                .events
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::EcmEvent>()),
+        )
+        .saturating_add(
+            asset
+                .descriptor
+                .additional_skins
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>()),
+        );
     add_string(&mut bytes, &asset.descriptor.skin_model_path);
     for skin in &asset.descriptor.additional_skins {
         add_string(&mut bytes, skin);
     }
     for action in &asset.descriptor.actions {
         add_string(&mut bytes, &action.name);
-        bytes = bytes.saturating_add(action.bases.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::BaseAction>(),
-        ));
+        bytes = bytes.saturating_add(
+            action
+                .bases
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::BaseAction>()),
+        );
         for base in &action.bases {
             add_string(&mut bytes, &base.name);
         }
     }
     for event in &asset.descriptor.events {
-        bytes = bytes.saturating_add(event.fields.capacity().saturating_mul(
-            std::mem::size_of::<(String, String)>(),
-        ));
+        bytes = bytes.saturating_add(
+            event
+                .fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, String)>()),
+        );
         if let Some(action) = &event.action {
             add_string(&mut bytes, action);
         }
@@ -82,27 +100,46 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
     add_string(&mut bytes, &asset.model.physique);
     add_string(&mut bytes, &asset.model.track_directory);
     bytes = bytes
-        .saturating_add(asset.model.skins.capacity().saturating_mul(
-            std::mem::size_of::<String>(),
-        ))
-        .saturating_add(asset.model.actions.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::Action>(),
-        ))
-        .saturating_add(asset.model.hangers.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::Hanger>(),
-        ))
-        .saturating_add(asset.model.properties.capacity().saturating_mul(
-            std::mem::size_of::<(String, String)>(),
-        ));
+        .saturating_add(
+            asset
+                .model
+                .skins
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>()),
+        )
+        .saturating_add(
+            asset
+                .model
+                .actions
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::Action>()),
+        )
+        .saturating_add(
+            asset
+                .model
+                .hangers
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::Hanger>()),
+        )
+        .saturating_add(
+            asset
+                .model
+                .properties
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, String)>()),
+        );
     for name in &asset.model.skins {
         add_string(&mut bytes, name);
     }
     for action in &asset.model.actions {
         add_string(&mut bytes, &action.name);
         add_string(&mut bytes, &action.track_file);
-        bytes = bytes.saturating_add(action.joints.capacity().saturating_mul(
-            std::mem::size_of::<crate::ecmodel::JointAction>(),
-        ));
+        bytes = bytes.saturating_add(
+            action
+                .joints
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::ecmodel::JointAction>()),
+        );
     }
     for hanger in &asset.model.hangers {
         add_string(&mut bytes, &hanger.name);
@@ -117,23 +154,41 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
 
     // BON skeleton, hooks, joints and embedded tracks.
     bytes = bytes
-        .saturating_add(asset.skeleton.bones.capacity().saturating_mul(
-            std::mem::size_of::<crate::skeleton::Bone>(),
-        ))
-        .saturating_add(asset.skeleton.joints.capacity().saturating_mul(
-            std::mem::size_of::<crate::skeleton::Joint>(),
-        ))
-        .saturating_add(asset.skeleton.hooks.capacity().saturating_mul(
-            std::mem::size_of::<crate::skeleton::Hook>(),
-        ))
-        .saturating_add(asset.skeleton.embedded_tracks.capacity().saturating_mul(
-            std::mem::size_of::<crate::animation::BoneTrack>(),
-        ));
+        .saturating_add(
+            asset
+                .skeleton
+                .bones
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::skeleton::Bone>()),
+        )
+        .saturating_add(
+            asset
+                .skeleton
+                .joints
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::skeleton::Joint>()),
+        )
+        .saturating_add(
+            asset
+                .skeleton
+                .hooks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::skeleton::Hook>()),
+        )
+        .saturating_add(
+            asset
+                .skeleton
+                .embedded_tracks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::animation::BoneTrack>()),
+        );
     for bone in &asset.skeleton.bones {
         add_string(&mut bytes, &bone.name);
-        bytes = bytes.saturating_add(bone.children.capacity().saturating_mul(
-            std::mem::size_of::<i32>(),
-        ));
+        bytes = bytes.saturating_add(
+            bone.children
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i32>()),
+        );
     }
     for joint in &asset.skeleton.joints {
         add_string(&mut bytes, &joint.name);
@@ -143,24 +198,39 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
     }
 
     // Retained skin geometry is generally the dominant CPU allocation.
-    bytes = bytes.saturating_add(asset.skins.capacity().saturating_mul(
-        std::mem::size_of::<crate::model_asset::SkinAsset>(),
-    ));
+    bytes = bytes.saturating_add(
+        asset
+            .skins
+            .capacity()
+            .saturating_mul(std::mem::size_of::<crate::model_asset::SkinAsset>()),
+    );
     for skin in &asset.skins {
         add_string(&mut bytes, &skin.path);
         bytes = bytes
-            .saturating_add(skin.data.bones.capacity().saturating_mul(
-                std::mem::size_of::<String>(),
-            ))
-            .saturating_add(skin.data.textures.capacity().saturating_mul(
-                std::mem::size_of::<String>(),
-            ))
-            .saturating_add(skin.data.materials.capacity().saturating_mul(
-                std::mem::size_of::<crate::skin::Material>(),
-            ))
-            .saturating_add(skin.data.meshes.capacity().saturating_mul(
-                std::mem::size_of::<crate::skin::Mesh>(),
-            ));
+            .saturating_add(
+                skin.data
+                    .bones
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                skin.data
+                    .textures
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                skin.data
+                    .materials
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::skin::Material>()),
+            )
+            .saturating_add(
+                skin.data
+                    .meshes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::skin::Mesh>()),
+            );
         for name in &skin.data.bones {
             add_string(&mut bytes, name);
         }
@@ -173,59 +243,103 @@ fn model_asset_size(asset: &ModelAsset) -> usize {
         for mesh in &skin.data.meshes {
             add_string(&mut bytes, &mesh.name);
             bytes = bytes
-                .saturating_add(mesh.vertices.capacity().saturating_mul(
-                    std::mem::size_of::<crate::skin::Vertex>(),
-                ))
-                .saturating_add(mesh.indices.capacity().saturating_mul(
-                    std::mem::size_of::<u16>(),
-                ));
+                .saturating_add(
+                    mesh.vertices
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<crate::skin::Vertex>()),
+                )
+                .saturating_add(
+                    mesh.indices
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u16>()),
+                );
         }
     }
 
     // Per-track key arrays are kept separately from the model descriptors.
-    bytes = bytes.saturating_add(asset.tracks.capacity().saturating_mul(
-        std::mem::size_of::<Option<Arc<crate::animation::TrackSet>>>(),
-    ));
+    bytes = bytes.saturating_add(
+        asset
+            .tracks
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<Arc<crate::animation::TrackSet>>>()),
+    );
     for track_set in asset.tracks.iter().flatten() {
         bytes = bytes
             .saturating_add(std::mem::size_of::<crate::animation::TrackSet>())
-            .saturating_add(track_set.tracks.capacity().saturating_mul(
-                std::mem::size_of::<crate::animation::BoneTrack>(),
-            ));
+            .saturating_add(
+                track_set
+                    .tracks
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::animation::BoneTrack>()),
+            );
         for track in &track_set.tracks {
             bytes = bytes
-                .saturating_add(track.position.keys.capacity().saturating_mul(
-                    std::mem::size_of::<[f32; 3]>(),
-                ))
-                .saturating_add(track.position.frames.capacity().saturating_mul(
-                    std::mem::size_of::<f32>(),
-                ))
-                .saturating_add(track.rotation.keys.capacity().saturating_mul(
-                    std::mem::size_of::<[f32; 4]>(),
-                ))
-                .saturating_add(track.rotation.frames.capacity().saturating_mul(
-                    std::mem::size_of::<f32>(),
-                ));
+                .saturating_add(
+                    track
+                        .position
+                        .keys
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<[f32; 3]>()),
+                )
+                .saturating_add(
+                    track
+                        .position
+                        .frames
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                )
+                .saturating_add(
+                    track
+                        .rotation
+                        .keys
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<[f32; 4]>()),
+                )
+                .saturating_add(
+                    track
+                        .rotation
+                        .frames
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                );
         }
     }
 
     // Hash-backed material overrides and visibility/tint tables.
     bytes = bytes
-        .saturating_add(asset.texture_overrides.capacity().saturating_mul(
-            std::mem::size_of::<((usize, usize), String)>(),
-        ))
-        .saturating_add(asset.mesh_tints.capacity().saturating_mul(
-            std::mem::size_of::<((usize, usize), u32)>(),
-        ))
-        .saturating_add(asset.face_shaders.capacity().saturating_mul(
-            std::mem::size_of::<((usize, usize), crate::model_asset::FaceShader)>(),
-        ))
-        .saturating_add(asset.hidden_meshes.capacity().saturating_mul(
-            std::mem::size_of::<(usize, usize)>(),
-        ))
-        .saturating_add(asset.diffuse_alpha_meshes.capacity().saturating_mul(
-            std::mem::size_of::<(usize, usize)>(),
-        ));
+        .saturating_add(
+            asset
+                .texture_overrides
+                .capacity()
+                .saturating_mul(std::mem::size_of::<((usize, usize), String)>()),
+        )
+        .saturating_add(
+            asset
+                .mesh_tints
+                .capacity()
+                .saturating_mul(std::mem::size_of::<((usize, usize), u32)>()),
+        )
+        .saturating_add(
+            asset
+                .face_shaders
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(
+                    (usize, usize),
+                    crate::model_asset::FaceShader,
+                )>()),
+        )
+        .saturating_add(
+            asset
+                .hidden_meshes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        )
+        .saturating_add(
+            asset
+                .diffuse_alpha_meshes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        );
     for value in asset.texture_overrides.values() {
         add_string(&mut bytes, value);
     }
@@ -259,7 +373,11 @@ fn model_archive_namespace(element: &Path) -> Option<String> {
     let parent = archive.parent()?;
     for index in 0usize.. {
         let mut name = stem.clone();
-        name.push(if index == 0 { ".pkx".to_string() } else { format!(".pkx{index}") });
+        name.push(if index == 0 {
+            ".pkx".to_string()
+        } else {
+            format!(".pkx{index}")
+        });
         let part = parent.join(name);
         if !part.exists() {
             break;
@@ -313,7 +431,9 @@ fn model_archive_namespace(element: &Path) -> Option<String> {
 
 fn asset_cache_get(key: &str) -> Option<Arc<ModelAsset>> {
     let cache = MODEL_ASSET_CACHE.get()?;
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
     let clock = cache.clock;
     let (previous, asset) = {
@@ -334,7 +454,9 @@ fn asset_cache_insert(key: String, asset: Arc<ModelAsset>) {
         return;
     }
     let cache = MODEL_ASSET_CACHE.get_or_init(|| Mutex::new(AssetCache::default()));
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.entries.contains_key(&key) {
         return;
     }
@@ -351,7 +473,14 @@ fn asset_cache_insert(key: String, asset: Arc<ModelAsset>) {
     let last_used = cache.clock;
     cache.bytes = cache.bytes.saturating_add(bytes);
     cache.lru.insert((last_used, key.clone()));
-    cache.entries.insert(key, AssetCacheEntry { asset, bytes, last_used });
+    cache.entries.insert(
+        key,
+        AssetCacheEntry {
+            asset,
+            bytes,
+            last_used,
+        },
+    );
 }
 
 #[derive(Default)]
@@ -420,7 +549,12 @@ impl Assets {
                     .descriptor
                     .scene_action(&placement.action);
                 let playback = crate::model_playback::Playback::new(&result.assets[asset], action);
-                result.instances.push(Instance { placement, asset, action, playback });
+                result.instances.push(Instance {
+                    placement,
+                    asset,
+                    action,
+                    playback,
+                });
             } else {
                 result.unloaded.push(placement);
             }

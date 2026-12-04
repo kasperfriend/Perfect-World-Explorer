@@ -563,7 +563,10 @@ impl Manager {
 
     /// Text reader for GFX roots. The caller owns archive I/O and GBK decoding;
     /// this module never guesses an encoding or a container format.
-    pub fn set_reader(&mut self, read: impl FnMut(&str) -> Result<String, String> + Send + 'static) {
+    pub fn set_reader(
+        &mut self,
+        read: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+    ) {
         self.read = Some(Box::new(read));
     }
 
