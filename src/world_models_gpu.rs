@@ -111,6 +111,13 @@ struct DrawVisibilityCache {
 
 const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
 
+fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
+    if slot.visible != visible {
+        slot.visible = visible;
+        *changed = true;
+    }
+}
+
 fn draw_visibility_cache_index(
     caches: &[DrawVisibilityCache],
     key: DrawVisibilityKey,
@@ -595,6 +602,13 @@ pub struct World {
     alpha_key: Vec<u64>,
     alpha_key_cached: Vec<u64>,
     alpha_cached_missing_bounds: usize,
+    /// Slot draw/visibility state only changes at explicit update points. A
+    /// revision avoids rebuilding a full per-model alpha key on static frames.
+    alpha_revision: u64,
+    alpha_cached_revision: u64,
+    alpha_cached_eye: Option<[u32; 3]>,
+    alpha_cached_invisible: usize,
+    alpha_cached_unready: usize,
     /// Pose culling is safe only when the main view is the only model view this
     /// frame; mirrors/refraction may see objects outside its frustum.
     pose_culling: bool,
@@ -760,6 +774,11 @@ impl World {
             alpha_key: Vec::new(),
             alpha_key_cached: Vec::new(),
             alpha_cached_missing_bounds: 0,
+            alpha_revision: 0,
+            alpha_cached_revision: 0,
+            alpha_cached_eye: None,
+            alpha_cached_invisible: 0,
+            alpha_cached_unready: 0,
             pose_culling: false,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
@@ -1130,12 +1149,18 @@ impl World {
             return;
         }
         self.resident_bounds = bounds;
+        let mut alpha_changed = false;
         for (instance, slot) in self.assets.instances.iter().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                slot.draw = None;
+                if slot.draw.take().is_some() {
+                    alpha_changed = true;
+                }
                 slot.posed = None;
                 slot.geometry_dirty = true;
             }
+        }
+        if alpha_changed {
+            self.alpha_revision = self.alpha_revision.wrapping_add(1);
         }
         if bounds.is_some() {
             // A texture may have one strong reference in the device-scoped
@@ -1964,8 +1989,10 @@ impl World {
             reported,
             counters,
             draw_visibility,
+            alpha_revision,
             ..
         } = self;
+        let mut alpha_changed = false;
 
         // Retain the common main/reflection/refraction views. In a static world,
         // the complete model census is built once per distinct frustum; later
@@ -1986,10 +2013,12 @@ impl World {
                     cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
                 if !in_resident_bounds {
                     if advance {
-                        slot.visible = false;
+                        set_slot_visible(slot, false, &mut alpha_changed);
                     }
                     if !visibility_key.keep_unbounded {
-                        slot.draw = None;
+                        if slot.draw.take().is_some() {
+                            alpha_changed = true;
+                        }
                         slot.posed = None;
                     }
                     outside_bounds += 1;
@@ -1999,7 +2028,7 @@ impl World {
                 // before the frustum test and checked in the candidate loop.
                 if slot.failed {
                     if advance {
-                        slot.visible = false;
+                        set_slot_visible(slot, false, &mut alpha_changed);
                     }
                     candidates.push(index);
                     continue;
@@ -2011,13 +2040,13 @@ impl World {
                 };
                 if !in_frustum {
                     if advance {
-                        slot.visible = false;
+                        set_slot_visible(slot, false, &mut alpha_changed);
                     }
                     frustum_culled += 1;
                     continue;
                 }
                 if advance {
-                    slot.visible = true;
+                    set_slot_visible(slot, true, &mut alpha_changed);
                 }
                 candidates.push(index);
             }
@@ -2038,11 +2067,11 @@ impl World {
             // A cache can first be built by a secondary view. Restore the main
             // view's alpha-order flags once when it becomes the advancing view.
             for slot in slots.iter_mut() {
-                slot.visible = false;
+                set_slot_visible(slot, false, &mut alpha_changed);
             }
             for &index in &cache.candidates {
                 if !slots[index].failed {
-                    slots[index].visible = true;
+                    set_slot_visible(&mut slots[index], true, &mut alpha_changed);
                 }
             }
             cache.main_visibility_ready = true;
@@ -2059,11 +2088,12 @@ impl World {
             let slot = &mut slots[index];
             if slot.failed {
                 if advance {
-                    slot.visible = false;
+                    set_slot_visible(slot, false, &mut alpha_changed);
                 }
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            let previous_generation = slot.draw_generation;
             let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
@@ -2081,6 +2111,9 @@ impl World {
                 content_textures.as_ref(),
                 receivers,
             );
+            if slot.draw_generation != previous_generation {
+                alpha_changed = true;
+            }
             if let Err(e) = outcome {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
                 reported.push(format!(
@@ -2088,11 +2121,16 @@ impl World {
                     instance.placement.export_id, instance.placement.path
                 ));
                 slot.failed = true;
-                slot.draw = None;
+                if slot.draw.take().is_some() {
+                    alpha_changed = true;
+                }
                 if advance {
-                    slot.visible = false;
+                    set_slot_visible(slot, false, &mut alpha_changed);
                 }
             }
+        }
+        if alpha_changed {
+            *alpha_revision = alpha_revision.wrapping_add(1);
         }
     }
     /// Retail alpha insertion walk over this frame's alpha meshes. Ordering uses
@@ -2100,8 +2138,23 @@ impl World {
     /// priority weights of the original insertion routine were not recovered, so
     /// they stay zero and the comparison falls through to distance.
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
+        let eye_key = eye.map(f32::to_bits);
+        if self.alpha_cached_eye == Some(eye_key)
+            && self.alpha_cached_revision == self.alpha_revision
+        {
+            self.counters
+                .alpha_invisible_skips
+                .fetch_add(self.alpha_cached_invisible, Ordering::Relaxed);
+            self.counters
+                .alpha_unready_skips
+                .fetch_add(self.alpha_cached_unready, Ordering::Relaxed);
+            self.counters
+                .alpha_missing_bounds_skips
+                .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
+            return;
+        }
         self.alpha_key.clear();
-        self.alpha_key.extend(eye.map(f32::to_bits).map(u64::from));
+        self.alpha_key.extend(eye_key.map(u64::from));
         let mut invisible = 0usize;
         let mut unready = 0usize;
         for (slot_index, entry) in self.slots.iter().enumerate() {
@@ -2133,8 +2186,12 @@ impl World {
         self.counters
             .alpha_unready_skips
             .fetch_add(unready, Ordering::Relaxed);
+        self.alpha_cached_invisible = invisible;
+        self.alpha_cached_unready = unready;
 
         if self.alpha_key == self.alpha_key_cached {
+            self.alpha_cached_eye = Some(eye_key);
+            self.alpha_cached_revision = self.alpha_revision;
             self.counters
                 .alpha_missing_bounds_skips
                 .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
@@ -2207,9 +2264,13 @@ impl World {
             .fetch_add(missing_bounds, Ordering::Relaxed);
         if self.scratch_failures.is_empty() {
             std::mem::swap(&mut self.alpha_key, &mut self.alpha_key_cached);
+            self.alpha_cached_eye = Some(eye_key);
+            self.alpha_cached_revision = self.alpha_revision;
         } else {
             // A failed slot was removed during this pass; rebuild against the
             // updated slot state on the next call instead of caching stale input.
+            self.alpha_revision = self.alpha_revision.wrapping_add(1);
+            self.alpha_cached_eye = None;
             self.alpha_key_cached.clear();
         }
     }
