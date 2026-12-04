@@ -284,6 +284,11 @@ impl ProcessCpuSampler {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.last_cpu_100ns = None;
+        self.last_sample = None;
+    }
+
     pub fn sample(&mut self) -> Option<ProcessCpuSample> {
         use winapi::um::processthreadsapi::{GetCurrentProcess, GetProcessTimes};
 
@@ -332,6 +337,8 @@ impl ProcessCpuSampler {
     pub fn new() -> Self {
         Self
     }
+
+    pub fn reset(&mut self) {}
 
     pub fn sample(&mut self) -> Option<ProcessCpuSample> {
         None
