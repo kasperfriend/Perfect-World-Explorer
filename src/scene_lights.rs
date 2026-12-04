@@ -110,7 +110,9 @@ pub struct SceneLights {
 
 impl SceneLights {
     pub fn new(lights: Vec<SceneLight>) -> Self {
-        Self { lights: lights.into() }
+        Self {
+            lights: lights.into(),
+        }
     }
 }
 
@@ -235,9 +237,10 @@ impl LightPublications {
             self.entry_indices.insert(identity, position);
             position
         };
-        let unchanged = self.previous.get(&identity).is_some_and(|previous| {
-            previous.position == position && previous.light == light
-        });
+        let unchanged = self
+            .previous
+            .get(&identity)
+            .is_some_and(|previous| previous.position == position && previous.light == light);
         if !unchanged {
             self.changed = true;
         }
@@ -263,17 +266,17 @@ impl LightPublications {
         if changed {
             grid.update_dynamic_entries(&self.entries);
             self.previous.clear();
-            self.previous.extend(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .map(|(position, (identity, light))| {
-                        (*identity, PublishedLight {
+            self.previous.extend(self.entries.iter().enumerate().map(
+                |(position, (identity, light))| {
+                    (
+                        *identity,
+                        PublishedLight {
                             light: *light,
                             position,
-                        })
-                    }),
-            );
+                        },
+                    )
+                },
+            ));
             self.last_grid_identity = Some(grid.identity);
             self.last_grid_revision = Some(grid.revision);
         }
@@ -563,7 +566,10 @@ mod tests {
         assert_eq!(records.len(), 1);
         records[0] = fixture([100.; 3], 10.);
         let replaced = records.revision();
-        assert_ne!(replaced, original, "same-length index replacement invalidates the corpus");
+        assert_ne!(
+            replaced, original,
+            "same-length index replacement invalidates the corpus"
+        );
         records.push(fixture([200.; 3], 10.));
         assert_ne!(records.revision(), replaced, "push invalidates the corpus");
         records.clear();
