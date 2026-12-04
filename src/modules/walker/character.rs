@@ -756,9 +756,8 @@ pub(super) fn starter_design(
     let mut design = assets.default_design(class, gender)?;
     let (weapon, armor) = starter_loadout(class);
     let Some(weapon_record) = assets.catalog.weapon(weapon) else {
-        // Older/newer elements.data layouts can still supply the actual model,
-        // face and default INI assets. Do not fabricate item IDs when the
-        // corresponding item table could not be decoded.
+        // No item table for this client revision: preserve its own default INI
+        // and let native default skins render without fabricated item IDs.
         return Ok(design);
     };
     if weapon_record.item_level != 0
@@ -767,10 +766,7 @@ pub(super) fn starter_design(
     {
         return Ok(design);
     }
-
-    design.equipment.weapon = weapon;
-    design.equipment.fashion_mode = false;
-    for (slot, id) in [
+    let armor_items: Option<Vec<_>> = [
         ArmorSlot::Upper,
         ArmorSlot::Wrist,
         ArmorSlot::Lower,
@@ -778,18 +774,31 @@ pub(super) fn starter_design(
     ]
     .into_iter()
     .zip(armor)
+    .map(|(slot, id)| {
+        assets.catalog.armor_item(id).filter(|item| {
+            item.slot == slot
+                && item.required_level == 1
+                && item.item_level == 0
+                && item.class_mask & class.bit() != 0
+        })
+    })
+    .collect();
+    let Some(armor_items) = armor_items else {
+        return Ok(design);
+    };
+
+    design.equipment.weapon = weapon;
+    design.equipment.fashion_mode = false;
+    for (slot, item) in [
+        ArmorSlot::Upper,
+        ArmorSlot::Wrist,
+        ArmorSlot::Lower,
+        ArmorSlot::Foot,
+    ]
+    .into_iter()
+    .zip(armor_items)
     {
-        let Some(item) = assets.catalog.armor_item(id) else {
-            return Ok(CharacterDesign::new(class, gender));
-        };
-        if item.slot != slot
-            || item.required_level != 1
-            || item.item_level != 0
-            || item.class_mask & class.bit() == 0
-        {
-            return Ok(CharacterDesign::new(class, gender));
-        }
-        design.equipment.set_armor(slot, id);
+        design.equipment.set_armor(slot, item.id);
         design.equipment.set_native_default_armor(slot, false);
     }
     Ok(design)
