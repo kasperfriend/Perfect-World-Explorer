@@ -1668,12 +1668,54 @@ impl World {
         delta_ms: u32,
         advance: bool,
     ) {
+        self.update_pass_inner(device, queue, frame, center, lights, night, delta_ms, advance, None);
+    }
+
+    /// Production renderer path: skin vertices in compute passes recorded before
+    /// the receiver draws in the same frame command encoder.
+    pub fn update_pass_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Frame,
+        center: [f32; 3],
+        lights: &SceneLights,
+        night: f32,
+        delta_ms: u32,
+        advance: bool,
+    ) {
+        self.update_pass_inner(
+            device,
+            queue,
+            frame,
+            center,
+            lights,
+            night,
+            delta_ms,
+            advance,
+            Some(encoder),
+        );
+    }
+
+    fn update_pass_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: Frame,
+        center: [f32; 3],
+        lights: &SceneLights,
+        night: f32,
+        delta_ms: u32,
+        advance: bool,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) {
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, has_hooked_producers);
+            self.advance_poses(delta_ms, has_hooked_producers, encoder.is_some());
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -1688,7 +1730,7 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, frame, night, advance);
+        self.draw_models(device, queue, frame, night, advance, encoder);
         if advance {
             self.rebuild_alpha_order(center);
         }
@@ -2000,7 +2042,7 @@ impl World {
     /// Tick every resident playback clock once and evaluate poses needed by
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
-    fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool) {
+    fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
         self.active_animations.store(false, Ordering::Relaxed);
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
@@ -2096,7 +2138,11 @@ impl World {
                                     }
                                     None => asset.bind_pose(transform)?,
                                 };
-                                let meshes = asset.meshes_from_pose(&pose)?;
+                                let meshes = if gpu_skinning {
+                                    asset.gpu_meshes_from_pose(&pose)?
+                                } else {
+                                    asset.meshes_from_pose(&pose)?
+                                };
                                 Ok(SlotPose {
                                     sample,
                                     pose,
@@ -2189,7 +2235,11 @@ impl World {
                     Some((action, time)) => asset.action_pose(action, time, transform)?,
                     None => asset.bind_pose(transform)?,
                 };
-                let meshes = asset.meshes_from_pose(&pose)?;
+                let meshes = if gpu_skinning {
+                    asset.gpu_meshes_from_pose(&pose)?
+                } else {
+                    asset.meshes_from_pose(&pose)?
+                };
                 Ok(SlotPose {
                     sample,
                     pose,
