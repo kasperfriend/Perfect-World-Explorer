@@ -77,6 +77,17 @@ struct CachedEffectLight {
     miss_frames: u32,
 }
 
+type EffectLightCluster = (
+    glam::Vec3,
+    glam::Vec3,
+    glam::Vec3,
+    glam::Vec3,
+    f32,
+    f32,
+    f32,
+    u32,
+);
+
 #[derive(Clone, Copy)]
 struct FrameSnapshot {
     elapsed: f32,
@@ -3053,6 +3064,9 @@ struct Renderer {
     raywatcher_diag_last_write: Option<std::time::Instant>,
     /// Temporally smoothed world-effect point lights keyed by 8u world cells to stop particle flicker.
     raywatcher_eff_light_cache: std::collections::HashMap<(i32, i32, i32), CachedEffectLight>,
+    /// Reusable per-frame effect-light clusters and membership set.
+    raywatcher_eff_light_clusters: std::collections::HashMap<(i32, i32, i32), EffectLightCluster>,
+    raywatcher_eff_light_seen: std::collections::HashSet<(i32, i32, i32)>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
@@ -4115,6 +4129,8 @@ impl Renderer {
             raywatcher_worst_frame_ms: 0.0,
             raywatcher_diag_last_write: None,
             raywatcher_eff_light_cache: std::collections::HashMap::new(),
+            raywatcher_eff_light_clusters: std::collections::HashMap::with_capacity(64),
+            raywatcher_eff_light_seen: std::collections::HashSet::with_capacity(64),
             raywatcher_dyn_rt_verts: Vec::new(),
             last_sky_frame: None,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
@@ -6615,19 +6631,10 @@ impl Renderer {
                 if eff_slots > 0 {
                     if let Some(models) = &self.models {
                         // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
-                        let mut grid: std::collections::HashMap<
-                            (i32, i32, i32),
-                            (
-                                glam::Vec3,
-                                glam::Vec3,
-                                glam::Vec3,
-                                glam::Vec3,
-                                f32,
-                                f32,
-                                f32,
-                                u32,
-                            ),
-                        > = std::collections::HashMap::with_capacity(64);
+                        let grid = &mut self.raywatcher_eff_light_clusters;
+                        grid.clear();
+                        let seen_cells = &mut self.raywatcher_eff_light_seen;
+                        seen_cells.clear();
                         let max_eff_d = params.far + 64.0;
                         let max_eff_d_sq = max_eff_d * max_eff_d;
                         for q in models.effect_quads() {
@@ -6764,15 +6771,14 @@ impl Renderer {
                         }
                         // Temporally smooth & holdover effect lights so particle spawn/despawn
                         // gaps and animated flame pulses never cause strobing or flickering.
-                        let mut seen_cells = std::collections::HashSet::with_capacity(grid.len());
                         let night_boost =
                             if crate::environment::night_factor(camera.time_of_day) > 0.4 {
                                 1.30
                             } else {
                                 1.0
                             };
-                        for (cell, (pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt)) in
-                            grid
+                        for (&cell, &(pos_sum, bmin, bmax, col_sum, col_w, max_rad, max_lum, cnt)) in
+                            grid.iter()
                         {
                             if cnt == 0 || col_w <= 1e-5 {
                                 continue;
