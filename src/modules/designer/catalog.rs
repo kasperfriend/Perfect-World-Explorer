@@ -1253,6 +1253,23 @@ mod tests {
             Class::Cleric.face_asset(Gender::Female, 0, "bon"),
             "models/face/羽灵女标准脸/羽灵女标准脸.bon"
         );
+        for (class, index, folder) in [
+            (Class::Seeker, 8, "剑灵男"),
+            (Class::Mystic, 9, "魅灵男"),
+            (Class::Duskblade, 10, "夜影男"),
+            (Class::Stormbringer, 11, "月仙男"),
+        ] {
+            assert_eq!(class.index(), index);
+            assert_eq!(class.default_ini(Gender::Male), format!("userdata/character/character{index}0.ini"));
+            assert_eq!(
+                class.body_model(Gender::Male),
+                format!("models/players/形象/{folder}/躯干/{folder}.ecm")
+            );
+            assert_eq!(
+                class.face_asset(Gender::Male, 0, "ski"),
+                format!("models/face/{folder}标准脸/{folder}标准脸.ski")
+            );
+        }
     }
     #[test]
     fn parses_authentic_v27_to_the_exact_last_byte() {
