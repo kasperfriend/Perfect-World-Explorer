@@ -630,7 +630,14 @@ impl Catalog {
         self.monsters.iter().find(|item| item.id == id)
     }
     pub fn speeds(&self, class: Class) -> Option<ClassSpeeds> {
-        self.class_speeds.get(&class).copied()
+        self.class_speeds.get(&class).copied().or(Some(ClassSpeeds {
+            // ponytail: legacy clients without a decoded speed table use the
+            // common native ground/swim speeds; version-specific flight remains unavailable.
+            walk: 1.5,
+            run: 5.5,
+            swim: 3.0,
+            fly: 5.0,
+        }))
     }
     pub fn flight_options(&self, class: Class) -> Vec<&FlightItem> {
         let mut items: Vec<_> = self
