@@ -118,6 +118,33 @@ fn draw_visibility_cache_index(
     caches.iter().position(|cache| cache.key == key)
 }
 
+#[cfg(test)]
+mod draw_visibility_cache_tests {
+    use super::*;
+
+    fn key(bounds: Option<[f32; 4]>, frustum: Option<[[f32; 4]; 6]>, keep_unbounded: bool) -> DrawVisibilityKey {
+        DrawVisibilityKey { bounds, frustum, keep_unbounded }
+    }
+
+    #[test]
+    fn cached_model_candidates_are_scoped_to_exact_view_inputs() {
+        let main = key(Some([-10., 10., -10., 10.]), Some([[1.; 4]; 6]), false);
+        let reflection = key(Some([-10., 10., -10., 10.]), Some([[2.; 4]; 6]), false);
+        let unbounded = key(Some([-10., 10., -10., 10.]), Some([[1.; 4]; 6]), true);
+        let caches = vec![DrawVisibilityCache {
+            key: main,
+            candidates: vec![1, 4, 7],
+            outside_bounds: 2,
+            frustum_culled: 5,
+            main_visibility_ready: true,
+        }];
+
+        assert_eq!(draw_visibility_cache_index(&caches, main), Some(0));
+        assert_eq!(draw_visibility_cache_index(&caches, reflection), None);
+        assert_eq!(draw_visibility_cache_index(&caches, unbounded), None);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedPointLight {
     ambient: [f32; 4],
@@ -148,12 +175,9 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
-    /// Exact cull inputs; static views reuse both pose and draw visibility tests.
+    /// Pose culling is keyed independently from the current draw-view cache.
     pose_frustum_key: Option<[[f32; 4]; 6]>,
     pose_in_frustum: bool,
-    draw_visibility_key: Option<DrawVisibilityKey>,
-    in_resident_bounds: bool,
-    in_view_frustum: Option<bool>,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -692,9 +716,6 @@ impl World {
                 light_cache: None,
                 pose_frustum_key: None,
                 pose_in_frustum: false,
-                draw_visibility_key: None,
-                in_resident_bounds: false,
-                in_view_frustum: None,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1961,13 +1982,9 @@ impl World {
             for (index, (instance, slot)) in
                 assets.instances.iter().zip(slots.iter_mut()).enumerate()
             {
-                slot.draw_visibility_key = Some(visibility_key);
-                slot.in_resident_bounds = cutoff_residency::contains(
-                    visibility_key.bounds,
-                    instance.placement.position,
-                );
-                slot.in_view_frustum = None;
-                if !slot.in_resident_bounds {
+                let in_resident_bounds =
+                    cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
+                if !in_resident_bounds {
                     if advance {
                         slot.visible = false;
                     }
@@ -1988,9 +2005,7 @@ impl World {
                     continue;
                 }
                 let in_frustum = if let Some(planes) = visibility_key.frustum {
-                    *slot.in_view_frustum.get_or_insert_with(|| {
-                        sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                    })
+                    sphere_in_frustum(&planes, instance.placement.position, 128.0)
                 } else {
                     true
                 };
