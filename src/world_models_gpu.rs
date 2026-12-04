@@ -2530,20 +2530,36 @@ impl World {
                     missing_bounds += 1;
                     continue;
                 };
-                match model_queue::alpha_corner_distance(min, max, transform.to_cols_array_2d(), eye) {
+                match model_queue::alpha_corner_distance(
+                    min,
+                    max,
+                    transform.to_cols_array_2d(),
+                    eye,
+                ) {
                     Ok(distance) => self.scratch_candidates.push(model_queue::AlphaCandidate {
-                        slot, mesh,
+                        slot,
+                        mesh,
                         node: model_queue::AlphaNode {
-                            model: slot, mesh_weight: 0, skin_weight: 0, group: 0,
-                            group_weight: 0, min, max, distance,
+                            model: slot,
+                            mesh_weight: 0,
+                            skin_weight: 0,
+                            group: 0,
+                            group_weight: 0,
+                            min,
+                            max,
+                            distance,
                         },
                     }),
                     Err(e) => self.scratch_failures.push((slot, e)),
                 }
             }
         }
-        self.counters.alpha_invisible_skips.fetch_add(invisible, Ordering::Relaxed);
-        self.counters.alpha_unready_skips.fetch_add(unready, Ordering::Relaxed);
+        self.counters
+            .alpha_invisible_skips
+            .fetch_add(invisible, Ordering::Relaxed);
+        self.counters
+            .alpha_unready_skips
+            .fetch_add(unready, Ordering::Relaxed);
         self.alpha_cached_invisible = invisible;
         self.alpha_cached_unready = unready;
         match model_queue::alpha_order(&self.scratch_candidates) {
