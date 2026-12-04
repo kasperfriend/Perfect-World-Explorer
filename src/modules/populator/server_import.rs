@@ -438,7 +438,104 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
     Ok(routes)
 }
 
-pub fn model_fingerprint(model: &str) -> u64 {
+pub const ELEMENTS_V7_SIZES: [usize; 58] = [
+    84,68,356,1404,68,72,1104,68,72,1156,68,68,376,68,68,368,68,364,68,624,
+    68,348,516,488,348,348,352,348,208,888,68,892,68,340,68,436,84,196,1500,
+    72,1224,72,72,200,200,196,196,644,584,72,460,328,72,68,1224,72,68,848,
+];
+const ELEMENTS_V156_SIZES: [usize; 58] = [
+    84,68,356,1556,68,72,1132,68,72,1172,68,68,376,68,68,368,68,364,68,624,
+    68,348,776,488,348,348,352,348,208,888,68,892,68,340,68,476,84,196,1664,
+    72,4392,72,72,200,200,1092,1124,644,1096,72,460,328,72,68,1228,72,68,880,
+];
+
+fn read_u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let slice = bytes.get(offset..offset.checked_add(4).ok_or("elements offset overflow")?)
+        .ok_or_else(|| format!("elements.data is truncated at byte {offset}"))?;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn insert_server_template(
+    output: &mut HashMap<u32, u64>,
+    id: u32,
+    model: &str,
+) -> Result<(), String> {
+    if id == 0 { return Ok(()); }
+    let fingerprint = if model.trim().is_empty() { 0 } else { model_fingerprint(model) };
+    if let Some(previous) = output.insert(id, fingerprint) {
+        if previous != fingerprint {
+            return Err(format!("server elements.data contains conflicting model paths for template {id}"));
+        }
+    }
+    Ok(())
+}
+
+/// Read only the two fixed-size tables needed to validate NPC/monster visual
+/// identities. Layout sizes are pinned to the measured v7, v156 and v159
+/// catalogs; v27 uses the application's existing complete parser.
+fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>), String> {
+    let raw_version = read_u32_at(bytes, 0)?;
+    if raw_version >> 16 != 0x3000 {
+        return Err(format!("unrecognized elements.data header 0x{raw_version:08x}"));
+    }
+    let version = raw_version & 0xffff;
+    if version == 27 {
+        let catalog = Catalog::parse_v27(bytes)
+            .map_err(|e| format!("elements.data v27: {e}"))?;
+        let mut models = HashMap::new();
+        for item in catalog.monsters() {
+            insert_server_template(&mut models, item.id, &item.model)?;
+        }
+        for item in catalog.npcs() {
+            insert_server_template(&mut models, item.id, &item.model)?;
+        }
+        return Ok((version, models));
+    }
+    let (header_size, sizes): (usize, &[usize]) = match version {
+        7 => (4, &ELEMENTS_V7_SIZES),
+        156 | 159 => (8, &ELEMENTS_V156_SIZES),
+        other => return Err(format!(
+            "unsupported server elements.data version {other}; supported template layouts: 7, 27, 156 and 159"
+        )),
+    };
+    if bytes.len() < header_size { return Err("elements.data header is truncated".into()); }
+    let mut offset = header_size;
+    let mut models = HashMap::new();
+    for (table_index, record_size) in sizes.iter().copied().enumerate() {
+        let count = read_u32_at(bytes, offset)? as usize;
+        offset = offset.checked_add(4).ok_or("elements offset overflow")?;
+        let table_bytes = count.checked_mul(record_size).ok_or("elements table size overflow")?;
+        let end = offset.checked_add(table_bytes).ok_or("elements table end overflow")?;
+        let records = bytes.get(offset..end)
+            .ok_or_else(|| format!("elements.data table {table_index} is truncated"))?;
+        if table_index == 38 || table_index == 57 {
+            let model_offset = if table_index == 38 { 144 } else { 80 };
+            for record in records.chunks_exact(record_size) {
+                let id = u32::from_le_bytes(record[..4].try_into().unwrap());
+                let raw_model = &record[model_offset..model_offset + 128];
+                let end = raw_model.iter().position(|byte| *byte == 0).unwrap_or(raw_model.len());
+                let model = String::from_utf8_lossy(&raw_model[..end]);
+                insert_server_template(&mut models, id, model.trim())?;
+            }
+        }
+        offset = end;
+        // v156/v159 have a tagged exporter block immediately after table 19.
+        if version >= 156 && table_index == 19 {
+            let tag = read_u32_at(bytes, offset)?;
+            if tag != 0xab76_89dd {
+                return Err(format!("elements.data v{version}: expected exporter tag 0xab7689dd after table 19, got 0x{tag:08x}"));
+            }
+            let len = read_u32_at(bytes, offset + 4)? as usize;
+            offset = offset.checked_add(8).and_then(|v| v.checked_add(len))
+                .and_then(|v| v.checked_add(4))
+                .ok_or("elements exporter block size overflow")?;
+            if offset > bytes.len() { return Err("elements.data exporter block is truncated".into()); }
+        }
+    }
+    Ok((version, models))
+}
+
+fn model_fingerprint(model: &str) -> u64 {
     let normalized = model.replace('\\', "/").to_ascii_lowercase();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in normalized.bytes() {
