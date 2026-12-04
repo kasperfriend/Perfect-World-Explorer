@@ -12166,12 +12166,9 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     if let Ok(hwnd) = window_hwnd(&window) {
                                         crate::windows_setup::set_child_window_z_order(hwnd as usize, true);
                                     }
-                                    // The renderer now owns the visible surface;
-                                    // release the loading image child only after
-                                    // the swapchain has produced a complete frame.
-                                                                        // Ask the loading child to close, but do not join its UI thread inside
-                                    // this event-loop callback. The captured handle is released when the
-                                    // renderer event loop exits.
+                                    // Once a complete frame is visible, stop the loading child
+                                    // asynchronously. Its handle remains captured until the event
+                                    // loop exits, so this callback never waits for another UI thread.
                                     if !loading_stop_requested {
                                         if let Some(loading) = loading.as_ref() {
                                             loading.request_stop();
