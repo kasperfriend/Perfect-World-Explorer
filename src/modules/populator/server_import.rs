@@ -45,6 +45,7 @@ pub struct MapImport {
     pub inactive_areas: usize,
     pub spawns: Vec<ImportedSpawn>,
     pub missing_paths: Vec<i32>,
+    pub routes: HashMap<i32, Vec<[f32; 3]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -435,9 +436,8 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Read a converted map file. Exact length checks reject truncated, corrupt,
-/// or incompatible files rather than shifting subsequent fields.
-pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>), String> {
+/// A converted dataset file, including decoded route point lists.
+pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Vec<[f32; 3]>>), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut r = Reader::new(&bytes);
     if r.take(8)? != DATA_MAGIC { return Err(format!("{} is not a Populator placement file", path.display())); }
@@ -445,8 +445,8 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>), String> {
     let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
     if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
     const RECORD_SIZE: usize = 4 + 12*4 + 4*10 + 1 + 4*2;
-    let expected = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
-    if expected != bytes.len() { return Err(format!("{} has {} bytes; expected {expected}", path.display(), bytes.len())); }
+    let expected_min = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
+    if expected_min > bytes.len() { return Err(format!("{} is truncated: needs at least {expected_min} bytes", path.display())); }
     let mut spawns = Vec::with_capacity(count);
     for _ in 0..count {
         let template_id = r.u32()?;
@@ -472,8 +472,23 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>), String> {
         }
         spawns.push(ImportedSpawn { template_id, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
     }
+    let route_count = checked_count(r.i32()?, "converted route", MAX_AREAS)?;
+    let mut routes = HashMap::with_capacity(route_count);
+    for _ in 0..route_count {
+        let id = r.i32()?;
+        let points = checked_count(r.i32()?, "converted route point", MAX_OUTPUT_SPAWNS)?;
+        if points > 0 {
+            let mut route = Vec::with_capacity(points);
+            for _ in 0..points {
+                let point = r.vec3()?;
+                if !point.iter().all(|v| v.is_finite()) { return Err(format!("{} contains a non-finite route point", path.display())); }
+                route.push(point);
+            }
+            if routes.insert(id, route).is_some() { return Err(format!("{} contains duplicate route id {id}", path.display())); }
+        }
+    }
     if r.remaining() != 0 { return Err(format!("{} has trailing data", path.display())); }
-    Ok((version, spawns))
+    Ok((version, spawns, routes))
 }
 
 #[cfg(test)]
