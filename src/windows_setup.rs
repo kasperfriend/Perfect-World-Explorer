@@ -742,16 +742,20 @@ pub fn host_window_is_foreground(handle: usize) -> bool {
 /// backend checks GetActiveWindow against its child HWND, which cannot succeed
 /// for this host/child arrangement; ClipCursor must target the actual host.
 pub fn set_host_cursor_clip(handle: usize, clipped: bool) -> Result<(), String> {
-    if !host_window_exists(handle) {
-        return Err("The viewer host window is no longer available".into());
-    }
     unsafe {
+        // Always release the desktop clip, even if the host was just destroyed.
         if !clipped {
             return if ClipCursor(std::ptr::null()) != 0 {
                 Ok(())
             } else {
-                Err(format!("Could not release mouse confinement: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "Could not release mouse confinement: {}",
+                    std::io::Error::last_os_error()
+                ))
             };
+        }
+        if !host_window_exists(handle) {
+            return Err("The viewer host window is no longer available".into());
         }
         let hwnd = handle as Hwnd;
         if GetForegroundWindow() != hwnd {
@@ -759,14 +763,26 @@ pub fn set_host_cursor_clip(handle: usize, clipped: bool) -> Result<(), String> 
         }
         let mut rect = WindowRect::default();
         if GetClientRect(hwnd, &mut rect) == 0 {
-            return Err(format!("Could not read viewer client area: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "Could not read viewer client area: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        let mut top_left = Point { x: rect.left, y: rect.top };
-        let mut bottom_right = Point { x: rect.right, y: rect.bottom };
+        let mut top_left = Point {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = Point {
+            x: rect.right,
+            y: rect.bottom,
+        };
         if ClientToScreen(hwnd, &mut top_left) == 0
             || ClientToScreen(hwnd, &mut bottom_right) == 0
         {
-            return Err(format!("Could not map viewer client area to screen: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "Could not map viewer client area to screen: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         rect = WindowRect {
             left: top_left.x,
@@ -775,7 +791,10 @@ pub fn set_host_cursor_clip(handle: usize, clipped: bool) -> Result<(), String> 
             bottom: bottom_right.y,
         };
         if ClipCursor(&rect) == 0 {
-            Err(format!("Could not confine the mouse to the viewer: {}", std::io::Error::last_os_error()))
+            Err(format!(
+                "Could not confine the mouse to the viewer: {}",
+                std::io::Error::last_os_error()
+            ))
         } else {
             Ok(())
         }
@@ -1165,9 +1184,8 @@ fn paint_loading_art(dc: *mut c_void, art: &LoadingArt) {
 
 /// Blit only `top..bottom` of the artwork.
 ///
-/// The picture is a top-down DIB, so a row slice of the source maps one-to-one
-/// onto the destination rows; `StretchDIBits` is given the sub-rectangle so a
-/// bar-only repaint does not re-upload a full-screen bitmap.
+/// During an active resize the previous completed bitmap is stretched to the
+/// current client size. The final cover crop is rebuilt once the size settles.
 fn paint_loading_art_band(
     dc: *mut c_void,
     art: &LoadingArt,
@@ -1537,7 +1555,9 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
                 band_bottom = height as i32;
             }
             match state.art.as_ref() {
-                Some(art) => paint_loading_art_band(target, art, band_top, band_bottom, width, height),
+                Some(art) => {
+                    paint_loading_art_band(target, art, band_top, band_bottom, width, height)
+                }
                 None => launcher_ui::fill_rect(
                     target,
                     0,
