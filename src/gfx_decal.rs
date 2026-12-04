@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn root_2d_render_disables_static_decal_depth_testing() {
         let root = Root::parse(
-            &sample().replace("ShakeCam: 0", "ShakeCam: 0\\n2DRender: 1\\n2DBackLayer: 0"),
+            &sample().replace("MOXTVersion: 33", "MOXTVersion: 55").replace("ShakeCam: 0", "ShakeCam: 0\n2DRender: 1\n2DBackLayer: 0"),
         )
         .unwrap();
         let quad = root.quads(Mat4::IDENTITY, 1., 1.).unwrap().remove(0);
@@ -633,7 +633,7 @@ mod tests {
         let version_79 = sample()
             .replace("MOXTVersion: 33", "MOXTVersion: 79")
             .replace("ZEnable: 0", "ZEnable: 1")
-            .replace("ShakeCam: 0", "ShakeCam: 0\\n2DRender: 1\\n2DBackLayer: 0");
+            .replace("ShakeCam: 0", "ShakeCam: 0\n2DRender: 1\n2DBackLayer: 0");
         let root = Root::parse(&version_79).unwrap();
         let quad = root.quads(Mat4::IDENTITY, 1., 1.).unwrap().remove(0);
         assert!(!quad.depth_test, "2DRender overrides authored ZEnable");
