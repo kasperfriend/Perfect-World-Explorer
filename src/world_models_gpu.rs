@@ -1664,7 +1664,9 @@ impl World {
         delta_ms: u32,
         advance: bool,
     ) {
-        self.update_pass_inner(device, queue, frame, center, lights, night, delta_ms, advance, None);
+        self.update_pass_inner(
+            device, queue, frame, center, lights, night, delta_ms, advance, None,
+        );
     }
 
     /// Production renderer path: skin vertices in compute passes recorded before
