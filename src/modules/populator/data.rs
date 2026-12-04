@@ -285,10 +285,15 @@ impl Population {
         release_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let mut population = Self::open(element)?;
-        let Some(release_dir) = release_dir else { return Ok(population); };
-        let map_id = map_dir.file_name().and_then(|name| name.to_str())
+        let Some(release_dir) = release_dir else {
+            return Ok(population);
+        };
+        let map_id = map_dir
+            .file_name()
+            .and_then(|name| name.to_str())
             .ok_or_else(|| format!("cannot determine map id from {}", map_dir.display()))?;
-        let Some(placement_file) = super::server_import::converted_map_file(release_dir, map_id) else {
+        let Some(placement_file) = super::server_import::converted_map_file(release_dir, map_id)
+        else {
             population.mob_placement = format!(
                 "Selected placement release has no converted map {}; client placements remain active.",
                 map_id
@@ -300,7 +305,8 @@ impl Population {
             .map_err(|error| format!("{}: {error}", elements_path.display()))?;
         let catalog = Catalog::parse_v27(&bytes)
             .map_err(|error| format!("{}: {error}", elements_path.display()))?;
-        let (npcgen_version, imported, imported_routes) = super::server_import::read_map(&placement_file)?;
+        let (npcgen_version, imported, imported_routes) =
+            super::server_import::read_map(&placement_file)?;
         let mut route_indices = std::collections::HashMap::<(i32, i32), usize>::new();
         let mut unresolved = 0usize;
         let mut server_npc_placements = 0usize;
@@ -310,10 +316,14 @@ impl Population {
         let mut matched_client_spawns = std::collections::HashSet::new();
         for record in imported {
             let template = if record.template_id >= 10_000 {
-                catalog.npc(record.template_id).filter(|item| item.is_spawnable())
+                catalog
+                    .npc(record.template_id)
+                    .filter(|item| item.is_spawnable())
                     .map(|item| (TemplateKind::Npc, item.name.clone(), item.model.clone()))
             } else {
-                catalog.monster(record.template_id).filter(|item| item.is_spawnable())
+                catalog
+                    .monster(record.template_id)
+                    .filter(|item| item.is_spawnable())
                     .map(|item| (TemplateKind::Monster, item.name.clone(), item.model.clone()))
             };
             let Some((kind, name, model)) = template else {
@@ -338,12 +348,19 @@ impl Population {
                     }
                     if points.len() >= 2 {
                         let looping = record.path_loop != 0;
-                        let waypoints = points.into_iter().map(|position| Waypoint {
-                            position,
-                            wait: 0.0,
-                        }).collect();
+                        let waypoints = points
+                            .into_iter()
+                            .map(|position| Waypoint {
+                                position,
+                                wait: 0.0,
+                            })
+                            .collect();
                         let index = population.routes.len();
-                        population.routes.push(Route { waypoints, speed: 8.0, looping });
+                        population.routes.push(Route {
+                            waypoints,
+                            speed: 8.0,
+                            looping,
+                        });
                         route_indices.insert(key, index);
                         Some(index)
                     } else {
@@ -360,8 +377,16 @@ impl Population {
                 TemplateKind::Monster => server_monster_placements += 1,
             }
             let matched_client = if kind == TemplateKind::Npc {
-                let radius = record.area_extents[0].abs().hypot(record.area_extents[2].abs()) * 0.5 + 2.0;
-                population.spawns.iter().take(client_spawn_count).enumerate()
+                let radius = record.area_extents[0]
+                    .abs()
+                    .hypot(record.area_extents[2].abs())
+                    * 0.5
+                    + 2.0;
+                population
+                    .spawns
+                    .iter()
+                    .take(client_spawn_count)
+                    .enumerate()
                     .filter(|(index, spawn)| {
                         !matched_client_spawns.contains(index)
                             && spawn.kind == TemplateKind::Npc
@@ -410,7 +435,10 @@ impl Population {
         population.server_unresolved_templates = unresolved;
         population.provenance.push(format!(
             "{}: npcgen format v{}, {} placements joined, {} unresolved templates",
-            placement_file.display(), npcgen_version, appended, unresolved
+            placement_file.display(),
+            npcgen_version,
+            appended,
+            unresolved
         ));
         population.mob_placement = format!(
             "Server placements from selected release: {} NPC/monster instances loaded; {} templates could not be matched to this client. Patrol routes are decoded from path.sev and attached where the referenced curve exists.",
