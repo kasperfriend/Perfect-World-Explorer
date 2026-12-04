@@ -40,7 +40,11 @@ impl Designer {
         let mut available = Vec::new();
         for class in Class::ALL {
             for gender in Gender::ALL {
-                if class.allows(gender) && !assets.body_variants(class, gender).is_empty() {
+                if class.allows(gender)
+                    && assets.contains(&class.body_model(gender))
+                    && assets.contains(&class.default_ini(gender))
+                    && !assets.body_variants(class, gender).is_empty()
+                {
                     available.push((class, gender));
                 }
             }
@@ -114,6 +118,9 @@ impl Designer {
     /// rebuild request, and the Walker applies it to its current character.
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, assets: &mut Assets) -> Option<CharacterDesign> {
         ui.heading("Character Designer");
+        if let Some(warning) = &assets.catalog_warning {
+            ui.colored_label(egui::Color32::YELLOW, warning);
+        }
         let available = Self::available_characters(assets);
         if available.is_empty() {
             ui.colored_label(
