@@ -1066,6 +1066,8 @@ struct ElementContext<'a> {
     /// the half of that product the local frame has not accounted for.
     keypoint_direction: Quat,
     view: &'a View,
+    /// Root-level `2DRender` forces Z testing off in `A3DGFXEx::Set2DRender`.
+    root_render_2d: bool,
     common: &'a Common,
     version: u32,
     /// Sampled keypoint colour after the controllers.
@@ -2085,6 +2087,7 @@ impl Player {
                 dt_s,
                 play_speed,
                 version,
+                self.root.render_2d,
                 view,
                 parent,
                 color_scale,
@@ -2250,6 +2253,7 @@ fn advance_element(
     dt_s: f32,
     play_speed: f32,
     version: u32,
+    root_render_2d: bool,
     view: &View,
     base: Mat4,
     color_scale: f32,
@@ -2372,6 +2376,7 @@ fn advance_element(
         spin: direction,
         keypoint_direction: sampled.direction,
         view,
+        root_render_2d,
         common: &element.common,
         version,
         color: apply_color_offset(color, &runtime.state.color_offset),
@@ -3687,8 +3692,8 @@ fn apply_uv_flips(uv: &mut [[f32; 2]; 4], common: &Common) {
 
 /// The static decal path proved this gate: before version 76 the client always
 /// depth tests, from 76 on `ZEnable` decides.
-fn depth_test(common: &Common, version: u32) -> bool {
-    version < 76 || common.depth_test
+fn depth_test(common: &Common, version: u32, root_render_2d: bool) -> bool {
+    !root_render_2d && (version < 76 || common.depth_test)
 }
 
 /// The `Warp: 1` gate every card and strip class passes through.
@@ -3763,7 +3768,7 @@ fn push_quad(
         texture: texture.to_string(),
         source_blend: context.common.source_blend,
         destination_blend: context.common.destination_blend,
-        depth_test: depth_test(context.common, context.version),
+        depth_test: depth_test(context.common, context.version, context.root_render_2d),
         layer: context.common.render_layer,
         priority: context.common.priority,
         tile: context.common.tile_mode != 0,
@@ -4918,7 +4923,7 @@ fn emit_model(
             texture: mesh.texture.clone(),
             source_blend: context.common.source_blend,
             destination_blend: context.common.destination_blend,
-            depth_test: depth_test(context.common, context.version),
+            depth_test: depth_test(context.common, context.version, context.root_render_2d),
             layer: context.common.render_layer,
             priority: context.common.priority,
             // A model slot is not a `m_bTileMode` card slot; its texture stages
@@ -9558,6 +9563,7 @@ mod tests {
             spin: Quat::IDENTITY,
             keypoint_direction: Quat::IDENTITY,
             view,
+            root_render_2d: false,
             common,
             version: 37,
             color: u32::MAX,
@@ -12468,16 +12474,18 @@ mod tests {
         let mut common = Common::default();
         common.depth_test = false;
         assert!(
-            depth_test(&common, 24),
+            depth_test(&common, 24, false),
             "the oldest accepted root is forced"
         );
-        assert!(depth_test(&common, 37));
-        assert!(depth_test(&common, 75), "one below the boundary is forced");
-        assert!(!depth_test(&common, 76), "at 76 the authored value decides");
-        assert!(!depth_test(&common, 79));
+        assert!(depth_test(&common, 37, false));
+        assert!(depth_test(&common, 75, false), "one below the boundary is forced");
+        assert!(!depth_test(&common, 76, false), "at 76 the authored value decides");
+        assert!(!depth_test(&common, 79, false));
         common.depth_test = true;
-        assert!(depth_test(&common, 79));
-        assert!(depth_test(&common, 37));
+        assert!(depth_test(&common, 79, false));
+        assert!(depth_test(&common, 37, false));
+        assert!(!depth_test(&common, 24, true), "2DRender overrides the old-version force-on rule");
+        assert!(!depth_test(&common, 79, true), "2DRender overrides authored ZEnable");
     }
 
     /// A child that names its own parent must not recurse: the depth cap and the
