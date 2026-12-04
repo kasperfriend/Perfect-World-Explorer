@@ -9696,7 +9696,7 @@ pub fn run(
                     }
                     music.update(settings.music_enabled,settings.music_volume,camera.pos.x,camera.pos.z);
                     ambience.update(settings.ambience_enabled,settings.sound_volume,camera.pos.x,camera.pos.z,crate::environment::daylight(settings.time_of_day)<0.5);
-                    world_audio.update(settings.effects_enabled,settings.effects_volume,camera.pos.to_array(),camera.yaw,crate::environment::night_factor(settings.time_of_day));
+                    world_audio.update(settings.effects_enabled,settings.effects_volume,camera.view_position().to_array(),camera.yaw,crate::environment::night_factor(settings.time_of_day));
                     if zone_check.elapsed()>=std::time::Duration::from_millis(350){
                         zone_check=Instant::now();let zone=ui_zones.as_ref().and_then(|z|z.find(camera.pos.x,camera.pos.z));
                         if (!zone_initialized || zone!=last_zone) && settings.show_zone_entry {if let Some(i)=zone {if let Some(db)=&ui_zones {let name=crate::world_place_names::english(db.zones[i].name.trim());if !name.is_empty(){zone_banner=Some((name.to_string(),Instant::now()));}}}}
