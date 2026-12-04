@@ -112,7 +112,7 @@ fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
                 if parts.len() != 5 {
                     return Err(format!("bad layout header at schema line {}", line_number + 1));
                 }
-                if parse_number(parts[1], line_number)? != version {
+                if parse_number::<u32>(parts[1], line_number)? != version {
                     continue;
                 }
                 current = Some(Layout {
