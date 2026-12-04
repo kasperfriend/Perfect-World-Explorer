@@ -3034,9 +3034,9 @@ mod tests {
         assert!(shader.contains("let top_crossing = (fog.fog.y - fog.eye.y) / ray_dir.y;"));
         assert!(shader.contains("max_distance = min(max_distance, max(top_crossing, 0.0));"));
         assert!(shader.contains("start_distance = max(start_distance, max(top_crossing, 0.0));"));
-        assert!(shader.contains("let adaptive_steps = u32(ceil(path_length / 128.0));"));
+        assert!(shader.contains("let adaptive_steps = u32(ceil(path_length / 32.0));"));
         assert!(
-            shader.contains("let steps = min(max(adaptive_steps, 6u), max(fog.quality.y, 1u));")
+            shader.contains("let steps = min(max(adaptive_steps, 8u), max(fog.quality.y, 1u));")
         );
         let temporal_start = shader
             .split("fn temporal_fog(")
@@ -3059,7 +3059,7 @@ mod tests {
             .nth(1)
             .expect("temporal accumulation shader");
         assert!(temporal.contains("if fog_history_enabled {"));
-        assert!(temporal.contains("if shaft_history_enabled {"));
+        assert!(temporal.contains("if shaft_history_for_pixel {"));
         assert!(temporal.contains("textureLoad(raw_fog, tap, 0)"));
         assert!(temporal.contains("textureLoad(raw_shafts, tap, 0)"));
     }
