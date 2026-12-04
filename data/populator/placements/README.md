@@ -26,8 +26,8 @@ validated v27 layout), reads every map-local `npcgen.data` and matching
 activation, route references and file boundaries, then writes only the compact
 converted placement/route records. It fingerprints each server template's
 model path and refuses to render a placement when the selected client's
-same-ID template points at a different model. It does not copy server archives or proprietary game
-assets into the application. NPC and monster templates are resolved against
+same-ID template points at a different model. It does not copy server
+archives or proprietary game assets into the application. NPC and monster templates are resolved against
 the currently selected client's own `elements.data` at runtime.
 
 The selected release is remembered in `data/populator/selected_release.txt`.
