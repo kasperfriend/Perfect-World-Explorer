@@ -89,3 +89,26 @@ impl Archive {
         })
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::Archive;
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn optional_archive_reads_loose_client_assets_and_rejects_parent_paths() {
+        let root = std::env::temp_dir().join(format!("pw-walker-loose-{}", std::process::id()));
+        let asset = root.join("models/players/test.ski");
+        fs::create_dir_all(asset.parent().unwrap()).unwrap();
+        fs::write(&asset, b"loose asset").unwrap();
+
+        let mut archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
+        assert!(archive.contains("models/players/test.ski"));
+        assert_eq!(archive.read("models/players/test.ski").unwrap(), b"loose asset");
+        assert!(!archive.contains("../outside.ski"));
+        assert!(archive.read("../outside.ski").is_err());
+
+        fs::remove_dir_all(PathBuf::from(root)).unwrap();
+    }
+}
