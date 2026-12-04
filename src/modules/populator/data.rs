@@ -315,7 +315,7 @@ impl Population {
                 } else if let Some(points) = imported_routes.get(&record.path_id) {
                     let mut points = points.clone();
                     if record.path_loop == 1 && points.len() > 2 {
-                        let reverse: Vec<_> = points.iter().rev().skip(1).skip(1).copied().collect();
+                        let reverse: Vec<_> = points.iter().rev().skip(1).copied().collect();
                         points.extend(reverse);
                     }
                     if points.len() >= 2 {
