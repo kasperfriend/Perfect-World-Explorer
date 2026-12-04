@@ -729,12 +729,12 @@ pub struct Posed {
 fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
     use Class::*;
     let weapon = match class {
-        Blademaster => 2097,                  // Wooden Sword
-        Barbarian => 2258,                    // Splintered Club
-        Archer => 2250,                       // Wooden Bow
-        Assassin => 26331,                    // Bonerazor (Assassin-only record)
-        Psychic => 26332,                     // Lesser Soulsphere (Psychic-only record)
-        Wizard | Venomancer | Cleric => 2251, // Wand
+        Blademaster => 2097,                             // Wooden Sword
+        Barbarian => 2258,                               // Splintered Club
+        Archer => 2250,                                  // Wooden Bow
+        Assassin => 26331,                               // Bonerazor (Assassin-only record)
+        Psychic => 26332,                                // Lesser Soulsphere (Psychic-only record)
+        Wizard | Venomancer | Cleric => 2251,            // Wand
         Seeker | Mystic | Duskblade | Stormbringer => 0, // No decoded item catalogue for these client revisions.
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
@@ -1505,7 +1505,12 @@ mod tests {
             assert_ne!(weapon, 0, "{} weapon", class.name());
             assert!(armor.iter().all(|id| *id != 0), "{} armor", class.name());
         }
-        for class in [Class::Seeker, Class::Mystic, Class::Duskblade, Class::Stormbringer] {
+        for class in [
+            Class::Seeker,
+            Class::Mystic,
+            Class::Duskblade,
+            Class::Stormbringer,
+        ] {
             assert_eq!(starter_loadout(class), (0, [0; 4]));
         }
         assert_eq!(starter_loadout(Class::Assassin).0, 26331);
