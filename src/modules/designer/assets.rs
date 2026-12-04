@@ -20,24 +20,64 @@ pub struct Assets {
     pub textures: Archive,
     pub gfx: Archive,
     pub catalog: Catalog,
+    pub catalog_warning: Option<String>,
     pub bounds: SliderBounds,
 }
 impl Assets {
     pub fn open(element: &Path) -> Result<Self, String> {
         let models = Archive::open(element)?;
-        let facedata = Archive::open_archive(&element.join("facedata.pck"))?;
-        let configs = Archive::open_archive(&element.join("configs.pck"))?;
-        let textures = Archive::open_archive(&element.join("textures.pck"))?;
-        let gfx = Archive::open_archive(&element.join("gfx.pck"))?;
+        let facedata = Archive::open_optional(&element.join("facedata.pck"), element)?;
+        let configs = Archive::open_optional(&element.join("configs.pck"), element)?;
+        let textures = Archive::open_optional(&element.join("textures.pck"), element)?;
+        let gfx = Archive::open_optional(&element.join("gfx.pck"), element)?;
         let elements_path = element.join("data/elements.data");
-        let elements = fs::read(&elements_path)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
-        let catalog = Catalog::parse_v27(&elements)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let (catalog, catalog_warning) = match fs::read(&elements_path) {
+            Ok(elements) => match Catalog::parse(&elements) {
+                Ok(catalog) => (catalog, None),
+                Err(error) => (
+                    Catalog::default(),
+                    Some(format!(
+                        "{error}; Walker will use files present in this client and omit catalogue-only equipment"
+                    )),
+                ),
+            },
+            Err(error) => (
+                Catalog::default(),
+                Some(format!(
+                    "{} could not be read ({error}); Walker will use files present in this client and omit catalogue-only equipment",
+                    elements_path.display()
+                )),
+            ),
+        };
         let mut facedata = facedata;
+        let mut warnings = Vec::new();
+        for archive in [
+            "models.pck",
+            "facedata.pck",
+            "configs.pck",
+            "textures.pck",
+            "gfx.pck",
+        ] {
+            if !element.join(archive).is_file() {
+                warnings.push(format!("{archive} is absent; Walker will use available loose files and disable features that need missing assets"));
+            }
+        }
+        if let Some(warning) = catalog_warning {
+            warnings.insert(0, warning);
+        }
         let bounds_path = "facedata/整容卷/普通整容卷限制参数.ini";
-        let bounds = SliderBounds::parse(&facedata.read(bounds_path)?)
+        let bounds_bytes = match facedata.read(bounds_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warnings.push(format!(
+                    "{bounds_path} unavailable ({error}); using default slider bounds"
+                ));
+                Vec::new()
+            }
+        };
+        let bounds = SliderBounds::parse(&bounds_bytes)
             .map_err(|error| format!("{bounds_path}: {error}"))?;
+        let catalog_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         Ok(Self {
             element: element.to_owned(),
             models,
@@ -46,6 +86,7 @@ impl Assets {
             textures,
             gfx,
             catalog,
+            catalog_warning,
             bounds,
         })
     }

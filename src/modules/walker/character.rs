@@ -729,18 +729,20 @@ pub struct Posed {
 fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
     use Class::*;
     let weapon = match class {
-        Blademaster => 2097,                  // Wooden Sword
-        Barbarian => 2258,                    // Splintered Club
-        Archer => 2250,                       // Wooden Bow
-        Assassin => 26331,                    // Bonerazor (Assassin-only record)
-        Psychic => 26332,                     // Lesser Soulsphere (Psychic-only record)
-        Wizard | Venomancer | Cleric => 2251, // Wand
+        Blademaster => 2097,                             // Wooden Sword
+        Barbarian => 2258,                               // Splintered Club
+        Archer => 2250,                                  // Wooden Bow
+        Assassin => 26331,                               // Bonerazor (Assassin-only record)
+        Psychic => 26332,                                // Lesser Soulsphere (Psychic-only record)
+        Wizard | Venomancer | Cleric => 2251,            // Wand
+        Seeker | Mystic | Duskblade | Stormbringer => 0, // No decoded item catalogue for these client revisions.
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
         Blademaster | Barbarian => [8451, 8535, 8456, 8459],
         Archer | Assassin => [8453, 8536, 8457, 8460],
         Wizard | Psychic | Venomancer | Cleric => [8455, 8537, 8458, 8461],
+        Seeker | Mystic | Duskblade | Stormbringer => [0; 4],
     };
     (weapon, armor)
 }
@@ -753,25 +755,28 @@ pub(super) fn starter_design(
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
+    let mut design = assets.default_design(class, gender)?;
     let (weapon, armor) = starter_loadout(class);
-    let weapon_record = assets
-        .catalog
-        .weapon(weapon)
-        .ok_or_else(|| format!("starter weapon {weapon} is absent from elements.data"))?;
+    let Some(weapon_record) = assets.catalog.weapon(weapon) else {
+        // No item table for this client revision: preserve its own default INI
+        // and use the class's native default armor skins without fake item IDs.
+        for slot in [
+            ArmorSlot::Upper,
+            ArmorSlot::Wrist,
+            ArmorSlot::Lower,
+            ArmorSlot::Foot,
+        ] {
+            design.equipment.set_native_default_armor(slot, true);
+        }
+        return Ok(design);
+    };
     if weapon_record.item_level != 0
         || weapon_record.required_level != 1
         || weapon_record.class_mask & class.bit() == 0
     {
-        return Err(format!(
-            "starter weapon {weapon} is not an allowed level-1, item-level-0 weapon for {}",
-            class.name()
-        ));
+        return Ok(design);
     }
-
-    let mut design = assets.default_design(class, gender)?;
-    design.equipment.weapon = weapon;
-    design.equipment.fashion_mode = false;
-    for (slot, id) in [
+    let armor_items: Option<Vec<_>> = [
         ArmorSlot::Upper,
         ArmorSlot::Wrist,
         ArmorSlot::Lower,
@@ -779,23 +784,39 @@ pub(super) fn starter_design(
     ]
     .into_iter()
     .zip(armor)
-    {
-        let item = assets
-            .catalog
-            .armor_item(id)
-            .ok_or_else(|| format!("starter armor {id} is absent from elements.data"))?;
-        if item.slot != slot
-            || item.required_level != 1
-            || item.item_level != 0
-            || item.class_mask & class.bit() == 0
-        {
-            return Err(format!(
-                "starter armor {id} is not allowed level-1 {} armor for {}",
-                slot.name(),
-                class.name()
-            ));
+    .map(|(slot, id)| {
+        assets.catalog.armor_item(id).filter(|item| {
+            item.slot == slot
+                && item.required_level == 1
+                && item.item_level == 0
+                && item.class_mask & class.bit() != 0
+        })
+    })
+    .collect();
+    let Some(armor_items) = armor_items else {
+        for slot in [
+            ArmorSlot::Upper,
+            ArmorSlot::Wrist,
+            ArmorSlot::Lower,
+            ArmorSlot::Foot,
+        ] {
+            design.equipment.set_native_default_armor(slot, true);
         }
-        design.equipment.set_armor(slot, id);
+        return Ok(design);
+    };
+
+    design.equipment.weapon = weapon;
+    design.equipment.fashion_mode = false;
+    for (slot, item) in [
+        ArmorSlot::Upper,
+        ArmorSlot::Wrist,
+        ArmorSlot::Lower,
+        ArmorSlot::Foot,
+    ]
+    .into_iter()
+    .zip(armor_items)
+    {
+        design.equipment.set_armor(slot, item.id);
         design.equipment.set_native_default_armor(slot, false);
     }
     Ok(design)
@@ -1479,10 +1500,18 @@ mod tests {
 
     #[test]
     fn starter_loadout_is_nonzero_and_uses_class_specific_authentic_records() {
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             let (weapon, armor) = starter_loadout(class);
             assert_ne!(weapon, 0, "{} weapon", class.name());
             assert!(armor.iter().all(|id| *id != 0), "{} armor", class.name());
+        }
+        for class in [
+            Class::Seeker,
+            Class::Mystic,
+            Class::Duskblade,
+            Class::Stormbringer,
+        ] {
+            assert_eq!(starter_loadout(class), (0, [0; 4]));
         }
         assert_eq!(starter_loadout(Class::Assassin).0, 26331);
         assert_eq!(starter_loadout(Class::Psychic).0, 26332);
@@ -1499,7 +1528,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut count = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;

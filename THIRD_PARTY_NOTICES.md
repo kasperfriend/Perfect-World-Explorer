@@ -251,3 +251,24 @@ print exactly which names were found):
 - The game client, its DLLs, archives, extracted assets and derived caches
   are **not** included in, or redistributable as part of, this project.
 - `Modules/Walker` and `Modules/Populator` are part of this project (GPL-2.0).
+
+
+## Perfect World elements.data layout metadata
+
+The v7, v156 and v159 table sizes and selected field offsets in
+`src/modules/designer/elements_layout.rs` are adapted from the independently
+validated layouts in `mur1ll0/pw-universal-server`.
+
+- Copyright: Copyright (c) 2026 Murillo Andre Maleski
+- License: MIT
+- License text: `licenses/pw-universal-server-MIT.txt`
+
+The Walker-specific parser implementation is original to this repository.
+
+## DataTranslator layout metadata
+
+The compact `elements.data` schemas in `src/modules/designer/elements_layouts*.tsv` are derived from the configuration files in [Kn1fe/DataTranslator](https://github.com/Kn1fe/DataTranslator), distributed under the Apache License, Version 2.0.
+
+The imported metadata is limited to table order, per-table skip lengths, record sizes, and the offsets/types of fields consumed by Walker. The Rust parser in this repository is independently implemented; DataTranslator source code is not copied.
+
+The full Apache-2.0 license is included at `licenses/DataTranslator-APACHE-2.0.txt`.
