@@ -577,6 +577,17 @@ fn slug(label: &str) -> String {
         .trim_matches('-')
         .to_string()
 }
+fn user_populator_root() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    base.or_else(|| std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join("PerfectWorldExplorer/Populator")
+}
+
 fn directory_is_writable(path: &Path) -> bool {
     if fs::create_dir_all(path).is_err() { return false; }
     let probe = path.join(format!(".pwe-write-test-{}", std::process::id()));
@@ -596,14 +607,7 @@ fn directory_is_writable(path: &Path) -> bool {
 pub fn placement_store_root() -> PathBuf {
     let bundled = bundled_placement_store_root();
     if directory_is_writable(&bundled) { return bundled; }
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    let base = base.or_else(|| std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    base.join("PerfectWorldExplorer/Populator/placements")
+    user_populator_root().join("placements")
 }
 
 /// Read-only datasets shipped alongside the application (or in the repository
@@ -632,15 +636,14 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn load_selected_release(output_root: &Path) -> String {
-    output_root.parent()
-        .and_then(|parent| fs::read_to_string(parent.join("selected_release.txt")).ok())
+pub fn load_selected_release(_output_root: &Path) -> String {
+    fs::read_to_string(user_populator_root().join("selected_release.txt"))
         .map(|value| value.trim().to_string())
         .unwrap_or_default()
 }
-pub fn save_selected_release(output_root: &Path, release: &str) -> Result<(), String> {
-    let Some(parent) = output_root.parent() else { return Err("placement data directory has no parent".into()); };
-    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+pub fn save_selected_release(_output_root: &Path, release: &str) -> Result<(), String> {
+    let parent = user_populator_root();
+    fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let path = parent.join("selected_release.txt");
     if release.trim().is_empty() {
         match fs::remove_file(&path) {
