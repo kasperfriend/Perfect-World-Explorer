@@ -1857,14 +1857,13 @@ mod reflection_tests {
         // 0x4b6270's 15 entries; the non-monotonic signs are important:
         // several ghosts sit on the far side of the sun, not in a uniform row
         // from the sun to the viewport centre.
-        let offsets = [
-            860.0, 100.0, 100.0, 40.0, 25.0, 20.0, 10.0, 4.0,
-            -2.5, -4.0, -4.4, -4.5, -6.2, -8.0, -9.0,
-        ];
-        assert_eq!(offsets[0], 860.0);
-        assert_eq!(offsets[7], 4.0);
-        assert_eq!(offsets[8], -2.5);
-        assert_eq!(offsets[14], -9.0);
+        assert!(SHADER.contains(
+            "if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}"
+        ));
+        assert!(SHADER.contains(
+            "if i==7 {return 4.0;} if i==8 {return -2.5;} if i==9 {return -4.0;}"
+        ));
+        assert!(SHADER.contains("if i==14 {return -9.0;}"));
         assert!(SHADER.contains("fn flare_offset(i:i32)->f32"));
         assert!(SHADER.contains("let c_pix = sun_pix + dir_pix * flare_offset(i);"));
         assert!(!SHADER.contains("let t = f32(i) * 0.1142857;"));
