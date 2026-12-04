@@ -577,8 +577,14 @@ impl Catalog {
     pub fn parse_v27(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = Cursor { bytes, pos: 0 };
         let version = cursor.u32()?;
-        if version != ELEMENTS_V27 {
+        if version >> 16 != 0x3000 {
             return Err(unsupported_layout(version));
+        }
+        if version != ELEMENTS_V27 {
+            return Err(format!(
+                "elements.data is v{}, not the v27 layout",
+                version & 0xffff
+            ));
         }
         let _timestamp = cursor.u32()?;
         let mut catalog = Self::default();
