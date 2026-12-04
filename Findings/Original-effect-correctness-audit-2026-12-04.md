@@ -4,7 +4,7 @@
 
 This audit is about reproducing the original Perfect World 1.4.2 client effect behaviour, not adding new visual effects or optimizing the renderer. It follows the effect path from the retail `.gfx` grammar through root/child ownership, per-element clocks and controllers, geometry generation, texture sampling, blend/depth/fog state, lighting publication and the final GPU pass.
 
-The audit started from `main` at `db8fa513ef36f63b841158fbca24d0d094e5f202`. Existing reverse-engineering reports and source comments were checked against the current implementation, especially:
+The audit branch was created from the repository's then-current `main` at `7cf9eebfc3cfec45fdb2fd277e54bc8f59a5fcbf`. Existing reverse-engineering reports and source comments were checked against the current implementation, especially:
 
 - `src/gfx_file.rs`: text container grammar, element/controller fields and version gates.
 - `src/gfx_player.rs`: root clocks, controller sampling, particle/beam/trail/decal geometry, UV animation and camera shake.
@@ -16,7 +16,7 @@ The historical corpus figures below are measurements recorded by the repository'
 
 ## Executive result
 
-The viewer has unusually broad GFX format and class coverage: the recorded retail census contains 5,459 roots, 31,034 element records and 76,519 controller records. All 21 element IDs found in that census are decoded, and all 13 controller types found there are parsed/dispatched. That is **format/class coverage, not full behavioural parity**.
+The viewer has unusually broad GFX format and class coverage: the recorded retail census contains 5,459 roots, 31,034 element records and 76,519 controller records. All 21 element IDs found in that census are decoded, and all 13 controller types found there are parsed/dispatched. That is **format/class coverage, not full behavioural parity**. The current player also consumes the average-generation fields (`IsAvgGen`, `AvgGenSeg`, `IsAvgGenSeq`) and the sprite `YawEffect` flag; older census notes that list these as wholly missing are stale relative to the current code.
 
 The earlier parity census measured 4,694 of 5,456 non-empty roots (86.0%) as having all visual keys at their client defaults. The remaining 762 roots are not all renderer defects: 43 were the grid class before its implementation, while the others carry one or more visual fields the player parses but does not yet consume. This 86.0% must not be presented as “86% of effects work correctly”; it says nothing about correct behaviour of fields that are consumed, root composition, host integration, or final GPU output.
 
@@ -28,7 +28,7 @@ These are not proposed changes. They are existing fixes that must be preserved d
 2. **Independent geometry and light loading.** A point-light parser error no longer causes the entire GFX owner and its sprites/particles/trails to disappear. The geometry half remains live and the light failure is reported separately.
 3. **Texture addressing and scrolling.** The effect path uses the GFX texture archive path and a repeating sampler. Clamping scrolling UVs was shown to freeze single-image waterfalls and stretch edge texels; that regression was reverted. `TileMode` is a distinct UV-window/scroll mode, not a reason to clamp the sampler.
 4. **Ring and grid geometry.** Element 140's default section count is 36 when `Sects: 0`; pitch changes the upper/lower radii rather than rotating the ring; grid elements spread one texture rectangle across their lattice rather than restarting the full image in every cell.
-5. **Ground-matched decals.** The sprite path has terrain draping support with the client's two-unit grid and four-cell cap; the remaining `YawEffect` and grid-class ground cases are separately identified below.
+5. **Ground-matched decals.** The sprite path has terrain draping support with the client's two-unit grid and four-cell cap, including the yaw-on-ground-normal path selected by `YawEffect`. Ground matching for the separate grid-decal class remains an open case.
 6. **Fractal/curve and particle corrections.** The history records fixes for element 190 segment direction/count, fractal strip UV orientation and half-width, controller 107 amplitude units, and the absent-`TexInterval` flipbook fallback. In particular, the centimetre conversion on controller 107 is intentional and must not be removed: the earlier retraction was disproven by a 708-unit out-of-bounds result.
 7. **Corpus-test visibility.** The current `corpus_root()` / `open_pack()` paths call `crate::pck::corpus_absent` when the staged data is missing. Corpus-dependent tests must be considered skipped when the retail data is absent, never counted as evidence of a pass.
 
@@ -40,17 +40,14 @@ The following fields are parsed but not fully applied by the runtime player. Cou
 |---|---|---:|---|
 | P1 | `DummyEle` | 399 roots affected (363 blocked by this alone) | Resolve the named basis/source element and apply the native dependency semantics. The current player has a regression test explicitly demonstrating that a dummy element is built but never drawn; do not simply draw it as an ordinary element. |
 | P1 | `ScaleNoOff` | 178 roots affected (169 alone) | The scale-channel gate is not applied to the affected keypoint/controller path. It must be recovered at the native channel-evaluation point; changing the final quad scale globally would affect unrelated elements. |
-| P1 | `IsAvgGenSeq` | 124 roots affected (83 alone) | Sequential generation for average-generated particles is not reproduced. This is emitter scheduling/generation behaviour, not just a geometry toggle. |
-| P2 | `IsAvgGen` / `AvgGenSeg` | 38 / 25 roots affected | The average-generation lattice path and its segment count are missing for the non-default population. |
 | P2 | `AlphaCmp` | 8 roots | Authored alpha comparison is not implemented. The exact comparison function and threshold semantics need native confirmation; do not substitute a guessed alpha cutoff. |
 | P2 | `StrokeAmp` | 7 roots | This affects the entire shipped element-151 lightning-bolt population. Its native amplitude law must be recovered before enabling a guessed width/offset multiplier. |
 | P2 | root `2DRender` | 2 roots | Root-level screen-space rendering is not represented by the current world-space pass. These roots need a separate 2D scheduling/projection path, not a world-space transform workaround. |
-| P2 | `YawEffect` on ground-matched sprites | 19 records | Ground-draped sheets do not yet apply the authored yaw-on-ground-normal behaviour. |
 | P2 | element-210 ground matching | 215 records in the older class census | The sprite drape implementation does not automatically implement the separate grid-decal class's ground handling. |
 
-### Host integration: camera shake is computed but not applied
+### Host integration: camera shake is applied to the render view
 
-The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. The host now consumes that aggregate once per frame through `Camera::view_matrix()`: the offset is applied to the view eye, while the persistent `Camera::pos` remains untouched. Raster, water, overlay and ray-tracing view matrices therefore share the same shaken camera transform without accumulating shake into movement, teleportation, audio position or world state.
+The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. The host now consumes that aggregate once per frame through `Camera::view_position()` and `Camera::view_matrix()`: the offset is applied to the effective render eye, while the persistent `Camera::pos` remains untouched. Raster, water, overlay and ray-tracing view matrices therefore share the same shaken camera transform without accumulating shake into movement, teleportation, audio position or world state. The ray-tracing eye, camera light, and grass eye also use the effective render position.
 
 This closes the known host-integration gap without changing the recovered noise law. The offset is refreshed after the module update and used by the next rendered view, because Walker advances its GFX player during rendering. The one-frame handoff is deliberate and avoids advancing effects twice or mutating the camera while secondary views are rendered.
 
@@ -69,18 +66,18 @@ Remaining verification work is a capture-driven comparison of the same retail ro
 
 ## Scope boundary and safe next steps
 
-This pass did not change runtime effect code. The open gaps above have different native semantics and are not safe to “fix” by applying generic multipliers, forcing every parsed field, or changing shared render state. The repository has previously had plausible-but-wrong changes to the sampler and controller-107 amplitude; both produced visible regressions and were later reverted. A correctness fix should land only with at least one of:
+This pass now includes one runtime integration fix: `ShakeCam` is applied through the shared camera view transform without mutating the persistent camera position. The remaining open gaps have different native semantics and are not safe to “fix” by applying generic multipliers, forcing every parsed field, or changing shared render state. The repository has previously had plausible-but-wrong changes to the sampler and controller-107 amplitude; both produced visible regressions and were later reverted. A correctness fix should land only with at least one of:
 
 - a recovered native call-site/field rule,
 - a retail-corpus measurement that distinguishes competing interpretations, or
 - a regression test that fails on the old implementation and passes on the proposed one.
 
-The remaining implementation order is: (1) implement the evidence-backed `YawEffect` and element-210 ground matching paths where existing terrain projection data is sufficient; (2) investigate and close any code-path defects in particle/ribbon/trail composition that have existing corpus assertions; (3) continue with `DummyEle`, `ScaleNoOff`, average-generation scheduling, `AlphaCmp`, `StrokeAmp` and root 2D rendering only when their native semantics are known. The remaining visual work must be checked against the 1.4.2 client with the same assets and scene/time settings.
+The current player already consumes average-generation fields and sprite `YawEffect`; these are removed from the open list. `MatchSurface` is also not counted as a defect: the ground-aligned frame already covers the observed sprite records. Remaining implementation work includes extending grounded projection to the separate grid-decal class only if its class-specific vertex rules can be established from existing source, and auditing particle/ribbon/trail composition against corpus assertions. `DummyEle`, `ScaleNoOff`, `AlphaCmp`, `StrokeAmp`, root 2D rendering, Warp distortion, particle ground snapping and effect-sound playback remain blocked by missing native behaviour or asset evidence. The remaining visual work must be checked against the 1.4.2 client with the same assets and scene/time settings.
 
 ## Validation status
 
-- Static source review: performed on the listed effect modules on `main`.
+- Static source review: performed on the listed effect modules on `main`, with the runtime fix applied on this branch.
 - Prior retail corpus counts: reused from the dated findings listed above; not regenerated in this environment.
-- Rust build/tests: not run in this environment; a local checkout and Rust toolchain are unavailable. A regression test for the camera transform is still required before considering this runtime fix verified.
+- Rust build/tests: not run in this environment; a local checkout and Rust toolchain are unavailable. A regression test now pins the view-position wiring and matrix arithmetic, but it still needs CI execution.
 - Original-client side-by-side captures: not run.
-- Runtime changes in this audit: `ShakeCam` is now wired from Walker through `Modules` into the shared camera view transform. Other unresolved field semantics remain unchanged.
+- Runtime changes in this audit: `ShakeCam` is wired from Walker through `Modules` into the shared camera view transform, including ray-tracing eye and camera-relative render consumers. Other unresolved field semantics remain unchanged.

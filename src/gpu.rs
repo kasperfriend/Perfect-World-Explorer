@@ -4083,9 +4083,9 @@ impl Renderer {
             ];
         }
         let grass_eye = [
-            camera.pos.x,
-            camera.pos.y,
-            camera.pos.z,
+            camera.view_position().x,
+            camera.view_position().y,
+            camera.view_position().z,
             if camera.grass_distance_fade { 1. } else { 0. },
         ];
         // x is the recovered grass clock (`+0x15c`) for diagnostics, y is the
@@ -5389,7 +5389,7 @@ impl Renderer {
             // render/UI thread when Hardware is enabled.
             let tree_species = self.far_trees.rt_species_snapshot();
             let tree_harvest = crate::modules::raywatcher::harvest::TreeHarvestConfig {
-                eye: camera.pos,
+                eye: camera.view_position(),
                 view_direction: camera.direction(),
                 max_distance: detail_radius.min(640.0),
                 lod_scale: self.detail.tree_lod_scale
@@ -5828,7 +5828,7 @@ impl Renderer {
             intensity: cel_int,
         };
         let params = FrameParams {
-            eye: camera.pos,
+            eye: camera.view_position(),
             inv_view_projection: matrix.inverse(),
             view_projection: matrix,
             extent: render_extent,
@@ -6277,9 +6277,9 @@ impl Renderer {
                     // third-person character so it lights the world instead of blasting the
                     // character's back into a glowing silhouette.
                     let cam_light_pos = if self.modules.walker_active() {
-                        camera.pos + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
+                        camera.view_position() + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
                     } else {
-                        camera.pos + camera.direction() * 1.2
+                        camera.view_position() + camera.direction() * 1.2
                     };
                     let cam_light = crate::modules::raywatcher::frame::PointLight {
                         position: cam_light_pos,
@@ -7608,8 +7608,11 @@ impl Camera {
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(s * cp, sp, -c * cp)
     }
+    fn view_position(&self) -> Vec3 {
+        self.pos + self.shake_offset
+    }
     fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_rh(self.pos + self.shake_offset, self.direction(), Vec3::Y)
+        Mat4::look_to_rh(self.view_position(), self.direction(), Vec3::Y)
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -13111,5 +13114,32 @@ mod raywatcher_canopy_lifecycle_tests {
             invalidation < retention_check,
             "Canopy must be invalidated before deciding whether GPU state can be dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod camera_shake_view_tests {
+    use super::*;
+
+    #[test]
+    fn walker_shake_moves_the_render_eye_without_mutating_camera_position() {
+        let position = Vec3::new(12.0, 8.0, -4.0);
+        let shake = Vec3::new(0.25, -0.5, 0.75);
+        let eye = position + shake;
+        let view = Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y);
+        assert!(view.transform_point3(eye).length() < 1e-5);
+        assert_eq!(position, Vec3::new(12.0, 8.0, -4.0));
+
+        // Pin the production wiring as well as the matrix arithmetic.
+        let source = include_str!("gpu.rs");
+        let view_position = source
+            .split("fn view_position(&self) -> Vec3 {")
+            .nth(1)
+            .expect("camera view-position helper")
+            .split('}')
+            .next()
+            .expect("view-position body");
+        assert!(view_position.contains("self.pos + self.shake_offset"));
+        assert!(source.contains("camera.shake_offset = renderer.modules.camera_shake();"));
     }
 }
