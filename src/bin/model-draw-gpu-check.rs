@@ -770,7 +770,7 @@ fn main() {
             bounds_min: [-2., -2., -1.5],
             bounds_max: [2., 2., 2.5],
             flags: 1,
-        }],
+        }].into(),
     };
     world.update(&device, &queue, opaque_dim, [13., 0., 0.], &lights, 0., 17);
     check(
