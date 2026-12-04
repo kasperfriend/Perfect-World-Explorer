@@ -239,11 +239,17 @@ impl Root {
             "FadeByDist",
             "ShakeCam",
             "NoChangeDir",
-            "2DRender",
             "2DBackLayer",
             "PhysExist",
         ] {
             zero_flag(&header, key)?;
+        }
+        let render_2d = one(&header, "2DRender")?
+            .map(|value| boolean("2DRender", value))
+            .transpose()?
+            .unwrap_or(false);
+        if version < 50 && render_2d {
+            return Err("2DRender is not available before GFX version 50".into());
         }
         let default_scale = optional_float(&header, "DedaultScale", 1.)?;
         let default_alpha = optional_float(&header, "DefaultAlpha", 1.)?;
@@ -258,7 +264,7 @@ impl Root {
                     "unsupported GFX element {id}; static renderer accepts only element 100"
                 ));
             }
-            decals.push(Decal::parse(version, &fields)?);
+            decals.push(Decal::parse(version, render_2d, &fields)?);
         }
         Ok(Self {
             default_scale,
@@ -315,7 +321,7 @@ impl Root {
 }
 
 impl Decal {
-    fn parse(version: u32, fields: &[(String, String)]) -> Result<Self, String> {
+    fn parse(version: u32, render_2d: bool, fields: &[(String, String)]) -> Result<Self, String> {
         let split = fields
             .iter()
             .position(|(key, _)| key == "KEYPOINTCOUNT")
@@ -403,7 +409,7 @@ impl Decal {
                 return Err("animated static decal UV offsets are unsupported".into());
             }
         }
-        let depth_test = version < 76 || boolean("ZEnable", required(base, "ZEnable")?)?;
+        let depth_test = !render_2d && (version < 76 || boolean("ZEnable", required(base, "ZEnable")?)?);
         let no_scale = base
             .iter()
             .filter(|(key, _)| key == "NoScale")
@@ -613,6 +619,24 @@ mod tests {
         assert_eq!(quad.vertices[0].color, [1., 1., 1., 127. / 255.]);
         assert_eq!(quad.vertices[0].position, [13., 38., 48.]);
         assert_eq!(quad.vertices[3].position, [19., 26., 48.]);
+    }
+
+    #[test]
+    fn root_2d_render_disables_static_decal_depth_testing() {
+        let root = Root::parse(
+            &sample().replace("ShakeCam: 0", "ShakeCam: 0\\n2DRender: 1\\n2DBackLayer: 0"),
+        )
+        .unwrap();
+        let quad = root.quads(Mat4::IDENTITY, 1., 1.).unwrap().remove(0);
+        assert!(!quad.depth_test, "2DRender overrides the legacy forced-on rule");
+
+        let version_79 = sample()
+            .replace("MOXTVersion: 33", "MOXTVersion: 79")
+            .replace("ZEnable: 0", "ZEnable: 1")
+            .replace("ShakeCam: 0", "ShakeCam: 0\\n2DRender: 1\\n2DBackLayer: 0");
+        let root = Root::parse(&version_79).unwrap();
+        let quad = root.quads(Mat4::IDENTITY, 1., 1.).unwrap().remove(0);
+        assert!(!quad.depth_test, "2DRender overrides authored ZEnable");
     }
 
     #[test]
