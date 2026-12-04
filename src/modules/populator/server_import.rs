@@ -300,10 +300,21 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     {
         return Err("npcgen.data has a truncated resource area section".into());
     }
-    for _ in 0..resource_count {
+    for area_index in 0..resource_count {
         r.skip(20)?; // position and X/Z extents
         let count = checked_count(r.i32()?, "resource generator", MAX_GENERATORS_PER_AREA)?;
         r.skip(7)?; // init, auto-revive, valid-once, generator id
+        if version >= 6 {
+            r.skip(3)?; // compressed direction and radius
+        }
+        if version >= 7 {
+            r.skip(8)?; // controller id and maximum count
+        }
+        let generator_bytes = count.checked_mul(20).ok_or("resource generator size overflow")?;
+        if generator_bytes > r.remaining() {
+            return Err(format!("resource area {area_index} has a truncated generator list"));
+        }
+        r.skip(generator_bytes)?;
     }
 
     // Dynamic object record: v5 has no section; v6-8: 19 B, v9: 23 B,
