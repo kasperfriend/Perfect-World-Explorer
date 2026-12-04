@@ -40,8 +40,14 @@ A dash means that file was not staged in the measured corpus, **not** that the
 reader fails on it. `elements.data`/`tasks.data` rows are the revisions declared
 in their headers. For `elements.data`, the displayed version is the low 16-bit
 revision (for example, v27); the full header word also carries a separate family
-marker. The Librarian and Character Designer report that revision honestly,
-then read the v27 layout and stop on anything else.
+marker. The Librarian and Character Designer read the native v27 layout,
+dedicated v7/v156/v159 layouts, and schema-driven layouts bundled for the
+DataTranslator revision set (selected revisions from v6 through v190, including
+the measured v10, v12, v70 and v127 pairs). Every bundled layout is exercised
+against an exact-length synthetic fixture. The v10/v12/v70/v127 schemas are
+therefore covered by parser tests, but real catalog files for those client
+builds have not yet been checked into the validation corpus. Revisions without
+a bundled schema are still reported by version and refused rather than guessed.
 
 ### Package revisions
 
@@ -401,10 +407,11 @@ mislabelled as an unsupported version.
 - **`elementclient.exe` version resources** identify 1.4.2 exactly. The 1.5.2
   binary has no `RT_VERSION` resource at all, so it is reported as an unverified
   build with its hash rather than assigned a version.
-- **Interface limits are not versions.** Elements/tasks data above v27 are
-  reported with their version and the sections that need the v27 layout stop
-  there; that is a viewer limitation, and the matrix says so rather than
-  pretending the file is unreadable.
+- **Interface limits are not versions.** Elements-data revisions not
+  represented by a bundled schema remain named and their catalog-dependent
+  sections stop; `tasks.data` beyond its separately supported header remains
+  unparsed. That is a viewer limitation, not evidence that the client file is
+  unreadable.
 
 ## Map matrix (`matrix-maps`, 18 November 2026)
 
