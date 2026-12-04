@@ -559,9 +559,8 @@ mod tests {
         assert!(process_cpu_sample(1, std::time::Duration::from_secs(1), 0).is_none());
     }
 
-
     #[test]
-    fn allocation_add_sub_balances() {
+    fn allocation_add_sub_balances {
         let before = COUNTERS[Category::Other as usize].load(Ordering::Relaxed);
         {
             let allocation = Allocation::new(Category::Other, 123_456);
