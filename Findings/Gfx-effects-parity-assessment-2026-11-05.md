@@ -813,15 +813,17 @@ against that: 17 of them take the base or their own class's override, and only
 
 `gfx_player::reset_at_loop_end` implements the trail reading — the ring's laid
 count, vertex count and accumulator go back to zero, so a looping trail relays
-from its start instead of continuing to wind — and documents the flipbook reading
-beside it. The base needs no code in the viewer: its flipbook index is derived
-from the element clock, which a restart already rewinds, so the half of `0x6fa640`
-that zeroes the texture-animation clocks at +0xac, +0xbc, +0xc0 and +0x128 has
-nothing to act on. The ribbon, child and emitter overrides stay unreproduced, for
-the reason recorded in `reset_at_loop_end`: none of the three tests
-`ResetLoopEnd` itself and the slot is reached through a computed pointer, so
-whether the caller gates the whole hook is not recovered. `Player::reset` still
-keeps live particles across a loop restart, which is what the client does.
+from its start instead of continuing to wind. `advance_element` now calls it
+when the element's own finite play counter advances and `ResetLoopEnd` is set,
+matching the native keypoint-set `ResumeLoop` boundary rather than waiting for
+a whole-player restart. The explicit `Player::reset` path remains covered too.
+The base needs no separate code in the viewer: its flipbook index is derived
+from the element clock, which a restart already rewinds, so the half of
+`0x6fa640` that zeroes the texture-animation clocks at +0xac, +0xbc, +0xc0 and
++0x128 has nothing to act on. The ribbon, child and emitter overrides stay
+unreproduced, for the reason recorded in `reset_at_loop_end`: none of the three
+tests `ResetLoopEnd` itself and the slot is reached through a computed pointer,
+so whether the caller gates the whole hook is not recovered.
 
 Two further offsets fell out of the same reads: `NoDownSample` is the byte at
 element+0x134 and `TexAnimMaxTime` the integer at element+0x124, behind version
