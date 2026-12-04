@@ -1667,7 +1667,15 @@ unsafe extern "system" fn loading_window_proc(
             let height = ((lparam as u32 >> 16) & 0xffff).max(MIN_ART_HEIGHT);
             if let Some(mut guard) = lock_loading_state() {
                 if let Some(state) = guard.as_mut() {
-                    state.pending_resize = Some((width, height, std::time::Instant::now()));
+                    state.pending_resize = if state
+                        .art
+                        .as_ref()
+                        .map_or(true, |art| !art.matches(width, height))
+                    {
+                        Some((width, height, std::time::Instant::now()))
+                    } else {
+                        None
+                    };
                 }
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
