@@ -44,6 +44,7 @@ pub struct ImportedSpawn {
 pub struct MapImport {
     pub map_id: String,
     pub npcgen_version: u32,
+    pub elements_version: u32,
     pub areas: usize,
     pub generators: usize,
     pub inactive_areas: usize,
@@ -248,7 +249,7 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
                 if area.area_type != 1 { position[1] = area.position[1]; }
                 position[1] += generator.ground_offset;
                 output.spawns.push(ImportedSpawn {
-                    template_id: generator.template_id, position, direction: area.direction,
+                    template_id: generator.template_id, model_fingerprint: 0, position, direction: area.direction,
                     area_center: area.position, area_extents: area.extents,
                     area_type: area.area_type, group_type: area.group_type,
                     area_index: area_index as u32, generator_index: generator_index as u32,
@@ -514,6 +515,18 @@ fn discover_maps(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 /// cannot leave a half-imported release behind.
 pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Result<ImportReport, String> {
     let label = safe_label(release_label)?;
+    let elements_path = find_elements_file(root).ok_or_else(|| format!(
+        "server elements.data was not found in {}; select the realm config folder containing elements.data and the map folders",
+        root.display()
+    ))?;
+    let elements_bytes = fs::read(&elements_path).map_err(|e| format!("{}: {e}", elements_path.display()))?;
+    let elements_version = elements_bytes.get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| format!("{} has a truncated header", elements_path.display()))?;
+    let server_catalog = Catalog::parse_v27(&elements_bytes).map_err(|e| format!(
+        "{}: unsupported server elements.data layout (version {}): {e}",
+        elements_path.display(), elements_version
+    ))?;
     let maps_found = discover_maps(root)?;
     let mut maps = Vec::with_capacity(maps_found.len());
     for (map_id, map_dir) in maps_found {
@@ -521,6 +534,14 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
         let bytes = fs::read(&npcgen_path).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
         let mut parsed = parse_npcgen(&bytes, &map_id)
             .map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
+        parsed.elements_version = elements_version;
+        for spawn in &mut parsed.spawns {
+            spawn.model_fingerprint = if spawn.template_id >= 10_000 {
+                server_catalog.npc(spawn.template_id).map(|item| model_fingerprint(&item.model)).unwrap_or(0)
+            } else {
+                server_catalog.monster(spawn.template_id).map(|item| model_fingerprint(&item.model)).unwrap_or(0)
+            };
+        }
         let path_path = map_dir.join("path.sev");
         let routes = if path_path.exists() {
             let path_bytes = fs::read(&path_path).map_err(|e| format!("{}: {e}", path_path.display()))?;
@@ -556,8 +577,8 @@ pub fn import_config(root: &Path, release_label: &str, output_root: &Path) -> Re
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             write_map(&dir.join("placements.pwp"), map)?;
             let mut metadata = format!(
-                "release={}\nnpcgen_format={}\nareas={}\ngenerators={}\nspawns={}\ninactive_areas={}\nmissing_paths={}\n",
-                label, map.npcgen_version, map.areas, map.generators, map.spawns.len(),
+                "release={}\nelements_format={}\nnpcgen_format={}\nareas={}\ngenerators={}\nspawns={}\nroutes={}\ninactive_areas={}\nmissing_paths={}\n",
+                label, map.elements_version, map.npcgen_version, map.areas, map.generators, map.spawns.len(), map.routes.len(),
                 map.inactive_areas, map.missing_paths.len()
             );
             for id in &map.missing_paths { metadata.push_str(&format!("missing_path={id}\n")); }
@@ -582,6 +603,7 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
     bytes.extend_from_slice(&(map.spawns.len() as u64).to_le_bytes());
     for s in &map.spawns {
         bytes.extend_from_slice(&s.template_id.to_le_bytes());
+        bytes.extend_from_slice(&s.model_fingerprint.to_le_bytes());
         for value in s.position.iter().chain(s.direction.iter()).chain(s.area_center.iter()).chain(s.area_extents.iter()) {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
@@ -622,12 +644,13 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
     if !(5..=11).contains(&version) { return Err(format!("{} has unsupported npcgen format version {version}", path.display())); }
     let count = usize::try_from(r.u32()? as u64 | ((r.u32()? as u64) << 32)).map_err(|_| "spawn count overflow")?;
     if count > MAX_OUTPUT_SPAWNS { return Err(format!("{} declares too many spawns ({count})", path.display())); }
-    const RECORD_SIZE: usize = 4 + 12*4 + 4*10 + 1 + 4*2;
+    const RECORD_SIZE: usize = 4 + 8 + 12*4 + 4*10 + 1 + 4*2;
     let expected_min = count.checked_mul(RECORD_SIZE).and_then(|n| n.checked_add(20)).ok_or("placement file size overflow")?;
     if expected_min > bytes.len() { return Err(format!("{} is truncated: needs at least {expected_min} bytes", path.display())); }
     let mut spawns = Vec::with_capacity(count);
     for _ in 0..count {
         let template_id = r.u32()?;
+        let model_fingerprint = r.u64()?;
         let position = r.vec3()?;
         let direction = r.vec3()?;
         let area_center = r.vec3()?;
@@ -651,7 +674,7 @@ pub fn read_map(path: &Path) -> Result<(u32, Vec<ImportedSpawn>, HashMap<i32, Ve
         {
             return Err(format!("{} contains an invalid placement record", path.display()));
         }
-        spawns.push(ImportedSpawn { template_id, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
+        spawns.push(ImportedSpawn { template_id, model_fingerprint, position, direction, area_center, area_extents, area_type, group_type, area_index, generator_index, respawn_seconds, dead_seconds, aggressive, path_id, path_loop, path_runs, ground_offset, water_offset, respawn_lower });
     }
     let route_count = checked_count(r.i32()?, "converted route", MAX_AREAS)?;
     let mut routes = HashMap::with_capacity(route_count);
@@ -803,6 +826,7 @@ mod tests {
         };
         map.spawns.push(ImportedSpawn {
             template_id: 12345,
+            model_fingerprint: 0x12345678,
             position: [1.0, 2.0, 3.0],
             direction: [0.0, 0.0, 1.0],
             area_center: [1.0, 2.0, 3.0],
@@ -828,6 +852,7 @@ mod tests {
         assert_eq!(version, 11);
         assert_eq!(spawns.len(), 1);
         assert_eq!(spawns[0].template_id, 12345);
+        assert_eq!(spawns[0].model_fingerprint, 0x12345678);
         assert_eq!(spawns[0].direction, [0.0, 0.0, 1.0]);
         assert_eq!(spawns[0].path_id, 77);
         assert_eq!(routes.get(&77).unwrap().len(), 2);
