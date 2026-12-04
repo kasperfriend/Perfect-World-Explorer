@@ -4,7 +4,8 @@
 //! consumption. A record layout from another client version must never shift the
 //! face, equipment, or preset tables into silently plausible garbage.
 
-use super::elements_layout::{self, FieldValue, Record};
+use super::elements_config;
+use super::elements_layout::{self, FieldValue, ParsedTables, Record};
 use crate::ecmodel;
 use std::collections::HashMap;
 
@@ -635,17 +636,39 @@ impl Catalog {
             .get(..4)
             .ok_or_else(|| "elements.data is shorter than its version header".to_string())?;
         let raw_version = u32::from_le_bytes(raw_version.try_into().unwrap());
-        match raw_version {
-            ELEMENTS_V27 => Self::parse_v27(bytes),
-            0x3000_0007 => Self::parse_versioned(bytes, 7),
-            0x3000_009c => Self::parse_versioned(bytes, 156),
-            0x3000_009f => Self::parse_versioned(bytes, 159),
-            _ => Err(unsupported_layout(raw_version)),
+        if raw_version >> 16 != 0x3000 {
+            return Err(unsupported_layout(raw_version));
+        }
+        let version = raw_version & 0xffff;
+
+        let known_layout = match raw_version {
+            ELEMENTS_V27 => Some(Self::parse_v27(bytes)),
+            0x3000_0007 => Some(Self::parse_versioned(bytes, 7)),
+            0x3000_009c => Some(Self::parse_versioned(bytes, 156)),
+            0x3000_009f => Some(Self::parse_versioned(bytes, 159)),
+            _ => None,
+        };
+        if let Some(Ok(catalog)) = known_layout.as_ref() {
+            return Ok(catalog.clone());
+        }
+        let configured = elements_config::parse_tables(bytes, version)
+            .and_then(Self::from_parsed_tables);
+        match (known_layout, configured) {
+            (_, Ok(catalog)) => Ok(catalog),
+            (Some(Err(primary)), Err(fallback)) => {
+                Err(format!("{primary}; configured-layout fallback: {fallback}"))
+            }
+            (None, Err(fallback)) => Err(format!("{}; {fallback}", unsupported_layout(raw_version))),
+            (Some(Ok(_)), Err(_)) => unreachable!("successful primary parse returned above"),
         }
     }
 
     fn parse_versioned(bytes: &[u8], version: u32) -> Result<Self, String> {
         let tables = elements_layout::parse_tables(bytes, version)?;
+        Self::from_parsed_tables(tables)
+    }
+
+    fn from_parsed_tables(tables: ParsedTables) -> Result<Self, String> {
         let mut catalog = Self::default();
 
         for record in tables.get("WEAPON_SUB_TYPE") {
