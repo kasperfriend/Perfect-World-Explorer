@@ -1161,11 +1161,12 @@ mod gpu {
             let sun_active = settings.canopy_shafts_enabled
                 && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = settings.canopy_shafts_enabled && moon_term_enabled(
-                frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts,
-            ) && moon_dir.y
-                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            let moon_active = settings.canopy_shafts_enabled
+                && moon_term_enabled(
+                    frame.celestial_shafts.moon_visible,
+                    settings.canopy_moon_shafts,
+                )
+                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let celestial_sources = (sun_active, moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1259,9 +1260,17 @@ mod gpu {
                     0.0,
                 ],
                 fog: [
-                    if settings.canopy_fog_enabled { fog_extinction_coefficient(settings.canopy_fog_density) } else { 0.0 },
+                    if settings.canopy_fog_enabled {
+                        fog_extinction_coefficient(settings.canopy_fog_density)
+                    } else {
+                        0.0
+                    },
                     settings.canopy_fog_top_height,
-                    if settings.canopy_shafts_enabled { settings.canopy_shaft_strength } else { 0.0 },
+                    if settings.canopy_shafts_enabled {
+                        settings.canopy_shaft_strength
+                    } else {
+                        0.0
+                    },
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
