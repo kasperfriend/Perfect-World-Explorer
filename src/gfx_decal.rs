@@ -409,7 +409,8 @@ impl Decal {
                 return Err("animated static decal UV offsets are unsupported".into());
             }
         }
-        let depth_test = !render_2d && (version < 76 || boolean("ZEnable", required(base, "ZEnable")?)?);
+        let depth_test =
+            !render_2d && (version < 76 || boolean("ZEnable", required(base, "ZEnable")?)?);
         let no_scale = base
             .iter()
             .filter(|(key, _)| key == "NoScale")
@@ -624,7 +625,9 @@ mod tests {
     #[test]
     fn root_2d_render_disables_static_decal_depth_testing() {
         let root = Root::parse(
-            &sample().replace("MOXTVersion: 33", "MOXTVersion: 55").replace("ShakeCam: 0", "ShakeCam: 0\n2DRender: 1\n2DBackLayer: 0"),
+            &sample()
+                .replace("MOXTVersion: 33", "MOXTVersion: 55")
+                .replace("ShakeCam: 0", "ShakeCam: 0\n2DRender: 1\n2DBackLayer: 0"),
         )
         .unwrap();
         let quad = root.quads(Mat4::IDENTITY, 1., 1.).unwrap().remove(0);
