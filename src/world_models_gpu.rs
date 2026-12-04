@@ -2005,15 +2005,20 @@ impl World {
                     .zip(self.slots.chunks_mut(chunk_size))
                 {
                     s.spawn(move || {
+                        // Counters are observational only. Accumulate them locally
+                        // and publish once per worker rather than issuing several
+                        // contended atomics for every model on every frame.
+                        let mut outside_bounds_skips = 0usize;
+                        let mut failed_skips = 0usize;
+                        let mut playback_errors = 0usize;
+                        let mut unchanged_skips = 0usize;
                         for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
                             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                                counters
-                                    .pose_outside_bounds_skips
-                                    .fetch_add(1, Ordering::Relaxed);
+                                outside_bounds_skips += 1;
                                 continue;
                             }
                             if slot.failed {
-                                counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
+                                failed_skips += 1;
                                 continue;
                             }
                             let asset = &assets[instance.asset];
@@ -2021,9 +2026,7 @@ impl World {
                                 Ok(clock) => {
                                     if delta_ms != 0 {
                                         if let Err(e) = clock.tick(delta_ms) {
-                                            counters
-                                                .pose_playback_errors
-                                                .fetch_add(1, Ordering::Relaxed);
+                                            playback_errors += 1;
                                             slot.posed = Some(Err(e));
                                             continue;
                                         }
@@ -2031,9 +2034,7 @@ impl World {
                                     clock.sample()
                                 }
                                 Err(e) => {
-                                    counters
-                                        .pose_playback_errors
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    playback_errors += 1;
                                     slot.posed = Some(Err(e.clone()));
                                     continue;
                                 }
@@ -2058,9 +2059,7 @@ impl World {
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
                                     if previous.sample == sample {
-                                        counters
-                                            .pose_unchanged_skips
-                                            .fetch_add(1, Ordering::Relaxed);
+                                        unchanged_skips += 1;
                                         continue;
                                     }
                                 }
@@ -2084,23 +2083,35 @@ impl World {
                             slot.pose_stale = false;
                             slot.posed = Some(result);
                         }
+                        counters
+                            .pose_outside_bounds_skips
+                            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
+                        counters
+                            .pose_failed_skips
+                            .fetch_add(failed_skips, Ordering::Relaxed);
+                        counters
+                            .pose_playback_errors
+                            .fetch_add(playback_errors, Ordering::Relaxed);
+                        counters
+                            .pose_unchanged_skips
+                            .fetch_add(unchanged_skips, Ordering::Relaxed);
                     });
                 }
             });
             return;
         }
 
+        let mut outside_bounds_skips = 0usize;
+        let mut failed_skips = 0usize;
+        let mut playback_errors = 0usize;
+        let mut unchanged_skips = 0usize;
         for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                self.counters
-                    .pose_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                outside_bounds_skips += 1;
                 continue;
             }
             if slot.failed {
-                self.counters
-                    .pose_failed_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                failed_skips += 1;
                 continue;
             }
             let asset = &self.assets.assets[instance.asset];
@@ -2108,9 +2119,7 @@ impl World {
                 Ok(clock) => {
                     if delta_ms != 0 {
                         if let Err(e) = clock.tick(delta_ms) {
-                            self.counters
-                                .pose_playback_errors
-                                .fetch_add(1, Ordering::Relaxed);
+                            playback_errors += 1;
                             slot.posed = Some(Err(e));
                             continue;
                         }
@@ -2118,9 +2127,7 @@ impl World {
                     clock.sample()
                 }
                 Err(e) => {
-                    self.counters
-                        .pose_playback_errors
-                        .fetch_add(1, Ordering::Relaxed);
+                    playback_errors += 1;
                     slot.posed = Some(Err(e.clone()));
                     continue;
                 }
@@ -2142,9 +2149,7 @@ impl World {
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
             {
-                self.counters
-                    .pose_unchanged_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                unchanged_skips += 1;
                 continue;
             }
             let result = (|| -> Result<SlotPose, String> {
@@ -2164,6 +2169,18 @@ impl World {
             slot.pose_stale = false;
             slot.posed = Some(result);
         }
+        self.counters
+            .pose_outside_bounds_skips
+            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
+        self.counters
+            .pose_failed_skips
+            .fetch_add(failed_skips, Ordering::Relaxed);
+        self.counters
+            .pose_playback_errors
+            .fetch_add(playback_errors, Ordering::Relaxed);
+        self.counters
+            .pose_unchanged_skips
+            .fetch_add(unchanged_skips, Ordering::Relaxed);
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
     /// A model that failed to pose, a model that does not own the named hook and
