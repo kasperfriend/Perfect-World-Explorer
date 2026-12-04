@@ -13268,7 +13268,7 @@ mod tests {
                 .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8))
                 .replace(
                     "\r\nPos: 1, 0, 0\r\n",
-                    "Pos: 1, 0, 0\r\nInterpolateMode: 0\r\nTimeSpan: 50\r\nPosition: 0, 0, 0\r\nColor: -1\r\nScale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+                    "\r\nPos: 1, 0, 0\r\nInterpolateMode: 0\r\nTimeSpan: 50\r\nPosition: 0, 0, 0\r\nColor: -1\r\nScale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
                 );
             let mut player = build(&source);
             // Three 30 ms steps leave the first play at 90 ms, in its second
