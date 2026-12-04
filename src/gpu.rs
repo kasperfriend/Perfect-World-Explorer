@@ -20,7 +20,9 @@ use winit::{
     window::{CursorGrabMode, Fullscreen, WindowBuilder},
 };
 const TILE: usize = 32;
-use crate::view_settings::{BackgroundActivity, DetailSettings, MapStyle, MinimapShape, ViewSettings};
+use crate::view_settings::{
+    BackgroundActivity, DetailSettings, MapStyle, MinimapShape, ViewSettings,
+};
 
 const TEX: usize = 128;
 const ATLAS: usize = 4096;
@@ -552,9 +554,7 @@ fn lod_check_needed(
     camera_xz: [f32; 2],
     detail: &DetailSettings,
 ) -> bool {
-    previous.is_none_or(|previous| {
-        previous.camera_xz != camera_xz || previous.detail != *detail
-    })
+    previous.is_none_or(|previous| previous.camera_xz != camera_xz || previous.detail != *detail)
 }
 
 #[cfg(test)]
@@ -4705,7 +4705,8 @@ impl Renderer {
         let (terrain_blocks_kept, terrain_blocks_uploaded, spans) = self
             .terrain_gpu
             .update_block_arena(&self.device, &self.queue, &m.terrain_blocks)?;
-        self.terrain_gpu.update_cull_spans(&self.device, &self.queue, &spans);
+        self.terrain_gpu
+            .update_cull_spans(&self.device, &self.queue, &spans);
         crate::diag!(
             TimingLoad,
             "terrain GPU block arena: {} unchanged slots kept, {} block uploads",
@@ -5313,7 +5314,7 @@ impl Renderer {
             pass.draw_indexed(self.water_start..self.count, 0, 0..1);
         }
         self.queue.submit(Some(e.finish()));
-                if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+        if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
             self.frame_budget.note(STAGE_MINIMAP, started);
             self.frame_budget.passes += 1;
         }
@@ -7032,8 +7033,7 @@ impl Renderer {
         let far_terrain_runs = &mut self.far_terrain_runs;
         let far_span_count = terrain_gpu.far_span_count();
         let gpu_culls_near = terrain_gpu.gpu_culling_enabled();
-        let fog_check_enabled =
-            crate::diagnostics::enabled(crate::diagnostics::Channel::FogCheck);
+        let fog_check_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::FogCheck);
         if gpu_culls_near && !fog_check_enabled {
             // Both near and far span bounds are compacted by the GPU later in
             // this command buffer. Do not walk either immutable span list on
@@ -7149,7 +7149,8 @@ impl Renderer {
             let fog_fit_expected = camera.active_fog().enabled
                 && camera.underwater_depth <= 0.
                 && fog_window_cap.is_some();
-            let fog_fit_changed = (frame.active_fog_range[0] - camera.active_fog().start).abs() > 0.01
+            let fog_fit_changed = (frame.active_fog_range[0] - camera.active_fog().start).abs()
+                > 0.01
                 || (frame.active_fog_range[1] - camera.active_fog().end).abs() > 0.01;
             // Sample the exact camera-space depth the terrain shader evaluates at a
             // 3x3 grid over the resident window, plus the camera's XZ position. The
@@ -8284,11 +8285,9 @@ fn background_redraw_allowed(
         return true;
     }
     activity.interval().is_none_or(|interval| {
-        last_background_redraw
-            .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+        last_background_redraw.is_none_or(|last| now.saturating_duration_since(last) >= interval)
     })
 }
-
 
 /// Background worker polling cadence when the window is not focused or is
 /// minimized. Full remains unthrottled for a visible, unfocused window.
@@ -8307,7 +8306,10 @@ fn background_poll_interval(
 
 #[cfg(test)]
 mod background_activity_tests {
-    use super::{background_poll_interval, background_redraw_allowed, should_render_window, BackgroundActivity};
+    use super::{
+        background_poll_interval, background_redraw_allowed, should_render_window,
+        BackgroundActivity,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -8321,7 +8323,10 @@ mod background_activity_tests {
     fn background_redraw_rates_are_respected_without_throttling_foreground() {
         let start = Instant::now();
         assert!(background_redraw_allowed(
-            false, BackgroundActivity::Reduced, None, start
+            false,
+            BackgroundActivity::Reduced,
+            None,
+            start
         ));
         assert!(!background_redraw_allowed(
             false,
