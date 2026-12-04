@@ -8260,7 +8260,7 @@ fn background_poll_interval(
 
 #[cfg(test)]
 mod background_activity_tests {
-    use super::{background_redraw_allowed, should_render_window, BackgroundActivity};
+    use super::{background_poll_interval, background_redraw_allowed, should_render_window, BackgroundActivity};
     use std::time::{Duration, Instant};
 
     #[test]
