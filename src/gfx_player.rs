@@ -1018,6 +1018,13 @@ struct ElementRuntime {
     /// zero each time round. Seeding only on a keypoint change left the state
     /// alive across loops and the offset integrated without bound.
     play: f32,
+    /// Time accumulated by A3DGFXElement::TickAnimation. Unlike the keypoint
+    /// phase, this survives RepeatCount boundaries unless the native base
+    /// ResumeLoop hook rewinds a multi-cell texture.
+    texture_clock_ms: f32,
+    /// Previous element-local time, used to catch ResumeLoop even when the
+    /// frame lands in the RepeatDelay gap where no keypoint is sampled.
+    last_local_ms: Option<f32>,
     state: CtrlState,
     runtime: Runtime,
     /// The sibling this element's `BindEle` resolved to, as a slot in
@@ -1677,6 +1684,8 @@ impl Player {
                 index,
                 seeded: -1,
                 play: 0.,
+                texture_clock_ms: 0.,
+                last_local_ms: None,
                 state,
                 runtime,
                 bind_target: None,
@@ -1876,6 +1885,7 @@ impl Player {
         for element in &mut self.elements {
             element.seeded = -1;
             element.play = 0.;
+            element.last_local_ms = None;
             element.state = CtrlState::new();
             // A restart gives every element its clock back, so the binding
             // dependency has to be re-armed as well: a dependent whose target
@@ -1883,8 +1893,12 @@ impl Player {
             // good. The resolution itself is structural and survives.
             element.ended = false;
             element.placement = None;
-            if self.root.elements[element.index].common.reset_loop_end {
+            let source = &self.root.elements[element.index];
+            if source.common.reset_loop_end {
                 reset_at_loop_end(&mut element.runtime);
+                if base_texture_animation_rewinds(source) {
+                    element.texture_clock_ms = 0.;
+                }
             }
         }
     }
@@ -2276,6 +2290,30 @@ fn advance_element(
         return Ok(false);
     }
     let cycle = element_cycle(element);
+    let span_ms = element.duration_ms().unwrap_or(0.);
+    let previous_local = runtime.last_local_ms;
+    let delta_local = previous_local
+        .map(|previous| (local - previous).max(0.))
+        .unwrap_or_else(|| local.max(0.));
+    runtime.texture_clock_ms += delta_local;
+    runtime.last_local_ms = Some(local);
+
+    // ResumeLoop fires when a keypoint set finishes its span, before the
+    // RepeatDelay is charged. Catch the boundary even when this frame has no
+    // active keypoint, because the runtime still has to rewind the trail/UV
+    // state while the element is in its gap.
+    if element.common.reset_loop_end {
+        if let Some(boundary) = latest_element_loop_boundary(previous_local, local, span_ms, cycle) {
+            reset_at_loop_end(&mut runtime.runtime);
+            if base_texture_animation_rewinds(element) {
+                // The element's own TexAnimation clock starts again at the
+                // boundary; any elapsed RepeatDelay after that boundary is
+                // retained, as it is by the native per-frame element tick.
+                runtime.texture_clock_ms = (local - boundary).max(0.);
+            }
+        }
+    }
+
     let (phase, done) = element_phase(element, local, cycle);
     if done {
         return Ok(true);
@@ -2317,9 +2355,6 @@ fn advance_element(
         // `ResetLoopEnd` is set. This is an element-loop boundary, not just
         // a whole-player Stop/Start, so perform the same reset when the
         // per-element play counter advances.
-        if runtime.seeded >= 0 && runtime.play != play && element.common.reset_loop_end {
-            reset_at_loop_end(&mut runtime.runtime);
-        }
         runtime.seeded = index as isize;
         runtime.play = play;
         runtime.state = CtrlState::new();
@@ -2403,7 +2438,7 @@ fn advance_element(
         // rotation, not a speed). [`ElementContext::element_matrix`] is where a
         // class that takes `GetTranMatrix` picks it up.
         rotation,
-        clock: phase,
+        clock: runtime.texture_clock_ms,
         root,
     };
     // The Logging tab's frame channel: what the element resolved to this tick.
@@ -2521,6 +2556,47 @@ fn element_cycle(element: &Element) -> f32 {
         Some(span) => span + element.common.repeat_delay.max(0.),
         None => f32::INFINITY,
     }
+}
+
+/// The base element's `ResumeLoop` resets texture animation only when
+/// `ResetLoopEnd` is set and the loader's multi-frame flag (+0x133) is true.
+/// The trail override (152) calls the base before clearing its ring. Ribbon,
+/// child and particle-emitter overrides are excluded because their base-call
+/// behaviour is not recovered.
+fn base_texture_animation_rewinds(element: &Element) -> bool {
+    let common = &element.common;
+    let multi_frame = common.tex_row.max(1).saturating_mul(common.tex_col.max(1)) > 1;
+    common.reset_loop_end
+        && multi_frame
+        && !matches!(element.id, 110 | 120..=125 | 200)
+}
+
+/// Latest completed keypoint-span boundary between two element-local timestamps.
+/// The first play ends at `span`; subsequent plays end at `span + n*cycle`,
+/// where cycle includes the RepeatDelay that follows each play.
+fn latest_element_loop_boundary(
+    previous_local: Option<f32>,
+    current_local: f32,
+    span: f32,
+    cycle: f32,
+) -> Option<f32> {
+    if !current_local.is_finite()
+        || !span.is_finite()
+        || span <= 0.
+        || !cycle.is_finite()
+        || cycle <= 0.
+        || current_local < span
+    {
+        return None;
+    }
+    let previous = previous_local.unwrap_or(0.).max(0.);
+    let first_n = if previous < span {
+        0.
+    } else {
+        ((previous - span) / cycle).floor() + 1.
+    };
+    let last_n = ((current_local - span) / cycle).floor();
+    (first_n <= last_n).then_some(span + last_n * cycle)
 }
 
 /// Map an element's local clock onto its keypoint clock, honouring
@@ -7680,6 +7756,16 @@ fn grow_bolt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn element_with_common(id: u32, common: Common) -> Element {
+        Element {
+            id,
+            spec: Spec::Clock,
+            common,
+            start_time: 0.,
+            keypoints: Vec::new(),
+        }
+    }
     use crate::{gfx_decal, gfx_file};
 
     /// Version 37 root header, byte-identical to the `gfx_file` fixture so both
@@ -12529,6 +12615,37 @@ mod tests {
             [0.5, 0.5],
             "cell 4 at 350 ms"
         );
+    }
+
+    #[test]
+    fn base_texture_resume_loop_gate_requires_flag_and_multiple_cells() {
+        let mut common = Common::default();
+        common.tex_row = 2;
+        common.tex_col = 2;
+        assert!(!base_texture_animation_rewinds(&element_with_common(100, common.clone())));
+        common.reset_loop_end = true;
+        assert!(base_texture_animation_rewinds(&element_with_common(100, common.clone())));
+        assert!(base_texture_animation_rewinds(&element_with_common(152, common.clone())));
+        assert!(!base_texture_animation_rewinds(&element_with_common(110, common.clone())));
+        assert!(!base_texture_animation_rewinds(&element_with_common(120, common.clone())));
+        assert!(!base_texture_animation_rewinds(&element_with_common(200, common.clone())));
+
+        common.tex_row = 1;
+        common.tex_col = 1;
+        assert!(
+            !base_texture_animation_rewinds(&element_with_common(100, common)),
+            "the native +0x133 multi-frame gate is false for a single texture cell"
+        );
+    }
+
+    #[test]
+    fn loop_boundary_is_detected_before_repeat_delay_finishes() {
+        assert_eq!(latest_element_loop_boundary(None, 110., 100., 150.), Some(100.));
+        assert_eq!(latest_element_loop_boundary(Some(110.), 149., 100., 150.), None);
+        assert_eq!(latest_element_loop_boundary(Some(149.), 151., 100., 150.), None);
+        assert_eq!(latest_element_loop_boundary(Some(200.), 260., 100., 150.), Some(250.));
+        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150.), Some(400.));
+        assert_eq!(latest_element_loop_boundary(Some(100.), 150., 100., 150.), None);
     }
 
     /// The version-76 boundary on the depth test. The rule came from the static
