@@ -13951,12 +13951,13 @@ mod handoff_exit_tests {
             .expect("end of host display-mode restoration");
         let block = &code[prepare..end];
         assert!(
-            block.find("restore_host_loading_placement(handle);").unwrap()
+            block
+                .find("restore_host_loading_placement(handle);")
+                .unwrap()
                 < block.find("set_host_fullscreen(handle, true);").unwrap()
         );
         assert!(
-            block.contains("ShowWindow(handle as Hwnd, 3)")
-                && block.contains("SW_MAXIMIZE"),
+            block.contains("ShowWindow(handle as Hwnd, 3)") && block.contains("SW_MAXIMIZE"),
             "windowed startup must preserve the viewer's original maximized mode"
         );
     }
