@@ -1671,7 +1671,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         );
 
         for activity in BackgroundActivity::ALL {
-            let text = format!("background_activity={}\\n", activity.token());
+            let text = format!("background_activity={}", activity.token());
             let decoded = ViewSettings::decode(&text);
             assert_eq!(decoded.background_activity, activity);
             let encoded = decoded.encode();
@@ -1680,7 +1680,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         }
 
         assert_eq!(
-            ViewSettings::decode("background_activity=unknown\\n").background_activity,
+            ViewSettings::decode("background_activity=unknown").background_activity,
             BackgroundActivity::Reduced
         );
     }
