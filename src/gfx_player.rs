@@ -1094,7 +1094,7 @@ struct ElementContext<'a> {
     /// reaches the emission volume.
     emission_scale: f32,
     rotation: f32,
-    /// Milliseconds on the element clock, for flipbooks and UV scroll.
+    /// Milliseconds on the persistent texture-animation clock, for flipbooks and UV scroll.
     clock: f32,
     /// The archive path of the root this element belongs to, so a log line says
     /// which asset it came from. Empty when the host never named the player,
@@ -2303,7 +2303,13 @@ fn advance_element(
     // active keypoint, because the runtime still has to rewind the trail/UV
     // state while the element is in its gap.
     if element.common.reset_loop_end {
-        if let Some(boundary) = latest_element_loop_boundary(previous_local, local, span_ms, cycle) {
+        if let Some(boundary) = latest_element_loop_boundary(
+            previous_local,
+            local,
+            span_ms,
+            cycle,
+            element.common.repeat_count,
+        ) {
             reset_at_loop_end(&mut runtime.runtime);
             if base_texture_animation_rewinds(element) {
                 // The element's own TexAnimation clock starts again at the
@@ -2573,12 +2579,14 @@ fn base_texture_animation_rewinds(element: &Element) -> bool {
 
 /// Latest completed keypoint-span boundary between two element-local timestamps.
 /// The first play ends at `span`; subsequent plays end at `span + n*cycle`,
-/// where cycle includes the RepeatDelay that follows each play.
+/// where cycle includes the RepeatDelay that follows each play. A positive
+/// RepeatCount caps the final boundary; zero/negative counts remain open-ended.
 fn latest_element_loop_boundary(
     previous_local: Option<f32>,
     current_local: f32,
     span: f32,
     cycle: f32,
+    repeat_count: i32,
 ) -> Option<f32> {
     if !current_local.is_finite()
         || !span.is_finite()
@@ -2595,7 +2603,10 @@ fn latest_element_loop_boundary(
     } else {
         ((previous - span) / cycle).floor() + 1.
     };
-    let last_n = ((current_local - span) / cycle).floor();
+    let mut last_n = ((current_local - span) / cycle).floor();
+    if repeat_count > 0 {
+        last_n = last_n.min((repeat_count - 1) as f32);
+    }
     (first_n <= last_n).then_some(span + last_n * cycle)
 }
 
@@ -7760,10 +7771,12 @@ mod tests {
     fn element_with_common(id: u32, common: Common) -> Element {
         Element {
             id,
-            spec: Spec::Clock,
+            spec: Spec::Unknown { id },
             common,
             start_time: 0.,
             keypoints: Vec::new(),
+            affectors: Vec::new(),
+            generation_sequence: None,
         }
     }
     use crate::{gfx_decal, gfx_file};
@@ -12640,12 +12653,13 @@ mod tests {
 
     #[test]
     fn loop_boundary_is_detected_before_repeat_delay_finishes() {
-        assert_eq!(latest_element_loop_boundary(None, 110., 100., 150.), Some(100.));
-        assert_eq!(latest_element_loop_boundary(Some(110.), 149., 100., 150.), None);
-        assert_eq!(latest_element_loop_boundary(Some(149.), 151., 100., 150.), None);
-        assert_eq!(latest_element_loop_boundary(Some(200.), 260., 100., 150.), Some(250.));
-        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150.), Some(400.));
-        assert_eq!(latest_element_loop_boundary(Some(100.), 150., 100., 150.), None);
+        assert_eq!(latest_element_loop_boundary(None, 110., 100., 150., 2), Some(100.));
+        assert_eq!(latest_element_loop_boundary(Some(110.), 149., 100., 150., 2), None);
+        assert_eq!(latest_element_loop_boundary(Some(149.), 151., 100., 150., 2), None);
+        assert_eq!(latest_element_loop_boundary(Some(200.), 260., 100., 150., 2), Some(250.));
+        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150., 2), Some(250.));
+        assert_eq!(latest_element_loop_boundary(Some(90.), 460., 100., 150., -1), Some(400.));
+        assert_eq!(latest_element_loop_boundary(Some(100.), 150., 100., 150., 2), None);
     }
 
     /// The version-76 boundary on the depth test. The rule came from the static
