@@ -220,6 +220,29 @@ mod draw_visibility_cache_tests {
     }
 
     #[test]
+    fn producer_activation_cache_key_tracks_all_activation_inputs() {
+        let view = Some((10.0, 20.0, 120.0));
+        let bounds = Some([-50.0, 50.0, -50.0, 50.0]);
+        let key = ProducerActivationKey::new(view, bounds, 0.25, 128);
+        assert_eq!(key, ProducerActivationKey::new(view, bounds, 0.25, 128));
+        assert_ne!(key, ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128));
+        assert_ne!(key, ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128));
+        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129));
+    }
+
+    #[test]
+    fn producer_attenuation_cache_key_tracks_eye_distance_and_producer_count() {
+        let eye = [1.0, 2.0, 3.0];
+        let key = ProducerAttenuationKey::new(eye, 60.0, 40);
+        assert_eq!(key, ProducerAttenuationKey::new(eye, 60.0, 40));
+        assert_ne!(key, ProducerAttenuationKey::new([1.0, 2.0, 4.0], 60.0, 40));
+        assert_ne!(key, ProducerAttenuationKey::new(eye, 120.0, 40));
+        assert_ne!(key, ProducerAttenuationKey::new(eye, 60.0, 41));
+    }
+
+    #[test]
     fn alpha_order_cache_requires_matching_eye_and_slot_revision() {
         let eye = [1.0, 2.0, 3.0];
         let cached_eye = Some(eye.map(f32::to_bits));
