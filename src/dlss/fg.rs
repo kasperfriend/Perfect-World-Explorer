@@ -1026,14 +1026,16 @@ impl DlssFrameGeneration {
         self.ring.retire(slot_index, &self.queue, "DLSS FG")?;
 
         // Keep the NGX/DXGI order unchanged until vendor documentation is
-        // checked; this diagnostic makes the exact buffer sequence observable.
-        crate::dlss::diag(&format!(
-            "[DLSS FG] present order (unchanged): real backbuffer {index}, generated backbuffers [{}]",
-            (1..=generated.len())
-                .map(|step| ((index as usize + step) % count as usize).to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        // checked; one startup sample makes the exact buffer sequence observable.
+        if self.presents == 0 {
+            crate::dlss::diag(&format!(
+                "[DLSS FG] present order (unchanged): real backbuffer {index}, generated backbuffers [{}]",
+                (1..=generated.len())
+                    .map(|step| ((index as usize + step) % count as usize).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         // Every frame in the group flips on its own vblank. Presenting the
         // generated frames with sync interval 0 instead lets the app queue the
         // next group's real frame on the same vblank, so the generated frames
