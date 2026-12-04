@@ -838,8 +838,6 @@ pub struct World {
     opaque_visibility: std::cell::RefCell<OpaqueVisibilityCache>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
-    alpha_key: Vec<u64>,
-    alpha_key_cached: Vec<u64>,
     alpha_cached_missing_bounds: usize,
     /// Slot draw/visibility state only changes at explicit update points. A
     /// revision avoids rebuilding a full per-model alpha key on static frames.
@@ -1017,8 +1015,6 @@ impl World {
             opaque_visibility: std::cell::RefCell::new(OpaqueVisibilityCache::default()),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
-            alpha_key: Vec::new(),
-            alpha_key_cached: Vec::new(),
             alpha_cached_missing_bounds: 0,
             alpha_revision: 0,
             alpha_cached_revision: 0,
@@ -2511,62 +2507,22 @@ impl World {
                 .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
             return;
         }
-        self.alpha_key.clear();
-        self.alpha_key.extend(eye_key.map(u64::from));
-        let mut invisible = 0usize;
-        let mut unready = 0usize;
-        for (slot_index, entry) in self.slots.iter().enumerate() {
-            self.alpha_key.push(slot_index as u64);
-            self.alpha_key.push(entry.visible as u64);
-            self.alpha_key.push(entry.draw_generation);
-            self.alpha_key.push(entry.draw.is_some() as u64);
-            match &entry.transform {
-                Ok(transform) => {
-                    self.alpha_key.push(1);
-                    self.alpha_key.extend(
-                        transform
-                            .to_cols_array()
-                            .into_iter()
-                            .map(|value| u64::from(value.to_bits())),
-                    );
-                }
-                Err(_) => self.alpha_key.push(0),
-            }
-            if !entry.visible {
-                invisible += 1;
-            } else if entry.draw.is_none() || entry.transform.is_err() {
-                unready += 1;
-            }
-        }
-        self.counters
-            .alpha_invisible_skips
-            .fetch_add(invisible, Ordering::Relaxed);
-        self.counters
-            .alpha_unready_skips
-            .fetch_add(unready, Ordering::Relaxed);
-        self.alpha_cached_invisible = invisible;
-        self.alpha_cached_unready = unready;
-
-        if self.alpha_key == self.alpha_key_cached {
-            self.alpha_cached_eye = Some(eye_key);
-            self.alpha_cached_revision = self.alpha_revision;
-            self.counters
-                .alpha_missing_bounds_skips
-                .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
-            return;
-        }
-
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
+        let mut invisible = 0usize;
+        let mut unready = 0usize;
         let mut missing_bounds = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             if !entry.visible {
+                invisible += 1;
                 continue;
             }
             let Some(draw) = &entry.draw else {
+                unready += 1;
                 continue;
             };
             let Ok(transform) = &entry.transform else {
+                unready += 1;
                 continue;
             };
             for &mesh in draw.alpha_meshes() {
@@ -2574,30 +2530,22 @@ impl World {
                     missing_bounds += 1;
                     continue;
                 };
-                match model_queue::alpha_corner_distance(
-                    min,
-                    max,
-                    transform.to_cols_array_2d(),
-                    eye,
-                ) {
+                match model_queue::alpha_corner_distance(min, max, transform.to_cols_array_2d(), eye) {
                     Ok(distance) => self.scratch_candidates.push(model_queue::AlphaCandidate {
-                        slot,
-                        mesh,
+                        slot, mesh,
                         node: model_queue::AlphaNode {
-                            model: slot,
-                            mesh_weight: 0,
-                            skin_weight: 0,
-                            group: 0,
-                            group_weight: 0,
-                            min,
-                            max,
-                            distance,
+                            model: slot, mesh_weight: 0, skin_weight: 0, group: 0,
+                            group_weight: 0, min, max, distance,
                         },
                     }),
                     Err(e) => self.scratch_failures.push((slot, e)),
                 }
             }
         }
+        self.counters.alpha_invisible_skips.fetch_add(invisible, Ordering::Relaxed);
+        self.counters.alpha_unready_skips.fetch_add(unready, Ordering::Relaxed);
+        self.alpha_cached_invisible = invisible;
+        self.alpha_cached_unready = unready;
         match model_queue::alpha_order(&self.scratch_candidates) {
             Ok(order) => self.alpha = order,
             Err(e) => {
@@ -2616,12 +2564,10 @@ impl World {
             }
             self.alpha.retain(|candidate| candidate.slot != *slot);
         }
-        self.alpha_cached_missing_bounds = missing_bounds;
         self.counters
             .alpha_missing_bounds_skips
             .fetch_add(missing_bounds, Ordering::Relaxed);
         if self.scratch_failures.is_empty() {
-            std::mem::swap(&mut self.alpha_key, &mut self.alpha_key_cached);
             self.alpha_cached_eye = Some(eye_key);
             self.alpha_cached_revision = self.alpha_revision;
         } else {
@@ -2629,7 +2575,6 @@ impl World {
             // updated slot state on the next call instead of caching stale input.
             self.alpha_revision = self.alpha_revision.wrapping_add(1);
             self.alpha_cached_eye = None;
-            self.alpha_key_cached.clear();
         }
     }
     /// Include dependency failures in the UI; never count a skipped asset ready.
