@@ -1259,7 +1259,11 @@ impl World {
         let distance = self.effect_distance;
         let owners = &mut self.owners;
         let counters = &self.counters;
-        for producer in self.producers.iter_mut().filter(|producer| producer.attenuation) {
+        for producer in self
+            .producers
+            .iter_mut()
+            .filter(|producer| producer.attenuation)
+        {
             if off {
                 if producer.fade != 1. {
                     producer.fade = 1.;
@@ -1308,7 +1312,10 @@ impl World {
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
-            let has_hooked_producers = self.producers.iter().any(|producer| producer.hook.is_some());
+            let has_hooked_producers = self
+                .producers
+                .iter()
+                .any(|producer| producer.hook.is_some());
             // 1. Playback advances once per frame and each model is posed once.
             self.advance_poses(delta_ms, has_hooked_producers);
             // 2. Hook-attached producers resolve their parent from those poses
@@ -1822,10 +1829,9 @@ impl World {
     /// light attached to a stale or invented transform.
     fn resolve_attachments(&mut self, has_hooked_producers: bool) {
         if !has_hooked_producers {
-            self.counters.producer_unhooked_skips.fetch_add(
-                self.producers.len(),
-                Ordering::Relaxed,
-            );
+            self.counters
+                .producer_unhooked_skips
+                .fetch_add(self.producers.len(), Ordering::Relaxed);
             return;
         }
         // The model/pose and owner stores are separate fields, so resolve and
@@ -1997,7 +2003,10 @@ impl World {
                 Ok(transform) => {
                     self.alpha_key.push(1);
                     self.alpha_key.extend(
-                        transform.to_cols_array().into_iter().map(|value| u64::from(value.to_bits())),
+                        transform
+                            .to_cols_array()
+                            .into_iter()
+                            .map(|value| u64::from(value.to_bits())),
                     );
                 }
                 Err(_) => self.alpha_key.push(0),
@@ -2016,10 +2025,9 @@ impl World {
             .fetch_add(unready, Ordering::Relaxed);
 
         if self.alpha_key == self.alpha_key_cached {
-            self.counters.alpha_missing_bounds_skips.fetch_add(
-                self.alpha_cached_missing_bounds,
-                Ordering::Relaxed,
-            );
+            self.counters
+                .alpha_missing_bounds_skips
+                .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
             return;
         }
 
