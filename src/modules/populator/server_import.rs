@@ -478,7 +478,7 @@ pub fn find_release_dir(label: &str) -> Option<PathBuf> {
     let slug = release_slug(label).ok()?;
     for root in [placement_store_root(), bundled_placement_store_root()] {
         let candidate = root.join(&slug);
-        let marker = fs::read_to_string(candidate.join("release.txt")).ok()?;
+        let Ok(marker) = fs::read_to_string(candidate.join("release.txt")) else { continue; };
         if marker.lines().any(|line| line.strip_prefix("release=").is_some_and(|value| value.trim() == label)) {
             return Some(candidate);
         }
@@ -528,7 +528,7 @@ pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
     let mut releases = Vec::new();
     let bundled = bundled_placement_store_root();
     let mut roots = vec![output_root.to_path_buf()];
-    if bundled != output_root { roots.push(bundled); }
+    if bundled.as_path() != output_root { roots.push(bundled); }
     for root in roots {
         if !root.exists() { continue; }
         for entry in fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))? {
