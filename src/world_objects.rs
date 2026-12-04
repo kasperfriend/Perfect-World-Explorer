@@ -247,10 +247,7 @@ fn selected_visible_runs(
     frustum: &[[f32; 4]; 6],
     sdr_only: bool,
 ) -> Vec<(u32, u32)> {
-    if count == 0
-        || (sdr_only && !page_has_sdr)
-        || !aabb_in_frustum(frustum, page_min, page_max)
-    {
+    if count == 0 || (sdr_only && !page_has_sdr) || !aabb_in_frustum(frustum, page_min, page_max) {
         return Vec::new();
     }
     if placements.is_empty() {
@@ -294,14 +291,11 @@ fn world_visible_runs(
     let mut runs = Vec::new();
     let mut pending: Option<(usize, u32, u32)> = None;
     for chunk in &list.chunks {
-        if (sdr_only && !chunk.has_sdr)
-            || !aabb_in_frustum(frustum, chunk.min, chunk.max)
-        {
+        if (sdr_only && !chunk.has_sdr) || !aabb_in_frustum(frustum, chunk.min, chunk.max) {
             continue;
         }
         for command in &list.cmds[chunk.start..chunk.end] {
-            if (sdr_only && !command.has_sdr)
-                || !aabb_in_frustum(frustum, command.min, command.max)
+            if (sdr_only && !command.has_sdr) || !aabb_in_frustum(frustum, command.min, command.max)
             {
                 continue;
             }
@@ -2377,7 +2371,10 @@ impl GpuPage {
             fold_page_spans(&page.placements, Pass::Reflection),
             fold_page_spans(&page.placements, Pass::Refraction),
         ];
-        let draw_args = if device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT) {
+        let draw_args = if device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT)
+        {
             std::array::from_fn(|index| {
                 let commands = page_draw_args(&draw_spans[index]);
                 (!commands.is_empty()).then(|| {
@@ -2452,11 +2449,7 @@ impl GpuPage {
             Pass::Refraction => 2,
         };
         if let Some(args) = &self.draw_args[view_index] {
-            pass.multi_draw_indexed_indirect(
-                args,
-                0,
-                self.draw_spans[view_index].len() as u32,
-            );
+            pass.multi_draw_indexed_indirect(args, 0, self.draw_spans[view_index].len() as u32);
         } else {
             for &(start, end) in &self.draw_spans[view_index] {
                 pass.draw_indexed(start..end, 0, 0..1);
@@ -2572,7 +2565,11 @@ impl GpuPage {
                 let page = &pages[page_index];
                 pass.set_bind_group(
                     0,
-                    if reflected { &page.reflected } else { &page.normal },
+                    if reflected {
+                        &page.reflected
+                    } else {
+                        &page.normal
+                    },
                     &[],
                 );
                 pass.set_vertex_buffer(0, page.vertex.slice(..));
@@ -2796,35 +2793,63 @@ mod page_tests {
                 end: 10,
                 export_id: 1,
                 order: 0,
-                visibility: Visibility { reflect: true, refract: false },
+                visibility: Visibility {
+                    reflect: true,
+                    refract: false,
+                },
             },
             PlacementRange {
                 start: 10,
                 end: 20,
                 export_id: 2,
                 order: 1,
-                visibility: Visibility { reflect: true, refract: false },
+                visibility: Visibility {
+                    reflect: true,
+                    refract: false,
+                },
             },
             PlacementRange {
                 start: 20,
                 end: 30,
                 export_id: 3,
                 order: 2,
-                visibility: Visibility { reflect: false, refract: true },
+                visibility: Visibility {
+                    reflect: false,
+                    refract: true,
+                },
             },
             PlacementRange {
                 start: 30,
                 end: 40,
                 export_id: 4,
                 order: 3,
-                visibility: Visibility { reflect: true, refract: true },
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
             },
         ];
         let bounds = [
-            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
-            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
-            PlacementBounds { min: [-5.; 3], max: [5.; 3], has_sdr: true },
-            PlacementBounds { min: [200.; 3], max: [210.; 3], has_sdr: true },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [200.; 3],
+                max: [210.; 3],
+                has_sdr: true,
+            },
         ];
         let frustum = broad_test_frustum();
         assert_eq!(
@@ -2851,14 +2876,20 @@ mod page_tests {
                 end: 10,
                 export_id: 1,
                 order: 0,
-                visibility: Visibility { reflect: true, refract: true },
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
             },
             PlacementRange {
                 start: 10,
                 end: 20,
                 export_id: 2,
                 order: 1,
-                visibility: Visibility { reflect: true, refract: true },
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
             },
         ];
         let bounds = [
