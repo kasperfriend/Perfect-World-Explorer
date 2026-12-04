@@ -418,7 +418,7 @@ pub fn model_fingerprint(model: &str) -> u64 {
     hash
 }
 fn find_elements_file(root: &Path) -> Option<PathBuf> {
-    for candidate in ["elements.data", "data/elements.data", "element/data/elements.data"] {
+    for candidate in ["elements.data", "data/elements.data", "element/data/elements.data", "config/elements.data"] {
         let path = root.join(candidate);
         if path.is_file() { return Some(path); }
     }
@@ -451,6 +451,21 @@ pub fn placement_store_root() -> PathBuf {
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or(current)
         .join("data/populator/placements")
+}
+
+pub fn converted_map_file(release_dir: &Path, map_id: &str) -> Option<PathBuf> {
+    let exact = release_dir.join(map_id).join("placements.pwp");
+    if exact.is_file() { return Some(exact); }
+    let entries = fs::read_dir(release_dir).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_type().ok()?.is_dir()
+            && entry.file_name().to_string_lossy().eq_ignore_ascii_case(map_id)
+        {
+            let candidate = entry.path().join("placements.pwp");
+            if candidate.is_file() { return Some(candidate); }
+        }
+    }
+    None
 }
 
 pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
