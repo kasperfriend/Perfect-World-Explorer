@@ -3472,15 +3472,23 @@ impl Populator {
 
         ui.heading("Use following placements");
         let placement_root = server_import::placement_store_root();
-        if let Ok(versions) = server_import::available_releases(&placement_root) {
-            self.available_placement_versions = versions;
-            if !self.placement_version.is_empty()
-                && !self.available_placement_versions.iter().any(|version| version == &self.placement_version)
-            {
-                self.placement_version.clear();
-                let _ = server_import::save_selected_release(&placement_root, "");
-                self.reload_pending = true;
-                self.server_import_status = Some("The previously selected placement release is no longer installed; using client placements only.".into());
+        match server_import::available_releases(&placement_root) {
+            Ok(versions) => {
+                self.available_placement_versions = versions;
+                if !self.placement_version.is_empty()
+                    && !self.available_placement_versions.iter().any(|version| version == &self.placement_version)
+                {
+                    self.placement_version.clear();
+                    if let Err(error) = server_import::save_selected_release(&placement_root, "") {
+                        self.server_import_status = Some(format!("Could not clear missing placement selection: {error}"));
+                    } else {
+                        self.server_import_status = Some("The previously selected placement release is no longer installed; using client placements only.".into());
+                    }
+                    self.reload_pending = true;
+                }
+            }
+            Err(error) => {
+                self.server_import_status = Some(format!("Could not scan installed placement datasets: {error}"));
             }
         }
         let selected_label = if self.placement_version.is_empty() {
