@@ -47,9 +47,9 @@ The following fields are parsed but not fully applied by the runtime player. Cou
 
 ### Host integration: camera shake is applied to the render view
 
-The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. The host now consumes that aggregate once per frame through `Camera::view_position()` and `Camera::view_matrix()`: the offset is applied to the effective render eye, while the persistent `Camera::pos` remains untouched. Raster, water, overlay and ray-tracing view matrices therefore share the same shaken camera transform without accumulating shake into movement, teleportation, audio position or world state. The ray-tracing eye, camera light, and grass eye also use the effective render position.
+The player computes a per-root `ShakeCam` offset, and the Walker GFX aggregation exposes `camera_shake()`. The recorded corpus contains 241 roots with `ShakeCam` and the matching root-level type-112 fractal-noise controller. The host now consumes the combined Walker and active world-owner aggregates once per frame through `Camera::view_position()` and `Camera::view_matrix()`: each active world GFX player contributes its offset, and the result is applied to the effective render eye while the persistent `Camera::pos` remains untouched. Raster, water, overlay and ray-tracing view matrices therefore share the same shaken camera transform without accumulating shake into movement, teleportation, audio position or world state. The ray-tracing eye, camera light, and grass eye also use the effective render position.
 
-This closes the known host-integration gap without changing the recovered noise law. The offset is refreshed after the module update and used by the next rendered view, because Walker advances its GFX player during rendering. The one-frame handoff is deliberate and avoids advancing effects twice or mutating the camera while secondary views are rendered.
+This closes the known host-integration gap for both Walker-owned and world-owned GFX roots without changing the recovered noise law. The offset is refreshed after the module update and used by the next rendered view, because Walker advances its GFX player during rendering. The one-frame handoff is deliberate and avoids advancing effects twice or mutating the camera while secondary views are rendered.
 
 ## Composition and asset-resolution findings
 
@@ -80,4 +80,4 @@ The current player already consumes average-generation fields and sprite `YawEff
 - Prior retail corpus counts: reused from the dated findings listed above; not regenerated in this environment.
 - Rust build/tests: not run in this environment; a local checkout and Rust toolchain are unavailable. A regression test now pins the view-position wiring and matrix arithmetic, but it still needs CI execution.
 - Original-client side-by-side captures: not run.
-- Runtime changes in this audit: `ShakeCam` is wired from Walker through `Modules` into the shared camera view transform, including ray-tracing eye and camera-relative render consumers. Other unresolved field semantics remain unchanged.
+- Runtime changes in this audit: `ShakeCam` is wired from Walker and active world GFX owners through the shared camera view transform, including ray-tracing eye and camera-relative render consumers. A world-owner regression covers an active root contributing a non-zero shake. Other unresolved field semantics remain unchanged.
