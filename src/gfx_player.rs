@@ -12639,7 +12639,7 @@ mod tests {
                 .replace("TimeSpan: -1", "TimeSpan: 100")
                 .replace(
                     "TexInterval: 50",
-                    &format!("TexInterval: 50\\r\\nResetLoopEnd: {}", reset as u8),
+                    &format!("TexInterval: 50\r\nResetLoopEnd: {}", reset as u8),
                 );
             let mut player = build(&(header79(1) + &source));
             step(&mut player, 60.);
@@ -13267,7 +13267,7 @@ mod tests {
                 .replace("KEYPOINTCOUNT: 1", "KEYPOINTCOUNT: 2")
                 .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8))
                 .replace(
-                    "Pos: 1, 0, 0\r\n",
+                    "\r\nPos: 1, 0, 0\r\n",
                     "Pos: 1, 0, 0\r\nInterpolateMode: 0\r\nTimeSpan: 50\r\nPosition: 0, 0, 0\r\nColor: -1\r\nScale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
                 );
             let mut player = build(&source);
