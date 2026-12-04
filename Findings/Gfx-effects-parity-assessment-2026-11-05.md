@@ -930,7 +930,7 @@ Added by the field census, in the order the corpus says they matter:
 * **`Pos1Enable`/`Pos2Enable`** (16 lines each in 202 light roots) and the ribbon's
   **`EnableMat`/`EnableOrgPos1/2`** (11 lines each in 990 roots) gate keypoint
   channels that the viewer reads unconditionally.
-* **`StrokeAmp`** (11 lines in 7 lightning roots); `ScaleNoOff` is now applied to the particle emitter-origin transform, with a new non-unit-scale regression. The implementation is source-corroborated by the public 1.5.2 Angelica client, but still needs an original 1.4.2 frame comparison.
+* **`StrokeAmp`** (11 lines in 7 lightning roots) and **`ScaleNoOff`** (249 lines). The latter is confirmed by the public 1.5.2 Angelica source as a bound-particle `DummyEle` transform-order switch; it remains unread until the per-particle attachment lifecycle is implemented and checked against the original 1.4.2 client.
 * The unidentified multiplier at `(element+0x10)+0x1ec` and the byte at
   element+0x148 that switches the corner builder to `0x71f1be`.
 * `IsAvgGen` is worth 84 elements, not the 6,641 its key count suggests, and

@@ -58,7 +58,7 @@ UNREAD = {
     'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
     # Average-generation keys are consumed by `gfx_player::average_sample`.
     'particle': [
-        ('AlphaSeg', None), ('BetaSeg', None),
+        ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
     ],
     'light': [
         ('LightType', None), ('FallOff', None), ('Attenuation0', None),

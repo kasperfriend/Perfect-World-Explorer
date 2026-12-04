@@ -1051,11 +1051,6 @@ struct ElementRuntime {
 
 /// Everything one element needs to place and colour its geometry.
 struct ElementContext<'a> {
-    /// The emitter's transform. Usually identical to `placement`; particle
-    /// systems with ScaleNoOff clear scale their keypoint position before the
-    /// native emitter receives it, without changing the element transform used
-    /// by sibling BindEle references.
-    particle_placement: Mat4,
     /// The element's authored id. The client branches on it everywhere: `0x723ab0`
     /// hands ids 120 to 125 six different emitter factories, and the surface
     /// samplers differ per class, so a divergence that applies to one class has to
@@ -2408,21 +2403,6 @@ fn advance_element(
     // did not author as Z.
     let direction = runtime.state.orbit * sampled.direction;
     let placement = base * Mat4::from_rotation_translation(direction, sampled.position + offset);
-    // A3DParticleSystemEx::TickAnimation distinguishes the emitter origin from
-    // the element's ordinary GetTranMatrix placement. With ScaleNoOff clear it
-    // applies the current keypoint scale to Position (and controller offset)
-    // before transforming through the parent; when set, it leaves that offset
-    // alone. Keep this on the particle-only matrix: publishing it as the
-    // element placement would also move every sibling bound to this emitter.
-    // This matches the 1.5.2 Angelica source's explicit branch; the field and
-    // particle parsing are also present in the 1.4.x-format data read here.
-    let particle_placement = match &element.spec {
-        Spec::Particle(particle) if !particle.scale_no_offset => {
-            let particle_position = (sampled.position + offset) * scale;
-            base * Mat4::from_rotation_translation(direction, particle_position)
-        }
-        _ => placement,
-    };
     // Publish the world placement before anything consumes it, so an element
     // bound to this one follows the matrix it actually used. `0x6fe120` reads
     // the target's stored transform at +0x58 rather than recomputing it, which
@@ -2440,7 +2420,6 @@ fn advance_element(
         placement
     });
     let context = ElementContext {
-        particle_placement,
         id: element.id,
         placement,
         shaft: shaft_mode(),
@@ -5632,10 +5611,6 @@ fn emit_particles(
         return;
     }
     stats.emitters += 1;
-    let particle_context = ElementContext {
-        placement: context.particle_placement,
-        ..*context
-    };
     let Emitter {
         particles,
         carry,
@@ -5668,10 +5643,10 @@ fn emit_particles(
             particle.start_on_ground,
         );
         for _ in 0..count {
-            let mut state = spawn(particle, path, rng, average, &particle_context);
+            let mut state = spawn(particle, path, rng, average, context);
             if snap_to_ground {
                 state.position =
-                    snap_particle_position(state.position, particle_context.placement, ground);
+                    snap_particle_position(state.position, context.placement, ground);
                 state.previous = state.position;
                 state.origin = state.position;
             }
@@ -5716,7 +5691,7 @@ fn emit_particles(
     };
     let sized = ElementContext {
         scale: sized_scale,
-        ..particle_context
+        ..*context
     };
 
     // Spawns, deaths and the live count together: a particle that never dies is
@@ -9703,46 +9678,6 @@ mod tests {
         Scale: 1.000000\r\nDirection: 0.000000, 0.000000, 0.000000, 1.000000\r\nRad_2D: 0.000000\r\n\
         CtrlMethodCount: 0\r\n";
 
-    /// The emitter origin applies ScaleNoOff independently from the normal
-    /// element placement: the default branch scales Position by keypoint Scale,
-    /// while ScaleNoOff: 1 leaves the offset unscaled.
-    #[test]
-    fn scale_no_offset_controls_only_the_particle_emitter_origin() {
-        let centre = |scale_no_off: bool| {
-            let element = PARTICLE
-                .replace(
-                    "ScaleNoOff: 0",
-                    &format!("ScaleNoOff: {}", scale_no_off as u32),
-                )
-                .replace(
-                    "Position: 0.000000, 0.000000, 0.000000",
-                    "Position: 10.000000, 0.000000, 0.000000",
-                )
-                .replace("Scale: 1.000000", "Scale: 0.500000");
-            let mut player = build(&(header37(1) + &element));
-            step(&mut player, 250.);
-            let quad = player.quads().first().expect("one particle was emitted");
-            quad.positions
-                .iter()
-                .fold(Vec3::ZERO, |sum, p| sum + Vec3::from_array(*p))
-                / 4.
-        };
-        // header37(1) carries DefaultScale: 2, so the ordinary branch is
-        // 10 * 0.5 * 2 = 10; ScaleNoOff keeps the keypoint offset at 10 * 2.
-        let scaled = centre(false);
-        let unscaled = centre(true);
-        assert!(
-            (scaled.x - 10.).abs() < 1e-3,
-            "scaled emitter offset: {scaled}"
-        );
-        assert!(
-            (unscaled.x - 20.).abs() < 1e-3,
-            "unscaled emitter offset: {unscaled}"
-        );
-        assert!((scaled.y - unscaled.y).abs() < 1e-3);
-        assert!((scaled.z - unscaled.z).abs() < 1e-3);
-    }
-
     /// A particle's size takes the keypoint scale only when it faces the camera.
     ///
     /// `A3DParticleSystemEx::Fill_Vert_3D` (:945-960) sizes a 3D quad from
@@ -9791,7 +9726,6 @@ mod tests {
 
     fn spawn_context<'a>(view: &'a View, common: &'a Common) -> ElementContext<'a> {
         ElementContext {
-            particle_placement: Mat4::IDENTITY,
             id: 123,
             placement: Mat4::IDENTITY,
             shaft: EffectShaft::Client,
