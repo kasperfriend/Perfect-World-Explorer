@@ -412,6 +412,20 @@ fn slug(label: &str) -> String {
     label.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
 }
+/// Resolve the shared dataset directory for both development builds and
+/// packaged executables. A repository working directory wins during
+/// development; otherwise datasets live beside the executable.
+pub fn placement_store_root() -> PathBuf {
+    let current = std::env::current_dir().unwrap_or_default();
+    if current.join("data").is_dir() {
+        return current.join("data/populator/placements");
+    }
+    std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or(current)
+        .join("data/populator/placements")
+}
+
 pub fn available_releases(output_root: &Path) -> Result<Vec<String>, String> {
     if !output_root.exists() { return Ok(Vec::new()); }
     let mut releases = Vec::new();
