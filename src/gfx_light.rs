@@ -398,6 +398,30 @@ pub fn parse(text: &str) -> Result<Vec<Definition>, String> {
     }
     Ok(definitions)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticEmitterKey {
+    parent: [u32; 16],
+    outer: Option<[u32; 4]>,
+    visible: bool,
+    manager_priority: i32,
+}
+
+impl StaticEmitterKey {
+    fn new(
+        parent: [f32; 16],
+        outer: Option<[f32; 4]>,
+        visible: bool,
+        manager_priority: i32,
+    ) -> Self {
+        Self {
+            parent: parent.map(f32::to_bits),
+            outer: outer.map(|value| value.map(f32::to_bits)),
+            visible,
+            manager_priority,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Emitter {
     definition: Definition,
@@ -405,6 +429,9 @@ pub struct Emitter {
     color: u32,
     finished: bool,
     active: bool,
+    static_key: Option<StaticEmitterKey>,
+    static_result: Option<DynamicLight>,
+    static_cached: bool,
 }
 impl Emitter {
     pub fn new(definition: Definition) -> Self {
@@ -415,6 +442,9 @@ impl Emitter {
             color,
             finished: false,
             active: false,
+            static_key: None,
+            static_result: None,
+            static_cached: false,
         }
     }
     pub fn reset(&mut self) {
@@ -422,6 +452,9 @@ impl Emitter {
         self.color = self.definition.color;
         self.finished = false;
         self.active = false;
+        self.static_key = None;
+        self.static_result = None;
+        self.static_cached = false;
     }
     /// Input delta has already been scaled by the GFX owner's clock. Visibility
     /// and priority gate publication, not keypoint progression (0x70ba00).
@@ -456,6 +489,7 @@ impl Emitter {
             let ms = self.elapsed - self.definition.start_ms;
             if self.definition.duration_ms.is_some_and(|d| ms >= d) {
                 self.finished = true;
+                self.static_cached = false;
                 return Ok(None);
             }
             if let Some(track) = &self.definition.track {
@@ -466,6 +500,20 @@ impl Emitter {
         } else if !self.active {
             return Ok(None);
         }
+
+        // A static, unbounded keypoint has no time-varying output after its
+        // StartTime. Its world position and colour are fully determined by
+        // these inputs; return the prior value without revalidating and
+        // multiplying the same parent matrix on every rendered frame.
+        let static_key = (self.definition.track.is_none()
+            && self.definition.duration_ms.is_none())
+        .then(|| StaticEmitterKey::new(parent, outer, visible, manager_priority));
+        if let Some(key) = static_key {
+            if self.static_cached && self.static_key == Some(key) {
+                return Ok(self.static_result);
+            }
+        }
+
         // DWORD wrap before StartTime leaves a previously active keypoint's
         // process data intact in 0x6edd80; it does not unpublish that live key.
         // Viewer policy, not the native comparison: see `tick`'s doc comment and
@@ -487,11 +535,21 @@ impl Emitter {
         if position.iter().any(|v: &f32| !v.is_finite()) {
             return Err("nonfinite GFX world light position".into());
         }
-        Ok(Some(DynamicLight {
+        let result = Some(DynamicLight {
             position,
             radius: self.definition.range,
             color,
-        }))
+        });
+        if let Some(key) = static_key {
+            self.static_key = Some(key);
+            self.static_result = result;
+            self.static_cached = true;
+        } else {
+            self.static_key = None;
+            self.static_result = None;
+            self.static_cached = false;
+        }
+        Ok(result)
     }
 }
 
@@ -530,6 +588,25 @@ mod tests {
         assert_eq!(all[0].range, all[1].range);
         assert_eq!(all[0].position, [1., 2., 3.]);
         assert_eq!(all[1].position, [4., 5., 6.]);
+    }
+
+    #[test]
+    fn static_emitter_reuses_only_an_identical_parent_and_visibility_state() {
+        let text = file().replace("TimeSpan: 1000", "TimeSpan: -1");
+        let definition = parse(&text).unwrap().remove(0);
+        let mut emitter = Emitter::new(definition);
+        let mut parent = IDENTITY;
+
+        let first = emitter.tick(100, true, 4, parent, None).unwrap().unwrap();
+        let repeated = emitter.tick(0, true, 4, parent, None).unwrap().unwrap();
+        assert_eq!(first, repeated);
+
+        parent[12] = 25.;
+        let moved = emitter.tick(0, true, 4, parent, None).unwrap().unwrap();
+        assert_eq!(moved.position[0], first.position[0] + 25.);
+
+        assert!(emitter.tick(0, false, 4, parent, None).unwrap().is_none());
+        assert!(emitter.tick(0, true, 4, parent, None).unwrap().is_some());
     }
 
     /// A count past the bound is named, not looped to.
