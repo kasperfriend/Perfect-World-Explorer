@@ -786,11 +786,10 @@ impl ModelAsset {
     pub fn hook_matrix_at(&self, pose: &skeleton_pose::Pose, index: usize) -> Result<Mat4, String> {
         hook_matrix_at(&self.skeleton, pose, index)
     }
-    /// Build lightweight per-mesh pose records for the production renderer.
-    /// Bone and hook evaluation remains CPU-side, but all weighted and rigid
-    /// vertex deformation is dispatched on the GPU. The zeroed vertex records
-    /// are finite validation tombstones; source position/normal/UV/weights are
-    /// uploaded once by the retained GPU mesh and never CPU-deformed here.
+    /// Build lightweight per-mesh descriptors for the production GPU path.
+    /// Ordinary poses send sampled local transforms and validated hierarchy
+    /// data to the GPU; CPU-composed poses remain available for hook consumers.
+    /// Vertex deformation is always performed by the retained compute pipeline.
     pub fn gpu_meshes_from_pose(
         &self,
         pose: &skeleton_pose::Pose,
@@ -800,9 +799,8 @@ impl ModelAsset {
         Ok(meshes)
     }
 
-    /// Fill a retained mesh list with GPU-skinning descriptors. The caller's
-    /// reused output vector is cleared first, releasing its prior palette Arcs;
-    /// the per-rig SKI palette cache can then update in place without allocation.
+    /// Fill retained GPU-skinning descriptors. The caller clears prior frame
+    /// descriptors first so shared local-transform and SKI remap Arcs stay cheap.
     pub fn gpu_meshes_from_pose_into(
         &self,
         pose: &skeleton_pose::Pose,
