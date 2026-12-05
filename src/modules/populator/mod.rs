@@ -2163,8 +2163,7 @@ pub struct Populator {
     rt_nearby_scratch: Vec<(f32, usize)>,
     /// Persistent spatial hash used by ambient crowd placement and movement.
     occupancy_grid: OccupancyGrid,
-    /// Spawn identity order currently represented by the movement grid.
-    occupancy_spawns: Vec<usize>,
+    /// Rebuild only when streaming or generation changes actor membership/order.
     occupancy_dirty: bool,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
@@ -2251,7 +2250,6 @@ impl Default for Populator {
             live: Vec::new(),
             rt_nearby_scratch: Vec::new(),
             occupancy_grid: OccupancyGrid::default(),
-            occupancy_spawns: Vec::new(),
             occupancy_dirty: true,
             occupied_scratch: Vec::new(),
             instance_candidates: Vec::new(),
@@ -3116,22 +3114,13 @@ impl Populator {
     }
 
     fn sync_occupancy_grid(&mut self) {
-        let identities_match = self.occupancy_spawns.len() == self.live.len()
-            && self
-                .live
-                .iter()
-                .zip(&self.occupancy_spawns)
-                .all(|(live, &spawn)| live.spawn == spawn);
-        if !self.occupancy_dirty && identities_match {
+        if !self.occupancy_dirty {
             return;
         }
         self.occupied_scratch.clear();
         self.occupied_scratch
             .extend(self.live.iter().map(|live| live.position));
         self.occupancy_grid.rebuild(&self.occupied_scratch);
-        self.occupancy_spawns.clear();
-        self.occupancy_spawns
-            .extend(self.live.iter().map(|live| live.spawn));
         self.occupancy_dirty = false;
     }
 
