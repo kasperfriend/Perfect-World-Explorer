@@ -39,35 +39,8 @@ fn smaaSampleColor(tex: texture_2d<f32>, texSampler: sampler, texCoord: vec2f) -
   );
 }
 
-// Gathers current pixel, and the top-left neighbors.
-fn smaaGatherNeighbours(
-  tex: texture_depth_2d,
-  texSampler: sampler,
-  texCoord: vec2f,
-  offset0: vec4f
-) -> vec3f {
-  return vec3f(
-    textureSampleLevel(tex, texSampler, texCoord, 0),
-    textureSampleLevel(tex, texSampler, offset0.xy, 0),
-    textureSampleLevel(tex, texSampler, offset0.zw, 0)
-  );
-}
-
-// Lowers the threshold where the predication texture has an edge, so the
-// global threshold can be higher.
-fn smaaCalculatePredicatedThreshold(
-  predicationTex: texture_depth_2d,
-  predicationSampler: sampler,
-  texCoord: vec2f,
-  offset0: vec4f
-) -> vec2f {
-  let neighbours = smaaGatherNeighbours(predicationTex, predicationSampler, texCoord, offset0);
-  let delta = abs(neighbours.xx - neighbours.yz);
-  let edges = step(vec2f(SMAA_PREDICATION_THRESHOLD), delta);
-  return SMAA_PREDICATION_SCALE * SMAA_THRESHOLD * (1.0 - SMAA_PREDICATION_STRENGTH * edges);
-}
-
-// Threshold is vec2f(SMAA_THRESHOLD), or smaaCalculatePredicatedThreshold().
+// Gathers current pixel, and the top-left neighbors.// Lowers the threshold where the predication texture has an edge, so the
+// global threshold can be higher.// Threshold is vec2f(SMAA_THRESHOLD), or smaaCalculatePredicatedThreshold().
 fn smaaLumaEdgeDetection(
   colorTex: texture_2d<f32>,
   colorSampler: sampler,
