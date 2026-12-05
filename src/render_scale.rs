@@ -834,6 +834,15 @@ impl RenderScale {
         self.taa_frame_index = 0;
     }
 
+    /// Release the ping-pong images when TAA is not selected. This avoids
+    /// retaining two full-resolution color and depth histories after a toggle.
+    pub fn release_taa_history(&mut self) {
+        self.reset_taa_history();
+        self.taa_history_color = [None, None];
+        self.taa_history_depth = [None, None];
+        self.taa_extent = (0, 0);
+    }
+
     fn ensure_taa_targets(&mut self, device: &wgpu::Device) {
         if self.taa_extent != self.input_extent || self.taa_history_color[0].is_none() {
             let (w, h) = self.input_extent;
