@@ -237,11 +237,7 @@ impl KeyTrack<3> {
         )
     }
 
-    pub(crate) fn sample_from_cursor(
-        &self,
-        seconds: f32,
-        cursor: &mut usize,
-    ) -> Option<[f32; 3]> {
+    pub(crate) fn sample_from_cursor(&self, seconds: f32, cursor: &mut usize) -> Option<[f32; 3]> {
         let (a, b, t) = self.interval_from_cursor(seconds, cursor)?;
         Some(
             Vec3::from_array(self.keys[a])
@@ -262,11 +258,7 @@ impl KeyTrack<4> {
         Some(x.slerp(y, t).normalize().to_array())
     }
 
-    pub(crate) fn sample_from_cursor(
-        &self,
-        seconds: f32,
-        cursor: &mut usize,
-    ) -> Option<[f32; 4]> {
+    pub(crate) fn sample_from_cursor(&self, seconds: f32, cursor: &mut usize) -> Option<[f32; 4]> {
         let (a, b, t) = self.interval_from_cursor(seconds, cursor)?;
         let q = |i| Quat::from_array(self.keys[i]).normalize();
         let x = q(a);
