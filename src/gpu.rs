@@ -9027,6 +9027,9 @@ pub fn run(
         .environments
         .atmosphere(camera.pos.to_array(), camera.time_of_day);
     let mut settings = ViewSettings::load_with_default_fog(t.environments.auto_fog_enabled());
+    if settings.upscaling != crate::UpscaleMethod::Off && settings.antialiasing.is_supersampling() {
+        settings.antialiasing = crate::view_settings::Antialiasing::Off;
+    }
     crate::terrain_upload::set_anisotropy(settings.anisotropy);
     crate::vegetation_material::set_anisotropy(settings.anisotropy);
     // Facts for the Graphics-tab upscaler gating. The adapter is not moved
