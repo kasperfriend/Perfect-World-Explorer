@@ -103,7 +103,7 @@ use crate::{
         NoiseKind, Particle, Root, Spec, Sprite, Trail, Wave,
     },
 };
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 /// Nesting limit for element-200 children. The client resolves child paths at
 /// load time and has no cycle guard, so a self-referencing root would recurse
@@ -818,9 +818,20 @@ impl TrailRing {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoltSegment {
+    start: Vec3,
+    end: Vec3,
+    direction: Vec3,
+    width_start: f32,
+    width_end: f32,
+    alpha_start: f32,
+    alpha_end: f32,
+}
+
 #[derive(Clone, Debug)]
 struct BoltState {
-    segments: Vec<(Vec3, Vec3, f32, f32)>,
+    segments: Vec<BoltSegment>,
     timer: f32,
     rng: Rng,
 }
@@ -7775,9 +7786,8 @@ fn emit_fractal(
     }
 }
 
-/// Lightning: rebuild the bolt every `Interval` milliseconds, stepping from the
-/// element origin with the authored deviation, width and alpha ramps, branching
-/// up to `MaxBranches` times.
+/// Rebuild the native branching lightning graph and its eight-segment strokes
+/// every `Interval` milliseconds.
 fn emit_bolts(
     bolts: &mut BoltState,
     bolt: &Lightning,
@@ -7786,35 +7796,41 @@ fn emit_bolts(
     stats: &mut Stats,
     out: &mut Vec<EffectQuad>,
 ) {
-    // A `Warp: 1` element is registered with the distortion pass, not drawn
-    // (`skip_warp`); the class makes no difference.
     if skip_warp(context, stats) {
         return;
     }
     stats.ribbons += 1;
-    let dt_ms = dt * 1000.;
-    bolts.timer += dt_ms;
+    bolts.timer += dt * 1000.;
     let interval = bolt.interval.max(1) as f32;
     if bolts.timer >= interval {
         bolts.timer = 0.;
         bolts.segments.clear();
-        // The bolt grows along the element's local Y through `GetTranMatrix(kp)`
-        // (A3DGFXLightning.cpp:857), spin included.
+
         let matrix = context.element_matrix(Vec3::Z);
-        let direction = matrix.transform_vector3(Vec3::Y).normalize_or_zero();
         let origin = matrix.transform_point3(Vec3::ZERO);
-        for _ in 0..bolt.bolts_per_interval.max(1) {
+        let directions = bolt_directions(bolt.bolts_per_interval, bolt.circles);
+        for local_direction in directions {
+            let direction = matrix
+                .transform_vector3(local_direction)
+                .normalize_or_zero();
+            if direction.length_squared() <= 1e-12 {
+                continue;
+            }
             grow_bolt(
                 bolts,
                 bolt,
                 origin,
                 direction,
-                bolt.max_steps.max(1),
-                bolt.max_branches,
-                0,
+                1,
+                1,
+                context.scale,
             );
+            if bolts.segments.len() >= MAX_SEGMENTS {
+                break;
+            }
         }
     }
+
     let color = context.rgba();
     if color[3] < ALPHA_CUTOFF || bolts.segments.is_empty() {
         return;
@@ -7822,21 +7838,32 @@ fn emit_bolts(
     let Ok(texture) = texture_path(&context.common.texture) else {
         return;
     };
-    let right = context.view.right;
-    let mut positions = [[0f32; 3]; 4];
     let uv = flipbook_uv(context.common, context.clock);
-    for (start, end, width, alpha) in &bolts.segments {
-        let alpha = color[3] * alpha;
-        if alpha < ALPHA_CUTOFF {
+    for segment in &bolts.segments {
+        let camera = context.view.position;
+        let mut side_start = segment.direction
+            .cross(segment.start - camera)
+            .normalize_or_zero();
+        let mut side_end = segment.direction
+            .cross(segment.end - camera)
+            .normalize_or_zero();
+        if side_start.length_squared() <= 1e-12 || side_end.length_squared() <= 1e-12 {
             continue;
         }
-        let half = width * 0.5 * context.scale;
-        let a0 = *start - right * half;
-        let a1 = *start + right * half;
-        let b0 = *end - right * half;
-        let b1 = *end + right * half;
-        for (slot, point) in [a0, a1, b1, b0].into_iter().enumerate() {
-            positions[slot] = point.to_array();
+        if side_start.dot(side_end) < 0. {
+            side_end = -side_end;
+        }
+
+        // Native lightning stores WidthStart/End as the half-width used on
+        // either side of the centerline; it does not halve these values again.
+        let a0 = segment.start - side_start * (segment.width_start * context.scale);
+        let a1 = segment.start + side_start * (segment.width_start * context.scale);
+        let b0 = segment.end - side_end * (segment.width_end * context.scale);
+        let b1 = segment.end + side_end * (segment.width_end * context.scale);
+        let positions = [a0, a1, b1, b0].map(Vec3::to_array);
+        let alpha = color[3] * (segment.alpha_start + segment.alpha_end) * 0.5;
+        if alpha < ALPHA_CUTOFF {
+            continue;
         }
         push_quad(
             out,
@@ -7849,62 +7876,208 @@ fn emit_bolts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn grow_bolt(
+/// `A3DLtnBolt::BuildStrokeDir2D/3D`: the base ring lies in local XY and
+/// additional rings are rotated around local Y. The midpoint of each ring is
+/// omitted when copying so the opposite pole is not duplicated.
+fn bolt_directions(per_bolts: u32, circles: u32) -> Vec<Vec3> {
+    let per_bolts = per_bolts.max(1);
+    let circles = circles.max(1);
+    let ring_count = per_bolts.saturating_mul(2);
+    let mut directions = Vec::with_capacity(
+        circles as usize * (per_bolts.saturating_sub(1) as usize) * 2 + 2,
+    );
+    for index in 0..ring_count {
+        let angle = std::f32::consts::TAU * index as f32 / ring_count as f32;
+        directions.push(Vec3::new(angle.sin(), angle.cos(), 0.));
+    }
+    let delta = std::f32::consts::PI / circles as f32;
+    for ring in 1..circles {
+        let rotation = Quat::from_rotation_y(delta * ring as f32);
+        for index in 1..ring_count {
+            if index == per_bolts {
+                continue;
+            }
+            directions.push(rotation * directions[index as usize]);
+        }
+    }
+    directions
+}
+
+/// The native `A3DGFXCtrlNoiseBase(256, 2, 1, .8, 5)` seed used by
+/// `A3DGFXLightning::InitBuf`. The integer wavelength halves to zero after
+/// the first octave, so the retail implementation actually evaluates one
+/// octave of a smoothed, wrapping 256-sample buffer.
+fn bolt_noise_buffer(rng: &mut Rng) -> [[f32; 256]; 2] {
+    let mut result = [[0.; 256]; 2];
+    for channel in 0..2 {
+        let mut raw = [0.; 256];
+        for value in &mut raw {
+            *value = rng.signed();
+        }
+        for index in 0..256 {
+            let previous = raw[(index + 255) & 255];
+            let next = raw[(index + 1) & 255];
+            result[channel][index] = previous * 0.25 + raw[index] * 0.5 + next * 0.25;
+        }
+    }
+    result
+}
+
+fn bolt_noise_value(buffer: &[[f32; 256]; 2], channel: usize, x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.;
+    }
+    let floor = x.floor();
+    let fraction = x - floor;
+    let index = (floor as i64).rem_euclid(256) as usize;
+    let next = (index + 1) & 255;
+    let value = buffer[channel][index]
+        + (buffer[channel][next] - buffer[channel][index]) * fraction;
+    // A3DNoiseBase defaults to turbulence mode: fabs(LERP(...)) then the
+    // authored base amplitude 2.0 is applied to the single active octave.
+    value.abs() * 2.
+}
+
+/// Build one nested `A3DGFXLightning` stroke. It has nine vertex-pairs:
+/// exact endpoints plus seven Perlin-displaced internal points. StrokeAmp is
+/// the lateral displacement in world units, not a width or angle multiplier.
+fn build_bolt_stroke(
     bolts: &mut BoltState,
     bolt: &Lightning,
-    mut position: Vec3,
-    mut direction: Vec3,
-    steps: u32,
-    branches: u32,
-    depth: u32,
+    start: Vec3,
+    end: Vec3,
+    wave_length: f32,
+    width_start: f32,
+    width_end: f32,
+    alpha_start: f32,
+    alpha_end: f32,
+    scale: f32,
 ) {
     if bolts.segments.len() >= MAX_SEGMENTS {
         return;
     }
-    for step in 0..steps {
-        let blend = if steps > 1 {
-            step as f32 / (steps - 1) as f32
-        } else {
-            1.
-        };
-        let length = bolts.rng.range(bolt.step_min, bolt.step_max);
-        // `Deviation` is an angular jitter in radians applied about two axes,
-        // which is what makes retail strokes read as hand drawn.
-        let yaw = Quat::from_axis_angle(Vec3::Y, bolts.rng.signed() * bolt.deviation);
-        let pitch_axis = direction.cross(Vec3::Y);
-        let pitch_axis = if pitch_axis.length_squared() > 1e-9 {
-            pitch_axis.normalize()
-        } else {
-            Vec3::X
-        };
-        let pitch = Quat::from_axis_angle(pitch_axis, bolts.rng.signed() * bolt.deviation);
-        direction = (pitch * (yaw * direction)).normalize_or_zero();
-        let next = position + direction * length;
-        let width = bolt.width_start + (bolt.width_end - bolt.width_start) * blend;
-        let alpha = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * blend;
-        bolts
-            .segments
-            .push((position, next, width.max(0.), alpha.clamp(0., 1.)));
-        position = next;
+    let source_direction = end - start;
+    let distance = source_direction.length();
+    if !distance.is_finite() || distance <= 1e-8 {
+        return;
+    }
+    let direction = source_direction / distance;
+    let up = rotate_about(
+        calc_vert_vec(direction),
+        direction,
+        bolts.rng.unit() * std::f32::consts::TAU,
+    );
+    let deviated_direction = rotate_about(
+        direction,
+        up,
+        bolts.rng.unit() * bolt.deviation,
+    )
+    .normalize_or_zero();
+    if deviated_direction.length_squared() <= 1e-12 {
+        return;
+    }
+    let deviated_end = start + deviated_direction * distance;
+
+    let noise = bolt_noise_buffer(&mut bolts.rng);
+    let noise_start = bolts.rng.range(0., 1022.);
+    let noise_step = if wave_length.is_finite() && wave_length.abs() > 1e-8 {
+        distance / wave_length.abs() / 8.
+    } else {
+        0.
+    };
+    let mut points = [Vec3::ZERO; 9];
+    let mut widths = [0.; 9];
+    let mut alphas = [0.; 9];
+    points[0] = start;
+    points[8] = deviated_end;
+    for index in 1..8 {
+        let ratio = index as f32 / 8.;
+        let sample_x = noise_start + (index - 1) as f32 * noise_step;
+        let angle = bolt_noise_value(&noise, 0, sample_x) * std::f32::consts::TAU;
+        let amplitude = bolt_noise_value(&noise, 1, sample_x) * bolt.stroke_amplitude;
+        let random_up = rotate_about(up, deviated_direction, angle);
+        points[index] = start
+            + deviated_direction * (distance * ratio)
+            + random_up * amplitude;
+    }
+    for index in 0..=8 {
+        let ratio = index as f32 / 8.;
+        widths[index] = width_start + (width_end - width_start) * ratio;
+        alphas[index] = alpha_start + (alpha_end - alpha_start) * ratio;
+    }
+
+    for index in 0..8 {
         if bolts.segments.len() >= MAX_SEGMENTS {
-            return;
+            break;
         }
-        if depth < bolt.circles && branches > 0 && bolts.rng.unit() < 0.35 {
-            let branch =
-                Quat::from_axis_angle(pitch_axis, bolts.rng.signed() * bolt.deviation * 2.)
-                    * direction;
+        bolts.segments.push(BoltSegment {
+            start: points[index],
+            end: points[index + 1],
+            direction: deviated_direction,
+            width_start: widths[index],
+            width_end: widths[index + 1],
+            alpha_start: alphas[index],
+            alpha_end: alphas[index + 1],
+        });
+    }
+}
+
+/// `A3DLtnBolt::AddPath`: each path step creates one independent nested
+/// lightning stroke, and the branch chance is MaxBranches / MaxSteps. The
+/// original implementation keeps the path direction fixed; the nested stroke
+/// itself supplies the per-step angular deviation.
+fn grow_bolt(
+    bolts: &mut BoltState,
+    bolt: &Lightning,
+    position: Vec3,
+    direction: Vec3,
+    step: u32,
+    branch_count: u32,
+    scale: f32,
+) {
+    if step > bolt.max_steps || bolts.segments.len() >= MAX_SEGMENTS {
+        return;
+    }
+    let length = bolts.rng.range(bolt.step_min, bolt.step_max) * scale;
+    let end = position + direction * length;
+    build_bolt_stroke(
+        bolts,
+        bolt,
+        position,
+        end,
+        length / 3.,
+        bolt.width_start,
+        bolt.width_end,
+        bolt.alpha_start,
+        bolt.alpha_end,
+        scale,
+    );
+
+    let mut next_branch_count = branch_count;
+    if next_branch_count < bolt.max_branches && bolt.max_steps > 0 {
+        next_branch_count += 1;
+        let probability = bolt.max_branches as f32 / bolt.max_steps as f32;
+        if bolts.rng.unit() < probability {
             grow_bolt(
                 bolts,
                 bolt,
-                position,
-                branch,
-                (steps / 2).max(1),
-                branches - 1,
-                depth + 1,
+                end,
+                direction,
+                step + 1,
+                next_branch_count,
+                scale,
             );
         }
     }
+    grow_bolt(
+        bolts,
+        bolt,
+        end,
+        direction,
+        step + 1,
+        next_branch_count,
+        scale,
+    );
 }
 
 #[cfg(test)]
@@ -14547,6 +14720,79 @@ mod tests {
     /// **only** perpendicular to its own axis, by the *second* `Amplitude`, and
     /// leave the two authored ends on `StartPos`/`EndPos`. The three helpers
     /// that law rests on are pinned here.
+    #[test]
+    fn native_bolt_direction_layout_has_the_expected_ring_count() {
+        let directions = bolt_directions(3, 3);
+        assert_eq!(directions.len(), 14);
+        assert!(directions.iter().all(|direction| {
+            direction.is_finite() && (direction.length() - 1.).abs() < 1e-5
+        }));
+        let flat = bolt_directions(3, 1);
+        assert_eq!(flat.len(), 6);
+        assert!(flat.iter().all(|direction| direction.z.abs() < 1e-6));
+        let pole = bolt_directions(1, 1);
+        assert_eq!(pole, vec![Vec3::Y]);
+    }
+
+    #[test]
+    fn stroke_amp_deforms_only_the_inner_lightning_vertices() {
+        fn generated(amplitude: f32) -> Vec<BoltSegment> {
+            let bolt = Lightning {
+                deviation: 0.,
+                step_min: 3.,
+                step_max: 3.,
+                width_start: 0.15,
+                width_end: 0.03,
+                alpha_start: 1.,
+                alpha_end: 0.,
+                stroke_amplitude: amplitude,
+                max_steps: 1,
+                max_branches: 0,
+                interval: 100,
+                bolts_per_interval: 1,
+                circles: 1,
+            };
+            let mut state = BoltState {
+                segments: Vec::new(),
+                timer: 0.,
+                rng: Rng::new(17),
+            };
+            build_bolt_stroke(
+                &mut state,
+                &bolt,
+                Vec3::ZERO,
+                Vec3::Y * 3.,
+                1.,
+                bolt.width_start,
+                bolt.width_end,
+                bolt.alpha_start,
+                bolt.alpha_end,
+                1.,
+            );
+            state.segments
+        }
+        let straight = generated(0.);
+        let jagged = generated(0.4);
+        assert_eq!(straight.len(), 8);
+        assert_eq!(jagged.len(), 8);
+        assert_eq!(straight.first().unwrap().start, Vec3::ZERO);
+        assert_eq!(jagged.first().unwrap().start, Vec3::ZERO);
+        assert_eq!(straight.last().unwrap().end, Vec3::Y * 3.);
+        assert_eq!(jagged.last().unwrap().end, Vec3::Y * 3.);
+        assert!(straight.iter().all(|segment| {
+            segment.start.x.abs() < 1e-6 && segment.start.z.abs() < 1e-6
+                && segment.end.x.abs() < 1e-6 && segment.end.z.abs() < 1e-6
+        }));
+        assert!(jagged.iter().any(|segment| {
+            segment.start.x.abs() > 1e-5 || segment.start.z.abs() > 1e-5
+                || segment.end.x.abs() > 1e-5 || segment.end.z.abs() > 1e-5
+        }));
+        assert!((straight.first().unwrap().width_start - 0.15).abs() < 1e-6);
+        assert!((straight.last().unwrap().width_end - 0.03).abs() < 1e-6);
+        assert!((straight.first().unwrap().alpha_start - 1.).abs() < 1e-6);
+        assert!((straight.last().unwrap().alpha_end).abs() < 1e-6);
+    }
+
     #[test]
     fn a_lightning_ribbon_is_displaced_perpendicular_to_its_own_axis() {
         for axis in [

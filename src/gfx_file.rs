@@ -951,7 +951,7 @@ impl Default for Lightning {
             width_end: 0.,
             alpha_start: 1.,
             alpha_end: 0.,
-            stroke_amplitude: 0.,
+            stroke_amplitude: 0.4,
             max_steps: 1,
             max_branches: 0,
             interval: 100,
