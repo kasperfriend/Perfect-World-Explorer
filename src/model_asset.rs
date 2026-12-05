@@ -819,12 +819,14 @@ impl ModelAsset {
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
                 let rigid_bone = data
                     .rigid_bone
-                    .map(|bone| {
-                        let index = usize::try_from(bone).map_err(|_| "negative rigid bone index")?;
+                    .map(|bone| -> Result<u32, String> {
+                        let index = usize::try_from(bone)
+                            .map_err(|_| "negative rigid bone index".to_string())?;
                         if index > self.skeleton.bones.len() {
-                            return Err("rigid bone index out of range".into());
+                            return Err("rigid bone index out of range".to_string());
                         }
-                        u32::try_from(index).map_err(|_| "skeleton exceeds GPU bone index range".into())
+                        u32::try_from(index)
+                            .map_err(|_| "skeleton exceeds GPU bone index range".to_string())
                     })
                     .transpose()?;
                 if rigid_bone.is_none() {
