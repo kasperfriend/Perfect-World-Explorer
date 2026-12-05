@@ -405,6 +405,10 @@ struct Slot {
     draw: Option<Draw>,
     /// Previous fixed-step playhead state, retained for display interpolation.
     previous_playback_sample: Option<(usize, u64)>,
+    /// Exact display-rate sample returned by the fixed-step interpolator.
+    /// The packed time bits keep the value sortable for instance batch keys.
+    interpolated_sample: Option<(usize, u32)>,
+    interpolated_sample_valid: bool,
     /// Changes when an alpha-bound-bearing Draw is installed or replaced.
     draw_generation: u64,
     failed: bool,
@@ -984,6 +988,8 @@ impl World {
             .map(|i| Slot {
                 draw: None,
                 previous_playback_sample: None,
+                interpolated_sample: None,
+                interpolated_sample_valid: false,
                 draw_generation: 0,
                 failed: false,
                 transform: crate::world_models::transform(&i.placement),
@@ -2132,6 +2138,8 @@ impl World {
                                     Ok(sample) => sample,
                                     Err(e) => {
                                         playback_errors += 1;
+                                        slot.interpolated_sample = None;
+                                        slot.interpolated_sample_valid = true;
                                         slot.pose_stale = false;
                                         slot.posed = Some(Err(e));
                                         continue;
@@ -2139,11 +2147,16 @@ impl World {
                                 },
                                 Err(e) => {
                                     playback_errors += 1;
+                                    slot.interpolated_sample = None;
+                                    slot.interpolated_sample_valid = true;
                                     slot.pose_stale = false;
                                     slot.posed = Some(Err(e.clone()));
                                     continue;
                                 }
                             };
+                            slot.interpolated_sample =
+                                sample.map(|(action, time)| (action, time.to_bits()));
+                            slot.interpolated_sample_valid = true;
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
                                     if previous.sample == sample {
@@ -2226,6 +2239,8 @@ impl World {
                     Ok(sample) => sample,
                     Err(e) => {
                         playback_errors += 1;
+                        slot.interpolated_sample = None;
+                        slot.interpolated_sample_valid = true;
                         slot.pose_stale = false;
                         slot.posed = Some(Err(e));
                         continue;
@@ -2233,11 +2248,16 @@ impl World {
                 },
                 Err(e) => {
                     playback_errors += 1;
+                    slot.interpolated_sample = None;
+                    slot.interpolated_sample_valid = true;
                     slot.pose_stale = false;
                     slot.posed = Some(Err(e.clone()));
                     continue;
                 }
             };
+            slot.interpolated_sample =
+                sample.map(|(action, time)| (action, time.to_bits()));
+            slot.interpolated_sample_valid = true;
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
             {
@@ -2505,12 +2525,16 @@ impl World {
                 draw.reset_instance_count();
             }
             refresh_cached_point_light(slot, instance.placement.position, grid, night);
-            let sample = instance
-                .playback
-                .as_ref()
-                .ok()
-                .and_then(crate::model_playback::Playback::sample);
-            let sample_key = sample.map(|(action, time)| (action, time.to_bits()));
+            if !slot.interpolated_sample_valid {
+                slot.interpolated_sample = instance
+                    .playback
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::model_playback::Playback::sample)
+                    .map(|(action, time)| (action, time.to_bits()));
+                slot.interpolated_sample_valid = true;
+            }
+            let sample_key = slot.interpolated_sample;
             if instance.playback.is_ok()
                 && (slot.pose_stale || !matches!(&slot.posed, Some(Err(_))))
                 && slot.light_cache_valid
@@ -2583,11 +2607,9 @@ impl World {
                 let instance = &assets.instances[representative];
                 let asset = &assets.assets[instance.asset];
                 let previous_generation = slots[representative].draw_generation;
-                let sample = instance
-                    .playback
-                    .as_ref()
-                    .ok()
-                    .and_then(crate::model_playback::Playback::sample);
+                let sample = slots[representative]
+                    .interpolated_sample
+                    .map(|(action, time)| (action, f32::from_bits(time)));
                 let outcome = draw_one(
                     device,
                     queue,
@@ -2670,11 +2692,9 @@ impl World {
             }
             let previous_generation = slot.draw_generation;
             let asset = &assets.assets[instance.asset];
-            let sample = instance
-                .playback
-                .as_ref()
-                .ok()
-                .and_then(crate::model_playback::Playback::sample);
+            let sample = slot
+                .interpolated_sample
+                .map(|(action, time)| (action, f32::from_bits(time)));
             let outcome = draw_one(
                 device,
                 queue,
