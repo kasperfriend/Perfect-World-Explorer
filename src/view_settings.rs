@@ -28,6 +28,7 @@ pub enum Antialiasing {
     Off,
     Fxaa,
     Mlaa,
+    Taa,
     Ssaa2x,
     Ssaa4x,
 }
@@ -37,6 +38,7 @@ impl Antialiasing {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
+            Self::Taa => "TAA",
             Self::Ssaa2x => "SSAA 2x",
             Self::Ssaa4x => "SSAA 4x",
         }
@@ -46,6 +48,7 @@ impl Antialiasing {
             "off" => Some(Self::Off),
             "fxaa" => Some(Self::Fxaa),
             "mlaa" => Some(Self::Mlaa),
+            "taa" => Some(Self::Taa),
             "ssaa2x" => Some(Self::Ssaa2x),
             "ssaa4x" => Some(Self::Ssaa4x),
             _ => None,
@@ -56,6 +59,7 @@ impl Antialiasing {
             Self::Off => "off",
             Self::Fxaa => "fxaa",
             Self::Mlaa => "mlaa",
+            Self::Taa => "taa",
             Self::Ssaa2x => "ssaa2x",
             Self::Ssaa4x => "ssaa4x",
         }
@@ -73,6 +77,10 @@ impl Antialiasing {
 
     pub fn is_supersampling(self) -> bool {
         matches!(self, Self::Ssaa2x | Self::Ssaa4x)
+    }
+
+    pub fn is_fixed_scale(self) -> bool {
+        matches!(self, Self::Taa | Self::Ssaa2x | Self::Ssaa4x)
     }
 }
 
