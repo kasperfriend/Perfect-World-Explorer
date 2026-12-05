@@ -2324,6 +2324,7 @@ impl Populator {
         // Disabling drops every rig, draw and actor; the archives and the
         // placement tables stay for an instant re-enable.
         self.live.clear();
+        self.occupancy_dirty = true;
         self.stream_cache = None;
         // Test the labels on the first frame back instead of up to
         // `NAME_VISIBILITY_INTERVAL` later.
@@ -2443,6 +2444,7 @@ impl Populator {
             population.routes.truncate(self.authored_route_count);
         }
         self.live.clear();
+        self.occupancy_dirty = true;
         self.stream_cache = None;
     }
 
