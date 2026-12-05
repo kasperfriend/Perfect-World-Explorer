@@ -2142,6 +2142,9 @@ pub struct Populator {
     rt_nearby_scratch: Vec<(f32, usize)>,
     /// Persistent spatial hash used by ambient crowd placement and movement.
     occupancy_grid: OccupancyGrid,
+    /// Spawn identity order currently represented by the movement grid.
+    occupancy_spawns: Vec<usize>,
+    occupancy_dirty: bool,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
     /// Reused two-phase placement results while streamed building floors change.
@@ -2226,6 +2229,8 @@ impl Default for Populator {
             live: Vec::new(),
             rt_nearby_scratch: Vec::new(),
             occupancy_grid: OccupancyGrid::default(),
+            occupancy_spawns: Vec::new(),
+            occupancy_dirty: true,
             occupied_scratch: Vec::new(),
             floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
@@ -2562,6 +2567,7 @@ impl Populator {
             self.load_error = None;
             self.library_error = None;
             self.live.clear();
+            self.occupancy_dirty = true;
             self.idle_report = IdleReport::default();
             self.reported_idle = false;
             self.motion_seconds = 0.;
@@ -2763,6 +2769,7 @@ impl Populator {
                 break;
             }
         }
+        self.occupancy_dirty = true;
         let added = population.spawns.len() - before;
         self.live_world_since_stream_refresh += added;
         if self.live_world_since_stream_refresh >= LIVE_WORLD_STREAM_REFRESH
@@ -2946,6 +2953,7 @@ impl Populator {
         }
         let reconciled = next.len() == selected_count;
         self.live = next;
+        self.occupancy_dirty = true;
         if let Some(cache) = self.stream_cache.as_mut() {
             cache.reconciled = reconciled;
         }
@@ -3062,6 +3070,26 @@ impl Populator {
         }
     }
 
+    fn sync_occupancy_grid(&mut self) {
+        let identities_match = self.occupancy_spawns.len() == self.live.len()
+            && self
+                .live
+                .iter()
+                .zip(&self.occupancy_spawns)
+                .all(|(live, &spawn)| live.spawn == spawn);
+        if !self.occupancy_dirty && identities_match {
+            return;
+        }
+        self.occupied_scratch.clear();
+        self.occupied_scratch
+            .extend(self.live.iter().map(|live| live.position));
+        self.occupancy_grid.rebuild(&self.occupied_scratch);
+        self.occupancy_spawns.clear();
+        self.occupancy_spawns
+            .extend(self.live.iter().map(|live| live.spawn));
+        self.occupancy_dirty = false;
+    }
+
     fn advance_step(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
         self.simulation_tick = self.simulation_tick.wrapping_add(1);
         for live in &mut self.live {
@@ -3079,10 +3107,7 @@ impl Populator {
         let playback_millis = delta * 1000. + self.playback_millis_remainder;
         let delta_ms = playback_millis.floor().clamp(0., u32::MAX as f32) as u32;
         self.playback_millis_remainder = playback_millis - delta_ms as f32;
-        self.occupied_scratch.clear();
-        self.occupied_scratch
-            .extend(self.live.iter().map(|live| live.position));
-        self.occupancy_grid.rebuild(&self.occupied_scratch);
+        self.sync_occupancy_grid();
         let occupancy_grid = &mut self.occupancy_grid;
         for (live_index, live) in self.live.iter_mut().enumerate() {
             if live.failure.is_some() || live.wedged {
@@ -3256,7 +3281,12 @@ impl Populator {
             };
             Some((live.spawn, placement))
         }));
-        for (live, resolved) in self.live.iter_mut().zip(self.floor_scratch.drain(..)) {
+        for (index, (live, resolved)) in self
+            .live
+            .iter_mut()
+            .zip(self.floor_scratch.drain(..))
+            .enumerate()
+        {
             live.floor_stamp = stamp;
             let Some((spawn_index, placement)) = resolved else {
                 continue;
@@ -3265,6 +3295,7 @@ impl Populator {
             live.position = placement.position;
             live.previous_position = placement.position;
             live.render_position = placement.position;
+            self.occupancy_grid.update(index, placement.position);
             live.on_floor = placement.on_floor;
             live.nudged = placement.nudged;
             live.wedged = placement.wedged;
