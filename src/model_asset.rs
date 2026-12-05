@@ -168,10 +168,7 @@ pub fn hook_matrix_at(
     hook_world_matrix(hook, pose)
 }
 
-fn hook_world_matrix(
-    hook: &skeleton::Hook,
-    pose: &skeleton_pose::Pose,
-) -> Result<Mat4, String> {
+fn hook_world_matrix(hook: &skeleton::Hook, pose: &skeleton_pose::Pose) -> Result<Mat4, String> {
     let name = hook.name.as_str();
     let local = Mat4::from_cols_array(&hook.matrix);
     if !local.is_finite() {
@@ -747,11 +744,7 @@ impl ModelAsset {
         hook_matrix(&self.skeleton, pose, name)
     }
     /// World matrix of a hook using its previously resolved skeleton index.
-    pub fn hook_matrix_at(
-        &self,
-        pose: &skeleton_pose::Pose,
-        index: usize,
-    ) -> Result<Mat4, String> {
+    pub fn hook_matrix_at(&self, pose: &skeleton_pose::Pose, index: usize) -> Result<Mat4, String> {
         hook_matrix_at(&self.skeleton, pose, index)
     }
     /// Build lightweight per-mesh pose records for the production renderer.
