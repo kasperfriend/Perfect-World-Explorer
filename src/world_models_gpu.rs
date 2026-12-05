@@ -2535,7 +2535,9 @@ impl World {
                             slot.interpolated_sample_valid = true;
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
-                                    if previous.sample == sample {
+                                    if previous.sample == sample
+                                        && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
+                                    {
                                         unchanged_skips += 1;
                                         continue;
                                     }
@@ -2639,7 +2641,12 @@ impl World {
             slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
             slot.interpolated_sample_valid = true;
             if !slot.pose_stale
-                && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
+                && matches!(
+                    &slot.posed,
+                    Some(Ok(previous))
+                        if previous.sample == sample
+                            && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
+                )
             {
                 unchanged_skips += 1;
                 continue;
