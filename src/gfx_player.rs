@@ -5771,6 +5771,8 @@ fn emit_particles(
         };
         let (right, up) = if billboard {
             (context.view.right, context.view.up)
+        } else if particle.facing != 0 {
+            facing_particle_basis(state, context)
         } else {
             oriented_basis(context, state.direction)
         };
@@ -5829,6 +5831,29 @@ fn particle_basis(direction: Vec3, view: &View) -> (Vec3, Vec3) {
 /// the billboard path uses for its centre, then mix.
 fn oriented_basis(context: &ElementContext, direction: Vec3) -> (Vec3, Vec3) {
     particle_basis(context.placement.transform_vector3(direction), context.view)
+}
+
+/// Native `A3DParticleSystemEx::Fill_Vert_3D` facing branch
+/// (`A3DParticleSystemEx.cpp:945-960)): the width axis follows the particle's
+/// previous-to-current motion, while the height axis is the cross product of
+/// the camera-to-particle vector and its movement direction. All three inputs
+/// are element-local except the camera, so transform them before mixing.
+fn facing_particle_basis(state: &ParticleState, context: &ElementContext) -> (Vec3, Vec3) {
+    let current = context.placement.transform_point3(state.position);
+    let previous = context.placement.transform_point3(state.previous);
+    let movement = context.placement.transform_vector3(state.direction);
+    let view = current - context.view.position;
+    let width = (previous - current).normalize_or_zero();
+    let height = view.cross(movement).normalize_or_zero();
+
+    // The native basis is undefined when a particle is stationary or travels
+    // directly along the view ray. Keep a finite, useful orientation in those
+    // degenerate frames rather than emitting NaN vertices.
+    if width.length_squared() <= 1e-9 || height.length_squared() <= 1e-9 {
+        particle_basis(movement, context.view)
+    } else {
+        (width, height)
+    }
 }
 
 /// `IsUseParUV` stretches the texture along the particle's own travel instead of
@@ -9770,6 +9795,38 @@ mod tests {
         let (right, up) = oriented_basis(&context, Vec3::X);
         assert!((up - Vec3::X).length() < 1e-5);
         assert!((right - Vec3::Y).length() < 1e-5 || (right + Vec3::Y).length() < 1e-5);
+    }
+
+    /// The native facing-3D particle uses the motion history for its width,
+    /// not the movement direction as a screen-aligned up axis. The owner frame
+    /// rotates the local history and movement before they are combined with the
+    /// world-space camera vector.
+    #[test]
+    fn a_facing_3d_particle_uses_motion_history_and_camera_cross_movement() {
+        let view = view();
+        let common = Common::default();
+        let mut context = spawn_context(&view, &common);
+        context.placement = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut particle = Particle::default();
+        let mut rng = Rng::new(7);
+        let mut state = spawn_simple(&particle, &mut rng, &context);
+        state.previous = Vec3::ZERO;
+        state.position = Vec3::X;
+        state.direction = Vec3::X;
+
+        let (right, up) = facing_particle_basis(&state, &context);
+        assert!((right + Vec3::Y).length() < 1e-5, "width follows old - current: {right:?}");
+        assert!((up - Vec3::X).length() < 1e-5, "height is view cross movement: {up:?}");
+        assert!(right.dot(up).abs() < 1e-5, "facing axes must be orthogonal");
+
+        // A stationary particle or a particle moving exactly along the view ray
+        // has no native cross-product frame; it must still produce finite axes.
+        state.previous = state.position;
+        state.direction = Vec3::ZERO;
+        let (right, up) = facing_particle_basis(&state, &context);
+        assert!(right.is_finite() && up.is_finite());
+        assert!((right.length() - 1.).abs() < 1e-4);
+        assert!((up.length() - 1.).abs() < 1e-4);
     }
 
     /// `AreaSize` is an ellipsoid of semi-axes `AreaSize * 0.5`: `0x729670`
