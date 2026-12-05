@@ -678,6 +678,29 @@ impl ModelAsset {
         world: Mat4,
         pose: &mut skeleton_pose::Pose,
     ) -> Result<(), String> {
+        self.action_pose_into_mode(action, seconds, world, pose, false)
+    }
+
+    /// Sample an ordinary render pose without composing CPU absolute/skin
+    /// matrices. The production GPU path evaluates the validated hierarchy.
+    pub fn gpu_action_pose_into(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        self.action_pose_into_mode(action, seconds, world, pose, true)
+    }
+
+    fn action_pose_into_mode(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+        gpu: bool,
+    ) -> Result<(), String> {
         let set = self
             .tracks
             .get(action)
@@ -687,7 +710,11 @@ impl ModelAsset {
             None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
             None => return Err("action has neither external nor embedded bone tracks".into()),
         };
-        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+        if gpu {
+            skeleton_pose::evaluate_gpu_into(&self.skeleton, tracks, seconds, world, pose)
+        } else {
+            skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+        }
     }
 
     /// Reuse caller-owned storage for a clip retargeted onto this skeleton.
@@ -732,6 +759,14 @@ impl ModelAsset {
         pose: &mut skeleton_pose::Pose,
     ) -> Result<(), String> {
         skeleton_pose::evaluate_into(&self.skeleton, &[], 0., world, pose)
+    }
+
+    pub fn gpu_bind_pose_into(
+        &self,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_gpu_into(&self.skeleton, &[], 0., world, pose)
     }
     pub fn bind_pose(&self, world: Mat4) -> Result<skeleton_pose::Pose, String> {
         skeleton_pose::evaluate(&self.skeleton, &[], 0., world)
