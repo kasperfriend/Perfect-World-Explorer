@@ -174,31 +174,6 @@ struct DrawVisibilityCache {
     main_visibility_ready: bool,
 }
 
-/// Compact index list for opaque model draws. Visibility/draw membership only
-/// changes at points that advance alpha_revision, so static views can render
-/// their visible models without testing every loaded slot on every pass.
-#[derive(Default)]
-struct OpaqueVisibilityCache {
-    revision: Option<u64>,
-    indices: Vec<usize>,
-}
-
-fn refresh_opaque_visibility<I>(revision: u64, slots: I, cache: &mut OpaqueVisibilityCache)
-where
-    I: IntoIterator<Item = (usize, bool)>,
-{
-    if cache.revision == Some(revision) {
-        return;
-    }
-    cache.indices.clear();
-    cache.indices.extend(
-        slots
-            .into_iter()
-            .filter_map(|(index, visible)| visible.then_some(index)),
-    );
-    cache.revision = Some(revision);
-}
-
 const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
 
 fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
@@ -228,10 +203,14 @@ fn retain_current_main_visibility_cache(
 fn alpha_cache_is_current(
     cached_eye: Option<[u32; 3]>,
     cached_revision: u64,
+    cached_visibility_revision: u64,
     eye: [f32; 3],
     revision: u64,
+    visibility_revision: u64,
 ) -> bool {
-    cached_eye == Some(eye.map(f32::to_bits)) && cached_revision == revision
+    cached_eye == Some(eye.map(f32::to_bits))
+        && cached_revision == revision
+        && cached_visibility_revision == visibility_revision
 }
 
 #[cfg(test)]
@@ -248,33 +227,6 @@ mod draw_visibility_cache_tests {
             frustum,
             keep_unbounded,
         }
-    }
-
-    #[test]
-    fn opaque_visibility_indices_are_rebuilt_only_after_revision_changes() {
-        let mut cache = OpaqueVisibilityCache::default();
-        refresh_opaque_visibility(
-            7,
-            [(0, true), (1, false), (2, true)].into_iter(),
-            &mut cache,
-        );
-        assert_eq!(cache.indices, vec![0, 2]);
-
-        // A matching revision is authoritative: the caller does not walk all
-        // slots again just because another pass asks to draw the same snapshot.
-        refresh_opaque_visibility(
-            7,
-            [(0, false), (1, true), (2, false)].into_iter(),
-            &mut cache,
-        );
-        assert_eq!(cache.indices, vec![0, 2]);
-
-        refresh_opaque_visibility(
-            8,
-            [(0, false), (1, true), (2, false)].into_iter(),
-            &mut cache,
-        );
-        assert_eq!(cache.indices, vec![1]);
     }
 
     #[test]
@@ -351,10 +303,11 @@ mod draw_visibility_cache_tests {
     fn alpha_order_cache_requires_matching_eye_and_slot_revision() {
         let eye = [1.0, 2.0, 3.0];
         let cached_eye = Some(eye.map(f32::to_bits));
-        assert!(alpha_cache_is_current(cached_eye, 7, eye, 7));
-        assert!(!alpha_cache_is_current(cached_eye, 6, eye, 7));
-        assert!(!alpha_cache_is_current(cached_eye, 7, [1.0, 2.0, 4.0], 7));
-        assert!(!alpha_cache_is_current(None, 7, eye, 7));
+        assert!(alpha_cache_is_current(cached_eye, 7, 3, eye, 7, 3));
+        assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
+        assert!(!alpha_cache_is_current(cached_eye, 7, 3, [1.0, 2.0, 4.0], 7, 3));
+        assert!(!alpha_cache_is_current(cached_eye, 7, 2, eye, 7, 3));
+        assert!(!alpha_cache_is_current(None, 7, 3, eye, 7, 3));
     }
 
     #[test]
@@ -833,9 +786,10 @@ pub struct World {
     /// A few exact main/reflection/refraction frusta retain compact candidate
     /// lists. The cache is bounded because individual water planes add views.
     draw_visibility: Vec<DrawVisibilityCache>,
-    /// Per-revision opaque slot indices avoid scanning hidden models in every
-    /// main/reflection/refraction render pass.
-    opaque_visibility: std::cell::RefCell<OpaqueVisibilityCache>,
+    /// Exact visible model indices for the render pass currently being encoded.
+    /// This is sourced from the per-view culling cache, not main-view flags.
+    current_draw_indices: Vec<usize>,
+    current_visibility_revision: u64,
     /// Reused candidate/order/transform storage for opaque static-model batches.
     instance_candidates: Vec<(usize, Option<(usize, u32)>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
@@ -849,6 +803,7 @@ pub struct World {
     /// revision avoids rebuilding a full per-model alpha key on static frames.
     alpha_revision: u64,
     alpha_cached_revision: u64,
+    alpha_cached_visibility_revision: u64,
     alpha_cached_eye: Option<[u32; 3]>,
     alpha_cached_invisible: usize,
     alpha_cached_unready: usize,
@@ -1018,7 +973,8 @@ impl World {
             frustum: None,
             frustum_revision: 0,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
-            opaque_visibility: std::cell::RefCell::new(OpaqueVisibilityCache::default()),
+            current_draw_indices: Vec::new(),
+            current_visibility_revision: 0,
             instance_candidates: Vec::new(),
             instance_transforms: Vec::with_capacity(crate::model_receiver_gpu::InstanceData::CAPACITY),
             instanced_members: Vec::new(),
@@ -1027,6 +983,7 @@ impl World {
             alpha_cached_missing_bounds: 0,
             alpha_revision: 0,
             alpha_cached_revision: 0,
+            alpha_cached_visibility_revision: 0,
             alpha_cached_eye: None,
             alpha_cached_invisible: 0,
             alpha_cached_unready: 0,
@@ -2796,22 +2753,13 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let mut opaque_visibility = self.opaque_visibility.borrow_mut();
-        refresh_opaque_visibility(
-            self.alpha_revision,
-            self.slots
-                .iter()
-                .enumerate()
-                .map(|(index, slot)| (index, slot.visible)),
-            &mut opaque_visibility,
-        );
         self.counters.draw_invisible_skips.fetch_add(
             self.slots
                 .len()
-                .saturating_sub(opaque_visibility.indices.len()),
+                .saturating_sub(self.current_draw_indices.len()),
             Ordering::Relaxed,
         );
-        for &index in &opaque_visibility.indices {
+        for &index in &self.current_draw_indices {
             if self.instanced_members.get(index).copied().unwrap_or(false) {
                 continue;
             }
