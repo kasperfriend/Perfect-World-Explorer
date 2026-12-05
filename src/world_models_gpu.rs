@@ -3861,7 +3861,9 @@ fn draw_one(
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
-    if slot.pose_stale || slot.posed.is_none() {
+    let needs_cpu_pose = encoder.is_none()
+        && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
+    if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
         let (mut pose, mut meshes) = match slot.posed.take() {
             Some(Ok(previous)) => (previous.pose, previous.meshes),
             _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
@@ -3869,11 +3871,15 @@ fn draw_one(
         meshes.clear();
         let refreshed = (|| -> Result<SlotPose, String> {
             let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-            match sample {
-                Some((action, time)) => {
+            match (sample, encoder.is_some()) {
+                (Some((action, time)), true) => {
+                    asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+                }
+                (Some((action, time)), false) => {
                     asset.action_pose_into(action, time, transform, &mut pose)?
                 }
-                None => asset.bind_pose_into(transform, &mut pose)?,
+                (None, true) => asset.gpu_bind_pose_into(transform, &mut pose)?,
+                (None, false) => asset.bind_pose_into(transform, &mut pose)?,
             }
             Ok(SlotPose {
                 sample,
