@@ -73,8 +73,8 @@ struct CompiledPosePlan {
     track_ids: Vec<i32>,
     track_bones: Vec<usize>,
     bind_local: Vec<Mat4>,
-    initial: Vec<Mat4>,
-    parents: Vec<Option<usize>>,
+    initial: Arc<Vec<Mat4>>,
+    parents: Arc<Vec<i32>>,
     order: Vec<usize>,
 }
 
@@ -119,14 +119,14 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
         bind_local.push(local);
         initial.push(inverse_bind);
         if bone.parent == -1 {
-            parents.push(None);
+            parents.push(-1);
             queue.push_back(index);
         } else {
             let parent = usize::try_from(bone.parent)
                 .ok()
                 .filter(|&parent| parent < count && parent != index)
                 .ok_or("invalid pose hierarchy")?;
-            parents.push(Some(parent));
+            parents.push(bone.parent);
             children[parent].push(index);
         }
     }
@@ -144,8 +144,8 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
         track_ids,
         track_bones,
         bind_local,
-        initial,
-        parents,
+        initial: Arc::new(initial),
+        parents: Arc::new(parents),
         order,
     })
 }
@@ -155,7 +155,7 @@ pub struct Pose {
     pub skin: Vec<Mat4>,
     pub model: Mat4,
     /// Evaluated local transforms, retained across frames.
-    local: Vec<Mat4>,
+    local: Arc<Vec<Mat4>>,
     /// Compiled immutable rig/action data. The hierarchy, inverse-bind matrices
     /// and joint-to-bone mapping are resolved once per skeleton/action pair.
     plan: Option<CompiledPosePlan>,
@@ -168,6 +168,8 @@ pub struct Pose {
     /// Immutable v9 SKI bone-name remaps are resolved once per skin, not on
     /// every animation frame while refreshing the palette.
     palette_indices_cache: RefCell<Vec<Option<Vec<usize>>>>,
+    /// GPU remaps are cached as u32 so the storage buffer can be reused per SKI.
+    gpu_palette_indices_cache: RefCell<Vec<Option<Arc<Vec<u32>>>>>,
 }
 
 impl Default for Pose {
@@ -176,12 +178,13 @@ impl Default for Pose {
             absolute: Vec::new(),
             skin: Vec::new(),
             model: Mat4::IDENTITY,
-            local: Vec::new(),
+            local: Arc::new(Vec::new()),
             plan: None,
             plan_key: None,
             track_cursors: Vec::new(),
             palette_cache: RefCell::new(Vec::new()),
             palette_indices_cache: RefCell::new(Vec::new()),
+            gpu_palette_indices_cache: RefCell::new(Vec::new()),
         }
     }
 }
@@ -216,6 +219,30 @@ pub fn evaluate_into(
     model: Mat4,
     pose: &mut Pose,
 ) -> Result<(), String> {
+    evaluate_into_mode(s, tracks, seconds, model, pose, true)
+}
+
+/// Sample local animation channels for GPU hierarchy evaluation. CPU absolute
+/// and inverse-bind matrices are deliberately left untouched; hook consumers
+/// must use evaluate_into instead.
+pub fn evaluate_gpu_into(
+    s: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+) -> Result<(), String> {
+    evaluate_into_mode(s, tracks, seconds, model, pose, false)
+}
+
+fn evaluate_into_mode(
+    s: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+    compose_cpu: bool,
+) -> Result<(), String> {
     if !seconds.is_finite() || !model.is_finite() {
         return Err("nonfinite pose input".into());
     }
@@ -237,7 +264,7 @@ pub fn evaluate_into(
         // Bind transforms are the default for joints without an animation
         // channel. Initialize them once per action change, not once per frame:
         // every channel below writes a complete local transform each sample.
-        pose.local.clone_from(&compiled.bind_local);
+        pose.local = Arc::new(compiled.bind_local.clone());
         pose.plan = Some(compiled);
         pose.plan_key = Some(key);
         pose.track_cursors.clear();
@@ -265,18 +292,25 @@ pub fn evaluate_into(
             .sample_from_cursor(seconds, &mut cursors.1)
             .ok_or("missing/nonfinite rotation track")?;
         // Animation keys are complete local transforms, not deltas from bind.
-        pose.local[bone] =
+        Arc::make_mut(&mut pose.local)[bone] =
             Mat4::from_rotation_translation(Quat::from_array(rotation), Vec3::from_array(position));
     }
 
     pose.model = model;
+    if !compose_cpu {
+        pose.absolute.clear();
+        pose.skin.clear();
+        return Ok(());
+    }
     pose.absolute.resize(plan.order.len(), Mat4::IDENTITY);
     pose.skin.resize(plan.order.len(), Mat4::IDENTITY);
     for &index in &plan.order {
         let local = pose.local[index];
-        let absolute = match plan.parents[index] {
-            Some(parent) => pose.absolute[parent] * local,
-            None => model * local,
+        let parent = plan.parents[index];
+        let absolute = if parent >= 0 {
+            pose.absolute[parent as usize] * local
+        } else {
+            model * local
         };
         let skin = absolute * plan.initial[index];
         if !absolute.is_finite() || !skin.is_finite() {
@@ -287,6 +321,64 @@ pub fn evaluate_into(
     }
     Ok(())
 }
+/// Immutable skeleton inputs consumed by the GPU hierarchy pass.
+#[derive(Clone)]
+pub struct GpuPoseHierarchy {
+    pub local: Arc<Vec<Mat4>>,
+    pub parents: Arc<Vec<i32>>,
+    pub inverse_bind: Arc<Vec<Mat4>>,
+    pub model: Mat4,
+}
+
+/// Build a per-SKI joint map once, including the virtual model matrix slot.
+/// v9 SKIs use name-based remapping; earlier formats use skeleton order.
+pub fn gpu_hierarchy_for_skin(
+    pose: &Pose,
+    skin: &Skin,
+    skeleton: &Skeleton,
+    skin_index: usize,
+) -> Result<(GpuPoseHierarchy, Arc<Vec<u32>>), String> {
+    let plan = pose.plan.as_ref().ok_or("GPU pose has no compiled hierarchy")?;
+    if plan.parents.len() != skeleton.bones.len()
+        || plan.initial.len() != skeleton.bones.len()
+        || pose.local.len() != skeleton.bones.len()
+        || !pose.model.is_finite()
+        || pose.local.iter().any(|matrix| !matrix.is_finite())
+    {
+        return Err("GPU pose hierarchy does not match its skeleton".into());
+    }
+    let mut cache = pose.gpu_palette_indices_cache.borrow_mut();
+    cache.resize_with(skin_index + 1, || None);
+    if cache[skin_index].is_none() {
+        let bones = if skin.version >= 9 {
+            palette_indices(skin, skeleton)?
+        } else {
+            (0..skeleton.bones.len()).collect()
+        };
+        let mut remap = Vec::with_capacity(bones.len() + 1);
+        for bone in bones {
+            remap.push(u32::try_from(bone).map_err(|_| "skeleton exceeds GPU bone index range")?);
+        }
+        remap.push(
+            u32::try_from(skeleton.bones.len())
+                .map_err(|_| "skeleton exceeds GPU bone index range")?,
+        );
+        cache[skin_index] = Some(Arc::new(remap));
+    }
+    Ok((
+        GpuPoseHierarchy {
+            local: pose.local.clone(),
+            parents: plan.parents.clone(),
+            inverse_bind: plan.initial.clone(),
+            model: pose.model,
+        },
+        cache[skin_index]
+            .as_ref()
+            .ok_or("GPU skin remap cache was not initialized")?
+            .clone(),
+    ))
+}
+
 /// Rigid mesh bone IDs address the skeleton blend array directly, including
 /// its final virtual/model slot. Unlike weighted v9 vertices they are NOT
 /// remapped through SKI bone names (retail 0x7a7158 -> 0x792969).
