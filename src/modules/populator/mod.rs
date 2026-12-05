@@ -2144,6 +2144,9 @@ pub struct Populator {
     /// `render` once per pass (main, reflection, refraction), so a pass only
     /// re-poses an actor whose `pose_index` is not this frame.
     frame_index: u64,
+    /// Fixed simulation ticks; pose-stride phases must use this clock rather
+    /// than render frames or high-refresh displays can starve some actors.
+    simulation_tick: u64,
     /// Per-pass pose staging. Reused across renders so a crowd does not allocate
     /// one fresh Option slot per actor for each main/reflection/refraction pass.
     posed_scratch: Vec<Option<Vec<PosedMesh>>>,
@@ -2212,6 +2215,7 @@ impl Default for Populator {
             reported_pose_errors: 0,
             reported_walls: false,
             frame_index: 0,
+            simulation_tick: 0,
             posed_scratch: Vec::new(),
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
@@ -2537,6 +2541,7 @@ impl Populator {
             self.motion_seconds = 0.;
             self.simulation_accumulator = 0.;
             self.playback_millis_remainder = 0.;
+            self.simulation_tick = 0;
             self.reported_motion = false;
             self.reported_pose_errors = 0;
             if let Some(renderer) = self.renderer.as_mut() {
@@ -3031,6 +3036,7 @@ impl Populator {
     }
 
     fn advance_step(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
+        self.simulation_tick = self.simulation_tick.wrapping_add(1);
         for live in &mut self.live {
             live.previous_position = live.position;
         }
@@ -3269,6 +3275,7 @@ impl Populator {
         // instead of re-preparing and re-uploading every posed vertex.
         let view_projection = Mat4::from_cols_array_2d(&frame.matrix);
         let frame_index = self.frame_index;
+        let simulation_tick = self.simulation_tick;
         let eye = self.eye;
         let time_advanced = self.time_advanced;
         let interpolation = (self.simulation_accumulator / POPULATOR_SIM_STEP).clamp(0., 1.);
@@ -3299,7 +3306,7 @@ impl Populator {
                 // relaxed stride so their RT shadows and water reflections stay alive.
                 if dist_sq <= POPULATOR_RT_OFFSCREEN_RADIUS * POPULATOR_RT_OFFSCREEN_RADIUS
                     && (live.rt_verts.is_empty()
-                        || (time_advanced && pose_due(frame_index, live.spawn, 4)))
+                        || (time_advanced && pose_due(simulation_tick, live.spawn, 4)))
                 {
                     if let Ok(meshes) = live.pose() {
                         extract_actor_rt_verts(
@@ -3322,7 +3329,7 @@ impl Populator {
             // Past `POSE_STRIDE_NEAR` an actor is re-skinned every other frame and
             // past `POSE_STRIDE_FAR` every third.
             let stride = pose_stride(dist_sq.sqrt());
-            if !pose_due(frame_index, live.spawn, stride) {
+            if !pose_due(simulation_tick, live.spawn, stride) {
                 continue;
             }
             match live.pose() {
