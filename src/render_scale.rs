@@ -180,6 +180,137 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
 }
 "#;
 
+const TAA_SHADER: &str = r#"
+struct TaaParams {
+    inv_vp: mat4x4<f32>,
+    prev_vp: mat4x4<f32>,
+    render_size: vec2<f32>,
+    history_valid: u32,
+    _pad: u32,
+    jitter_delta: vec2<f32>,
+    history_weight: f32,
+    _pad2: f32,
+};
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var object_mv: texture_2d<f32>;
+@group(0) @binding(4) var object_coverage: texture_2d<f32>;
+@group(0) @binding(5) var history_color: texture_2d<f32>;
+@group(0) @binding(6) var history_depth: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> params: TaaParams;
+
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+struct TaaOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: f32,
+};
+fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
+    return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+}
+@fragment fn fs(i: VOut) -> TaaOut {
+    let size = vec2<i32>(textureDimensions(frame));
+    let p = clamp_pixel(vec2<i32>(i.pos.xy), size);
+    let render_size = vec2<f32>(size);
+    let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / render_size;
+    let current = textureSampleLevel(frame, samp, uv, 0.0);
+    let depth = textureLoad(scene_depth, p, 0);
+    let covered = textureLoad(object_coverage, p, 0).r;
+
+    var previous_uv = uv;
+    var expected_previous_depth = depth;
+    if params.history_valid != 0u {
+        let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+        var previous_clip: vec4<f32>;
+        if depth <= 1e-6 {
+            // Reproject sky at infinity using rotation only.
+            let p_far = params.inv_vp * vec4<f32>(ndc_xy, 0.0, 1.0);
+            let p_near = params.inv_vp * vec4<f32>(ndc_xy, 1.0, 1.0);
+            let dir = p_far.xyz * (1.0 / max(abs(p_far.w), 1e-8)) * sign(p_far.w)
+                    - p_near.xyz * (1.0 / max(abs(p_near.w), 1e-8)) * sign(p_near.w);
+            previous_clip = params.prev_vp * vec4<f32>(dir, 0.0);
+            expected_previous_depth = 0.0;
+        } else {
+            let world = params.inv_vp * vec4<f32>(ndc_xy, depth, 1.0);
+            previous_clip = params.prev_vp * world;
+        }
+        if abs(previous_clip.w) > 1e-8 {
+            let previous_ndc = previous_clip.xy / previous_clip.w;
+            previous_uv = vec2<f32>(
+                (previous_ndc.x + 1.0) * 0.5,
+                (1.0 - previous_ndc.y) * 0.5
+            );
+            if depth > 1e-6 {
+                expected_previous_depth = previous_clip.z / previous_clip.w;
+            }
+        }
+    }
+
+    // Dynamic surfaces provide their own unjittered pixel-space motion.
+    // Convert it to the actual jittered history coordinates.
+    if covered > 0.5 {
+        let object_motion = textureLoad(object_mv, p, 0).xy;
+        previous_uv = uv + (object_motion + params.jitter_delta) / render_size;
+    }
+
+    let half_texel = vec2<f32>(0.5) / render_size;
+    let inside = all(previous_uv >= half_texel) && all(previous_uv <= vec2<f32>(1.0) - half_texel);
+    var history_weight = 0.0;
+    if params.history_valid != 0u && inside {
+        if covered > 0.5 {
+            // The object motion attachment is authoritative; use a lower
+            // feedback weight because it does not carry a previous depth.
+            history_weight = min(params.history_weight, 0.60);
+        } else {
+            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * render_size), size);
+            let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
+            let depth_tolerance = max(0.001, abs(expected_previous_depth) * 0.025);
+            if abs(stored_depth - expected_previous_depth) <= depth_tolerance {
+                history_weight = params.history_weight;
+            }
+        }
+    }
+
+    // Neighborhood clipping prevents stale history from producing trails
+    // outside the current frame's local color envelope.
+    var neighborhood_min = current.rgb;
+    var neighborhood_max = current.rgb;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let q = clamp_pixel(p + vec2<i32>(ox, oy), size);
+            let sample_color = textureLoad(frame, q, 0).rgb;
+            neighborhood_min = min(neighborhood_min, sample_color);
+            neighborhood_max = max(neighborhood_max, sample_color);
+        }
+    }
+    let previous_color = textureSampleLevel(
+        history_color,
+        samp,
+        clamp(previous_uv, half_texel, vec2<f32>(1.0) - half_texel),
+        0.0
+    ).rgb;
+    let clamped_history = clamp(
+        previous_color,
+        neighborhood_min - vec3<f32>(0.04),
+        neighborhood_max + vec3<f32>(0.04)
+    );
+    let resolved = mix(current.rgb, clamped_history, history_weight);
+
+    var out: TaaOut;
+    out.color = vec4<f32>(resolved, current.a);
+    out.depth = depth;
+    return out;
+}
+"#;
+
 const SHADER: &str = r#"
 @group(0) @binding(0) var frame:texture_2d<f32>;
 @group(0) @binding(1) var samp:sampler;
