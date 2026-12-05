@@ -874,7 +874,15 @@ impl Receiver {
             crate::mem_stats::Category::Other,
         ));
         self.binding_in_arena(
-            device, texture, highlight, gloss, sampler, params, instances, &uniform, 0,
+            device,
+            texture,
+            highlight,
+            gloss,
+            sampler,
+            params,
+            instances,
+            &uniform,
+            0,
             stride as u32,
         )
     }

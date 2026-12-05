@@ -566,12 +566,28 @@ impl Draw {
             let uniform_base_offset = index as u64 * uniform_mesh_stride;
             let binding = match &alpha_receiver {
                 Some(receiver) if alpha => receiver.binding_in_arena(
-                    device, &view, &highlight, &gloss, sampler, &params[index],
-                    &instance_buffer, &uniform, uniform_base_offset, uniform_slot_stride as u32,
+                    device,
+                    &view,
+                    &highlight,
+                    &gloss,
+                    sampler,
+                    &params[index],
+                    &instance_buffer,
+                    &uniform,
+                    uniform_base_offset,
+                    uniform_slot_stride as u32,
                 ),
                 _ => receiver.binding_in_arena(
-                    device, &view, &highlight, &gloss, sampler, &params[index],
-                    &instance_buffer, &uniform, uniform_base_offset, uniform_slot_stride as u32,
+                    device,
+                    &view,
+                    &highlight,
+                    &gloss,
+                    sampler,
+                    &params[index],
+                    &instance_buffer,
+                    &uniform,
+                    uniform_base_offset,
+                    uniform_slot_stride as u32,
                 ),
             }?;
             if alpha {
@@ -620,10 +636,7 @@ impl Draw {
             uniform,
             uniform_mesh_stride,
             uniform_slot_stride,
-            uniform_upload_scratch: std::cell::RefCell::new(vec![
-                0;
-                uniform_slot_stride as usize
-            ]),
+            uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_slot_stride as usize]),
             instance_count: std::cell::Cell::new(1),
             instance_cache: std::cell::RefCell::new(Vec::with_capacity(
                 raster::InstanceData::CAPACITY,
@@ -631,7 +644,11 @@ impl Draw {
             constant_scratch: std::cell::RefCell::new(Vec::with_capacity(prepared.len())),
             last_frames: std::cell::RefCell::new([None; raster::VIEW_UNIFORM_SLOTS]),
             scratch_vertices: std::cell::RefCell::new(Vec::with_capacity(
-                prepared.iter().map(|mesh| mesh.vertex_count).max().unwrap_or(0),
+                prepared
+                    .iter()
+                    .map(|mesh| mesh.vertex_count)
+                    .max()
+                    .unwrap_or(0),
             )),
             textures,
         })
@@ -665,7 +682,11 @@ impl Draw {
         let slot = slot % raster::VIEW_UNIFORM_SLOTS;
         let mut scratch = self.uniform_upload_scratch.borrow_mut();
         self.fill_uniform_scratch(&mut scratch, params)?;
-        queue.write_buffer(&self.uniform, slot as u64 * self.uniform_slot_stride, &scratch);
+        queue.write_buffer(
+            &self.uniform,
+            slot as u64 * self.uniform_slot_stride,
+            &scratch,
+        );
         Ok(())
     }
 
@@ -678,7 +699,11 @@ impl Draw {
         let slot = slot % raster::VIEW_UNIFORM_SLOTS;
         let mut scratch = self.uniform_upload_scratch.borrow_mut();
         self.fill_uniform_scratch(&mut scratch, params)?;
-        upload.write_at(&self.uniform, slot as u64 * self.uniform_slot_stride, &scratch)
+        upload.write_at(
+            &self.uniform,
+            slot as u64 * self.uniform_slot_stride,
+            &scratch,
+        )
     }
 
     /// All validation precedes queue writes: an invalid last mesh must not

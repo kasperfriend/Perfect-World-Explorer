@@ -282,7 +282,11 @@ pub fn palette_into(
     if skin.version >= 9 {
         matrices.reserve(skin.bones.len() + 1);
         for (slot, name) in skin.bones.iter().enumerate() {
-            let index = if skeleton.bones.get(slot).is_some_and(|bone| bone.name == *name) {
+            let index = if skeleton
+                .bones
+                .get(slot)
+                .is_some_and(|bone| bone.name == *name)
+            {
                 slot
             } else {
                 skeleton
@@ -322,7 +326,6 @@ pub fn palette(skin: &Skin, skeleton: &Skeleton, pose: &Pose) -> Result<Vec<Mat4
     palette_into(skin, skeleton, pose, &mut matrices)?;
     Ok(matrices)
 }
-
 
 #[cfg(test)]
 mod tests {
