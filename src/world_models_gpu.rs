@@ -3181,13 +3181,13 @@ fn draw_one(
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
     mut encoder: Option<&mut wgpu::CommandEncoder>,
 ) -> Result<(), String> {
+    let point = refresh_cached_point_light(slot, position, grid, night);
     let posed = match &slot.posed {
         Some(Ok(posed)) => posed,
         Some(Err(e)) => return Err(e.clone()),
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let point = refresh_cached_point_light(slot, position, grid, night);
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
