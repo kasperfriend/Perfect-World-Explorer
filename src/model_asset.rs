@@ -646,9 +646,6 @@ impl ModelAsset {
         let pose = skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)?;
         self.meshes_from_pose(&pose)
     }
-    /// The evaluated pose itself, for consumers that need bone/hook matrices
-    /// (an attached effect resolves its hook from this pose, not from the
-    /// deformed vertices).
     /// Reuse a caller-owned pose's bone/hierarchy storage while sampling an
     /// action. Long-lived actors should keep one Pose instead of allocating
     /// multiple bone-sized vectors on every animation update.
@@ -682,6 +679,8 @@ impl ModelAsset {
         skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
     }
 
+    /// Evaluate a pose for consumers that need bone/hook matrices (an attached
+    /// effect resolves its hook from this pose, not from the deformed vertices).
     pub fn action_pose(
         &self,
         action: usize,
