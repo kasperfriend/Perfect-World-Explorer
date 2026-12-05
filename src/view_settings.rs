@@ -28,6 +28,10 @@ pub enum Antialiasing {
     Off,
     Fxaa,
     Mlaa,
+    Dlaa,
+    Fsr3NativeAa,
+    Fsr4NativeAa,
+    XessNativeAa,
     Taa,
     Ssaa2x,
     Ssaa4x,
@@ -38,6 +42,10 @@ impl Antialiasing {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
+            Self::Dlaa => "DLAA (NVIDIA)",
+            Self::Fsr3NativeAa => "FSR 3.1 Native AA",
+            Self::Fsr4NativeAa => "FSR 4.1 Native AA",
+            Self::XessNativeAa => "XeSS Native AA",
             Self::Taa => "TAA",
             Self::Ssaa2x => "SSAA 2x",
             Self::Ssaa4x => "SSAA 4x",
@@ -48,6 +56,10 @@ impl Antialiasing {
             "off" => Some(Self::Off),
             "fxaa" => Some(Self::Fxaa),
             "mlaa" => Some(Self::Mlaa),
+            "dlaa" => Some(Self::Dlaa),
+            "fsr3_native_aa" => Some(Self::Fsr3NativeAa),
+            "fsr4_native_aa" => Some(Self::Fsr4NativeAa),
+            "xess_native_aa" => Some(Self::XessNativeAa),
             "taa" => Some(Self::Taa),
             "ssaa2x" => Some(Self::Ssaa2x),
             "ssaa4x" => Some(Self::Ssaa4x),
@@ -59,6 +71,10 @@ impl Antialiasing {
             Self::Off => "off",
             Self::Fxaa => "fxaa",
             Self::Mlaa => "mlaa",
+            Self::Dlaa => "dlaa",
+            Self::Fsr3NativeAa => "fsr3_native_aa",
+            Self::Fsr4NativeAa => "fsr4_native_aa",
+            Self::XessNativeAa => "xess_native_aa",
             Self::Taa => "taa",
             Self::Ssaa2x => "ssaa2x",
             Self::Ssaa4x => "ssaa4x",
@@ -1682,6 +1698,14 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             ViewSettings::decode("antialiasing=taa").antialiasing,
             Antialiasing::Taa
         );
+        for (token, mode) in [
+            ("dlaa", Antialiasing::Dlaa),
+            ("fsr3_native_aa", Antialiasing::Fsr3NativeAa),
+            ("fsr4_native_aa", Antialiasing::Fsr4NativeAa),
+            ("xess_native_aa", Antialiasing::XessNativeAa),
+        ] {
+            assert_eq!(ViewSettings::decode(&format!("antialiasing={token}")).antialiasing, mode);
+        }
         assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
         assert!(Antialiasing::Taa.is_fixed_scale());
         assert_eq!(
