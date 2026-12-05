@@ -9027,6 +9027,7 @@ pub fn run(
         .environments
         .atmosphere(camera.pos.to_array(), camera.time_of_day);
     let mut settings = ViewSettings::load_with_default_fog(t.environments.auto_fog_enabled());
+    crate::terrain_upload::set_anisotropy(settings.anisotropy);
     // Facts for the Graphics-tab upscaler gating. The adapter is not moved
     // into the renderer, so it is still available here.
     let gpu_facts = crate::GpuFacts::from_parts(
