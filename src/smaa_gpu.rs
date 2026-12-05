@@ -235,12 +235,11 @@ impl SmaaGpu {
                 texture_entry(2, true),
             ],
         });
-        let edge_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("SMAA edge-detection pipeline layout"),
-                bind_group_layouts: &[&edge_layout],
-                push_constant_ranges: &[],
-            });
+        let edge_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("SMAA edge-detection pipeline layout"),
+            bind_group_layouts: &[&edge_layout],
+            push_constant_ranges: &[],
+        });
         let weight_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("SMAA blending-weight pipeline layout"),
@@ -480,8 +479,9 @@ mod tests {
             ("weights", WEIGHT_SHADER),
             ("blend", BLEND_SHADER),
         ] {
-            let module = naga::front::wgsl::parse_str(shader)
-                .unwrap_or_else(|error| panic!("invalid SMAA {name} WGSL: {}", error.emit_to_string(shader)));
+            let module = naga::front::wgsl::parse_str(shader).unwrap_or_else(|error| {
+                panic!("invalid SMAA {name} WGSL: {}", error.emit_to_string(shader))
+            });
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
