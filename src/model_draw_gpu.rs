@@ -1258,7 +1258,8 @@ impl Draw {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU hierarchy batch lost its retained mesh")?;
-                self.receiver.dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+                self.receiver
+                    .dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
             }
         }
         if has_gpu_skin {
