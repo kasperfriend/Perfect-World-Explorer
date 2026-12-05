@@ -304,34 +304,34 @@ impl StaticBvh {
         };
         if !self.nodes.is_empty() {
             let mut stack = [0usize; usize::BITS as usize];
-        let mut stack_len = 1usize;
-        while stack_len != 0 {
-            stack_len -= 1;
-            let node = &self.nodes[stack[stack_len]];
-            if node.placement_max[0] < x0
-                || node.placement_min[0] >= x1
-                || node.placement_max[1] < z0
-                || node.placement_min[1] >= z1
-            {
-                continue;
-            }
-            if node.count != 0 {
-                for &index in &self.indices[node.start..node.start + node.count] {
-                    if cutoff_residency::contains(bounds, self.placement_positions[index]) {
-                        output.push(index);
+            let mut stack_len = 1usize;
+            while stack_len != 0 {
+                stack_len -= 1;
+                let node = &self.nodes[stack[stack_len]];
+                if node.placement_max[0] < x0
+                    || node.placement_min[0] >= x1
+                    || node.placement_max[1] < z0
+                    || node.placement_min[1] >= z1
+                {
+                    continue;
+                }
+                if node.count != 0 {
+                    for &index in &self.indices[node.start..node.start + node.count] {
+                        if cutoff_residency::contains(bounds, self.placement_positions[index]) {
+                            output.push(index);
+                        }
+                    }
+                } else {
+                    if let Some(left) = node.left {
+                        stack[stack_len] = left;
+                        stack_len += 1;
+                    }
+                    if let Some(right) = node.right {
+                        stack[stack_len] = right;
+                        stack_len += 1;
                     }
                 }
-            } else {
-                if let Some(left) = node.left {
-                    stack[stack_len] = left;
-                    stack_len += 1;
-                }
-                if let Some(right) = node.right {
-                    stack[stack_len] = right;
-                    stack_len += 1;
-                }
             }
-        }
         }
         for &index in &self.fallback {
             if cutoff_residency::contains(bounds, self.placement_positions[index]) {
