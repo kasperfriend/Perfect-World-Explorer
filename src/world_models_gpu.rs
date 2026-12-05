@@ -2563,9 +2563,12 @@ impl World {
                         valid = false;
                         break;
                     };
-                    match crate::model_receiver_gpu::InstanceData::from_model(
-                        transform * base_inverse,
-                    ) {
+                    let relative = if index == representative {
+                        glam::Mat4::IDENTITY
+                    } else {
+                        transform * base_inverse
+                    };
+                    match crate::model_receiver_gpu::InstanceData::from_model(relative) {
                         Ok(instance) => instance_transforms.push(instance),
                         Err(_) => {
                             valid = false;
