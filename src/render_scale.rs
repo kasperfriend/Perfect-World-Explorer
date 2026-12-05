@@ -114,6 +114,48 @@ fn luma(c:vec3<f32>)->f32{return dot(c,vec3<f32>(0.299,0.587,0.114));}
 }
 "#;
 
+const LANCZOS_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 0.0001 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+fn lanczos2(x: f32) -> f32 {
+    let a = abs(x);
+    if a >= 2.0 { return 0.0; }
+    return sinc(a) * sinc(a * 0.5);
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(frame));
+    let source = i.uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(source));
+    let frac = source - floor(source);
+    var sum = vec4<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var y = -1; y <= 2; y = y + 1) {
+        let wy = lanczos2(f32(y) - frac.y);
+        for (var x = -1; x <= 2; x = x + 1) {
+            let weight = lanczos2(f32(x) - frac.x) * wy;
+            let p = clamp(base + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+            sum += textureLoad(frame, p, 0) * weight;
+            weight_sum += weight;
+        }
+    }
+    return sum / max(weight_sum, 0.0001);
+}
+"#;
+
 const MLAA_EDGE_SHADER: &str = r#"
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -439,6 +481,7 @@ pub struct RenderScale {
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
+    lanczos_pipeline: wgpu::RenderPipeline,
     mlaa_edge_pipeline: wgpu::RenderPipeline,
     mlaa_blend_pipeline: wgpu::RenderPipeline,
     mlaa_blend_layout: wgpu::BindGroupLayout,
@@ -540,6 +583,32 @@ impl RenderScale {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fxaa_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let lanczos_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Lanczos-2 SSAA resolve WGSL"),
+            source: wgpu::ShaderSource::Wgsl(LANCZOS_SHADER.into()),
+        });
+        let lanczos_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Lanczos-2 SSAA resolve"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &lanczos_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &lanczos_shader,
                 entry_point: "fs",
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -777,6 +846,7 @@ impl RenderScale {
             sampler,
             pipeline,
             fxaa_pipeline,
+            lanczos_pipeline,
             mlaa_edge_pipeline,
             mlaa_blend_pipeline,
             mlaa_blend_layout,
@@ -1208,6 +1278,46 @@ impl RenderScale {
         antialiasing: crate::view_settings::Antialiasing,
     ) {
         let source = self.view();
+        if antialiasing.is_supersampling() {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Lanczos SSAA resolve source"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Lanczos SSAA resolve"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Lanczos SSAA resolve"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.lanczos_pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit(Some(encoder.finish()));
+            return;
+        }
         if antialiasing == crate::view_settings::Antialiasing::Mlaa {
             self.ensure_mlaa_targets(device);
             let mlaa_view = self
@@ -1346,8 +1456,20 @@ impl RenderScale {
 mod tests {
     use super::{
         halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, TaaParams,
-        MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
+        LANCZOS_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
     };
+
+    #[test]
+    fn lanczos_ssaa_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(LANCZOS_SHADER)
+            .unwrap_or_else(|error| panic!("invalid Lanczos WGSL: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("Lanczos WGSL validation");
+    }
 
     #[test]
     fn mlaa_shaders_parse_and_validate() {
