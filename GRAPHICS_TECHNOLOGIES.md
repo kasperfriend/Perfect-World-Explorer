@@ -11,7 +11,8 @@ the selected one.
 |---|---|---|
 | Antialiasing: Off | **Works** | No additional spatial pass. Vendor temporal upscalers retain their own reconstruction/AA. |
 | Antialiasing: FXAA | **Implemented** | Single-pass FXAA-style luma edge detection and directional filtering in the final native/bilinear resolution-scale blit, including after FSR 1 EASU/RCAS. Not stacked on successful DLSS, FSR 2/3/4 or XeSS reconstruction. |
-| Antialiasing: MLAA | **Implemented** | Two-stage morphological edge detection and neighborhood resolve at display resolution. The edge-aware resolve is applied after native/bilinear scaling and after FSR 1 EASU/RCAS; successful temporal DLSS, FSR 2/3/4 and XeSS paths retain their own temporal AA. |
+| Antialiasing: MLAA | **Implemented** | Lightweight two-stage morphological edge detection and neighborhood resolve at display resolution. The edge-aware resolve is applied after native/bilinear scaling and after FSR 1 EASU/RCAS. |
+| Antialiasing: SMAA 1x | **Implemented** | Reference SMAA 1x three-pass pipeline: luma edge detection with local-contrast adaptation, diagonal and corner pattern searches, precomputed area/search lookup textures, then neighborhood blending. Runs after native/bilinear scaling or FSR 1 EASU/RCAS. Spatial only; no temporal history or ghosting. WGSL port and lookup data are MIT-licensed and attributed in `src/shaders/SMAA-LICENSE.md`. |
 | Antialiasing: DLAA | **Implemented** | NVIDIA NGX native-resolution temporal antialiasing. Selects DLSS with the provider's DLAA quality mode (1.0× render resolution); requires a supported RTX GPU and DLSS runtime. |
 | Antialiasing: FSR 3.1 Native AA | **Implemented** | AMD FidelityFX temporal native-resolution antialiasing (1.0×); selects the FSR 3.1 provider's Native AA quality mode and requires its supported runtime/backend. |
 | Antialiasing: FSR 4.1 Native AA | **Implemented** | FSR 4 temporal native-resolution antialiasing (1.0×); selects the FSR 4 provider's Native AA quality mode and requires its supported runtime/backend. |
@@ -23,7 +24,10 @@ the selected one.
 Resolution scale above 100% is supersampling (SSAA): 141% is approximately
 2x total samples per output pixel and 200% is 4x. It remains independent of
 the FXAA/MLAA/TAA selector when no temporal provider is active. FXAA is the cheaper
-single-pass option; MLAA performs a separate edge map and resolve pass.
+single-pass option; MLAA is a lightweight two-pass morphological filter; SMAA 1x
+uses the reference three-pass edge/weight/neighborhood algorithm and is the
+higher-quality spatial choice. SMAA is not stacked on temporal DLSS, FSR 2/3/4,
+or XeSS reconstruction.
 
 ## Upscaling
 
