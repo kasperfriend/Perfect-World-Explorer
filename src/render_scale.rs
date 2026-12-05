@@ -1451,30 +1451,32 @@ impl RenderScale {
         {
             let size = self.output_extent;
             let format = self.format;
-            let fsr1 = self
-                .fsr1
-                .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
-            if antialiasing == crate::view_settings::Antialiasing::Fxaa {
+            let fxaa_view = if antialiasing == crate::view_settings::Antialiasing::Fxaa {
                 self.ensure_aa_frame(device);
-                let aa_view = self.aa_frame.as_ref().unwrap().create_view(&Default::default());
-                fsr1.present(
-                    device,
-                    queue,
-                    &source,
-                    &aa_view,
-                    self.input_extent,
-                    sharpness_stops,
-                );
-                self.fxaa_present(device, queue, target, &aa_view);
+                Some(
+                    self.aa_frame
+                        .as_ref()
+                        .unwrap()
+                        .create_view(&Default::default()),
+                )
             } else {
+                None
+            };
+            {
+                let fsr1 = self
+                    .fsr1
+                    .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
                 fsr1.present(
                     device,
                     queue,
                     &source,
-                    target,
+                    fxaa_view.as_ref().unwrap_or(target),
                     self.input_extent,
                     sharpness_stops,
                 );
+            }
+            if let Some(aa_view) = fxaa_view {
+                self.fxaa_present(device, queue, target, &aa_view);
             }
             return;
         }
