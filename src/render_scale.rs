@@ -488,9 +488,9 @@ pub struct RenderScale {
     mlaa_edge_pipeline: wgpu::RenderPipeline,
     mlaa_blend_pipeline: wgpu::RenderPipeline,
     mlaa_blend_layout: wgpu::BindGroupLayout,
-    mlaa_frame: Option<crate::mem_stats::TrackedGpuTexture>,
+    aa_frame: Option<crate::mem_stats::TrackedGpuTexture>,
     mlaa_edges: Option<crate::mem_stats::TrackedGpuTexture>,
-    mlaa_extent: (u32, u32),
+    aa_extent: (u32, u32),
     taa_layout: wgpu::BindGroupLayout,
     taa_pipeline: wgpu::RenderPipeline,
     taa_params: crate::mem_stats::TrackedGpuBuffer,
@@ -853,9 +853,9 @@ impl RenderScale {
             mlaa_edge_pipeline,
             mlaa_blend_pipeline,
             mlaa_blend_layout,
-            mlaa_frame: None,
+            aa_frame: None,
             mlaa_edges: None,
-            mlaa_extent: (0, 0),
+            aa_extent: (0, 0),
             taa_layout,
             taa_pipeline,
             taa_params,
@@ -888,9 +888,9 @@ impl RenderScale {
     pub fn release_frame(&mut self) {
         self.frame = None;
         self.fsr1 = None;
-        self.mlaa_frame = None;
+        self.aa_frame = None;
         self.mlaa_edges = None;
-        self.mlaa_extent = (0, 0);
+        self.aa_extent = (0, 0);
     }
 
     /// Invalidate accumulated frames after a camera cut, world switch, or
@@ -1126,13 +1126,66 @@ impl RenderScale {
         self.fsr1 = None;
     }
 
-    fn ensure_mlaa_targets(&mut self, device: &wgpu::Device) {
-        if self.mlaa_extent != self.output_extent || self.mlaa_frame.is_none() {
+    fn ensure_aa_frame(&mut self, device: &wgpu::Device) {
+        if self.aa_extent != self.output_extent || self.aa_frame.is_none() {
             let (w, h) = self.output_extent;
-            self.mlaa_frame = Some(target_texture(device, self.format, w, h));
-            self.mlaa_edges = Some(edge_texture(device, w, h));
-            self.mlaa_extent = self.output_extent;
+            self.aa_frame = Some(target_texture(device, self.format, w, h));
+            self.aa_extent = self.output_extent;
         }
+    }
+
+    fn ensure_mlaa_targets(&mut self, device: &wgpu::Device) {
+        self.ensure_aa_frame(device);
+        if self.mlaa_edges.is_none() {
+            let (w, h) = self.output_extent;
+            self.mlaa_edges = Some(edge_texture(device, w, h));
+        }
+    }
+
+    fn fxaa_present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        source: &wgpu::TextureView,
+    ) {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FXAA final pass source"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("FXAA final pass"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("FXAA final pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.fxaa_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
     }
 
     fn mlaa_present(
@@ -1324,7 +1377,7 @@ impl RenderScale {
         if antialiasing == crate::view_settings::Antialiasing::Mlaa {
             self.ensure_mlaa_targets(device);
             let mlaa_view = self
-                .mlaa_frame
+                .aa_frame
                 .as_ref()
                 .unwrap()
                 .create_view(&Default::default());
@@ -1385,7 +1438,7 @@ impl RenderScale {
                 queue.submit(Some(encoder.finish()));
             }
             let scaled_view = self
-                .mlaa_frame
+                .aa_frame
                 .as_ref()
                 .unwrap()
                 .create_view(&Default::default());
@@ -1400,14 +1453,28 @@ impl RenderScale {
             let fsr1 = self
                 .fsr1
                 .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
-            fsr1.present(
-                device,
-                queue,
-                &source,
-                target,
-                self.input_extent,
-                sharpness_stops,
-            );
+            if antialiasing == crate::view_settings::Antialiasing::Fxaa {
+                self.ensure_aa_frame(device);
+                let aa_view = self.aa_frame.as_ref().unwrap().create_view(&Default::default());
+                fsr1.present(
+                    device,
+                    queue,
+                    &source,
+                    &aa_view,
+                    self.input_extent,
+                    sharpness_stops,
+                );
+                self.fxaa_present(device, queue, target, &aa_view);
+            } else {
+                fsr1.present(
+                    device,
+                    queue,
+                    &source,
+                    target,
+                    self.input_extent,
+                    sharpness_stops,
+                );
+            }
             return;
         }
         self.fsr1 = None;
