@@ -195,7 +195,7 @@ impl<const N: usize> KeyTrack<N> {
         seconds: f32,
         cursor: &mut usize,
     ) -> Option<(usize, usize, f32)> {
-        if self.keys.is_empty() || !seconds.is_finite() {
+        if self.keys.is_empty() || self.frames.is_empty() || !seconds.is_finite() {
             return None;
         }
         let frame = (seconds.max(0.) * self.fps as f32).max(0.);
@@ -407,6 +407,20 @@ mod tests {
                 assert!((a - b).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn cursor_sampling_rejects_empty_tracks_without_panicking() {
+        let empty = KeyTrack::<3> {
+            fps: 30,
+            keys: Vec::new(),
+            frames: Vec::new(),
+            length_ms: 0,
+            compression: 0,
+        };
+        let mut cursor = 0;
+        assert_eq!(empty.sample(0.0), None);
+        assert_eq!(empty.sample_from_cursor(0.0, &mut cursor), None);
     }
 
     #[test]
