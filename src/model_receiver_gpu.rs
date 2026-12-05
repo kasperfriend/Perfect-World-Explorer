@@ -1383,18 +1383,29 @@ impl Receiver {
         mesh: &Mesh,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<(), String> {
-        let skin = mesh.skin.as_ref().ok_or("GPU skin palette update used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin palette update used with a CPU mesh")?;
         if pose.remap.len() != skin.palette.palette_count
             || pose.hierarchy.local.len() != skin.palette.bone_count
             || pose.rigid_bone.is_some() != skin.rigid
         {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin.palette.local_scratch.lock()
+        let mut scratch = skin
+            .palette
+            .local_scratch
+            .lock()
             .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
         if !pose.hierarchy.local.is_empty() {
             scratch.clear();
-            scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+            scratch.extend(
+                pose.hierarchy
+                    .local
+                    .iter()
+                    .map(|matrix| matrix.to_cols_array_2d()),
+            );
             queue.write_buffer(&skin.palette.local, 0, bytemuck::cast_slice(&scratch));
         }
         let params = pose_params(pose)?;
