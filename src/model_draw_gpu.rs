@@ -1105,11 +1105,12 @@ impl Draw {
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
                 if !uploaded_palettes.contains(&palette_key) {
                     self.receiver
                         .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
+                    hierarchy_mesh_indices.push(index);
                 }
                 has_gpu_skin = true;
             } else {
@@ -1129,6 +1130,15 @@ impl Draw {
         self.write_uniforms_staged(upload, slot, &constants)?;
         if has_gpu_skin {
             self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
+        }
+        if has_gpu_skin {
+            let mut pose_pass = self.receiver.begin_pose_compute_pass(upload.encoder_mut());
+            for &index in &hierarchy_mesh_indices {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU hierarchy batch lost its retained mesh")?;
+                self.receiver.dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+            }
         }
         if has_gpu_skin {
             let mut pass = self.receiver.begin_skin_compute_pass(upload.encoder_mut());
@@ -1216,7 +1226,7 @@ impl Draw {
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
                 if !uploaded_palettes.contains(&palette_key) {
                     self.receiver
                         .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
