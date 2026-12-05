@@ -837,7 +837,7 @@ pub struct World {
     /// main/reflection/refraction render pass.
     opaque_visibility: std::cell::RefCell<OpaqueVisibilityCache>,
     /// Reused candidate/order/transform storage for opaque static-model batches.
-    instance_candidates: Vec<(usize, usize)>,
+    instance_candidates: Vec<(usize, Option<(usize, u32)>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
     /// Non-representative slots are skipped while their representative issues
     /// one instanced draw for the complete same-asset batch.
@@ -2502,12 +2502,12 @@ impl World {
                 }
             }
         }
-        // Group static, opaque, unlit-by-point-light placements that share the
-        // exact same retained asset. Their skinned/base vertices already contain
+        // Group opaque, unlit-by-point-light placements that share the exact
+        // same asset and animation sample. Their skinned/base vertices contain
         // the representative's world transform; each instance uses the relative
         // transform from that representative to recover its own world placement.
         // This converts up to 16 per-placement mesh submissions into one instanced
-        // submission per mesh without changing animated or alpha-blended models.
+        // submission per mesh while preserving independent animation samples.
         instanced_members.resize(slots.len(), false);
         instanced_members.fill(false);
         instance_candidates.clear();
@@ -2515,34 +2515,38 @@ impl World {
             if let Some(draw) = &slot.draw {
                 draw.reset_instance_count();
             }
-            let static_pose = slot
+            let sample = slot
                 .posed
                 .as_ref()
-                .is_some_and(|posed| matches!(posed, Ok(pose) if pose.sample.is_none()));
+                .and_then(|posed| posed.as_ref().ok())
+                .map(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
+            let pose_ready = slot.posed.as_ref().is_some_and(|posed| posed.is_ok());
             if slot.visible
                 && !slot.failed
-                && static_pose
+                && pose_ready
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
                 && slot.transform.is_ok()
                 && slot.draw.as_ref().is_some_and(|draw| draw.supports_instancing())
             {
-                instance_candidates.push((instance.asset, index));
+                instance_candidates.push((instance.asset, sample, index));
             }
         }
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
-            let asset = instance_candidates[start].0;
+            let batch_key = (instance_candidates[start].0, instance_candidates[start].1);
             let mut end = start + 1;
-            while end < instance_candidates.len() && instance_candidates[end].0 == asset {
+            while end < instance_candidates.len()
+                && (instance_candidates[end].0, instance_candidates[end].1) == batch_key
+            {
                 end += 1;
             }
             for batch in instance_candidates[start..end].chunks(crate::model_receiver_gpu::InstanceData::CAPACITY) {
                 if batch.len() < 2 {
                     continue;
                 }
-                let representative = batch[0].1;
+                let representative = batch[0].2;
                 let Some(base_transform) = slots[representative].transform.as_ref().ok().copied()
                 else {
                     continue;
@@ -2553,7 +2557,7 @@ impl World {
                 }
                 instance_transforms.clear();
                 let mut valid = true;
-                for &(_, index) in batch {
+                for &(_, _, index) in batch {
                     let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
                         valid = false;
                         break;
@@ -2575,7 +2579,7 @@ impl World {
                     continue;
                 };
                 if draw.set_instances(queue, instance_transforms).is_ok() {
-                    for &(_, index) in &batch[1..] {
+                    for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
                     }
                 }
