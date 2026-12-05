@@ -137,7 +137,6 @@ mod post_gpu;
 mod post_reference;
 mod present_encode;
 mod render_scale;
-mod smaa_gpu;
 #[allow(dead_code)]
 mod scene;
 #[allow(dead_code)]
@@ -155,6 +154,7 @@ mod sky_config;
 mod sky_geometry;
 mod sky_gpu;
 mod sky_time;
+mod smaa_gpu;
 mod world_audio;
 // Accessors that only the Phase 5 diagnostic and the future weather wiring use
 // are kept public and unreferenced here, like `client_sun`.
