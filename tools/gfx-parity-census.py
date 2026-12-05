@@ -48,26 +48,33 @@ PARSED_ONLY = set()
 UNREAD = {
     # `NoChangeDir`, `FadeByDist` and `ShakeCam` are read by the player
     # (`advance_with_terrain`, `alpha_fade`, `root_shake`), so they are not here.
-    'root': [('2DRender', True), ('2DBackLayer', True), ('PhysExist', True)],
+    # `2DRender` now forces the element/model depth-test state off in the player;
+    # its separate screen-space projection and `2DBackLayer` scheduling remain open.
+    'root': [('2DBackLayer', True), ('PhysExist', True)],
     'any': [
         ('NoDownSample', True), ('DummyEle', None),
     ],
     'sprite': [('MaxExtent', None)],
+    # Parameter-enable flags are runtime host-driver hooks, not render gates.
+    # The viewer has no such external parameter driver; retain them in the
+    # unread-field census but exclude them from visual blockers below.
     'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
+    # Average-generation keys are consumed by `gfx_player::average_sample`.
     'particle': [
-        ('AlphaSeg', None), ('BetaSeg', None), ('IsAvgGen', None),
-        ('AvgGenSeg', None), ('IsAvgGenSeq', None), ('ScaleNoOff', True),
+        ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
     ],
     'light': [
         ('LightType', None), ('FallOff', None), ('Attenuation0', None),
         ('Attenuation1', None), ('Attenuation2', None), ('Phi', None),
         ('Theta', None),
     ],
+    # The fractal position-enable flags are the same host-driver hooks.
     'fractal': [('Pos1Enable', True), ('Pos2Enable', True)],
     'lightning': [('StrokeAmp', None)],
     'trail': [('RenderSide', None)],
     'model': [('AlphaCmp', True), ('Use3DCam', True)],
     'sound': [('Force2D', True), ('IsLoop', True), ('MinDist', None), ('MaxDist', None)],
+    # Wave parameter-enable flags also only expose host-driven parameters.
     'wave': [('EnableMat', True), ('PosEnabled', None)],
 }
 # Group names are the viewer's, per the class table in
@@ -99,17 +106,18 @@ DEFAULTS = {
 #   MaxExtent                       cull extent only (the loader derives it)
 #   NoDownSample                    mip policy
 #   AlphaSeg/BetaSeg                read only by `A3DEllipsoidEmitter::GenAverage`,
-#                                   which runs under `IsAvgGen`, and 6,604 of the
+#                                   which runs under the average-generation path, and 6,604 of the
 #                                   6,641 records that write the key write the
-#                                   client's default 10 (`IsAvgGen` itself stays
-#                                   in the blocking set)
+#                                   client's default 10; the average-generation
+#                                   flags themselves are consumed by the player
 #   Attenuation0/FallOff/Phi/Theta  the light consumer forces
 #                                   `stored_attenuation = (0, 0.4, 0)` for a
 #                                   dynamic light (`scene_lights.rs:319-322`,
 #                                   client `0x4250c0`) and the corpus authors
 #                                   `LightType: 1` with the rest at zero
 NOT_VISUAL = {'MinDist', 'MaxDist', 'MaxExtent', 'NoDownSample', 'IsLoop', 'Force2D',
-              'AlphaSeg', 'BetaSeg',
+              'AlphaSeg', 'BetaSeg', 'EnableMat', 'EnableOrgPos1', 'EnableOrgPos2',
+              'Pos1Enable', 'Pos2Enable', 'PosEnabled', 'RenderSide', 'Use3DCam',
               'Attenuation0', 'Attenuation1', 'Attenuation2', 'FallOff', 'Phi', 'Theta'}
 
 

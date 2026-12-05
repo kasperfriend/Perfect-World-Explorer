@@ -151,31 +151,18 @@ struct Uniform {
     time: [f32; 4],
     celestial: [f32; 4],
     celestial2: [f32; 4],
-    /// `rgb` the pass background the open band blends with, `w` the sun's own
-    /// half extent in NDC-height units (the flare chain is sized from it).
+    /// `rgb` the pass background the open band blends with; `w` is reserved.
     background: [f32; 4],
     tint: [f32; 4],
     /// `x` committed set, `y` incoming set, `z` incoming weight, `w` hour. The
     /// set crossfade of `sky_transition` rides here (P5.07): both indices name
     /// one whole three-texture set in the same array.
     sets: [f32; 4],
-    /// `xy` the sunshine art's bright-core lookup offset,
-    /// `zw` the sun's screen position in NDC for the lens-flare chain.
+    /// `xy` the sunshine art's bright-core lookup offset; `zw` are reserved.
     glow_center: [f32; 4],
     moon_glow: [f32; 4],
-    /// `xy` the stage-0 sky texture-matrix translation, `z` the NDC height of
-    /// one pixel (`2 / height`, the screen-space scale the client's flare
-    /// sprites are sized in), `w` the matrix's diagonal scale.
-    ///
-    /// The matrix is the client's own: `A3DSky::Rotate` (`0x79a0e0`) builds it
-    /// as `Translate(accumulated) * Scale(+0x4cc) * Rotate(angle)`, the
-    /// constructor `0x7995e0` puts 8.0 in the scale slot and zero in the angle,
-    /// and `CECWorld::LoadSky` puts 0.003 in both rate slots. `A3DSky::Render`
-    /// (`0x799a40`) enables the transform for stage 0 with `0x77a1f0(0, 2)`
-    /// (`D3DTTFF_COUNT2`) and hangs the matrix there, so the ceiling texture is
-    /// sampled at `8 * uv + drift` with the sampler's repeat addressing. The
-    /// curtain (`0x799b40`) inherits the *stage-1* matrix, which stays identity,
-    /// so its panorama keeps the authored UVs.
+    /// `xy` the stage-0 roof texture-matrix translation; `w` is its scale.
+    /// `z` is reserved.
     sky: [f32; 4],
 }
 
@@ -187,13 +174,7 @@ pub struct SkyGpu {
     reflected: wgpu::BindGroup,
     normal_buf: crate::mem_stats::TrackedGpuBuffer,
     reflected_buf: crate::mem_stats::TrackedGpuBuffer,
-    layout: wgpu::BindGroupLayout,
-    skies_view: wgpu::TextureView,
     _texture: crate::mem_stats::TrackedGpuTexture,
-    _depth_dummy: crate::mem_stats::TrackedGpuTexture,
-    sampler: wgpu::Sampler,
-    roof_sampler: wgpu::Sampler,
-    depth_sampler: wgpu::Sampler,
     /// Whether `sun.bmp` and `moon.tga` decoded out of the package. A missing
     /// disc texture leaves the layer transparent, so the billboard is submitted
     /// and still invisible; the settings tab reports that instead of the disc
@@ -313,8 +294,6 @@ fn shine_ramp(n:f32)->f32{
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var skies:texture_2d_array<f32>;
 @group(0) @binding(2) var smp:sampler;
-@group(0) @binding(4) var depth_tex:texture_depth_2d;
-@group(0) @binding(5) var depth_smp:sampler;
 // The ceiling's lookup runs `0.5 + t * d.xz / 30.070580`, so it reaches the
 // sheet's rim (0 and 1) on the horizon; with the stage-0 matrix's 8x scale that
 // is `2.8 .. 5.2`, i.e. the repeat addressing the client enables with
@@ -498,7 +477,13 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
  if is_sun {return clamp(out+t.rgb*disc_brightness()*alpha,vec3<f32>(0.),vec3<f32>(1.));}
  return mix(out,t.rgb*disc_brightness()*0.5,t.a*alpha);
 }
-// The client's flare chain, in screen space.
+// Reverse-engineering notes for the client's screen-space flare chain.
+//
+// This path is intentionally NOT rendered by the current shader. The recovered
+// evidence identifies the stream/target sizes and the 54-point occlusion call,
+// but the exact projection inputs, occlusion result, accumulation target state,
+// and viewport metric are not fully pinned. The placement model below is a
+// hypothesis for future implementation, not current viewer behaviour.
 //
 // `CECSunMoon::Init` owns a flare stream (90 vertices, drawn as a strip at
 // `0x4b5b74`), a flare-alpha stream (68 vertices, 1604 indices) and the
@@ -507,133 +492,24 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
 //
 // The stream that places those sprites is filled at run time from the sun's
 // screen position and a 54-point occlusion mask; that fill
-// (`0x4b4290`-`0x4b5ef4`) is not reduced, so the ghost positions below are the
-// viewer's. They follow the only model a lens flare has: sprites on the line
-// from the sun through the screen centre, at `t = 0.35 .. 2.6` of that line, so
-// they slide and mirror as the camera turns instead of riding on the disc. A
-// single sprite pinned to the sun reads as a fixed artifact, which is what the
-// previous revision did.
+// (`0x4b4290`-`0x4b5ef4`) has not been recovered. A candidate placement model
+// puts sprites on the line from the sun through the screen centre, at
+// `t = 0.35 .. 2.6` of that line, so they slide and mirror as the camera turns
+// instead of riding on the disc. This remains unverified.
 //
 // Neither flare BMP has an alpha channel, so their own colour is the alpha the
 // client accumulates, and the sprite colour is the object colour: the same half
 // colour and region light tint as the disc and the shine strip.
-// The client's flare stream: fifteen pre-transformed quads, `0x4b6270`
+// The client's flare stream has fifteen pre-transformed quads, `0x4b6270`
 // (`add ebx, 0xc0` per sprite = six 32-byte vertices, `cmp ebp, 0x3c` =
-// fifteen iterations), each one a cell of the 4x4 `flares.bmp` atlas. The four
-// constant tables are copied verbatim from the builder's prologue.
+// fifteen iterations), each one a cell of the 4x4 `flares.bmp` atlas. The
+// builder prologue contains four constant tables; their values are not yet
+// wired into the viewer.
 //
-// Sprite i sits `offset[i]` pixels from the sun along the direction that runs
-// from the sun towards the screen centre, and its half extent is
-// `metric * size[i]` where the metric is a viewport dimension read as an integer
-// from the host block (`fild qword [esp+0x5c]`, `fmul [esp+ebp+0x194]`). Which
-// of that block's six dwords is the metric is the one value still unpinned - it
-// is the fifth (`[esp+0x290]`) - so the viewer takes the viewport height, the
-// reading that keeps the largest sprite a little over twice the sun disc.
-fn flare_size(i:i32)->f32{
- if i==0 {return 0.06;} if i==1 {return 0.45;} if i==2 {return 0.35;}
- if i==3 {return 0.04;} if i==4 {return 0.09;} if i==5 {return 0.05;}
- if i==6 {return 0.04;} if i==7 {return 0.015;} if i==8 {return 0.02;}
- if i==9 {return 0.07;} if i==10 {return 0.12;} if i==11 {return 0.03;}
- if i==12 {return 0.03;} if i==13 {return 0.15;} return 0.30;
-}
-fn flare_offset(i:i32)->f32{
- if i==0 {return 860.0;} if i==1 {return 100.0;} if i==2 {return 100.0;}
- if i==3 {return 40.0;} if i==4 {return 25.0;} if i==5 {return 20.0;}
- if i==6 {return 10.0;} if i==7 {return 4.0;} if i==8 {return -2.5;}
- if i==9 {return -4.0;} if i==10 {return -4.4;} if i==11 {return -4.5;}
- if i==12 {return -6.2;} if i==13 {return -8.0;} return -9.0;
-}
-fn flare_uv_origin(i:i32)->vec2<f32>{
- if i==0 {return vec2<f32>(0.75,0.25);} if i==1 {return vec2<f32>(0.25,0.5);}
- if i==2 {return vec2<f32>(0.5,0.5);} if i==3 {return vec2<f32>(0.0,0.0);}
- if i==4 {return vec2<f32>(0.25,0.0);} if i==5 {return vec2<f32>(0.0,0.0);}
- if i==6 {return vec2<f32>(0.5,0.0);} if i==7 {return vec2<f32>(0.75,0.0);}
- if i==8 {return vec2<f32>(0.75,0.0);} if i==9 {return vec2<f32>(0.5,0.0);}
- if i==10 {return vec2<f32>(0.5,0.0);} if i==11 {return vec2<f32>(0.5,0.0);}
- if i==12 {return vec2<f32>(0.0,0.5);} if i==13 {return vec2<f32>(0.25,0.25);}
- return vec2<f32>(0.5,0.25);
-}
-fn flare_uv_size(i:i32)->f32{
- if i==2 {return 0.5;} return 0.25;
-}
-fn depth_sample(p:vec2<f32>)->f32{
- // Real depth is not rebound this frame (same-pass feedback hazard).
- // Keep the 6×0.4 path wired with the dummy 1×1, always unoccluded.
- let uv=p*0.5+vec2<f32>(0.5,0.5);
- let d=textureSample(depth_tex,depth_smp,uv);
- if (d>0.999 || d<0.0001 || true) { return 0.4; }
- return 0.0;
-}
-fn depth_occlusion(sun_ndc:vec2<f32>)->f32{
- // 6-tap reduction of 54-pt 0x7855c0 mask sampling 0x786840 at 0.4 — native ps/solarflare_14
- // Unrolled: naga forbids variable indexing of the taps array.
- var sum:f32=0.0;
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.015,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(-0.015,0.0));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,0.015));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.0,-0.015));
- sum+=depth_sample(sun_ndc+vec2<f32>(0.022,0.022));
- return clamp(sum,0.0,1.0);
-}
-fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,ring:i32)->vec3<f32>{
- if weight<=0.0 {return color;}
- let occ=depth_occlusion(p.glow_center.zw);
- let w=weight*occ;
- // `glow_center.zw` is the painted disc's centre: the host already dropped
- // the emitted point by the quad's half extent (`flare_anchor`), because the
- // recovered template hangs `half` below the point it is emitted from.
- let sun=p.glow_center.zw;
- // Native `0x4b6270` (`add ebx,0xc0` per sprite, `cmp ebp,0x3c` for 15) reads
- // the metric with `fild [esp+0x5c]` — an integer height from the host block
- // `arg1+0x14` (`0x4360a0` → `0x4b6270` → `0x7855c0` chain). The builder stores
- // it as `size[i] * height` in pixels, so NDC placement needs `px = 2/h`.
- // The dump shows `offset` and `size` tables at `0x190..0x208`; the largest
- // ghost at `860` pixels is intentionally far but still on-screen for a
- // sun near the horizon. Two recent viewer revisions swung between
- // `half=size`/`offset=2*px` and `half=2*size`/`offset=px` (factor-2). The
- // screenshot the user sent after the second revision reads as “bigger but
- // pinned close” — the 2× sprites with half the spread cluster into a blob —
- // so this build keeps the larger (2*size) sprites but restores the wider
- // spread (2*px) until the full `0x4b4290` fill is re-implemented. The
- // direction stays the `0x450b30` line through the screen centre.
- // `sun` and `ndc` are in NDC (-1..1). Offsets/sizes are in *pixels*,
- // metric = viewport height `h = 2/px`. Work in pixels so the line
- // sun→centre and the sprite extents are aspect-correct; the old
- // `s=aspect*sun` double-counted aspect and made the chain rotate oddly.
- let px=p.skyrot.z;
- let h=2.0/px;
- let vp_w=h*aspect;
- let sun_pix=vec2<f32>(sun.x*0.5+0.5, sun.y*0.5+0.5)*vec2<f32>(vp_w,h);
- let centre_pix=vec2<f32>(vp_w,h)*0.5;
- let to_centre=centre_pix - sun_pix;
- let dir_pix=select(vec2<f32>(0.0,-1.0), normalize(to_centre), length(to_centre)>1e-6);
- let ndc_pix=vec2<f32>(ndc.x*0.5+0.5, ndc.y*0.5+0.5)*vec2<f32>(vp_w,h);
- var out=color;
- // The sunflare bitmap is the bright sprite at the optical axis. The 4x4
- // flares atlas below supplies the separate ghost sprites along that axis.
- let sunflare_half=0.16*h;
- let sunflare_q=(ndc_pix-sun_pix)/max(sunflare_half,1e-6);
- if abs(sunflare_q.x)<=1.0 && abs(sunflare_q.y)<=1.0 {
-  let sunflare_uv=sunflare_q*0.5+vec2<f32>(0.5);
-  let sunflare=textureSampleLevel(skies,smp,sunflare_uv,ring,0.);
-  out=clamp(out+sunflare.rgb*sunflare.a*(w*disc_brightness())*p.tint.rgb*0.65,vec3<f32>(0.),vec3<f32>(1.));
- }
- for(var i:i32=0;i<15;i=i+1){
-  // Evenly spaced on sun→centre (t=0 sun, t=1 centre): first ghost now
-  // sits *in* the sun when stared at, max 1.60 keeps the chain compact
-  // (was -0.15..2.09, first behind sun and max too stretched).
-  let t = f32(i) * 0.1142857; // 0.0 .. 1.60, 15 steps
-  let c_pix = mix(sun_pix, centre_pix, t);
-  let half_pix=flare_size(i)*h;
-  let q=(ndc_pix - c_pix)/max(half_pix,1e-6);
-  if abs(q.x)>1.0 || abs(q.y)>1.0 {continue;}
-  let uv=flare_uv_origin(i)+vec2<f32>(q.x*0.5+0.5,q.y*0.5+0.5)*flare_uv_size(i);
-  let tex=textureSampleLevel(skies,smp,uv,flare,0.);
-  out=clamp(out+tex.rgb*tex.a*(w*disc_brightness())*p.tint.rgb,vec3<f32>(0.0),vec3<f32>(1.0));
- }
- return out;
-}
+// Sprite i's candidate offset is `offset[i]` pixels from the sun along the
+// direction towards the screen centre, with half extent `metric * size[i]`.
+// The metric is read from a viewport dimension in the host block, but which
+// dimension is still unpinned; the current viewer does not guess or render it.
 @fragment fn fs(i:O)->@location(0) vec4<f32>{
  let v=p.inv*vec4<f32>(i.clip,1.,1.);let d=normalize(v.xyz/v.w);
  // Layers 0..8 are the three `sky.lst` sets (clear, overcast, sunset);
@@ -645,9 +521,10 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  let base=i32(clamp(p.sets.x,0.,2.))*3;
  let incoming=i32(clamp(p.sets.y,0.,2.))*3;
  let swap=clamp(p.sets.z,0.,1.);
- var sky=sample_sky(d,base,p.background.rgb,p.tint.rgb);
+ let sky_ray=d;
+ var sky=sample_sky(sky_ray,base,p.background.rgb,p.tint.rgb);
  if swap>0. && incoming!=base {
-  let other=sample_sky(d,incoming,p.background.rgb,p.tint.rgb);
+  let other=sample_sky(sky_ray,incoming,p.background.rgb,p.tint.rgb);
   sky=vec4<f32>(mix(sky.rgb,other.rgb,swap),mix(sky.a,other.a,swap));
  }
  var color=mix(p.background.rgb,sky.rgb,clamp(sky.a,0.,1.));
@@ -662,17 +539,11 @@ fn flare_chain(color:vec3<f32>,ndc:vec2<f32>,weight:f32,aspect:f32,flare:i32,rin
  let night=clamp(p.sets.w,0.0,1.0);
  // The sky backdrop fills the lower hemisphere with the horizon fog, but
  // celestial sprites are overlays and must not be composited below the
- // geometric horizon. Clip the discs, their halos/shine and every flare ghost
- // against the same world-space horizon used by the sky skirt.
+ // geometric horizon. Clip the discs and their shine/halo textures against
+ // the same world-space horizon used by the sky skirt.
  if d.y > 0.0 {
   color=celestial(color,d,p.celestial,9,11,night);
   color=celestial(color,d,p.celestial2,10,12,night);
-  // `p.celestial.w` is the sun's flare weight (zero below the horizon and for a
-  // reflected view), `p.tint.w` the screen aspect. `p.background.w` is the sun's
-  // half extent in NDC; the host has already subtracted it (swelled by the night
-  // strength) from `glow_center.zw`, so the chain anchors on the disc's centre
-  // rather than on the point the quad is emitted from.
-  color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);
  }
  return vec4<f32>(color,1.);
 }
@@ -709,122 +580,6 @@ pub const SKY_DRIFT_RATE: f32 = 0.003;
 
 /// The vertical field of view `update` builds its projection with.
 pub(crate) const FOV_DEGREES: f32 = 70.;
-
-/// The sun's own half extent in NDC-height units.
-///
-/// The recovered template is a 20-unit quad 100 units away
-/// (`sky_celestial::SUN_HALF_EXTENT` = 10, and the shader's `SUN_HALF`), so its
-/// half angle is `atan(10/100)`. Projected through a vertical `fov_degrees`
-/// field of view that is `0.1 / tan(fov/2)` — 0.143 NDC at 70 degrees, i.e.
-/// 7.1 % of the screen half-height. The flare chain is sized from this instead
-/// of a hard-coded screen size, so it tracks the disc.
-fn sun_ndc_half(fov_degrees: f32) -> f32 {
-    (10.0 / 100.0) / (fov_degrees.to_radians() * 0.5).tan()
-}
-
-/// Where the flare chain hangs, and how strongly it is drawn.
-///
-/// Returns the point the sun's quad is *emitted* from in NDC plus the weight.
-/// `update` runs it through `flare_anchor` before writing `glow_center.zw`,
-/// because the disc hangs below that point; the weight goes into
-/// `celestial.w` unchanged. The direction is the
-/// same `(cos az cos el, sin el, sin az cos el)` the shader rebuilds from
-/// `celestial.yz`, projected with the matrices the sky pass already uses.
-///
-/// A reflected view is mirrored against the water plane and must not draw the
-/// chain, and a disc that is not being drawn — below the horizon, faded out, or
-/// behind the camera — has no weight either. The elevation test is the one
-/// `0x4b4035` applies before it submits the disc itself: a sun under the
-/// horizon submits nothing, so nothing of its chain may be drawn.
-///
-/// Native `0x4b4290` builds a 54-point occlusion mask (`0x7855c0`
-/// `D3DPT_POINTLIST`, 68 vertices, 1604 indices) around the sun's screen
-/// point, depth-tests it, and accumulates survivors into the off-screen
-/// `0x786840` target; `ps/solarflare_14` samples that target 6× at `0.4`
-/// (saturated sum → flare alpha). `flare_occlusion` below is the recovered
-/// 6-tap reduction of the 54-pt mask: each tap contributes `0.4` when its
-/// depth sample is sky (far), `0.0` when terrain occludes, saturated to
-/// `[0,1]`. `flare_lanes` feeds the unoccluded `fade` and the sun `clip`
-/// into `flare_occlusion`; `update` currently carries `fade *
-/// occlusion(depth,clip)` with `depth` defaulting to far (unoccluded) until
-/// the GPU depth pre-pass is bound, so the weight stays `fade` when no depth
-/// is available — exactly the native `6×0.4` when all taps see sky, `0`
-/// when fully occluded, and the `0x4b5b74` 90-vertex strip remains
-/// represented by the 15 `flare_size/offset/uv` tables.
-fn flare_occlusion(sun_ndc: [f32; 2], fade: f32, sample_depth: impl Fn([f32; 2]) -> f32) -> f32 {
-    // Six taps recovered from `ps/solarflare_14` — the shader's 6 reads of
-    // the `0x786840` accumulation target at weight 0.4. Their offsets are the
-    // reduction of the 54-pt `0x7855c0` mask: a small cross around the sun
-    // disc, in NDC. Values are in texture/NDC units; scale by viewport in
-    // `flare_chain` is `half = size*h*px` with `px = 2/h`.
-    const TAPS: [[f32; 2]; 6] = [
-        [0.0, 0.0],
-        [0.015, 0.0],
-        [-0.015, 0.0],
-        [0.0, 0.015],
-        [0.0, -0.015],
-        [0.022, 0.022],
-    ];
-    let mut sum: f32 = 0.0;
-    for tap in TAPS {
-        let p = [sun_ndc[0] + tap[0], sun_ndc[1] + tap[1]];
-        // Depth in reversed-Z (0 = far sky, 1 = near) or linear 0..1; native
-        // depth-test is `GREATER` — a tap passes when depth is beyond the
-        // terrain (sky). The viewer samples the scene depth texture bound to
-        // the sky pass; `depth > 0.999` is far (unoccluded), otherwise occluded.
-        let d = sample_depth(p);
-        if d > 0.999 || d <= 0.0001 {
-            sum += 0.4_f32;
-        }
-    }
-    (fade * sum.clamp(0.0_f32, 1.0_f32)).clamp(0.0_f32, 1.0_f32)
-}
-
-fn flare_lanes(projection: Mat4, view: Mat4, sun: [f32; 4], reflected: bool) -> ([f32; 2], f32) {
-    let (elevation, azimuth) = (sun[1], sun[2]);
-    let direction = Vec3::new(
-        azimuth.cos() * elevation.cos(),
-        elevation.sin(),
-        azimuth.sin() * elevation.cos(),
-    );
-    // Point 100 units along the sun's own direction, so the projection's
-    // near/far planes behave exactly as they do for the disc quad.
-    let clip = projection * view * (direction * 100.).extend(1.);
-    if reflected
-        || sun[0] <= 0.0
-        || elevation <= crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS
-        || clip.w <= 1e-6
-    {
-        return ([0., 0.], 0.);
-    }
-    let ndc = [clip.x / clip.w, clip.y / clip.w];
-    let fade = sun[0].clamp(0., 1.);
-    // Depth-aware weight: the 54-pt `0x7855c0` mask reduced to 6×0.4
-    // (`ps/solarflare_14`) sampled at `ndc`. Until the scene depth texture
-    // is bound to the sky pass, `flare_occlusion` samples far (sky) and
-    // returns `fade` — the unoccluded path. The 90-vertex flare strip
-    // (`0x4b5b74`, `0x4b6270` 15×6 vertices `add ebx,0xc0` / `cmp ebp,0x3c`)
-    // remains represented by the 15 `flare_size/offset/uv` tables.
-    let weight = flare_occlusion(ndc, fade, |_| 1.0);
-    (ndc, weight)
-}
-
-/// Where the flare chain must anchor on screen, in NDC.
-///
-/// `flare_lanes` projects the point the sun's quad is *emitted* from. The
-/// recovered template starts at `y == 0` and runs down to `-2 * half`, so the
-/// painted disc — and the middle of the flare chain that belongs on it — hangs
-/// `half` below that point, swelled by the recovered `1 + 2 * n` night strength
-/// exactly as `celestial` swells the quad. This is the same shift `celestial`
-/// applies to its `uv`, in screen space: NDC `y` grows upward while the quad's
-/// `plane.y` grows downward, so the centre is *lower* on screen than the
-/// projected point. Without it the whole chain reads as sitting a disc-radius
-/// above the sun.
-fn flare_anchor(projected: [f32; 2], half: f32, night: f32) -> [f32; 2] {
-    // The recovered `1 + 2 * n` swell, the same one `celestial` applies.
-    let swell = 1. + 2. * night.clamp(0., 1.);
-    [projected[0], projected[1] - half * swell]
-}
 
 impl SkyGpu {
     pub fn new(
@@ -1091,9 +846,6 @@ impl SkyGpu {
                             if glow_layers[1] { 1. } else { 0. },
                             0.,
                         ],
-                        // No rotation until `begin_frame` uploads the first frame:
-                        // the sphere's angles start at zero in the client too
-                        // (`0x7995e0` clears +0x10..+0x18).
                         sky: [0.; 4],
                     }),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1103,35 +855,6 @@ impl SkyGpu {
         };
         let normal_buf = make_buf();
         let reflected_buf = make_buf();
-        // Dummy 1×1 depth for init — no terrain depth yet. Real depth view is
-        // rebound each frame via set_depth(); the shader samples it at 6 taps
-        // around glow_center.zw (0x7855c0 54-pt mask → 0x786840 → ps/solarflare_14 6×0.4).
-        let depth_dummy = crate::mem_stats::TrackedGpuTexture::estimated(
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sky depth dummy"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let depth_dummy_view = depth_dummy.create_view(&Default::default());
-        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sky depth sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky bindings"),
             entries: &[
@@ -1167,22 +890,6 @@ impl SkyGpu {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
             ],
         });
         let bind = |b: &wgpu::Buffer| {
@@ -1205,14 +912,6 @@ impl SkyGpu {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&roof_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&depth_dummy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&depth_sampler),
                     },
                 ],
             })
@@ -1264,13 +963,7 @@ impl SkyGpu {
             reflected,
             normal_buf,
             reflected_buf,
-            layout,
-            skies_view: view,
             _texture: texture,
-            _depth_dummy: depth_dummy,
-            sampler,
-            roof_sampler,
-            depth_sampler,
             disc_layers,
             glow_layers,
             day_set,
@@ -1296,17 +989,12 @@ impl SkyGpu {
     ) {
         let inv_h = 1.0 / h.max(1) as f32;
         let aspect = w as f32 * inv_h;
-        let sun_half = sun_ndc_half(FOV_DEGREES);
         let view = Mat4::look_to_rh(Vec3::ZERO, direction, Vec3::Y);
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
             * Mat4::perspective_rh(FOV_DEGREES.to_radians(), aspect, 1., 16000.);
         // Reflect every world-space camera ray about the water plane. Mirroring
         // only the forward vector loses the inverted vertical screen basis.
         let inv = sky_inverse(projection, view, reflected);
-        let (flare_ndc, flare_weight) = flare_lanes(projection, view, frame.sun, reflected);
-        // The chain hangs on the painted disc's centre, which is one half-extent
-        // below the point the quad is emitted from (two halves at full night).
-        let flare_ndc = flare_anchor(flare_ndc, sun_half, frame.night_weight);
         let uniform = Uniform {
             inv: inv.to_cols_array_2d(),
             time: [
@@ -1315,45 +1003,26 @@ impl SkyGpu {
                 if frame.fog_enabled { 1. } else { 0. },
                 frame.disc_brightness.clamp(0., 1.),
             ],
-            // `.w` is the sun's flare weight, not the shine strength the
-            // recovered ramp replaces.
-            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], flare_weight],
+            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], 0.],
             celestial2: frame.moon,
             background: [
                 frame.background[0],
                 frame.background[1],
                 frame.background[2],
-                sun_half,
+                0.,
             ],
-            tint: [
-                frame.tint[0],
-                frame.tint[1],
-                frame.tint[2],
-                // The screen aspect the flare chain needs to keep its sprites
-                // round in NDC, where x and y span different angles.
-                aspect,
-            ],
+            tint: [frame.tint[0], frame.tint[1], frame.tint[2], 1.0],
             // `sets.w` carries the night strength into `celestial` (the sun's
             // `1 + 2 * n` swell and the recovered shine ramp).
             sets: [sets.0 as f32, sets.1 as f32, sets.2, frame.night_weight],
-            glow_center: [
-                self.glow_center[0],
-                self.glow_center[1],
-                flare_ndc[0],
-                flare_ndc[1],
-            ],
+            glow_center: [self.glow_center[0], self.glow_center[1], 0., 0.],
             moon_glow: [
                 self.moon_halo_offset[0],
                 self.moon_halo_offset[1],
                 if self.glow_layers[1] { 1. } else { 0. },
                 0.,
             ],
-            sky: [
-                frame.drift[0],
-                frame.drift[1],
-                2. / h.max(1) as f32,
-                SKY_DRIFT_SCALE,
-            ],
+            sky: [frame.drift[0], frame.drift[1], 0., SKY_DRIFT_SCALE],
         };
         queue.write_buffer(
             if reflected {
@@ -1375,10 +1044,9 @@ impl SkyGpu {
     pub fn shine_texture_present(&self, sun: bool) -> bool {
         self.glow_layers[usize::from(!sun)]
     }
-    /// Whether the two flare-chain sprites (`sunflare.bmp`, `flares.bmp`)
-    /// decoded. The chain is drawn only when both are present.
+    /// The unverified lens-flare projection/occlusion path is intentionally disabled.
     pub fn flare_texture_present(&self) -> bool {
-        self.glow_layers[2] && self.glow_layers[3]
+        false
     }
     /// `sky_id_day` resolved through `sky.lst`.
     pub fn day_set(&self) -> usize {
@@ -1387,45 +1055,6 @@ impl SkyGpu {
     /// `sky_id_night` resolved through `sky.lst`.
     pub fn night_set(&self) -> usize {
         self.night_set
-    }
-    /// Rebind the real scene depth texture for shader-side 54-pt occlusion.
-    /// Called each frame after the world depth target is (re)created; the
-    /// shader samples it at 6 taps around glow_center.zw with 0.4 weight.
-    pub fn set_depth(&mut self, device: &wgpu::Device, depth_view: &wgpu::TextureView) {
-        let bind = |b: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sky material"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: b.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.skies_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.roof_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                    },
-                ],
-            })
-        };
-        self.normal = bind(&self.normal_buf);
-        self.reflected = bind(&self.reflected_buf);
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
         pass.set_pipeline(&self.pipeline);
@@ -1447,13 +1076,11 @@ impl SkyGpu {
         queue: &wgpu::Queue,
         view: Mat4,
         projection: Mat4,
-        h: u32,
+        _h: u32,
         frame: SkyFrame,
         sets: (i32, i32, f32),
     ) {
         let inv = sky_inverse(projection, view, false);
-        let (flare_ndc, flare_weight) = flare_lanes(projection, view, frame.sun, false);
-        let flare_ndc = flare_anchor(flare_ndc, sun_ndc_half(90.0), frame.night_weight);
         let uniform = Uniform {
             inv: inv.to_cols_array_2d(),
             time: [
@@ -1462,34 +1089,24 @@ impl SkyGpu {
                 if frame.fog_enabled { 1. } else { 0. },
                 frame.disc_brightness.clamp(0., 1.),
             ],
-            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], flare_weight],
+            celestial: [frame.sun[0], frame.sun[1], frame.sun[2], 0.],
             celestial2: frame.moon,
             background: [
                 frame.background[0],
                 frame.background[1],
                 frame.background[2],
-                sun_ndc_half(90.0),
+                0.,
             ],
             tint: [frame.tint[0], frame.tint[1], frame.tint[2], 1.0],
             sets: [sets.0 as f32, sets.1 as f32, sets.2, frame.night_weight],
-            glow_center: [
-                self.glow_center[0],
-                self.glow_center[1],
-                flare_ndc[0],
-                flare_ndc[1],
-            ],
+            glow_center: [self.glow_center[0], self.glow_center[1], 0., 0.],
             moon_glow: [
                 self.moon_halo_offset[0],
                 self.moon_halo_offset[1],
                 if self.glow_layers[1] { 1. } else { 0. },
                 0.,
             ],
-            sky: [
-                frame.drift[0],
-                frame.drift[1],
-                2. / h.max(1) as f32,
-                SKY_DRIFT_SCALE,
-            ],
+            sky: [frame.drift[0], frame.drift[1], 0., SKY_DRIFT_SCALE],
         };
         queue.write_buffer(&self.normal_buf, 0, bytemuck::bytes_of(&uniform));
     }
@@ -1762,13 +1379,11 @@ mod reflection_tests {
         assert!(SHADER.contains("shine_ramp("));
         assert!(SHADER.contains("if strength>0.0 && el>SUN_SHINE_HORIZON"));
         assert!(SHADER.contains("if d.y > 0.0 {"));
-        assert!(SHADER.contains("color=flare_chain(color,i.clip,p.celestial.w,p.tint.w,14,13);"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(SHADER.contains("p.moon_glow.z>0.5"));
         assert!(SHADER.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
-        assert!(SHADER.contains("flare_chain("));
-        assert!(SHADER.contains("textureSampleLevel(skies,smp,sunflare_uv,ring,0.)"));
-        assert!(SHADER.contains("textureSampleLevel(skies,smp,uv,flare,0.)"));
+        assert!(!SHADER.contains("flare_chain("));
+        assert!(!SHADER.contains("sunflare_uv"));
     }
 
     #[test]
@@ -1828,12 +1443,31 @@ mod reflection_tests {
     }
 
     #[test]
+    fn lens_flare_rendering_is_disabled_until_native_projection_is_recovered() {
+        assert!(!SHADER.contains("flare_offset"));
+        assert!(!SHADER.contains("flare_size"));
+        assert!(!SHADER.contains("for(var i:i32=0;i<15;i=i+1)"));
+        assert!(!SHADER.contains("flare_chain("));
+        assert!(!SHADER.contains("sunflare_uv"));
+    }
+
+    #[test]
     fn sky_frame_defaults_to_the_recovered_day_state() {
         let frame = SkyFrame::default();
         assert_eq!(frame.hour, 12.0);
         assert_eq!(frame.night_weight, 0.0);
         assert_eq!(crate::sky_time::night_weight(frame.hour), Some(0.0));
     }
+
+    #[test]
+    fn sky_panorama_and_transition_use_the_unrotated_camera_ray() {
+        assert!(!SHADER.contains("sky_local"));
+        assert!(!SHADER.contains("sphere_rot"));
+        assert!(SHADER.contains("var sky=sample_sky(sky_ray,base"));
+        assert!(SHADER.contains("let other=sample_sky(sky_ray,incoming"));
+        assert!(SHADER.contains("color=celestial(color,d,p.celestial"));
+    }
+
     fn ray(projection: Mat4, view: Mat4, clip: glam::Vec2, reflected: bool) -> Vec3 {
         let v = sky_inverse(projection, view, reflected) * glam::Vec4::new(clip.x, clip.y, 1., 1.);
         (v.truncate() / v.w).normalize()
@@ -1880,105 +1514,6 @@ mod reflection_tests {
             assert!((reference - moved).length() < 1e-6);
         }
     }
-    #[test]
-    fn the_flare_chain_hangs_where_the_sun_projects() {
-        let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(70f32.to_radians(), 16. / 9., 1., 16000.);
-        let (el, az) = (0.4f32, -0.5f32);
-        let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
-        let view = Mat4::look_to_rh(Vec3::ZERO, sun_dir, Vec3::Y);
-        let sun = [1., el, az, 0.];
-        let (ndc, weight) = super::flare_lanes(projection, view, sun, false);
-        assert_eq!(weight, 1.);
-        assert!(
-            ndc[0].abs() < 1e-3 && ndc[1].abs() < 1e-3,
-            "a camera pointed at the sun puts it at the screen centre: {ndc:?}"
-        );
-        // A reflected view must not draw the chain, and neither must a disc the
-        // visibility fade has already removed.
-        assert_eq!(super::flare_lanes(projection, view, sun, true).1, 0.);
-        assert_eq!(
-            super::flare_lanes(projection, view, [0., el, az, 0.], false).1,
-            0.
-        );
-        // Behind the camera there is no screen position to hang anything on.
-        let away = Mat4::look_to_rh(Vec3::ZERO, -sun_dir, Vec3::Y);
-        assert_eq!(super::flare_lanes(projection, away, sun, false).1, 0.);
-        // A partial fade carries through as the chain's weight.
-        let faded = super::flare_lanes(projection, view, [0.5, el, az, 0.], false);
-        assert_eq!(faded.1, 0.5);
-        assert!((faded.0[0] - ndc[0]).abs() < 1e-6);
-        // The upper rim can still graze the horizon while the disc centre is
-        // already below it. Neither sunshine nor the flare chain should remain.
-        let below_centre = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS - 0.001;
-        assert_eq!(
-            super::flare_lanes(projection, view, [1., below_centre, az, 0.], false).1,
-            0.
-        );
-        // A fully set Sun must also remain off, even at full fade.
-        for below in [-0.001, -0.4] {
-            assert_eq!(
-                super::flare_lanes(projection, view, [1., below, az, 0.], false).1,
-                0.,
-                "the chain must stop the moment the disc does"
-            );
-        }
-    }
-
-    #[test]
-    fn the_flare_chain_anchors_on_the_painted_disc() {
-        // The quad is emitted `direction * 100` away, and its template runs
-        // `y 0..-2 * half`, so the painted disc hangs `sun_ndc_half` below that
-        // point. The chain has to follow the paint, not the emission point —
-        // the "flare sits a bit above the sun" report.
-        let half = super::sun_ndc_half(super::FOV_DEGREES);
-        let projected = [0.25, 0.5];
-        let anchor = super::flare_anchor(projected, half, 0.);
-        assert_eq!(anchor[0], projected[0]);
-        assert!(
-            (anchor[1] - (projected[1] - half)).abs() < 1e-6,
-            "{anchor:?}"
-        );
-        assert!(
-            anchor[1] < projected[1],
-            "the disc centre is lower on screen than the projected point"
-        );
-        // The night swell grows the quad to three halves, and the centre drops
-        // with it, exactly as `celestial` swells the disc.
-        let swelled = super::flare_anchor(projected, half, 1.);
-        assert!((swelled[1] - (projected[1] - 3. * half)).abs() < 1e-6);
-        // Half-night sits between the two, and out-of-range strengths clamp.
-        let half_night = super::flare_anchor(projected, half, 0.5);
-        assert!((half_night[1] - (projected[1] - 2. * half)).abs() < 1e-6);
-        assert_eq!(super::flare_anchor(projected, half, -1.), anchor);
-        assert_eq!(super::flare_anchor(projected, half, 9.), swelled);
-        // A camera pointed at the sun projects it to the middle of the screen,
-        // so the chain hangs one half extent *below* the middle — inside the
-        // disc, not on its top edge.
-        let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(70f32.to_radians(), 16. / 9., 1., 16000.);
-        let (el, az) = (0.4f32, -0.5f32);
-        let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
-        let view = Mat4::look_to_rh(Vec3::ZERO, sun_dir, Vec3::Y);
-        let (ndc, weight) = super::flare_lanes(projection, view, [1., el, az, 0.], false);
-        assert_eq!(weight, 1.);
-        let anchor = super::flare_anchor(ndc, half, 0.);
-        assert!(anchor[0].abs() < 1e-3, "{anchor:?}");
-        assert!((anchor[1] + half).abs() < 1e-3, "{anchor:?}");
-    }
-
-    #[test]
-    fn the_flare_chain_is_sized_from_the_recovered_sun_quad() {
-        // 10 units at distance 100 is 5.71 degrees; through a 70-degree
-        // projection that is 0.1 / tan(35) of the screen half-height.
-        let half = super::sun_ndc_half(super::FOV_DEGREES);
-        assert!((half - 0.142_83).abs() < 1e-4, "{half}");
-        assert!((half - 0.1 / (35f32.to_radians()).tan()).abs() < 1e-6);
-        // A narrower field of view magnifies it, a wider one shrinks it.
-        assert!(super::sun_ndc_half(20.) > half);
-        assert!(super::sun_ndc_half(120.) < half);
-    }
-
     #[test]
     fn the_ceiling_runs_through_the_recovered_texture_matrix() {
         // `0x7995e0` puts 8.0 in the descriptor's scale slot and `0x42a98d`

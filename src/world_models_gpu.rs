@@ -1523,6 +1523,12 @@ impl World {
         self.owners.player_clocks()
     }
 
+    /// Camera displacement requested by active world GFX roots on the last
+    /// advanced main view. It is consumed by the host on the next frame.
+    pub fn camera_shake(&self) -> glam::Vec3 {
+        self.owners.camera_shake()
+    }
+
     /// Quads the world's animated effects produced this frame.
     /// Active dynamic GFX point lights published into the scene light grid this frame.
     pub fn dynamic_lights(&self) -> &[DynamicLight] {

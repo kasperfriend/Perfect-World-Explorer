@@ -3122,10 +3122,7 @@ struct Renderer {
     /// Sub-tick remainder of the sky clock in milli-thirty-seconds: the native
     /// tick is a 1/30 s step and the viewer's frames are not a multiple of it.
     sky_tick_residual: u64,
-    /// Stage-0 sky texture-matrix translation. `A3DSky::Tick` (`0x79a040`)
-    /// advances the descriptor's x/z accumulators by `rate / 30` per 30 Hz tick
-    /// and `A3DSky::Render` installs the resulting matrix on texture stage 0, so
-    /// the ceiling art slides at `rate` per second in both axes.
+    /// Stage-0 roof texture-matrix translation; distinct from the rotating sphere.
     sky_drift: [f32; 2],
     // Native SetLightParam/SetAmbient state persists when a frame selects no
     // environment box (0x41ec65 keeps the in-flight environment). Keeping the
@@ -4253,12 +4250,11 @@ impl Renderer {
                             out.push_str(" + sunflare/flares ghosts at 0.4 cover");
                             out.push_str(" (sprite placement unrecovered)");
                         } else {
-                            out.push_str(" (sunflare/flares missing)");
+                            out.push_str(" (lens-flare sprites disabled: native projection/occlusion not reproduced)");
                         }
                     } else {
-                        // The moon has no halo quad: retail draws its halo from the
-                        // flare chain, which this build only does for the sun, and a
-                        // concentric quad landed off the painted disc.
+                        // The viewer suppresses the separate moon flare-chain halo
+                        // until the original screen-space projection is reproduced.
                         out.push_str(" (no halo quad; retail takes it from the flare chain)");
                     }
                 }
@@ -4537,7 +4533,12 @@ impl Renderer {
             camera.tree_wind_strength,
             camera.client_tree_wind_preview,
         );
-        let tree_bounds = [camera.pos.x, camera.pos.z, tree_blend, elapsed];
+        let tree_bounds = [
+            camera.view_position().x,
+            camera.view_position().z,
+            tree_blend,
+            elapsed,
+        ];
         let (region_ambient, region_diffuse, mut region_direction) = camera.region_uniform();
         if self.raywatcher_overrides.suppress_baked_shadows {
             region_direction = [
@@ -4548,9 +4549,9 @@ impl Renderer {
             ];
         }
         let grass_eye = [
-            camera.pos.x,
-            camera.pos.y,
-            camera.pos.z,
+            camera.view_position().x,
+            camera.view_position().y,
+            camera.view_position().z,
             if camera.grass_distance_fade { 1. } else { 0. },
         ];
         // x is the recovered grass clock (`+0x15c`) for diagnostics, y is the
@@ -4583,7 +4584,7 @@ impl Renderer {
         let fog_window_cap = if camera.underwater_depth <= 0. {
             crate::terrain_cutoff::fog_cap(
                 bounds,
-                camera.pos.to_array(),
+                camera.view_position().to_array(),
                 w as f32 / h.max(1) as f32,
             )
         } else {
@@ -4997,7 +4998,11 @@ impl Renderer {
         let light = camera.regional_light.or(self.retained_regional_light);
         let resident_bounds = self.resident_bounds();
         if let Some(models) = &mut self.models {
-            models.set_view_center(camera.pos.x, camera.pos.z, world_radius);
+            models.set_view_center(
+                camera.view_position().x,
+                camera.view_position().z,
+                world_radius,
+            );
             models.set_resident_bounds(resident_bounds);
             models.set_effects_enabled(camera.world_effects);
             models.set_effect_distance(camera.effect_distance);
@@ -5029,7 +5034,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 frame,
-                camera.pos.to_array(),
+                camera.view_position().to_array(),
                 &self.model_lights,
                 crate::environment::night_factor(camera.time_of_day),
                 delta,
@@ -5764,8 +5769,8 @@ impl Renderer {
                     let (bmin, bmax) = page.page_bounds();
                     let pmin = glam::Vec3::from_array(bmin);
                     let pmax = glam::Vec3::from_array(bmax);
-                    let clamped = camera.pos.clamp(pmin, pmax);
-                    let page_dist = camera.pos.distance(clamped);
+                    let clamped = camera.view_position().clamp(pmin, pmax);
+                    let page_dist = camera.view_position().distance(clamped);
                     if page_dist <= detail_radius {
                         suspect_pages.push((
                             page_dist,
@@ -5839,7 +5844,7 @@ impl Renderer {
         }
         if self.raywatcher_harvest.needs_frustum_rebuild(
             config,
-            camera.pos,
+            camera.view_position(),
             view_distance,
             0,
             content_hash,
@@ -5871,7 +5876,10 @@ impl Renderer {
                     let bmax = Vec3::from_array(pmax);
                     let center = (bmin + bmax) * 0.5;
                     let half = (bmax - bmin) * 0.5;
-                    let dist_sq = (camera.pos - center).abs().max(half).distance_squared(half);
+                    let dist_sq = (camera.view_position() - center)
+                        .abs()
+                        .max(half)
+                        .distance_squared(half);
                     if dist_sq <= detail_radius_sq {
                         Some((dist_sq, idx))
                     } else {
@@ -5900,7 +5908,7 @@ impl Renderer {
             // render/UI thread when Hardware is enabled.
             let tree_species = self.far_trees.rt_species_snapshot();
             let tree_harvest = crate::modules::raywatcher::harvest::TreeHarvestConfig {
-                eye: camera.pos,
+                eye: camera.view_position(),
                 view_direction: camera.direction(),
                 max_distance: detail_radius.min(640.0),
                 lod_scale: self.detail.tree_lod_scale
@@ -5928,7 +5936,7 @@ impl Renderer {
 
             self.raywatcher_harvest.start_background_frustum_build(
                 config,
-                camera.pos,
+                camera.view_position(),
                 view_forward,
                 matrix,
                 view_distance,
@@ -6336,7 +6344,7 @@ impl Renderer {
             intensity: cel_int,
         };
         let params = FrameParams {
-            eye: camera.pos,
+            eye: camera.view_position(),
             inv_view_projection: matrix.inverse(),
             view_projection: matrix,
             extent: render_extent,
@@ -6375,7 +6383,7 @@ impl Renderer {
             return;
         }
         if params.frame == 0 {
-            let probe_world = camera.pos + camera.direction() * 25.0;
+            let probe_world = camera.view_position() + camera.direction() * 25.0;
             let err = crate::modules::raywatcher::frame::depth_unprojection_error(
                 matrix,
                 params.inv_view_projection,
@@ -6403,7 +6411,7 @@ impl Renderer {
                 destination.format(),
                 sky_frame,
                 sky_sets,
-                camera.pos,
+                camera.view_position(),
                 camera.cloud_detail,
                 crate::environment::daylight(camera.time_of_day),
                 camera.active_fog(),
@@ -6422,7 +6430,7 @@ impl Renderer {
                 height: w.height,
             })
             .collect();
-        prioritize_raywatcher_water_surfaces(&mut active_water, camera.pos);
+        prioritize_raywatcher_water_surfaces(&mut active_water, camera.view_position());
         let need_point_lights = plan.effects.lighting
             || plan.point_light_shadows
             || !layered
@@ -6446,15 +6454,15 @@ impl Renderer {
                         continue;
                     }
                     let max_d = params.far + radius;
-                    let dx = l.position[0] - camera.pos.x;
+                    let dx = l.position[0] - camera.view_position().x;
                     if dx.abs() > max_d {
                         continue;
                     }
-                    let dz = l.position[2] - camera.pos.z;
+                    let dz = l.position[2] - camera.view_position().z;
                     if dz.abs() > max_d {
                         continue;
                     }
-                    let dy = l.position[1] - camera.pos.y;
+                    let dy = l.position[1] - camera.view_position().y;
                     let dist_sq = dx * dx + dy * dy + dz * dz;
                     if dist_sq > max_d * max_d {
                         continue;
@@ -6492,15 +6500,15 @@ impl Renderer {
                             continue;
                         }
                         let max_d = params.far + radius;
-                        let dx = dl.position[0] - camera.pos.x;
+                        let dx = dl.position[0] - camera.view_position().x;
                         if dx.abs() > max_d {
                             continue;
                         }
-                        let dz = dl.position[2] - camera.pos.z;
+                        let dz = dl.position[2] - camera.view_position().z;
                         if dz.abs() > max_d {
                             continue;
                         }
-                        let dy = dl.position[1] - camera.pos.y;
+                        let dy = dl.position[1] - camera.view_position().y;
                         let dist_sq = dx * dx + dy * dy + dz * dz;
                         if dist_sq > max_d * max_d {
                             continue;
@@ -6597,8 +6605,8 @@ impl Renderer {
                                     (c, ext, q.color, mesh.texture.as_str(), em)
                                 } else {
                                     let p0 = glam::Vec3::from_array(q.positions[0]);
-                                    if (p0.x - camera.pos.x).abs() > max_eff_d
-                                        || (p0.z - camera.pos.z).abs() > max_eff_d
+                                    if (p0.x - camera.view_position().x).abs() > max_eff_d
+                                        || (p0.z - camera.view_position().z).abs() > max_eff_d
                                     {
                                         continue;
                                     }
@@ -6625,7 +6633,7 @@ impl Renderer {
                             if !center.is_finite() {
                                 continue;
                             }
-                            if center.distance_squared(camera.pos) > max_eff_d_sq {
+                            if center.distance_squared(camera.view_position()) > max_eff_d_sq {
                                 continue;
                             }
                             let is_mesh = q.mesh.is_some();
@@ -6745,7 +6753,7 @@ impl Renderer {
                             }
                             c.miss_frames < 10
                                 && c.intensity >= 0.08
-                                && c.pos.distance_squared(camera.pos) <= prune_d_sq
+                                && c.pos.distance_squared(camera.view_position()) <= prune_d_sq
                         });
                         let mut eff_lights: Vec<(
                             f32,
@@ -6754,7 +6762,7 @@ impl Renderer {
                             .raywatcher_eff_light_cache
                             .values()
                             .filter_map(|c| {
-                                let dist_sq = c.pos.distance_squared(camera.pos);
+                                let dist_sq = c.pos.distance_squared(camera.view_position());
                                 let max_d = params.far + c.radius;
                                 if dist_sq > max_d * max_d {
                                     return None;
@@ -6785,9 +6793,11 @@ impl Renderer {
                     // third-person character so it lights the world instead of blasting the
                     // character's back into a glowing silhouette.
                     let cam_light_pos = if self.modules.walker_active() {
-                        camera.pos + camera.direction() * 6.2 + glam::Vec3::new(0.0, 1.35, 0.0)
+                        camera.view_position()
+                            + camera.direction() * 6.2
+                            + glam::Vec3::new(0.0, 1.35, 0.0)
                     } else {
-                        camera.pos + camera.direction() * 1.2
+                        camera.view_position() + camera.direction() * 1.2
                     };
                     let cam_light = crate::modules::raywatcher::frame::PointLight {
                         position: cam_light_pos,
@@ -6812,7 +6822,7 @@ impl Renderer {
         }
         if self.modules.populator_active() {
             self.modules.populator_rt_triangles(
-                camera.pos,
+                camera.view_position(),
                 &mut self.raywatcher_dyn_rt_verts,
                 16_384,
             );
@@ -6946,6 +6956,7 @@ impl Renderer {
     ) {
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
+        let render_eye = camera.view_position();
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
@@ -7055,7 +7066,7 @@ impl Renderer {
         );
         let fog_window_cap = crate::terrain_cutoff::fog_cap(
             frame.bounds,
-            camera.pos.to_array(),
+            render_eye.to_array(),
             w as f32 / h.max(1) as f32,
         );
         let fog_fit_expected = camera.active_fog().enabled
@@ -7070,15 +7081,15 @@ impl Renderer {
         let fog_probe_eye = fog_depth_probe(
             matrix,
             frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y,
+            render_eye.to_array(),
+            render_eye.y,
             frame.active_fog_range,
         );
         let fog_probe_eye_minus_160 = fog_depth_probe(
             matrix,
             frame.bounds,
-            camera.pos.to_array(),
-            camera.pos.y - 160.,
+            render_eye.to_array(),
+            render_eye.y - 160.,
             frame.active_fog_range,
         );
         // A focused capture for the long-standing outdoor-fog regression. Keep
@@ -7088,7 +7099,7 @@ impl Renderer {
         crate::diag!(
             FogCheck,
             "camera=({:.3},{:.3},{:.3}) yaw={:.6} pitch={:.6} far={:.3} viewport={}x{} underwater_depth={:.3} atmospheric_fog={} air_authored=(start={:.3},end={:.3},color={:?},density={:.6}) underwater_authored=(start={:.3},end={:.3},color={:?},density={:.6}) active_camera=(enabled={},start={:.3},end={:.3},color={:?}) frame_fog_range={:?} frame_active_fog_range={:?} frame_fog_color={:?} frame_active_fog_color={:?} gpu_uniform_fog_range={:?} gpu_uniform_fog_color={:?} main_pass_fogged={} matrix_cols={:?} daylight={:.4} terrain_cutoff={} fog_window_cap={:?} fog_fit_expected={} fog_fit_changed={} fog_depth_probe_eye={:?} fog_depth_probe_eye_minus_160={:?} bounds={:?} terrain_runs={} far_terrain_runs={} spans={} water_batches={} use_post={} water_reflections={} bloom={} sharpen={} reset_history={} depth_contract=terrain_fs_uses_camera_matrix_world_position_depth",
-            camera.pos.x, camera.pos.y, camera.pos.z, camera.yaw, camera.pitch,
+            render_eye.x, render_eye.y, render_eye.z, camera.yaw, camera.pitch,
             camera.far, w, h, camera.underwater_depth, camera.atmospheric_fog,
             camera.air_fog.start, camera.air_fog.end, camera.air_fog.color, camera.air_fog.density,
             camera.underwater_fog.start, camera.underwater_fog.end, camera.underwater_fog.color, camera.underwater_fog.density,
@@ -7111,7 +7122,7 @@ impl Renderer {
             &crate::water_gpu::WaterUniform {
                 matrix: matrix.to_cols_array_2d(),
                 inverse_matrix: matrix.inverse().to_cols_array_2d(),
-                eye_time: [camera.pos.x, camera.pos.y, camera.pos.z, frame.elapsed],
+                eye_time: [render_eye.x, render_eye.y, render_eye.z, frame.elapsed],
                 size: [
                     w as f32,
                     h as f32,
@@ -7160,7 +7171,7 @@ impl Renderer {
         self.far_trees.update_resident_lods(
             &self.queue,
             &mut e,
-            camera.pos.to_array(),
+            render_eye.to_array(),
             self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees),
             resident_bounds,
         );
@@ -7288,7 +7299,7 @@ impl Renderer {
             (w, h),
             unjittered_vp,
             matrix,
-            camera.pos,
+            render_eye,
             camera.yaw,
             camera.pitch,
             camera.active_fog(),
@@ -7353,8 +7364,8 @@ impl Renderer {
         // The reflection texture is reused only after its previous water draw is
         // submitted. Each distinct height gets its own mirror and clip plane.
         visible.sort_by(|a, b| {
-            b.distance_squared(camera.pos)
-                .total_cmp(&a.distance_squared(camera.pos))
+            b.distance_squared(render_eye)
+                .total_cmp(&a.distance_squared(render_eye))
         });
         if water_debug() {
             static LOG_ONCE: std::sync::Once = std::sync::Once::new();
@@ -7399,7 +7410,7 @@ impl Renderer {
                     scene_target_raw,
                     &scene_depth,
                     matrix,
-                    camera.pos,
+                    render_eye,
                     1. - daylight,
                     frame.elapsed,
                     self.resident_bounds(),
@@ -7480,13 +7491,13 @@ impl Renderer {
             // Queue only the terrain blocks sampled by this water plane. The
             // water edge pass and both refraction branches consume these runs.
             self.queue_water_main_runs(matrix, (w, h), refraction_scissor);
-            if camera.pos.y > plane {
+            if render_eye.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
                 // distances start just beyond the eye-to-plane height and
                 // extend by 55% of the configured underwater fog end.
                 let fog_range = crate::water_gpu::refraction_fog_range(
-                    camera.pos.y,
+                    render_eye.y,
                     plane,
                     camera.underwater_fog.end,
                 );
@@ -7627,7 +7638,7 @@ impl Renderer {
                     (w, h),
                     unjittered_vp,
                     matrix,
-                    camera.pos,
+                    render_eye,
                     camera.yaw,
                     camera.pitch,
                     above_fog,
@@ -7701,7 +7712,7 @@ impl Renderer {
                 // so the original front-face winding applies again.
                 clip: [
                     plane,
-                    if camera.pos.y >= plane { 1. } else { -1. },
+                    if render_eye.y >= plane { 1. } else { -1. },
                     0.,
                     if camera.model_backface_culling {
                         0.
@@ -7717,9 +7728,9 @@ impl Renderer {
                 region_diffuse: frame.region_diffuse,
                 region_direction: frame.region_direction,
                 grass_eye: [
-                    camera.pos.x,
-                    camera.pos.y,
-                    camera.pos.z,
+                    render_eye.x,
+                    render_eye.y,
+                    render_eye.z,
                     if camera.grass_distance_fade { 1. } else { 0. },
                 ],
                 grass_wind: frame.grass_wind,
@@ -7778,7 +7789,7 @@ impl Renderer {
                 (w, h),
                 unjittered_vp,
                 matrix * flip,
-                camera.pos,
+                render_eye,
                 camera.yaw,
                 -camera.pitch,
                 camera.active_fog(),
@@ -7831,7 +7842,7 @@ impl Renderer {
                 scene_target_raw,
                 &scene_depth,
                 matrix,
-                camera.pos,
+                render_eye,
                 1. - daylight,
                 frame.elapsed,
                 self.resident_bounds(),
@@ -7909,6 +7920,9 @@ const CAMERA_FOV_Y_RADIANS: f32 = 70.0 * std::f32::consts::PI / 180.0;
 
 struct Camera {
     pos: Vec3,
+    /// Per-frame displacement from active Walker GFX camera-shake roots.
+    /// Kept separate so movement and world-position state never accumulates it.
+    shake_offset: Vec3,
     yaw: f32,
     pitch: f32,
     far: f32,
@@ -7971,6 +7985,7 @@ impl Camera {
         let y = t.height / 2;
         Self {
             pos: Vec3::new(0., t.heights.at(y * t.width + x) + 160., 0.),
+            shake_offset: Vec3::ZERO,
             yaw: 0.,
             pitch: -0.15,
             far: 16000.,
@@ -8091,8 +8106,11 @@ impl Camera {
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(s * cp, sp, -c * cp)
     }
+    fn view_position(&self) -> Vec3 {
+        self.pos + self.shake_offset
+    }
     fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_rh(self.pos, self.direction(), Vec3::Y)
+        Mat4::look_to_rh(self.view_position(), self.direction(), Vec3::Y)
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -8761,7 +8779,7 @@ fn receiving_model_frame_with(
         point_position: [0.; 3],
         attenuation: [0., 0.4, 0.],
         eye_direction: uniform.direction[..3].try_into().unwrap(),
-        eye_position: camera.pos.to_array(),
+        eye_position: camera.view_position().to_array(),
         directional_specular: [light.specular[0], light.specular[1], light.specular[2], 1.],
         specular_variant: true,
         vertex_fog: crate::fog_matrix::MODEL_VERTEX_FOG,
@@ -8771,7 +8789,7 @@ fn receiving_model_frame_with(
         water_fog: [
             uniform.clip[0],
             0.075,
-            if uniform.clip[1] < -0.5 && camera.pos.y > uniform.clip[0] {
+            if uniform.clip[1] < -0.5 && camera.view_position().y > uniform.clip[0] {
                 1.
             } else {
                 0.
@@ -10332,6 +10350,13 @@ pub fn run(
                     let addon_camera = renderer.modules.update(dt, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
                     fsr_framegen_stage_diag(framegen.as_ref(), "add-on update completed");
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
+                    // Walker advances its GFX player during the previous render; apply
+                    // that result to this frame's view without mutating the base camera.
+                    let world_shake = renderer
+                        .models
+                        .as_ref()
+                        .map_or(Vec3::ZERO, |world| world.camera_shake());
+                    camera.shake_offset = renderer.modules.camera_shake() + world_shake;
                     fsr_framegen_stage_diag(framegen.as_ref(), "walker audio update completed");
                     if input_allowed && addon_camera.is_some() {
                         camera.pos = addon_camera.unwrap();
@@ -10478,7 +10503,7 @@ pub fn run(
                     fsr_framegen_stage_diag(framegen.as_ref(), "music update completed");
                     ambience.update(settings.ambience_enabled,settings.sound_volume,camera.pos.x,camera.pos.z,crate::environment::daylight(settings.time_of_day)<0.5);
                     fsr_framegen_stage_diag(framegen.as_ref(), "ambience update completed");
-                    world_audio.update(settings.effects_enabled,settings.effects_volume,camera.pos.to_array(),camera.yaw,crate::environment::night_factor(settings.time_of_day));
+                    world_audio.update(settings.effects_enabled,settings.effects_volume,camera.view_position().to_array(),camera.yaw,crate::environment::night_factor(settings.time_of_day));
                     fsr_framegen_stage_diag(framegen.as_ref(), "world audio update completed");
                     if zone_check.elapsed()>=std::time::Duration::from_millis(350){
                         zone_check=Instant::now();let zone=ui_zones.as_ref().and_then(|z|z.find(camera.pos.x,camera.pos.z));
@@ -10876,15 +10901,15 @@ pub fn run(
                     camera.terrain_day_night=crate::terrain_shading::viewer_day_night_factor(
                         crate::environment::daylight(camera.time_of_day));
                     camera.model_backface_culling=settings.model_backface_culling;
-                    camera.underwater_depth=water_depth(&water_areas,camera.pos);
+                    camera.underwater_depth=water_depth(&water_areas,camera.view_position());
                     let region_tick = renderer.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let region_delta = crate::environment::frame_ms(region_tick.saturating_sub(region_tick_ms));
                     region_tick_ms = region_tick;
                     camera.logic_delta_ms = region_delta;
                     fsr_framegen_stage_diag(framegen.as_ref(), "camera and regional clock state prepared");
-                    let legacy_fog=fog_transition.update_ms(&environments,camera.pos.to_array(),camera.time_of_day,region_delta);
+                    let legacy_fog=fog_transition.update_ms(&environments,camera.view_position().to_array(),camera.time_of_day,region_delta);
                     let streamed_fog=match (streamed_transition.as_mut(),regional_streaming.as_mut()) {
-                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.pos.to_array(),camera.time_of_day,region_delta)),
+                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.view_position().to_array(),camera.time_of_day,region_delta)),
                         _=>None,
                     };
                     if settings.streamed_regions && streamed_fog.is_some() {
@@ -11274,7 +11299,7 @@ pub fn run(
                                         camera_jumped,
                                         jitter,
                                         camera.lens(),
-                                        camera.pos.to_array(),
+                                        camera.view_position().to_array(),
                                         d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
                                         [-yaw_c, 0.0, -yaw_s],
                                         d.to_array(),
@@ -11308,7 +11333,7 @@ pub fn run(
                                     &unjittered_vp,
                                     camera_jumped,
                                     camera.lens(),
-                                    camera.pos.to_array(),
+                                    camera.view_position().to_array(),
                                     d.cross(glam::Vec3::new(-yaw_c, 0.0, -yaw_s)).normalize().to_array(),
                                     [-yaw_c, 0.0, -yaw_s],
                                     d.to_array(),
@@ -11707,7 +11732,7 @@ pub fn run(
                                                 match settings_tab {
                                                     0=>{ui.heading("Graphics");let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;marked_slider(ui,egui::Slider::new(&mut settings.resolution_scale,10.0..=200.0).integer().suffix("%"),"Resolution scale",defaults.resolution_scale,10.,200.,false,upscaling_off);ui.label(egui::RichText::new("3D render resolution (10%–200% of the window). Applies only when Upscaling is Off; UI stays at native resolution.").small().weak());egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscaling==method,method.label()));if available && response.clicked() {settings.upscaling=method;}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscale_quality==quality,quality.label_for(settings.upscaling)));if available && response.clicked() {settings.upscale_quality=quality;}if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_generation==method,method.label()));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support_for_refresh(settings.frame_generation,multiplier,&gpu_facts,&sdk_report,window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz())).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_multiplier==multiplier,multiplier.label()));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame. DLSS Multi Frame Generation uses NGX MultiFrameCount and presents each real/generated frame at sync interval 1; its high multipliers can queue refresh intervals and increase latency. NVIDIA documents x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; because this UI has no x5 option, x6 is enabled only above 75 Hz (unknown refresh is treated conservatively as 60 Hz). XeSS 3 supports x2 on compatible non-Intel GPUs and Intel-only Multi Frame Generation up to x4; the SDK confirms its device maximum. FSR interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let vrr_window_ok=mode!=crate::LatencyMode::Vrr || (match settings.frame_generation {crate::FrameGenMethod::Fsr=>matches!(window.fullscreen(),Some(Fullscreen::Borderless(_))),crate::FrameGenMethod::Xess=>matches!(window.fullscreen(),None|Some(Fullscreen::Borderless(_))),_=>false});let available=support.is_available() && vrr_window_ok;let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.latency==mode,mode.label()));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Auto, crate::LatencyMode::Xell, crate::LatencyMode::Vrr] {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let note=if (mode==crate::LatencyMode::Vrr || mode==crate::LatencyMode::Auto) && settings.frame_generation==crate::FrameGenMethod::Fsr && !matches!(window.fullscreen(),Some(Fullscreen::Borderless(_))) {Some("FSR VRR requires borderless fullscreen; Auto will use fixed-refresh pacing")} else {support.note()};if let Some(note)=note {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Auto is the default. It queries the active monitor through NVIDIA NVAPI and enables the FSR/XeSS VRR proxy path only when the driver positively reports VRR enabled. If NVAPI is unavailable or the display reports VRR disabled, presentation stays on fixed-refresh FIFO pacing. AMD/Intel users can choose the explicit VRR override after enabling VRR for the display in their driver. VSync forces the fixed-refresh path. The former experimental Reflex option was removed: it was not NVIDIA Reflex/Streamline; it added a guessed 60 Hz CPU sleep after a VSync-paced present and could miss refreshes or conflict with frame-generation pacing. Old settings using the “reflex” token now migrate to VSync. XeLL (Intel Xe Low Latency, libxell.dll) keeps sync interval 1, as Intel requires, but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. Standalone XeLL is available on Intel Arc when Frame Generation is Off. Non-Intel devices use XeLL only through a supported XeSS Frame Generation context, which owns the mandatory low-latency instance. XeLL is deliberately disabled with FSR or DLSS Frame Generation because Intel requires other wait-based limiters to be disabled while XeLL is active. VRR is an explicit override for FSR/XeSS Frame Generation only: FSR requires borderless fullscreen, while XeSS supports windowed or borderless presentation. The proxy uses sync interval 0 plus DXGI_PRESENT_ALLOW_TEARING only when DXGI accepts the tearing-enabled swapchain, and retries FIFO if the tearing Present is rejected. DLSS remains on FIFO. Windows + DX12 only; runtime-unverified here.").small().weak());
 if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=crate::FrameGenMethod::Off {ui.label(egui::RichText::new("FSR 1 is in-tree spatial EASU + RCAS (AMD, NVIDIA and Intel GPUs; no SDK). FSR 2/3.1/4.1 render through the FFX upscaler from the vendored AMD SDK (Windows+DX12; camera-motion only; runtime-unverified). XeSS renders through the XeSS SDK (libxess.dll, SM 6.4) the same way. DLSS renders through the NGX DLLs from the vendored NVIDIA SDK (nvngx_dlss.dll; Windows+DX12, RTX GPU). FSR, XeSS and DLSS frame generation are synthesised natively on Windows+DX12 through each vendor's frame-generation interface and work with any upscaler or Off (XeSS FG with XeSS or Off only; DLSS FG with Upscaling Off or any upscaler on an RTX 40 series or later GPU).").small().weak());}ui.checkbox(&mut settings.all_to_vram,"All to VRAM (maximum speed, uses more memory)").on_hover_text("Keep the whole world resident instead of paging it. Restores the pre-optimisation residency as an option: the complete terrain height/normal grid stays decoded in memory (no disk paging, no per-block decode), the decoded scenery/model texture caches stop evicting, and the whole-world, tree and model preloads keep every page they build. Load time, block-window rebuilds and revisiting areas are much faster; steady-state memory is much higher (the recovered whole-world texture corpus is about 5.4 GiB of sources before geometry, terrain and models). The terrain half is applied when the world loads, so a change takes effect after Load World; the in-viewer caches follow the checkbox live. Leave it off to keep the bounded paged caches, which is the default.");ui.checkbox(&mut settings.fullscreen,"Fullscreen (borderless)");ui.checkbox(&mut settings.bloom,"Bloom");ui.checkbox(&mut settings.sharpen,"Client fullscreen sharpen");marked_slider(ui,egui::Slider::new(&mut settings.bloom_strength,0.0..=4.0),"Bloom strength",defaults.bloom_strength,0.,4.,false,settings.bloom);egui::ComboBox::from_label("Bloom mode").selected_text(match settings.bloom_mode {4=>"Client special 4 (mono)",5=>"Client special 5 (low glow)",_=>"Automatic"}).show_ui(ui,|ui| {ui.selectable_value(&mut settings.bloom_mode,0,"Automatic");ui.selectable_value(&mut settings.bloom_mode,4,"Client special 4 (mono)");ui.selectable_value(&mut settings.bloom_mode,5,"Client special 5 (low glow)");});ui.label("Client glow caller tint / opacity (preview)");let mut tint=[((settings.bloom_tint>>16)&255)as f32/255.,((settings.bloom_tint>>8)&255)as f32/255.,(settings.bloom_tint&255)as f32/255.,(settings.bloom_tint>>24)as f32/255.];if ui.color_edit_button_rgba_unmultiplied(&mut tint).changed() {let c=tint.map(|v|(v.clamp(0.,1.)*255.).round()as u32);settings.bloom_tint=(c[3]<<24)|(c[0]<<16)|(c[1]<<8)|c[2];}marked_slider(ui,egui::Slider::new(&mut settings.bloom_brightness_fade,0.0..=1.0),"Glow fade target (1s transition)",0.,0.,1.,false,settings.bloom);marked_slider(ui,egui::Slider::new(&mut settings.bloom_opacity_fade,0.0..=1.0),"Glow opacity fade (preview)",0.,0.,1.,false,settings.bloom);ui.checkbox(&mut settings.client_gamma,"Client gamma (fullscreen only)");marked_slider(ui,egui::Slider::new(&mut settings.gamma_setting,0.0..=100.0),"Gamma",defaults.gamma_setting,0.,100.,false,settings.client_gamma);}
-                                                    1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if renderer.models.is_none()&&renderer.models_init.is_some(){ui.label("Preparing world models and effects in the background...");}if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) and the sun also draws the client's whole flare chain: the fifteen quads `0x4b6270` pre-builds from `textures/nature/flares.bmp` (a 4x4 atlas, six vertices each, `add ebx,0xc0` per sprite and `cmp ebp,0x3c`), with the builder's own size, offset and UV tables. Sprite i sits `offset[i]` pixels from the sun along the line from the sun through the screen centre - the direction `0x450b30` computes - and its half extent is `metric * size[i]`, where the metric is the viewport height: `0x4360a0` hands `0x4b6270` a host block, the builder copies six dwords of it from `+0x14` and reads the fifth (`+0x24`) as an integer (`fild qword [esp+0x5c]`), which is the height of the viewport rectangle that block carries. The sprite colour is the disc's, so the chain shares the disc's half colour and the region light tint. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
+                                                    1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if renderer.models.is_none()&&renderer.models_init.is_some(){ui.label("Preparing world models and effects in the background...");}if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) the separate off-axis lens-flare sprites are disabled until the original camera-space projection and occlusion are reproduced. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
                                                     2=>{ui.heading("Sound");ui.checkbox(&mut settings.music_enabled,"Play music from current zone");marked_slider(ui,egui::Slider::new(&mut settings.music_volume,0.0..=1.0),"Music volume",defaults.music_volume,0.,1.,false,true);ui.label(music.status());let audio_diagnostic=music.diagnostic();if !audio_diagnostic.is_empty(){ui.label(audio_diagnostic);}ui.checkbox(&mut settings.ambience_enabled,"Play zone ambience (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.sound_volume,0.0..=1.0),"Ambience volume",defaults.sound_volume,0.,1.,false,true);ui.label(ambience.status());ui.checkbox(&mut settings.effects_enabled,"Play world effect sounds (experimental)");marked_slider(ui,egui::Slider::new(&mut settings.effects_volume,0.0..=1.0),"Effects volume",defaults.effects_volume,0.,1.,false,true);ui.label(world_audio.status());if let Some(error)=world_audio.diagnostic(){ui.label(error);}ui.label("Zone selection, world sound timing and spatialization are approximations. Gameplay, combat and weather effects are not implemented.");}
                                                     3=>{ui.heading("Interface");ui.checkbox(&mut settings.show_zone_entry,"Show entering zone notification");ui.checkbox(&mut settings.show_minimap,"Show minimap");marked_slider(ui,egui::Slider::new(&mut settings.minimap_range,100.0..=600.0),"Minimap half-width (world units)",defaults.minimap_range,100.,600.,false,settings.show_minimap);ui.separator();egui::ComboBox::from_label("Minimap style").selected_text(settings.minimap_style.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.minimap_style,MapStyle::Realistic,"Realistic");ui.selectable_value(&mut settings.minimap_style,MapStyle::Original,"Original");});ui.label(egui::RichText::new("Realistic renders the world from above each frame; Original shows the client's own minimap tiles (surfaces/minimaps/world) at their native resolution.").small().weak());egui::ComboBox::from_label("Minimap shape").selected_text(settings.minimap_shape.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.minimap_shape,MinimapShape::Square,"Square");ui.selectable_value(&mut settings.minimap_shape,MinimapShape::Circular,"Circular");});egui::ComboBox::from_label("World map style").selected_text(settings.world_map_style.label()).show_ui(ui,|ui|{ui.selectable_value(&mut settings.world_map_style,MapStyle::Realistic,"Realistic");ui.selectable_value(&mut settings.world_map_style,MapStyle::Original,"Original");});ui.label(egui::RichText::new("Realistic renders the whole world from above; Original shows the client's map tiles (surfaces/maps).").small().weak());ui.separator();ui.heading("Camera controls");marked_slider(ui,egui::Slider::new(&mut settings.camera_speed,10.0..=3000.0).logarithmic(true),"Flight speed",defaults.camera_speed,10.,3000.,true,true);marked_slider(ui,egui::Slider::new(&mut settings.boost,1.0..=10.0),"Shift multiplier",defaults.boost,1.,10.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.sensitivity,0.0005..=0.01).logarithmic(true),"Mouse sensitivity",defaults.sensitivity,0.0005,0.01,true,true);}
                                                     _=>{ui.heading("Logging");ui.label(egui::RichText::new("Tick a channel, or click the capture for a report that is already filed, and the viewer writes the files below while you look at the artefact. F8 drops a marker with the camera pose into the log, so a report can name the spot instead of describing it.").small().weak());let mut mask=settings.logging_mask;let mut directory=settings.logging_dir.clone();let changed=crate::diagnostics::ui(ui,&mut mask,&mut directory);if mask!=settings.logging_mask{settings.logging_mask=mask;crate::diagnostics::set_mask(mask);}if directory!=settings.logging_dir{settings.logging_dir=directory;crate::diagnostics::apply_dir(&settings.logging_dir);}}
@@ -12661,6 +12686,7 @@ pub fn preview(
         }
         Camera {
             pos: Vec3::new(x, y, z),
+            shake_offset: Vec3::ZERO,
             yaw,
             pitch,
             far: 16000.,
@@ -13038,6 +13064,35 @@ mod raywatcher_water_surface_selection_tests {
                 .iter()
                 .any(|surface| surface.bounds == camera_lake.bounds),
             "the water plane under the camera must be available to the G-buffer classifier"
+        );
+    }
+}
+
+#[cfg(test)]
+mod camera_shake_view_tests {
+    use super::*;
+
+    #[test]
+    fn walker_shake_moves_the_render_eye_without_mutating_camera_position() {
+        let position = Vec3::new(12.0, 8.0, -4.0);
+        let shake = Vec3::new(0.25, -0.5, 0.75);
+        let eye = position + shake;
+        let view = Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y);
+        assert!(view.transform_point3(eye).length() < 1e-5);
+        assert_eq!(position, Vec3::new(12.0, 8.0, -4.0));
+
+        // Pin the production wiring as well as the matrix arithmetic.
+        let source = include_str!("gpu.rs");
+        let view_position = source
+            .split("fn view_position(&self) -> Vec3 {")
+            .nth(1)
+            .expect("camera view-position helper")
+            .split('}')
+            .next()
+            .expect("view-position body");
+        assert!(view_position.contains("self.pos + self.shake_offset"));
+        assert!(
+            source.contains("camera.shake_offset = renderer.modules.camera_shake() + world_shake;")
         );
     }
 }

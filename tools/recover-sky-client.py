@@ -87,6 +87,11 @@ WINDOWS = {
     # The 3x3/4x4 helpers `A3DSky::TickMatrix` composes the drift from:
     # 0x787170 multiply, 0x787240 translation, 0x787260 rotation, 0x787460 copy.
     "24-matrix-math": (0x787100, 0x787300),
+    # Older native notes identify the non-ground-draped YawEffect branch at
+    # 0x71f84e and its orientation helper at 0x7872d0. Dump complete windows
+    # around both call sites from the matching retail 1.4.2 executable.
+    "30-yaw-effect-second-path": (0x71F700, 0x71F930),
+    "31-yaw-effect-orientation-helper": (0x787260, 0x787360),
 }
 
 # Archive entries whose text can name a sky set, a flare program or a zone rule.
@@ -145,6 +150,14 @@ MODULES = {
 }
 
 XREF_HINT = re.compile(r"sky|flare|sun|moon|shine|cloud|star|night|day", re.I)
+# Exact GFX property names for the parity gaps. Keep this narrow: generic
+# terms such as "effect" or "render" would collect most of the executable.
+GFX_XREF_HINT = re.compile(
+    r"StrokeAmp|AlphaCmp|ScaleNoOff|DummyEle|YawEffect|2DRender|2DBackLayer|"
+    r"GroundHeight|MatchGrnd|MatchSurface|ResetLoopEnd|Warp|IsStartOnGrnd|"
+    r"GridAnimation|GridDecal|Lightning",
+    re.I,
+)
 FUNCTION_BACK_SCAN = 0x8000
 FUNCTION_LIMIT = 0x3000
 FUNCTION_HEADER = "# %#x-%#x  (%d bytes)%s\n"
@@ -167,11 +180,13 @@ def function_extent(pe, start):
     return start + FUNCTION_LIMIT
 
 
-def xref_functions(pe, text_strings, out):
-    """Disassemble every function that mentions a sky-related string."""
+def xref_functions(
+    pe, text_strings, out, hint=XREF_HINT, filename="asm-21-xref-functions.txt"
+):
+    """Disassemble every function that references a string matching hint."""
     owners = {}
     for address, text in text_strings.items():
-        if not XREF_HINT.search(text):
+        if not hint.search(text):
             continue
         for ref in pe.find_u32(address):
             offset = pe.va2off(ref)
@@ -192,11 +207,11 @@ def xref_functions(pe, text_strings, out):
         chunks.append(FUNCTION_HEADER % (va, end_va, end - start,
                                          "" if len(notes) < 6 else " (+%d refs)" % len(notes)))
         for note in notes[:6]:
-            chunks.append("#   ref %s\n" % note)
+            chunks.append("#   ref %s\\n" % note)
         chunks.append(disassemble(pe, va, pe.off2va(end) or (va + end - start),
                                   text_strings))
-        chunks.append("\n")
-    (out / "asm-21-xref-functions.txt").write_text("".join(chunks))
+        chunks.append("\\n")
+    (out / filename).write_text("".join(chunks))
     return len(owners), len(chunks)
 
 
@@ -572,6 +587,10 @@ def main():
             report.append("  %s: %d lines" % (name, text.count("\n")))
         count, chunks = xref_functions(pe, strings, out)
         report.append("  xref functions: %d bodies" % count)
+        gfx_count, _ = xref_functions(
+            pe, strings, out, GFX_XREF_HINT, "asm-30-gfx-xref-functions.txt"
+        )
+        report.append("  GFX property xref functions: %d bodies" % gfx_count)
         for name, sites in caller_dump(pe, strings, out):
             report.append("  %s: %d call site(s)" % (name, sites))
         report.append("  clock constants: %d dumped" % data_symbols(pe, out))

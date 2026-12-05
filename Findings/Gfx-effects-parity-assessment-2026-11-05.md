@@ -678,9 +678,13 @@ counts above are still the 6 November measurement.)*
 element in the same root and 196 do not (they name `Unnamed1`-style elements that
 are not in that root, presumably living in a child). The dominant pairs are
 123→110 (140), 120→101 (117), 110→101 (106) and 101→110 (106), i.e. emitters and
-sprites binding to each other. `IsDummy` is set on 522 elements but only 2 of
-those carry a `DummyEle` that resolves, so dummy binding is close to a no-op in
-retail data.
+sprites binding to each other. `IsDummy` is set on 522 elements. `DummyEle` is
+not a shared basis reference: the 1.5.2 Angelica source shows it attaches a clone
+of the named dummy element to each live particle, with particle-specific
+matrix/colour/scale/tick/render. Only two records in this older corpus measurement
+carry a resolving `DummyEle` name, but the feature still requires a per-particle
+instance lifecycle; this source is corroboration rather than a byte-for-byte
+1.4.2 guarantee.
 
 **The gate ladder.** The shared-key loader is `0x6f99f0` and the sprite loader
 `0x71df00`; each optional key is behind a `cmp` on the file version. Shared keys:
@@ -813,15 +817,17 @@ against that: 17 of them take the base or their own class's override, and only
 
 `gfx_player::reset_at_loop_end` implements the trail reading — the ring's laid
 count, vertex count and accumulator go back to zero, so a looping trail relays
-from its start instead of continuing to wind — and documents the flipbook reading
-beside it. The base needs no code in the viewer: its flipbook index is derived
-from the element clock, which a restart already rewinds, so the half of `0x6fa640`
-that zeroes the texture-animation clocks at +0xac, +0xbc, +0xc0 and +0x128 has
-nothing to act on. The ribbon, child and emitter overrides stay unreproduced, for
-the reason recorded in `reset_at_loop_end`: none of the three tests
-`ResetLoopEnd` itself and the slot is reached through a computed pointer, so
-whether the caller gates the whole hook is not recovered. `Player::reset` still
-keeps live particles across a loop restart, which is what the client does.
+from its start instead of continuing to wind. `advance_element` now calls it
+when the element's own finite play counter advances and `ResetLoopEnd` is set,
+matching the native keypoint-set `ResumeLoop` boundary rather than waiting for
+a whole-player restart. The explicit `Player::reset` path remains covered too.
+The base needs no separate code in the viewer: its flipbook index is derived
+from the element clock, which a restart already rewinds, so the half of
+`0x6fa640` that zeroes the texture-animation clocks at +0xac, +0xbc, +0xc0 and
++0x128 has nothing to act on. The ribbon, child and emitter overrides stay
+unreproduced, for the reason recorded in `reset_at_loop_end`: none of the three
+tests `ResetLoopEnd` itself and the slot is reached through a computed pointer,
+so whether the caller gates the whole hook is not recovered.
 
 Two further offsets fell out of the same reads: `NoDownSample` is the byte at
 element+0x134 and `TexAnimMaxTime` the integer at element+0x124, behind version
@@ -874,6 +880,9 @@ sibling stay unbound in the viewer: an emitter that should follow a sprite is
 spawned at its own origin instead, which is the largest remaining behavioural
 difference and the one most likely to be visible.
 
+**Superseded by the later animated-player implementation in this repository.** `Player::new` now resolves `BindEle` after all sibling elements are constructed, and the runtime uses the target's stored placement for the follower basis. It also stops the follower when the target ends. Tests cover bound placement, an absent target, target completion and mutual bindings; the corpus test `corpus_bind_names_resolve` asserts 968 authored names and 967 resolved siblings (one absent target). The attach-direction uncertainty above is a dated reverse-engineering limitation, not a remaining viewer defect. The earlier 772/196 figures are retained as the corpus measurement recorded by this report, not as current implementation coverage.
+
+
 Two traps worth recording for the next dig. The parser's format strings live in
 `.data` and are reached through arrays of pointers, so a key's string has **no
 direct cross-reference** — find the array by scanning the image for words equal
@@ -921,7 +930,7 @@ Added by the field census, in the order the corpus says they matter:
 * **`Pos1Enable`/`Pos2Enable`** (16 lines each in 202 light roots) and the ribbon's
   **`EnableMat`/`EnableOrgPos1/2`** (11 lines each in 990 roots) gate keypoint
   channels that the viewer reads unconditionally.
-* **`ScaleNoOff`** (249 lines) and **`StrokeAmp`** (11 lines in 7 lightning roots).
+* **`StrokeAmp`** (11 lines in 7 lightning roots) and **`ScaleNoOff`** (249 lines). The latter is confirmed by the public 1.5.2 Angelica source as a bound-particle `DummyEle` transform-order switch; it remains unread until the per-particle attachment lifecycle is implemented and checked against the original 1.4.2 client.
 * The unidentified multiplier at `(element+0x10)+0x1ec` and the byte at
   element+0x148 that switches the corner builder to `0x71f1be`.
 * `IsAvgGen` is worth 84 elements, not the 6,641 its key count suggests, and
@@ -930,3 +939,21 @@ Added by the field census, in the order the corpus says they matter:
 * `IsStartOnGrnd`, `Force2D`, `Use3DCam` and `NoDownSample` are parsed and inert,
   but every corpus line has them at their default, so nothing is lost until a
   modded file appears.
+
+
+## 2026-12-04 follow-up
+
+The viewer now also restores A3DSkySphere's independent X/Y rotation at 0.018 radians/second, while preserving the roof texture matrix's 0.003 drift and leaving celestial overlays on their unrotated directions. The flare shader consumes the recovered signed 15-entry axis-offset table for its sprite centres. These changes do not close the native flare viewport-metric, camera-view-vector, 54-point occlusion or off-screen accumulation paths. The current branch's ResetLoopEnd implementation is trail-only (element 152); ribbon, child and emitter overrides remain open pending their own call-site gates.
+
+
+## 2026-12-05 correction: parameter-enable flags
+
+The 9 November Angelica source review resolves the earlier uncertainty around
+`EnableMat`, `EnableOrgPos1`, `EnableOrgPos2`, `Pos1Enable`,
+`Pos2Enable` and wave `PosEnabled`: these are `ID_PARAM_*` host-driver
+hooks. `UpdateParam` marks the path dirty for rebuilding when an external
+driver changes the values. The viewer has no such external parameter driver,
+so these flags do not create autonomous visual behaviour and are not renderer
+parity blockers. They remain visible in the full unread-field census, but are
+excluded from its visual-blocker set. See
+`Findings/agent-lists-review-2026-11-09.md` §3.

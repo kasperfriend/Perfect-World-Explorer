@@ -103,7 +103,7 @@ use crate::{
         NoiseKind, Particle, Root, Spec, Sprite, Trail, Wave,
     },
 };
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 /// Nesting limit for element-200 children. The client resolves child paths at
 /// load time and has no cycle guard, so a self-referencing root would recurse
@@ -654,6 +654,10 @@ struct ParticleState {
     previous: Vec3,
     /// node+0x44
     direction: Vec3,
+    /// Last non-zero normalized `oldPos - pos`, matching m_vOldMoveDir.
+    /// The native emitter seeds it from m_vMoveDir and refreshes it only when
+    /// a tick produces measurable displacement.
+    old_move_direction: Vec3,
     /// node+0x50: accumulated displacement, controller 104's moving target.
     displacement: Vec3,
     /// Where this particle was born, before any controller moved it. Controller
@@ -814,9 +818,20 @@ impl TrailRing {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoltSegment {
+    start: Vec3,
+    end: Vec3,
+    direction: Vec3,
+    width_start: f32,
+    width_end: f32,
+    alpha_start: f32,
+    alpha_end: f32,
+}
+
 #[derive(Clone, Debug)]
 struct BoltState {
-    segments: Vec<(Vec3, Vec3, f32, f32)>,
+    segments: Vec<BoltSegment>,
     timer: f32,
     rng: Rng,
 }
@@ -1018,6 +1033,13 @@ struct ElementRuntime {
     /// zero each time round. Seeding only on a keypoint change left the state
     /// alive across loops and the offset integrated without bound.
     play: f32,
+    /// Time accumulated by A3DGFXElement::TickAnimation. Unlike the keypoint
+    /// phase, this survives RepeatCount boundaries unless the native base
+    /// ResumeLoop hook rewinds a multi-cell texture.
+    texture_clock_ms: f32,
+    /// Previous element-local time, used to catch ResumeLoop even when the
+    /// frame lands in the RepeatDelay gap where no keypoint is sampled.
+    last_local_ms: Option<f32>,
     state: CtrlState,
     runtime: Runtime,
     /// The sibling this element's `BindEle` resolved to, as a slot in
@@ -1066,6 +1088,8 @@ struct ElementContext<'a> {
     /// the half of that product the local frame has not accounted for.
     keypoint_direction: Quat,
     view: &'a View,
+    /// Root-level `2DRender` forces Z testing off in `A3DGFXEx::Set2DRender`.
+    root_render_2d: bool,
     common: &'a Common,
     version: u32,
     /// Sampled keypoint colour after the controllers.
@@ -1085,7 +1109,7 @@ struct ElementContext<'a> {
     /// reaches the emission volume.
     emission_scale: f32,
     rotation: f32,
-    /// Milliseconds on the element clock, for flipbooks and UV scroll.
+    /// Milliseconds on the persistent texture-animation clock, for flipbooks and UV scroll.
     clock: f32,
     /// The archive path of the root this element belongs to, so a log line says
     /// which asset it came from. Empty when the host never named the player,
@@ -1675,6 +1699,8 @@ impl Player {
                 index,
                 seeded: -1,
                 play: 0.,
+                texture_clock_ms: 0.,
+                last_local_ms: None,
                 state,
                 runtime,
                 bind_target: None,
@@ -1856,12 +1882,11 @@ impl Player {
             })
     }
 
-    /// Restart the clock, which is what the client does when a looping root runs
-    /// out and starts again. Everything an element has accumulated survives —
-    /// live particles, ribbon history, the noise a fractal strip is half way
-    /// through — except the state `ResetLoopEnd` clears; see `reset_at_loop_end`,
-    /// which also records what is still unresolved about the three other classes
-    /// that override the same client hook.
+    /// Restart the whole root clock. Runtime state survives unless the element's
+    /// `ResetLoopEnd` hook explicitly clears it: element-152 trail history and
+    /// eligible base-class texture animation are rewound; live particles and
+    /// ribbon history are retained. The class-specific overrides that remain
+    /// unresolved are documented beside `reset_at_loop_end`.
     pub fn reset(&mut self) {
         self.time = 0.;
         self.finished = false;
@@ -1874,6 +1899,7 @@ impl Player {
         for element in &mut self.elements {
             element.seeded = -1;
             element.play = 0.;
+            element.last_local_ms = None;
             element.state = CtrlState::new();
             // A restart gives every element its clock back, so the binding
             // dependency has to be re-armed as well: a dependent whose target
@@ -1881,8 +1907,12 @@ impl Player {
             // good. The resolution itself is structural and survives.
             element.ended = false;
             element.placement = None;
-            if self.root.elements[element.index].common.reset_loop_end {
-                reset_at_loop_end(&mut element.runtime);
+            let source = &self.root.elements[element.index];
+            if source.common.reset_loop_end {
+                reset_at_loop_end(&mut element.runtime, source.id);
+                if base_texture_animation_rewinds(source) {
+                    element.texture_clock_ms = 0.;
+                }
             }
         }
     }
@@ -2085,6 +2115,7 @@ impl Player {
                 dt_s,
                 play_speed,
                 version,
+                self.root.render_2d,
                 view,
                 parent,
                 color_scale,
@@ -2250,6 +2281,7 @@ fn advance_element(
     dt_s: f32,
     play_speed: f32,
     version: u32,
+    root_render_2d: bool,
     view: &View,
     base: Mat4,
     color_scale: f32,
@@ -2272,6 +2304,36 @@ fn advance_element(
         return Ok(false);
     }
     let cycle = element_cycle(element);
+    let span_ms = element.duration_ms().unwrap_or(0.);
+    let previous_local = runtime.last_local_ms;
+    let delta_local = previous_local
+        .map(|previous| (local - previous).max(0.))
+        .unwrap_or_else(|| local.max(0.));
+    runtime.texture_clock_ms += delta_local;
+    runtime.last_local_ms = Some(local);
+
+    // ResumeLoop fires when a keypoint set finishes its span, before the
+    // RepeatDelay is charged. Catch the boundary even when this frame has no
+    // active keypoint, because the runtime still has to rewind the trail/UV
+    // state while the element is in its gap.
+    if element.common.reset_loop_end {
+        if let Some(boundary) = latest_element_loop_boundary(
+            previous_local,
+            local,
+            span_ms,
+            cycle,
+            element.common.repeat_count,
+        ) {
+            reset_at_loop_end(&mut runtime.runtime, element.id);
+            if base_texture_animation_rewinds(element) {
+                // The element's own TexAnimation clock starts again at the
+                // boundary; any elapsed RepeatDelay after that boundary is
+                // retained, as it is by the native per-frame element tick.
+                runtime.texture_clock_ms = (local - boundary).max(0.);
+            }
+        }
+    }
+
     let (phase, done) = element_phase(element, local, cycle);
     if done {
         return Ok(true);
@@ -2306,6 +2368,13 @@ fn advance_element(
         0.
     };
     if runtime.seeded != index as isize || runtime.play != play {
+        // The native keypoint set calls `Resume(true)` and then
+        // `m_pEle->ResumeLoop()` at each completed finite play
+        // (A3DGFXKeyPoint.cpp:1403-1410). The trail override
+        // `0x714620` clears its vertex ring there, but only when
+        // `ResetLoopEnd` is set. This is an element-loop boundary, not just
+        // a whole-player Stop/Start, so perform the same reset when the
+        // per-element play counter advances.
         runtime.seeded = index as isize;
         runtime.play = play;
         runtime.state = CtrlState::new();
@@ -2372,6 +2441,7 @@ fn advance_element(
         spin: direction,
         keypoint_direction: sampled.direction,
         view,
+        root_render_2d,
         common: &element.common,
         version,
         color: apply_color_offset(color, &runtime.state.color_offset),
@@ -2388,7 +2458,7 @@ fn advance_element(
         // rotation, not a speed). [`ElementContext::element_matrix`] is where a
         // class that takes `GetTranMatrix` picks it up.
         rotation,
-        clock: phase,
+        clock: runtime.texture_clock_ms,
         root,
     };
     // The Logging tab's frame channel: what the element resolved to this tick.
@@ -2428,11 +2498,12 @@ fn advance_element(
             placement.w_axis.z
         );
     }
-    // `IsDummy` marks an element the client builds but never submits: `冲击波1`
-    // keeps a whole child element behind it. Note that `DummyEle` is *not* this
-    // flag — it names another element to take a basis from, and the drawable
-    // elements of `场景鱼群` and `水瀑术_手轨迹` are `IsDummy: 0` with empty
-    // `DummyEle`, so gating on it deletes real geometry.
+    // `IsDummy` marks an element the root builds but omits from its ordinary
+    // tick/render loops. `DummyEle` is a separate particle-emitter attachment:
+    // each live particle clones the named dummy element and supplies its own
+    // transform, colour, scale, tick and render calls. It is not a shared basis
+    // alias. The per-particle attachment lifecycle is not implemented here yet;
+    // do not conflate it with the root-level `IsDummy` scheduling gate.
     if element.common.is_dummy {
         stats.dummies += 1;
         return Ok(done);
@@ -2464,6 +2535,7 @@ fn advance_element(
                 dt_s,
                 stats,
                 out,
+                drape,
             );
         }
         Runtime::Ribbon(ribbon) => emit_ribbon(ribbon, element, &context, dt_s, stats, out),
@@ -2505,6 +2577,50 @@ fn element_cycle(element: &Element) -> f32 {
         Some(span) => span + element.common.repeat_delay.max(0.),
         None => f32::INFINITY,
     }
+}
+
+/// The base element's `ResumeLoop` resets texture animation only when
+/// `ResetLoopEnd` is set and the loader's multi-frame flag (+0x133) is true.
+/// The trail override (152) calls the base before clearing its ring. Ribbon,
+/// child and particle-emitter overrides are excluded because their base-call
+/// behaviour is not recovered.
+fn base_texture_animation_rewinds(element: &Element) -> bool {
+    let common = &element.common;
+    let multi_frame = common.tex_row.max(1).saturating_mul(common.tex_col.max(1)) > 1;
+    common.reset_loop_end && multi_frame && !matches!(element.id, 110 | 120..=125 | 200)
+}
+
+/// Latest completed keypoint-span boundary between two element-local timestamps.
+/// The first play ends at `span`; subsequent plays end at `span + n*cycle`,
+/// where cycle includes the RepeatDelay that follows each play. A positive
+/// RepeatCount caps the final boundary; zero/negative counts remain open-ended.
+fn latest_element_loop_boundary(
+    previous_local: Option<f32>,
+    current_local: f32,
+    span: f32,
+    cycle: f32,
+    repeat_count: i32,
+) -> Option<f32> {
+    if !current_local.is_finite()
+        || !span.is_finite()
+        || span <= 0.
+        || !cycle.is_finite()
+        || cycle <= 0.
+        || current_local < span
+    {
+        return None;
+    }
+    let previous = previous_local.unwrap_or(0.).max(0.);
+    let first_n = if previous < span {
+        0.
+    } else {
+        ((previous - span) / cycle).floor() + 1.
+    };
+    let mut last_n = ((current_local - span) / cycle).floor();
+    if repeat_count > 0 {
+        last_n = last_n.min((repeat_count - 1) as f32);
+    }
+    (first_n <= last_n).then_some(span + last_n * cycle)
 }
 
 /// Map an element's local clock onto its keypoint clock, honouring
@@ -3686,9 +3802,10 @@ fn apply_uv_flips(uv: &mut [[f32; 2]; 4], common: &Common) {
 }
 
 /// The static decal path proved this gate: before version 76 the client always
-/// depth tests, from 76 on `ZEnable` decides.
-fn depth_test(common: &Common, version: u32) -> bool {
-    version < 76 || common.depth_test
+/// depth tests, from 76 on `ZEnable` decides. The root's `Set2DRender(true)`
+/// setter overrides that state by setting its own Z-test enable to false.
+fn depth_test(common: &Common, version: u32, root_render_2d: bool) -> bool {
+    !root_render_2d && (version < 76 || common.depth_test)
 }
 
 /// The `Warp: 1` gate every card and strip class passes through.
@@ -3763,7 +3880,7 @@ fn push_quad(
         texture: texture.to_string(),
         source_blend: context.common.source_blend,
         destination_blend: context.common.destination_blend,
-        depth_test: depth_test(context.common, context.version),
+        depth_test: depth_test(context.common, context.version, context.root_render_2d),
         layer: context.common.render_layer,
         priority: context.common.priority,
         tile: context.common.tile_mode != 0,
@@ -3950,7 +4067,7 @@ fn emit_clock(
     match &element.spec {
         Spec::Sprite(sprite) => emit_sprite(sprite, context, stats, out, drape),
         Spec::Cylinder(cylinder) => emit_cylinder(cylinder, context, out),
-        Spec::Grid(grid) => emit_grid(grid, context, out),
+        Spec::Grid(grid) => emit_grid(grid, context, out, drape),
         Spec::Light(_) => {
             stats.lights += 1;
             // Lights are published even when world effects are switched off, so
@@ -4918,7 +5035,7 @@ fn emit_model(
             texture: mesh.texture.clone(),
             source_blend: context.common.source_blend,
             destination_blend: context.common.destination_blend,
-            depth_test: depth_test(context.common, context.version),
+            depth_test: depth_test(context.common, context.version, context.root_render_2d),
             layer: context.common.render_layer,
             priority: context.common.priority,
             // A model slot is not a `m_bTileMode` card slot; its texture stages
@@ -5361,14 +5478,25 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         }
     }
 }
-fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
+fn emit_grid(
+    grid: &Grid,
+    context: &ElementContext,
+    out: &mut Vec<EffectQuad>,
+    drape: Option<GroundSampler<'_>>,
+) {
     let Ok(texture) = texture_path(&context.common.texture) else {
         return;
     };
-    // `A3DGridDecalEx.cpp:445`/`:477` build `GetTranMatrix(kp) * GetParentTM()`,
-    // default axis `_unit_z`, so a grid sheet takes the keypoint spin like any
-    // other class.
-    let matrix = context.element_matrix(Vec3::Z);
+    // `A3DGridDecalEx::Fill_Verts_3D` (Angelica 1.5.2 source) keeps the
+    // keypoint scale out of the world matrix unless `AffByScl` is set. The
+    // root/placement scale is already in `context.placement`.
+    let keypoint_scale = if grid.affected_by_scale {
+        context.scale
+    } else {
+        1.
+    };
+    let matrix = context.element_matrix(Vec3::Z)
+        * Mat4::from_scale(Vec3::splat(keypoint_scale));
     // A grid decal is a class of its own (`A3DGridDecalEx`, ids 210/211) and it
     // scrolls its sheet from `TexSpeed` whatever `TexRow`/`TexCol` say: the
     // curtain fixtures author `TexRow: 1`, `TexCol: 1`, `TexSpeed: -0.4`, and a
@@ -5398,7 +5526,10 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // The authored positions are already element-local, so they take the
     // element matrix but not the `scale` the flat fallback multiplies in.
     let authored = !grid.vertices.is_empty();
-    let cell = grid.cell_size * context.scale;
+    // A grid that authors vertices uses those positions directly. The fallback
+    // lattice uses the same local grid spacing and receives keypoint scale only
+    // through the native `AffByScl` matrix above.
+    let cell = grid.cell_size;
     if !authored && (!cell.is_finite() || cell <= 0.) {
         return;
     }
@@ -5417,6 +5548,73 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // other rather than one sheet flowing.
     let (u_start, v_start) = (rect[0][0], rect[0][1]);
     let (u_span, v_span) = (rect[1][0] - rect[0][0], rect[2][1] - rect[0][1]);
+
+    // The native grid ground branch is separate from sprite draping:
+    // `AlwaysOnGround || (GroundNormal && IsCloseToGrnd && MatchGrnd)`.
+    // AlwaysOnGround arrived at version 114, beyond this parser's version
+    // ceiling, so the supported-client gate is exactly the common MatchGrnd
+    // flag plus the owner's near-ground result.
+    let ground_requested =
+        authored && context.common.match_ground && drape.is_some_and(|ground| ground.near_ground);
+    let ground_vertices = if ground_requested {
+        drape.and_then(|ground| {
+            grid.vertices
+                .iter()
+                .map(|vertex| {
+                    let world = matrix.transform_point3(*vertex);
+                    let height = (ground.height)(world.x, world.z)?;
+                    height.is_finite().then_some(Vec3::new(
+                        world.x,
+                        height + grid.offset_height,
+                        world.z,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+    } else {
+        None
+    };
+
+    // The native RotFromView branch emits world-space points rather than a
+    // local mesh plus world matrix. Its width follows the camera cross product;
+    // its height follows the element's transformed local -Y axis.
+    let view_vertices = if authored && grid.rot_from_view && !ground_requested {
+        let centre = context.placement.transform_point3(Vec3::ZERO);
+        let direction = context
+            .placement
+            .transform_vector3(Vec3::Z)
+            .normalize_or_zero();
+        let toward_camera = centre - context.view.position;
+        let mut up = toward_camera.cross(direction).normalize_or_zero();
+        if up.length_squared() <= 1e-12 {
+            let projected = context.view.up - direction * context.view.up.dot(direction);
+            up = projected.normalize_or_zero();
+        }
+        if up.length_squared() <= 1e-12 {
+            let projected = context.view.right - direction * context.view.right.dot(direction);
+            up = projected.normalize_or_zero();
+        }
+        if direction.length_squared() > 1e-12 && up.length_squared() > 1e-12 {
+            let view_axis = direction.cross(up).normalize_or_zero();
+            let parent_scale = context.placement.x_axis.truncate().length();
+            let scale = parent_scale * keypoint_scale;
+            Some(
+                grid.vertices
+                    .iter()
+                    .map(|vertex| {
+                        centre
+                            + (-vertex.y * direction + vertex.x * up + vertex.z * view_axis)
+                                * scale
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     for row in 0..span_z {
         for col in 0..span_x {
             let index = (row * grid.columns + col) as usize;
@@ -5474,8 +5672,21 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
                     Vec3::new(x + half, grid.z_offset, z + half),
                 ]
             };
+            let vertex_indices = [
+                index,
+                index + 1,
+                index + columns,
+                index + columns + 1,
+            ];
             for (slot, corner) in corners.into_iter().enumerate() {
-                positions[slot] = matrix.transform_point3(corner).to_array();
+                let world = if let Some(vertices) = ground_vertices.as_ref() {
+                    vertices[vertex_indices[slot]]
+                } else if let Some(vertices) = view_vertices.as_ref() {
+                    vertices[vertex_indices[slot]]
+                } else {
+                    matrix.transform_point3(corner)
+                };
+                positions[slot] = world.to_array();
             }
             let ua = u_start + u_span * col as f32 / span_x as f32;
             let ub = u_start + u_span * (col + 1) as f32 / span_x as f32;
@@ -5501,6 +5712,7 @@ fn emit_particles(
     dt: f32,
     stats: &mut Stats,
     out: &mut Vec<EffectQuad>,
+    ground: Option<GroundSampler<'_>>,
 ) {
     // A `Warp: 1` element is registered with the distortion pass, not drawn
     // (`skip_warp`); the class makes no difference.
@@ -5534,14 +5746,29 @@ fn emit_particles(
                 _ => None,
             })
         });
+        let snap_to_ground = particle_ground_snap_enabled(
+            particle.is_bind,
+            particle.facing,
+            particle.start_on_ground,
+        );
         for _ in 0..count {
-            particles.push(spawn(particle, path, rng, average, context));
+            let mut state = spawn(particle, path, rng, average, context);
+            if snap_to_ground {
+                state.position = snap_particle_position(state.position, context.placement, ground);
+                state.previous = state.position;
+                state.origin = state.position;
+            }
+            particles.push(state);
         }
     }
     if dt > 0. {
         // `age >= ttl` unlinks the node (0x71a247).
         particles.retain_mut(|state| {
             state.age += dt;
+            let last_motion = state.previous - state.position;
+            if last_motion.length_squared() > 1e-12 {
+                state.old_move_direction = last_motion.normalize();
+            }
             state.previous = state.position;
             if particle.ttl > 0. && state.age >= particle.ttl {
                 return false;
@@ -5657,6 +5884,8 @@ fn emit_particles(
         };
         let (right, up) = if billboard {
             (context.view.right, context.view.up)
+        } else if particle.facing != 0 {
+            facing_particle_basis(state, context)
         } else {
             oriented_basis(context, state.direction)
         };
@@ -5715,6 +5944,41 @@ fn particle_basis(direction: Vec3, view: &View) -> (Vec3, Vec3) {
 /// the billboard path uses for its centre, then mix.
 fn oriented_basis(context: &ElementContext, direction: Vec3) -> (Vec3, Vec3) {
     particle_basis(context.placement.transform_vector3(direction), context.view)
+}
+
+/// Native `A3DParticleSystemEx::Fill_Vert_3D` facing branch
+/// (`A3DParticleSystemEx.cpp:945-982`): both the width vector and the
+/// camera cross-product use normalized `oldPos - pos`. The emitter's
+/// `m_vOldMoveDir` is only the fallback when the current segment is stationary.
+fn facing_particle_basis(state: &ParticleState, context: &ElementContext) -> (Vec3, Vec3) {
+    let current = context.placement.transform_point3(state.position);
+    let local_motion = (state.previous - state.position).normalize_or_zero();
+    let local_motion = if local_motion.length_squared() > 1e-12 {
+        local_motion
+    } else {
+        state.old_move_direction.normalize_or_zero()
+    };
+    let rotation = Quat::from_mat4(&normalize_basis(context.placement));
+    let width = (rotation * local_motion).normalize_or_zero();
+    let view = current - context.view.position;
+    let height = view.cross(width).normalize_or_zero();
+
+    if width.length_squared() <= 1e-12 {
+        particle_basis(rotation * state.direction, context.view)
+    } else if height.length_squared() <= 1e-12 {
+        // Native Normalize() leaves a degenerate cross-product at zero. Keep
+        // the quad finite and orthogonal when the camera looks down its axis.
+        let projected_up = context.view.up - width * context.view.up.dot(width);
+        let up = projected_up.normalize_or_zero();
+        let up = if up.length_squared() > 1e-12 {
+            up
+        } else {
+            (context.view.right - width * context.view.right.dot(width)).normalize_or_zero()
+        };
+        (width, up)
+    } else {
+        (width, height)
+    }
 }
 
 /// `IsUseParUV` stretches the texture along the particle's own travel instead of
@@ -6092,6 +6356,7 @@ fn spawn(
         position,
         previous: position,
         direction,
+        old_move_direction: direction,
         displacement: Vec3::ZERO,
         origin: position,
         acc_speed: 0.,
@@ -6099,6 +6364,45 @@ fn spawn(
         scale,
         scale_noise: 0.,
         color_remainder: [0.; 4],
+    }
+}
+
+/// Native `0x715cee`: query terrain at particle birth when
+/// `(IsBind && Facing) || IsStartOnGrnd`, then replace the particle's world Y
+/// with the returned ground height. Particle state is local to the element in
+/// this player, so convert through the element transform for the query and back
+/// before the renderer applies that transform.
+fn particle_ground_snap_enabled(is_bind: bool, facing: u32, start_on_ground: bool) -> bool {
+    (is_bind && facing != 0) || start_on_ground
+}
+
+fn snap_particle_position(
+    position: Vec3,
+    placement: Mat4,
+    ground: Option<GroundSampler<'_>>,
+) -> Vec3 {
+    let Some(ground) = ground else {
+        return position;
+    };
+    let world = placement.transform_point3(position);
+    if !world.is_finite() {
+        return position;
+    }
+    let Some(height) = (ground.height)(world.x, world.z) else {
+        return position;
+    };
+    if !height.is_finite() {
+        return position;
+    }
+    let inverse = placement.inverse();
+    if !inverse.is_finite() {
+        return position;
+    }
+    let snapped = inverse.transform_point3(Vec3::new(world.x, height, world.z));
+    if snapped.is_finite() {
+        snapped
+    } else {
+        position
     }
 }
 
@@ -7150,8 +7454,9 @@ fn update_trail(
     }
 }
 
-/// What the client's per-element "reset at the end of the loop" virtual throws
-/// away, for the part of it the viewer can reproduce without guessing.
+/// What the client's per-element `ResumeLoop` virtual throws away when its
+/// finite keypoint set completes a play, for the part of it the viewer can
+/// reproduce without guessing.
 ///
 /// Slot 17 of the element vtable. Ten of the fourteen element classes leave it
 /// at the base `0x6fa640`, which zeroes the texture-animation clocks at +0xac,
@@ -7165,9 +7470,11 @@ fn update_trail(
 /// writes next to the vtable it installs. The trail's is decoded exactly:
 /// `0x714620` calls the base and then zeroes the ring's accumulator (+0x314),
 /// laid count (+0x318) and live count (+0x328) under the same `ResetLoopEnd`
-/// test, so a looping trail starts its strip again from nothing instead of
-/// carrying the previous loop's vertices into the next one. 98 of the 156 corpus
-/// trails author that flag non-zero. That is the part implemented here.
+/// test, so each new element play starts its strip again from nothing instead
+/// of carrying the previous play's vertices into the next one. The runtime
+/// calls this from the element play-counter transition, not only from an
+/// explicit whole-player reset. 98 of the 156 corpus trails author that flag
+/// non-zero. That is the part implemented here.
 ///
 /// The other three are attributed but not implemented, because the call site is
 /// not recovered and the gate is therefore ambiguous. The ribbon (110, vtable
@@ -7177,17 +7484,22 @@ fn update_trail(
 /// +0x144 with a zero argument, gated by a byte at +0x14d (`0x7121b0`); and the
 /// particle emitter (120 to 125, vtable `0x8edab4`) frees both of its node lists
 /// at +0x168 and +0x188, sets a byte at +0x20c and zeroes +0x1a8 (`0x715600`).
-/// None of the three tests `ResetLoopEnd` itself — only the base and the trail
-/// do — so either the caller gates the whole slot and those three are
-/// unconditional once it fires, or the caller does not gate and ribbons, children
-/// and particle emitters restart at every loop end whatever the file says. The
-/// slot is reached through a computed pointer rather than a `call *0x44`, so
-/// neither reading can be settled from the call site yet, and emptying a ribbon
-/// or a particle emitter on the wrong reading would be visible on every looping
-/// effect in the corpus. Both stay as they are until that is resolved.
-fn reset_at_loop_end(runtime: &mut Runtime) {
-    if let Runtime::Fractal(fractal) = runtime {
-        fractal.trail = TrailRing::default();
+/// None of those three class overrides tests `ResetLoopEnd` itself — only
+/// the base and trail do — so the caller may gate the slot for all classes or
+/// invoke these overrides unconditionally. The slot is reached through a
+/// computed pointer rather than a `call *0x44`, so the caller's gate is not
+/// recovered. Keep the ribbon, child and emitter side effects unimplemented:
+/// applying them on the wrong reading would visibly restart looping effects.
+fn reset_at_loop_end(runtime: &mut Runtime, element_id: u32) {
+    // Both authored strip classes share Runtime::Fractal, but only the
+    // A3DGFXLightningEx trail (152) overrides ResumeLoop to clear its ring.
+    // A3DGFXLightning (150) rebuilds its strip from the authored ends each
+    // frame and inherits the base hook, so the shared representation alone is
+    // not enough to decide whether trail history should be cleared.
+    if element_id == 152 {
+        if let Runtime::Fractal(fractal) = runtime {
+            fractal.trail = TrailRing::default();
+        }
     }
 }
 
@@ -7474,9 +7786,8 @@ fn emit_fractal(
     }
 }
 
-/// Lightning: rebuild the bolt every `Interval` milliseconds, stepping from the
-/// element origin with the authored deviation, width and alpha ramps, branching
-/// up to `MaxBranches` times.
+/// Rebuild the native branching lightning graph and its eight-segment strokes
+/// every `Interval` milliseconds.
 fn emit_bolts(
     bolts: &mut BoltState,
     bolt: &Lightning,
@@ -7485,35 +7796,41 @@ fn emit_bolts(
     stats: &mut Stats,
     out: &mut Vec<EffectQuad>,
 ) {
-    // A `Warp: 1` element is registered with the distortion pass, not drawn
-    // (`skip_warp`); the class makes no difference.
     if skip_warp(context, stats) {
         return;
     }
     stats.ribbons += 1;
-    let dt_ms = dt * 1000.;
-    bolts.timer += dt_ms;
+    bolts.timer += dt * 1000.;
     let interval = bolt.interval.max(1) as f32;
     if bolts.timer >= interval {
         bolts.timer = 0.;
         bolts.segments.clear();
-        // The bolt grows along the element's local Y through `GetTranMatrix(kp)`
-        // (A3DGFXLightning.cpp:857), spin included.
+
         let matrix = context.element_matrix(Vec3::Z);
-        let direction = matrix.transform_vector3(Vec3::Y).normalize_or_zero();
         let origin = matrix.transform_point3(Vec3::ZERO);
-        for _ in 0..bolt.bolts_per_interval.max(1) {
+        let directions = bolt_directions(bolt.bolts_per_interval, bolt.circles);
+        for local_direction in directions {
+            let direction = matrix
+                .transform_vector3(local_direction)
+                .normalize_or_zero();
+            if direction.length_squared() <= 1e-12 {
+                continue;
+            }
             grow_bolt(
                 bolts,
                 bolt,
                 origin,
                 direction,
-                bolt.max_steps.max(1),
-                bolt.max_branches,
-                0,
+                1,
+                1,
+                context.scale,
             );
+            if bolts.segments.len() >= MAX_SEGMENTS {
+                break;
+            }
         }
     }
+
     let color = context.rgba();
     if color[3] < ALPHA_CUTOFF || bolts.segments.is_empty() {
         return;
@@ -7521,21 +7838,32 @@ fn emit_bolts(
     let Ok(texture) = texture_path(&context.common.texture) else {
         return;
     };
-    let right = context.view.right;
-    let mut positions = [[0f32; 3]; 4];
     let uv = flipbook_uv(context.common, context.clock);
-    for (start, end, width, alpha) in &bolts.segments {
-        let alpha = color[3] * alpha;
-        if alpha < ALPHA_CUTOFF {
+    for segment in &bolts.segments {
+        let camera = context.view.position;
+        let mut side_start = segment.direction
+            .cross(segment.start - camera)
+            .normalize_or_zero();
+        let mut side_end = segment.direction
+            .cross(segment.end - camera)
+            .normalize_or_zero();
+        if side_start.length_squared() <= 1e-12 || side_end.length_squared() <= 1e-12 {
             continue;
         }
-        let half = width * 0.5 * context.scale;
-        let a0 = *start - right * half;
-        let a1 = *start + right * half;
-        let b0 = *end - right * half;
-        let b1 = *end + right * half;
-        for (slot, point) in [a0, a1, b1, b0].into_iter().enumerate() {
-            positions[slot] = point.to_array();
+        if side_start.dot(side_end) < 0. {
+            side_end = -side_end;
+        }
+
+        // Native lightning stores WidthStart/End as the half-width used on
+        // either side of the centerline; it does not halve these values again.
+        let a0 = segment.start - side_start * (segment.width_start * context.scale);
+        let a1 = segment.start + side_start * (segment.width_start * context.scale);
+        let b0 = segment.end - side_end * (segment.width_end * context.scale);
+        let b1 = segment.end + side_end * (segment.width_end * context.scale);
+        let positions = [a0, a1, b1, b0].map(|point| point.to_array());
+        let alpha = color[3] * (segment.alpha_start + segment.alpha_end) * 0.5;
+        if alpha < ALPHA_CUTOFF {
+            continue;
         }
         push_quad(
             out,
@@ -7548,67 +7876,249 @@ fn emit_bolts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn grow_bolt(
+/// `A3DLtnBolt::BuildStrokeDir2D/3D`: the base ring lies in local XY and
+/// additional rings are rotated around local Y. The midpoint of each ring is
+/// omitted when copying so the opposite pole is not duplicated.
+fn bolt_directions(per_bolts: u32, circles: u32) -> Vec<Vec3> {
+    if per_bolts == 0 || circles == 0 {
+        return Vec::new();
+    }
+    let ring_count = per_bolts.saturating_mul(2);
+    let mut directions = Vec::with_capacity(
+        circles as usize * (per_bolts.saturating_sub(1) as usize) * 2 + 2,
+    );
+    for index in 0..ring_count {
+        let angle = std::f32::consts::TAU * index as f32 / ring_count as f32;
+        directions.push(Vec3::new(angle.sin(), angle.cos(), 0.));
+    }
+    let delta = std::f32::consts::PI / circles as f32;
+    for ring in 1..circles {
+        let rotation = Quat::from_rotation_y(delta * ring as f32);
+        for index in 1..ring_count {
+            if index == per_bolts {
+                continue;
+            }
+            directions.push(rotation * directions[index as usize]);
+        }
+    }
+    directions
+}
+
+/// The native `A3DGFXCtrlNoiseBase(256, 2, 1, .8, 5)` seed used by
+/// `A3DGFXLightning::InitBuf`. The integer wavelength halves to zero after
+/// the first octave, so the retail implementation actually evaluates one
+/// octave of a smoothed, wrapping 256-sample buffer.
+fn bolt_noise_buffer(rng: &mut Rng) -> ([[f32; 256]; 2], f32) {
+    // Angelica's RandInteger is the Park-Miller LCG, not the viewer's xorshift.
+    let mut seed = rng.next_u32().max(1);
+    let mut next_random = || {
+        seed = ((16_807u64 * u64::from(seed)) % 2_147_483_647) as u32;
+        seed
+    };
+    let mut result = [[0.; 256]; 2];
+    // APerlinNoise1D stores three channels. Stroke rendering reads only the
+    // first two, but Init() consumes the third before seeding the octave offset.
+    for channel in 0..3 {
+        let mut raw = [0.; 256];
+        for value in &mut raw {
+            *value = ((next_random() % 2001) as f32 - 1000.) / 1000.;
+        }
+        if channel < 2 {
+            for index in 0..256 {
+                let previous = raw[(index + 255) & 255];
+                let next = raw[(index + 1) & 255];
+                result[channel][index] =
+                    previous * 0.25 + raw[index] * 0.5 + next * 0.25;
+            }
+        }
+    }
+    // InitParams records one active octave at wavelength 1. Integer halving
+    // reaches zero immediately, then consumes one RandInteger for its offset.
+    let start_offset = (next_random() % 1023) as f32;
+    (result, start_offset)
+}
+
+fn bolt_noise_value(buffer: &[[f32; 256]; 2], channel: usize, x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.;
+    }
+    let floor = x.floor();
+    let fraction = x - floor;
+    let index = (floor as i64).rem_euclid(256) as usize;
+    let next = (index + 1) & 255;
+    let value = buffer[channel][index]
+        + (buffer[channel][next] - buffer[channel][index]) * fraction;
+    // A3DNoiseBase defaults to turbulence mode: fabs(LERP(...)) then the
+    // authored base amplitude 2.0 is applied to the single active octave.
+    value.abs() * 2.
+}
+
+/// Build one nested `A3DGFXLightning` stroke. It has nine vertex-pairs:
+/// exact endpoints plus seven Perlin-displaced internal points. StrokeAmp is
+/// the lateral displacement in world units, not a width or angle multiplier.
+fn build_bolt_stroke(
     bolts: &mut BoltState,
     bolt: &Lightning,
-    mut position: Vec3,
-    mut direction: Vec3,
-    steps: u32,
-    branches: u32,
-    depth: u32,
+    start: Vec3,
+    end: Vec3,
+    wave_length: f32,
+    width_start: f32,
+    width_end: f32,
+    alpha_start: f32,
+    alpha_end: f32,
 ) {
     if bolts.segments.len() >= MAX_SEGMENTS {
         return;
     }
-    for step in 0..steps {
-        let blend = if steps > 1 {
-            step as f32 / (steps - 1) as f32
-        } else {
-            1.
-        };
-        let length = bolts.rng.range(bolt.step_min, bolt.step_max);
-        // `Deviation` is an angular jitter in radians applied about two axes,
-        // which is what makes retail strokes read as hand drawn.
-        let yaw = Quat::from_axis_angle(Vec3::Y, bolts.rng.signed() * bolt.deviation);
-        let pitch_axis = direction.cross(Vec3::Y);
-        let pitch_axis = if pitch_axis.length_squared() > 1e-9 {
-            pitch_axis.normalize()
-        } else {
-            Vec3::X
-        };
-        let pitch = Quat::from_axis_angle(pitch_axis, bolts.rng.signed() * bolt.deviation);
-        direction = (pitch * (yaw * direction)).normalize_or_zero();
-        let next = position + direction * length;
-        let width = bolt.width_start + (bolt.width_end - bolt.width_start) * blend;
-        let alpha = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * blend;
-        bolts
-            .segments
-            .push((position, next, width.max(0.), alpha.clamp(0., 1.)));
-        position = next;
+    let source_direction = end - start;
+    let distance = source_direction.length();
+    if !distance.is_finite() || distance <= 1e-8 {
+        return;
+    }
+    let direction = source_direction / distance;
+    let up = rotate_about(
+        calc_vert_vec(direction),
+        direction,
+        bolts.rng.unit() * std::f32::consts::TAU,
+    );
+    let deviated_direction = rotate_about(
+        direction,
+        up,
+        bolts.rng.unit() * bolt.deviation,
+    )
+    .normalize_or_zero();
+    if deviated_direction.length_squared() <= 1e-12 {
+        return;
+    }
+    let deviated_end = start + deviated_direction * distance;
+
+    let (noise, start_offset) = bolt_noise_buffer(&mut bolts.rng);
+    let noise_start = bolts.rng.range(0., 1022.).floor() + start_offset;
+    let noise_step = if wave_length.is_finite() && wave_length.abs() > 1e-8 {
+        distance / wave_length.abs() / 8.
+    } else {
+        0.
+    };
+    let mut points = [Vec3::ZERO; 9];
+    let mut widths = [0.; 9];
+    let mut alphas = [0.; 9];
+    points[0] = start;
+    points[8] = deviated_end;
+    for index in 1..8 {
+        let ratio = index as f32 / 8.;
+        // BuildPath samples noise index 0 for the first inner vertex,
+        // continuing through index 7 for the last one.
+        let sample_x = noise_start + index as f32 * noise_step;
+        let angle = bolt_noise_value(&noise, 0, sample_x) * std::f32::consts::TAU;
+        let amplitude = bolt_noise_value(&noise, 1, sample_x) * bolt.stroke_amplitude;
+        let random_up = rotate_about(up, deviated_direction, angle);
+        points[index] = start
+            + deviated_direction * (distance * ratio)
+            + random_up * amplitude;
+    }
+    for index in 0..=8 {
+        let ratio = index as f32 / 8.;
+        widths[index] = width_start + (width_end - width_start) * ratio;
+        alphas[index] = alpha_start + (alpha_end - alpha_start) * ratio;
+    }
+
+    for index in 0..8 {
         if bolts.segments.len() >= MAX_SEGMENTS {
-            return;
+            break;
         }
-        if depth < bolt.circles && branches > 0 && bolts.rng.unit() < 0.35 {
-            let branch =
-                Quat::from_axis_angle(pitch_axis, bolts.rng.signed() * bolt.deviation * 2.)
-                    * direction;
+        bolts.segments.push(BoltSegment {
+            start: points[index],
+            end: points[index + 1],
+            direction: deviated_direction,
+            width_start: widths[index],
+            width_end: widths[index + 1],
+            alpha_start: alphas[index],
+            alpha_end: alphas[index + 1],
+        });
+    }
+}
+
+/// `A3DLtnBolt::AddPath`: each path step creates one independent nested
+/// lightning stroke, and the branch chance is MaxBranches / MaxSteps. The
+/// original implementation keeps the path direction fixed; the nested stroke
+/// itself supplies the per-step angular deviation.
+fn grow_bolt(
+    bolts: &mut BoltState,
+    bolt: &Lightning,
+    position: Vec3,
+    direction: Vec3,
+    step: u32,
+    branch_count: u32,
+    scale: f32,
+) {
+    if step > bolt.max_steps || bolts.segments.len() >= MAX_SEGMENTS {
+        return;
+    }
+    let length = bolts.rng.range(bolt.step_min, bolt.step_max) * scale;
+    let end = position + direction * length;
+    let max_steps = bolt.max_steps as f32;
+    let ratio_start = (step - 1) as f32 / max_steps;
+    let ratio_end = step as f32 / max_steps;
+    let width_start =
+        bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_start;
+    let width_end = bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_end;
+    let alpha_start =
+        bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_start;
+    let alpha_end = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_end;
+    build_bolt_stroke(
+        bolts,
+        bolt,
+        position,
+        end,
+        length / 3.,
+        width_start,
+        width_end,
+        alpha_start,
+        alpha_end,
+    );
+
+    let mut next_branch_count = branch_count;
+    if next_branch_count < bolt.max_branches && bolt.max_steps > 0 {
+        next_branch_count += 1;
+        let probability = bolt.max_branches as f32 / bolt.max_steps as f32;
+        if bolts.rng.unit() < probability {
             grow_bolt(
                 bolts,
                 bolt,
-                position,
-                branch,
-                (steps / 2).max(1),
-                branches - 1,
-                depth + 1,
+                end,
+                direction,
+                step + 1,
+                next_branch_count,
+                scale,
             );
         }
     }
+    grow_bolt(
+        bolts,
+        bolt,
+        end,
+        direction,
+        step + 1,
+        next_branch_count,
+        scale,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn element_with_common(id: u32, common: Common) -> Element {
+        Element {
+            id,
+            spec: Spec::Unknown { id },
+            common,
+            start_time: 0.,
+            keypoints: Vec::new(),
+            affectors: Vec::new(),
+            generation_sequence: None,
+        }
+    }
     use crate::{gfx_decal, gfx_file};
 
     /// Version 37 root header, byte-identical to the `gfx_file` fixture so both
@@ -7638,6 +8148,117 @@ mod tests {
     /// lying on the floor, which is what the waterfall rendered as: a motionless
     /// white rectangle. And because `TexSpeed` scrolls its map, that sheet must
     /// move every frame.
+    #[test]
+    fn a_ground_matched_grid_projects_each_vertex_to_terrain_plus_offset() {
+        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
+                    MatchGrnd: 1\r\nGroundHeight: 0\r\nwNumber: 2\r\nhNumber: 2\r\n\
+                    0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
+                    0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
+                    fGridSize: 1\r\nfZOffset: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+        let slope = |x: f32, z: f32| Some(x * 0.25 + z * 0.5);
+        let terrain: GroundHeightQuery<'_> = &slope;
+        let mut player = build(&(header79(1) + grid));
+        step_draped(&mut player, Mat4::IDENTITY, Some(terrain));
+        let quads = player.quads();
+        assert_eq!(quads.len(), 1);
+        for point in quads[0].positions {
+            let expected = point[0] * 0.25 + point[2] * 0.5 + 0.1;
+            assert!(
+                (point[1] - expected).abs() < 1e-4,
+                "ground grid vertex {point:?} should be 0.1 above its sampled surface ({expected})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ground_matched_grid_stays_wholly_unsnapped_when_a_vertex_misses() {
+        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
+                    MatchGrnd: 1\r\nGroundHeight: 0\r\nwNumber: 2\r\nhNumber: 2\r\n\
+                    0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
+                    0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
+                    fGridSize: 1\r\nfZOffset: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+        let terrain_fn = |x: f32, _z: f32| (x < 3.).then_some(0.);
+        let terrain: GroundHeightQuery<'_> = &terrain_fn;
+        let mut player = build(&(header79(1) + grid));
+        step_draped(&mut player, Mat4::IDENTITY, Some(terrain));
+        let quads = player.quads();
+        assert_eq!(quads.len(), 1);
+        assert!(
+            quads[0].positions.iter().all(|point| point[1].abs() < 1e-5),
+            "one missing vertex must not leave a partially draped grid: {:?}",
+            quads[0].positions
+        );
+    }
+
+    #[test]
+    fn grid_keypoint_scale_is_applied_only_with_affby_scl() {
+        let grid = |affected: bool| {
+            format!(
+                "GFXELEMENTID: 210\r\nName: scaled\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
+                 wNumber: 2\r\nhNumber: 2\r\n0 0 0\r\ndwColor: ffffffff\r\n\
+                 1 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
+                 1 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: {}\r\n\
+                 RotFromView: 0\r\nfOffsetHeight: 0.35\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
+                 InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                 Scale: 2\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+                affected as u8
+            )
+        };
+        let extent = |affected: bool| {
+            let mut player = build(&(header103(1) + &grid(affected)));
+            step(&mut player, 0.);
+            let mut low = f32::MAX;
+            let mut high = f32::MIN;
+            for quad in player.quads() {
+                for point in quad.positions {
+                    low = low.min(point[0]);
+                    high = high.max(point[0]);
+                }
+            }
+            high - low
+        };
+        assert!((extent(false) - 2.).abs() < 1e-4, "keypoint scale is ignored by default");
+        assert!((extent(true) - 4.).abs() < 1e-4, "AffByScl doubles the local width");
+    }
+
+    #[test]
+    fn grid_rot_from_view_uses_the_camera_facing_plane() {
+        let grid = "GFXELEMENTID: 210\r\nName: facing\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
+                    wNumber: 2\r\nhNumber: 2\r\n0 0 0\r\ndwColor: ffffffff\r\n\
+                    2 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
+                    2 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: 0\r\n\
+                    RotFromView: 1\r\nfOffsetHeight: 0.35\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+        let camera = View {
+            position: Vec3::new(10., 0., 10.),
+            right: Vec3::X,
+            up: Vec3::Y,
+            forward: Vec3::new(-0.70710677, 0., -0.70710677),
+        };
+        let mut player = build(&(header103(1) + grid));
+        player
+            .advance_with_terrain(0., &camera, Mat4::IDENTITY, 1., 1., None, None)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let points: Vec<Vec3> = player
+            .quads()
+            .iter()
+            .flat_map(|quad| quad.positions.map(Vec3::from_array))
+            .collect();
+        let bounds = |axis: usize| {
+            let low = points.iter().map(|point| point.to_array()[axis]).fold(f32::MAX, f32::min);
+            let high = points.iter().map(|point| point.to_array()[axis]).fold(f32::MIN, f32::max);
+            high - low
+        };
+        assert!((bounds(1) - 4.).abs() < 1e-4, "local X becomes camera-plane up");
+        assert!((bounds(2) - 2.).abs() < 1e-4, "local Y follows the element axis");
+        assert!(bounds(0).abs() < 1e-4);
+    }
+
     #[test]
     fn a_grid_builds_its_authored_sheet_and_scrolls_it() {
         // `gfx/场景/瀑布.gfx` authors `TileMode: 1` beside the 1x1 atlas, and it
@@ -8490,12 +9111,12 @@ mod tests {
         );
     }
 
-    /// `IsDummy` marks an element the client builds but never submits, and it is
-    /// the *only* such flag: `DummyEle` names another element to inherit a basis
-    /// from, so gating on it deletes real geometry — the `场景鱼群` shoal and the
-    /// `水瀑术_手轨迹` particle are both `IsDummy: 0` with empty `DummyEle`.
+    /// `IsDummy` controls the root element's ordinary tick/render scheduling.
+    /// This test does not exercise the separate `DummyEle` feature, which clones
+    /// a dummy-marked element per live particle and supplies particle-specific
+    /// transform, colour, scale, tick and render state.
     #[test]
-    fn a_dummy_element_is_built_but_never_drawn() {
+    fn an_is_dummy_element_is_built_but_never_drawn() {
         let dummy = (header37(1) + SPRITE).replace("IsDummy: 0", "IsDummy: 1");
         let mut player = build(&dummy);
         step(&mut player, 0.);
@@ -9558,6 +10179,7 @@ mod tests {
             spin: Quat::IDENTITY,
             keypoint_direction: Quat::IDENTITY,
             view,
+            root_render_2d: false,
             common,
             version: 37,
             color: u32::MAX,
@@ -9596,6 +10218,51 @@ mod tests {
         let (right, up) = oriented_basis(&context, Vec3::X);
         assert!((up - Vec3::X).length() < 1e-5);
         assert!((right - Vec3::Y).length() < 1e-5 || (right + Vec3::Y).length() < 1e-5);
+    }
+
+    /// The native facing-3D particle uses the motion history for its width,
+    /// not the movement direction as a screen-aligned up axis. The owner frame
+    /// rotates the local history and movement before they are combined with the
+    /// world-space camera vector.
+    #[test]
+    fn a_facing_3d_particle_uses_motion_history_and_camera_cross_movement() {
+        let view = view();
+        let common = Common::default();
+        let mut context = spawn_context(&view, &common);
+        context.placement = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let particle = Particle::default();
+        let mut rng = Rng::new(7);
+        let mut state = spawn_simple(&particle, &mut rng, &context);
+        state.previous = Vec3::ZERO;
+        state.position = Vec3::X;
+        state.direction = Vec3::X;
+
+        // The emitter's current direction is intentionally different. The
+        // native Facing branch uses the particle's actual old-to-current segment
+        // for both axes, not m_vMoveDir while a segment is available.
+        state.direction = Vec3::Z;
+        let (right, up) = facing_particle_basis(&state, &context);
+        assert!(
+            (right + Vec3::Y).length() < 1e-5,
+            "width follows old - current: {right:?}"
+        );
+        assert!(
+            (up + Vec3::X).length() < 1e-5,
+            "height is view cross the same motion axis: {up:?}"
+        );
+        assert!(right.dot(up).abs() < 1e-5, "facing axes must be orthogonal");
+
+        // Native m_vOldMoveDir preserves the last non-zero segment for a
+        // stationary particle. It is not replaced by the current m_vMoveDir.
+        state.previous = state.position;
+        state.old_move_direction = Vec3::X;
+        state.direction = Vec3::Z;
+        let (right, up) = facing_particle_basis(&state, &context);
+        assert!((right - Vec3::Y).length() < 1e-5);
+        assert!((up - Vec3::X).length() < 1e-5);
+        assert!(right.is_finite() && up.is_finite());
+        assert!((right.length() - 1.).abs() < 1e-4);
+        assert!((up.length() - 1.).abs() < 1e-4);
     }
 
     /// `AreaSize` is an ellipsoid of semi-axes `AreaSize * 0.5`: `0x729670`
@@ -12459,6 +13126,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn base_flipbook_clock_survives_repeats_unless_reset_loop_end_is_set() {
+        fn uv_after_two_plays(reset: bool) -> [[f32; 2]; 4] {
+            let source = SPRITE
+                .replace("RepeatCount: 1", "RepeatCount: 2")
+                .replace("TexRow: 1", "TexRow: 2")
+                .replace("TexCol: 1", "TexCol: 2")
+                .replace("TimeSpan: -1", "TimeSpan: 100")
+                .replace(
+                    "TexInterval: 50",
+                    &format!("TexInterval: 50\r\nResetLoopEnd: {}", reset as u8),
+                );
+            let mut player = build(&(header79(1) + &source));
+            step(&mut player, 60.);
+            assert_eq!(
+                player.quads()[0].uv[0],
+                [0.5, 0.0],
+                "the first play reaches flipbook cell 2"
+            );
+            step(&mut player, 60.);
+            player.quads()[0].uv
+        }
+
+        let persistent = uv_after_two_plays(false);
+        let rewound = uv_after_two_plays(true);
+        assert_eq!(
+            persistent[0],
+            [0.0, 0.5],
+            "without ResetLoopEnd the texture clock continues to 120 ms"
+        );
+        assert_eq!(
+            rewound[0],
+            [0.0, 0.0],
+            "with ResetLoopEnd the native base hook rewinds to the first cell"
+        );
+    }
+
+    #[test]
+    fn base_texture_resume_loop_gate_requires_flag_and_multiple_cells() {
+        let mut common = Common::default();
+        common.tex_row = 2;
+        common.tex_col = 2;
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            100,
+            common.clone()
+        )));
+        common.reset_loop_end = true;
+        assert!(base_texture_animation_rewinds(&element_with_common(
+            100,
+            common.clone()
+        )));
+        assert!(base_texture_animation_rewinds(&element_with_common(
+            152,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            110,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            120,
+            common.clone()
+        )));
+        assert!(!base_texture_animation_rewinds(&element_with_common(
+            200,
+            common.clone()
+        )));
+
+        common.tex_row = 1;
+        common.tex_col = 1;
+        assert!(
+            !base_texture_animation_rewinds(&element_with_common(100, common)),
+            "the native +0x133 multi-frame gate is false for a single texture cell"
+        );
+    }
+
+    #[test]
+    fn loop_boundary_is_detected_before_repeat_delay_finishes() {
+        assert_eq!(
+            latest_element_loop_boundary(None, 110., 100., 150., 2),
+            Some(100.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(110.), 149., 100., 150., 2),
+            None
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(149.), 151., 100., 150., 2),
+            None
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(200.), 260., 100., 150., 2),
+            Some(250.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(90.), 460., 100., 150., 2),
+            Some(250.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(90.), 460., 100., 150., -1),
+            Some(400.)
+        );
+        assert_eq!(
+            latest_element_loop_boundary(Some(100.), 150., 100., 150., 2),
+            None
+        );
+    }
+
     /// The version-76 boundary on the depth test. The rule came from the static
     /// decal path and `push_quad` applies it to every quad, but nothing tested
     /// the boundary itself: 334 of the corpus's 390 `ZEnable: 0` elements sit in
@@ -12468,16 +13243,44 @@ mod tests {
         let mut common = Common::default();
         common.depth_test = false;
         assert!(
-            depth_test(&common, 24),
+            depth_test(&common, 24, false),
             "the oldest accepted root is forced"
         );
-        assert!(depth_test(&common, 37));
-        assert!(depth_test(&common, 75), "one below the boundary is forced");
-        assert!(!depth_test(&common, 76), "at 76 the authored value decides");
-        assert!(!depth_test(&common, 79));
+        assert!(depth_test(&common, 37, false));
+        assert!(
+            depth_test(&common, 75, false),
+            "one below the boundary is forced"
+        );
+        assert!(
+            !depth_test(&common, 76, false),
+            "at 76 the authored value decides"
+        );
+        assert!(!depth_test(&common, 79, false));
         common.depth_test = true;
-        assert!(depth_test(&common, 79));
-        assert!(depth_test(&common, 37));
+        assert!(depth_test(&common, 79, false));
+        assert!(depth_test(&common, 37, false));
+        assert!(
+            !depth_test(&common, 24, true),
+            "2DRender overrides the old-version force-on rule"
+        );
+        assert!(
+            !depth_test(&common, 79, true),
+            "2DRender overrides authored ZEnable"
+        );
+    }
+
+    #[test]
+    fn two_d_render_root_forces_depth_test_off_on_its_elements() {
+        let sprite = SPRITE.replace("ZEnable: 0", "ZEnable: 1");
+        let header = header79(1).replace(
+            "ShakeCam: 0\r\n",
+            "ShakeCam: 0\r\nNoChangeDir: 0\r\n2DRender: 1\r\n2DBackLayer: 0\r\n",
+        );
+        let source = header + &sprite;
+        let mut player = build(&source);
+        step(&mut player, 16.);
+        let quad = player.quads().first().expect("the sprite is emitted");
+        assert!(!quad.depth_test, "root 2DRender overrides element ZEnable");
     }
 
     /// A child that names its own parent must not recurse: the depth cap and the
@@ -12691,6 +13494,11 @@ mod tests {
             .replace("ShakeCam: 0", "ShakeCam: 0\r\nShakeDamp: 0")
     }
 
+    /// A version-103 root for the Angelica grid flags introduced at 100/101.
+    fn header103(elements: u32) -> String {
+        header93(elements).replace("MOXTVersion: 93", "MOXTVersion: 103")
+    }
+
     /// A trail (element 152) at version 79, where all five trail keys are read.
     /// `RepeatCount: -1` keeps the element alive past its own clock, so these
     /// tests can watch the ring after the whole strip has been laid down, and
@@ -12890,17 +13698,62 @@ mod tests {
         );
     }
 
-    /// `0x714620`: when the root's loop restarts, a trail that authors
-    /// `ResetLoopEnd` zeroes its accumulator (+0x314), its laid count (+0x318)
-    /// and its live count (+0x328), so the next loop lays the strip down again
-    /// from its first vertex instead of carrying the previous loop's vertices
-    /// with it.
+    /// 150 and 152 share a Rust runtime variant, but not the native
+    /// ResumeLoop override: only 152 owns a persistent trail ring.
     #[test]
-    fn reset_loop_end_empties_the_trail_ring_on_a_restart() {
+    fn reset_loop_end_is_specific_to_the_element_152_trail_override() {
+        fn with_history() -> Runtime {
+            let mut trail = TrailRing::default();
+            trail.accumulator = 12.;
+            trail.laid = 1;
+            trail.records.push(TrailVertex {
+                index: 3,
+                life: 40.,
+                age: 5.,
+            });
+            Runtime::Fractal(FractalState {
+                timer: 17.,
+                offsets: vec![Vec3::X],
+                rng: Rng::new(7),
+                trail,
+            })
+        }
+
+        let mut lightning = with_history();
+        reset_at_loop_end(&mut lightning, 150);
+        let Runtime::Fractal(lightning) = lightning else {
+            panic!("element 150 uses the shared fractal runtime");
+        };
+        assert_eq!(lightning.trail.accumulator, 12.);
+        assert_eq!(lightning.trail.laid, 1);
+        assert_eq!(lightning.trail.records.len(), 1);
+        assert_eq!(lightning.timer, 17.);
+        assert_eq!(lightning.offsets, vec![Vec3::X]);
+
+        let mut trail = with_history();
+        reset_at_loop_end(&mut trail, 152);
+        let Runtime::Fractal(trail) = trail else {
+            panic!("element 152 uses the shared fractal runtime");
+        };
+        assert_eq!(trail.trail.accumulator, 0.);
+        assert_eq!(trail.trail.laid, 0);
+        assert!(trail.trail.records.is_empty());
+        assert_eq!(trail.timer, 17.);
+        assert_eq!(trail.offsets, vec![Vec3::X]);
+    }
+
+    /// `0x714620`: the trail override zeroes its accumulator (+0x314), laid
+    /// count (+0x318) and live count (+0x328) when the element's own
+    /// `ResumeLoop` runs. This test pins the separate explicit `Player::reset()`
+    /// path; the next tests pin per-element repeat boundaries.
+    #[test]
+    fn reset_loop_end_empties_the_trail_ring_on_explicit_player_reset() {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
-        for _ in 0..4 {
+        // Stop before the 100 ms element-repeat boundary: this test isolates
+        // the explicit Player::reset() path from ResumeLoop's own reset.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
@@ -12918,11 +13771,11 @@ mod tests {
         );
     }
 
-    /// The same restart without the flag: `0x714620` tests `ResetLoopEnd` at
-    /// +0x13d before it zeroes anything, so a trail that does not author it
-    /// keeps the vertices it has already laid and simply goes on aging them.
+    /// The same explicit player reset without the flag: `0x714620` tests
+    /// `ResetLoopEnd` at +0x13d before it zeroes anything, so a trail that does
+    /// not author it keeps the vertices it has already laid and simply ages them.
     #[test]
-    fn a_trail_without_reset_loop_end_keeps_its_ring_across_a_restart() {
+    fn a_trail_without_reset_loop_end_keeps_its_ring_across_explicit_player_reset() {
         let mut player = build(&trail(4, true, false, 100_000., 100.));
         for _ in 0..4 {
             trail_quads(&mut player, 30.);
@@ -12933,6 +13786,79 @@ mod tests {
             trail_quads(&mut player, 16.),
             3,
             "the ring survives the restart and the strip is still whole"
+        );
+    }
+
+    /// `ResumeLoop` is called by the element's own keypoint clock, not only
+    /// when the containing Player is explicitly reset. A finite two-play trail
+    /// must therefore clear its laid ring at the second play when
+    /// `ResetLoopEnd` is set, while an otherwise identical trail keeps its
+    /// existing ring when the flag is clear.
+    #[test]
+    fn reset_loop_end_clears_the_trail_at_each_element_repeat_boundary() {
+        fn run(reset: bool) -> (usize, usize) {
+            let source = trail(4, true, false, 100_000., 100.)
+                .replace("RepeatCount: -1", "RepeatCount: 2")
+                .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8));
+            // There is no repeat delay: the second play begins exactly at 100 ms.
+            let mut player = build(&source);
+            let mut frames = Vec::new();
+            for _ in 0..4 {
+                frames.push(trail_quads(&mut player, 30.));
+            }
+            (*frames.iter().max().unwrap(), *frames.last().unwrap())
+        }
+
+        let (flagged_peak, flagged_after_boundary) = run(true);
+        let (unflagged_peak, unflagged_after_boundary) = run(false);
+        assert_eq!(flagged_peak, 3, "the first play lays the complete strip");
+        assert_eq!(unflagged_peak, 3, "the unflagged strip also fills");
+        assert!(
+            flagged_after_boundary < flagged_peak,
+            "ResetLoopEnd starts the second play with an empty ring; got {flagged_after_boundary}"
+        );
+        assert_eq!(
+            unflagged_after_boundary, unflagged_peak,
+            "without ResetLoopEnd, the trail ring survives the element repeat"
+        );
+    }
+
+    /// The same loop boundary when the completed play ended on keypoint 1
+    /// and the resumed play begins on keypoint 0. The native `ResumeLoop`
+    /// belongs to the element play counter, not to a same-index keypoint change.
+    #[test]
+    fn reset_loop_end_survives_a_keypoint_index_change_at_the_repeat_boundary() {
+        fn run(reset: bool) -> (usize, usize) {
+            let source = trail(4, true, false, 100_000., 50.)
+                .replace("RepeatCount: -1", "RepeatCount: 2")
+                .replace("KEYPOINTCOUNT: 1", "KEYPOINTCOUNT: 2")
+                .replace("ResetLoopEnd: 0", &format!("ResetLoopEnd: {}", reset as u8))
+                .replace(
+                    "\r\nPos: 1, 0, 0\r\n",
+                    "\r\nPos: 1, 0, 0\r\nInterpolateMode: 0\r\nTimeSpan: 50\r\nPosition: 0, 0, 0\r\nColor: -1\r\nScale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+                );
+            let mut player = build(&source);
+            // Three 30 ms steps leave the first play at 90 ms, in its second
+            // 50 ms keypoint (index 1), with the entire three-quad strip laid.
+            let mut before = 0;
+            for _ in 0..3 {
+                before = trail_quads(&mut player, 30.);
+            }
+            assert_eq!(before, 3, "the first play ends with its whole strip laid");
+            let after = trail_quads(&mut player, 30.);
+            (before, after)
+        }
+
+        let (flagged_before, flagged_after) = run(true);
+        let (unflagged_before, unflagged_after) = run(false);
+        assert_eq!(flagged_before, 3);
+        assert!(
+            flagged_after < flagged_before,
+            "the new play starts at keypoint 0 and must still reset the ring"
+        );
+        assert_eq!(
+            unflagged_after, unflagged_before,
+            "without ResetLoopEnd the keypoint change must not clear the ring"
         );
     }
 
@@ -13818,6 +14744,128 @@ mod tests {
     /// **only** perpendicular to its own axis, by the *second* `Amplitude`, and
     /// leave the two authored ends on `StartPos`/`EndPos`. The three helpers
     /// that law rests on are pinned here.
+    #[test]
+    fn native_bolt_direction_layout_has_the_expected_ring_count() {
+        let directions = bolt_directions(3, 3);
+        assert_eq!(directions.len(), 14);
+        assert!(directions.iter().all(|direction| {
+            direction.is_finite() && (direction.length() - 1.).abs() < 1e-5
+        }));
+        let flat = bolt_directions(3, 1);
+        assert_eq!(flat.len(), 6);
+        assert!(flat.iter().all(|direction| direction.z.abs() < 1e-6));
+        assert!(bolt_directions(0, 3).is_empty());
+        assert!(bolt_directions(3, 0).is_empty());
+        let pole = bolt_directions(1, 1);
+        assert_eq!(pole.len(), 2);
+        assert!((pole[0] - Vec3::Y).length() < 1e-6);
+        assert!((pole[1] + Vec3::Y).length() < 1e-6);
+    }
+
+    #[test]
+    fn stroke_amp_deforms_only_the_inner_lightning_vertices() {
+        fn generated(amplitude: f32) -> Vec<BoltSegment> {
+            let bolt = Lightning {
+                deviation: 0.,
+                step_min: 3.,
+                step_max: 3.,
+                width_start: 0.15,
+                width_end: 0.03,
+                alpha_start: 1.,
+                alpha_end: 0.,
+                stroke_amplitude: amplitude,
+                max_steps: 1,
+                max_branches: 0,
+                interval: 100,
+                bolts_per_interval: 1,
+                circles: 1,
+            };
+            let mut state = BoltState {
+                segments: Vec::new(),
+                timer: 0.,
+                rng: Rng::new(17),
+            };
+            build_bolt_stroke(
+                &mut state,
+                &bolt,
+                Vec3::ZERO,
+                Vec3::Y * 3.,
+                1.,
+                bolt.width_start,
+                bolt.width_end,
+                bolt.alpha_start,
+                bolt.alpha_end,
+            );
+            state.segments
+        }
+        let straight = generated(0.);
+        let jagged = generated(0.4);
+        assert_eq!(straight.len(), 8);
+        assert_eq!(jagged.len(), 8);
+        assert_eq!(straight.first().unwrap().start, Vec3::ZERO);
+        assert_eq!(jagged.first().unwrap().start, Vec3::ZERO);
+        assert_eq!(straight.last().unwrap().end, Vec3::Y * 3.);
+        assert_eq!(jagged.last().unwrap().end, Vec3::Y * 3.);
+        assert!(straight.iter().all(|segment| {
+            segment.start.x.abs() < 1e-6 && segment.start.z.abs() < 1e-6
+                && segment.end.x.abs() < 1e-6 && segment.end.z.abs() < 1e-6
+        }));
+        assert!(jagged.iter().any(|segment| {
+            segment.start.x.abs() > 1e-5 || segment.start.z.abs() > 1e-5
+                || segment.end.x.abs() > 1e-5 || segment.end.z.abs() > 1e-5
+        }));
+        assert!((straight.first().unwrap().width_start - 0.15).abs() < 1e-6);
+        assert!((straight.last().unwrap().width_end - 0.03).abs() < 1e-6);
+        assert!((straight.first().unwrap().alpha_start - 1.).abs() < 1e-6);
+        assert!((straight.last().unwrap().alpha_end).abs() < 1e-6);
+    }
+
+    #[test]
+    fn outer_bolt_steps_ramp_width_and_alpha_across_max_steps() {
+        let bolt = Lightning {
+            deviation: 0.,
+            step_min: 2.,
+            step_max: 2.,
+            width_start: 0.2,
+            width_end: 0.,
+            alpha_start: 1.,
+            alpha_end: 0.2,
+            stroke_amplitude: 0.,
+            max_steps: 2,
+            max_branches: 0,
+            interval: 100,
+            bolts_per_interval: 1,
+            circles: 1,
+        };
+        let mut state = BoltState {
+            segments: Vec::new(),
+            timer: 0.,
+            rng: Rng::new(7),
+        };
+        grow_bolt(
+            &mut state,
+            &bolt,
+            Vec3::ZERO,
+            Vec3::Y,
+            1,
+            1,
+            1.,
+        );
+        assert_eq!(state.segments.len(), 16);
+        let first = &state.segments[0];
+        let middle = &state.segments[7];
+        let second = &state.segments[8];
+        let last = &state.segments[15];
+        assert!((first.width_start - 0.2).abs() < 1e-6);
+        assert!((middle.width_end - 0.1).abs() < 1e-6);
+        assert!((second.width_start - 0.1).abs() < 1e-6);
+        assert!(last.width_end.abs() < 1e-6);
+        assert!((first.alpha_start - 1.).abs() < 1e-6);
+        assert!((middle.alpha_end - 0.6).abs() < 1e-6);
+        assert!((second.alpha_start - 0.6).abs() < 1e-6);
+        assert!((last.alpha_end - 0.2).abs() < 1e-6);
+    }
+
     #[test]
     fn a_lightning_ribbon_is_displaced_perpendicular_to_its_own_axis() {
         for axis in [
@@ -14986,5 +16034,55 @@ mod tests {
         let pair = vec![Vec3::new(0., 0., 0.), Vec3::new(2., 0., 0.)];
         let (point, _) = sample_curve_ratio(&pair, 0.5);
         assert!((point - Vec3::new(1., 0., 0.)).length() < 1e-5, "{point}");
+    }
+}
+
+#[cfg(test)]
+mod particle_ground_snap_tests {
+    use super::*;
+
+    #[test]
+    fn particle_ground_snap_uses_native_gate_and_world_space_height() {
+        assert!(!particle_ground_snap_enabled(false, 0, false));
+        assert!(!particle_ground_snap_enabled(true, 0, false));
+        assert!(!particle_ground_snap_enabled(false, 1, false));
+        assert!(particle_ground_snap_enabled(true, 1, false));
+        assert!(particle_ground_snap_enabled(false, 0, true));
+
+        let placement = Mat4::from_translation(Vec3::new(12.0, 4.0, -8.0))
+            * Mat4::from_rotation_y(0.4)
+            * Mat4::from_scale(Vec3::new(2.0, 3.0, 0.5));
+        let local = Vec3::new(1.0, 2.0, -3.0);
+        let world = placement.transform_point3(local);
+        let height_at = |x: f32, z: f32| Some(x * 0.2 + z * 0.1 + 6.0);
+        let ground = GroundSampler {
+            height: &height_at,
+            near_ground: false,
+        };
+        let snapped = snap_particle_position(local, placement, Some(ground));
+        let snapped_world = placement.transform_point3(snapped);
+        let expected_height = height_at(world.x, world.z).unwrap();
+
+        assert!((snapped_world.x - world.x).abs() < 1e-4);
+        assert!((snapped_world.z - world.z).abs() < 1e-4);
+        assert!((snapped_world.y - expected_height).abs() < 1e-4);
+    }
+
+    #[test]
+    fn particle_ground_snap_leaves_position_unchanged_without_a_ground_hit() {
+        let position = Vec3::new(1.0, 2.0, 3.0);
+        let height_miss = |_x: f32, _z: f32| None;
+        let ground = GroundSampler {
+            height: &height_miss,
+            near_ground: false,
+        };
+        assert_eq!(
+            snap_particle_position(position, Mat4::IDENTITY, Some(ground)),
+            position
+        );
+        assert_eq!(
+            snap_particle_position(position, Mat4::IDENTITY, None),
+            position
+        );
     }
 }

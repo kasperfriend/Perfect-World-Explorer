@@ -1,1 +1,2 @@
 round 12: clock constants, world-tick callers, clock cross-references (fmt/test fixes)
+round 13: recover native GFX YawEffect branches and unresolved property handlers

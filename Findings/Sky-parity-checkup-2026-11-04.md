@@ -139,11 +139,13 @@ accumulator (`0x429378`). The viewer's `client_weather` clock and
 | `src/angelica_pck.rs` (new) | Angelica File Package reader: trailer guards `0xfdfdfeee` / `0xf00dbeef` (the shipped configs/shaders) and `0xa508bdc4` / `0x853567c8`, 280-byte trailer, backwards zlib-stream directory, 276-byte records, `pck::Entry` output. Includes a synthetic-package unit test. |
 | `src/main.rs` | registers `angelica_pck`. |
 | `src/environment.rs` | AutoFamily `autoscene.cfg` fog is now read with `angelica_pck` instead of the retail reader. |
-| `src/sky_gpu.rs` | reads `sky.lst` + `autoscene.cfg` through `angelica_pck`; loads all three `sky.lst` sets in file order (clear, overcast, sunset) into atlas layers 0..8; exposes `day_set()`/`night_set()`; `DISC_SCALE = 1.0`; `GLOW_SCALE = 6.0`; loads `sunflare.bmp` and `flares.bmp` as layers 13/14; adds the six-sample flare chain to the sky shader; moon halo from `moonflare.bmp`. |
+| `src/sky_gpu.rs` | reads `sky.lst` + `autoscene.cfg` through `angelica_pck`; loads the three `sky.lst` sets into atlas layers 0..8; exposes `day_set()`/`night_set()`; draws the sun disc and `sunshine.bmp` strip. Flare textures may be discovered, but `flare_texture_present()` is false and the current shader has no flare chain. |
 | `src/sky_transition.rs` | `Triple::NIGHT = 1` (overcast), `Triple::folder()` returns the `sky.lst` folders, documentation updated. |
-| `src/gpu.rs` | installs the `sky_id_day`/`sky_id_night` pair into the transition machine after the sky is created; the celestial status line reports the moon halo/flare chain. |
+| `src/gpu.rs` | installs the `sky_id_day`/`sky_id_night` pair into the transition machine after the sky is created; the celestial status line reports the current disabled flare state rather than claiming a rendered chain. |
 
-### Flare chain in the shader
+### Former flare-chain approximation (disabled in the current branch)
+
+The previous 2026-11-04 viewer build drew a six-sample approximation from the flare textures. The current correctness branch disables that approximation: the native 15-sprite projection, viewport metric, 54-point occlusion and off-screen accumulation path are not recovered, so the shader intentionally does not draw a flare chain. The details below describe that former approximation, not current viewer behaviour.
 
 `celestial()` now draws, per object:
 
@@ -214,3 +216,14 @@ that rate, with a 0.1x–600x multiplier.
   client's.
 * Sky rotation (`0x79a0e0`) is still held at zero because the rate source is
   not identified.
+
+
+## Current branch correction — 2026-12-05
+
+The six-sample flare rendering described above was an earlier viewer approximation,
+not native parity. It is disabled on `audit/original-effects-correctness`:
+`SkyGpu::flare_texture_present()` returns false, the shader has no
+`flare_chain`/ `sunflare_uv` path, and
+`phase5-sky-transition-gpu-check` asserts that the reserved sun-flare lane does
+not alter the image. The native 15-sprite projection, 54-point occlusion,
+off-screen accumulation and band-object pass remain open.

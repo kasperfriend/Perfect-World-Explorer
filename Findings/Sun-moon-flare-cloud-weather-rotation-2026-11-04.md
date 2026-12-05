@@ -582,10 +582,14 @@ The draw also shows the ceiling's own height: `0x799a40` computes
 `[+0x4c8] * cos([+0x4c4])` and subtracts it from the band's vertical offset,
 so the ceiling is placed by a cosine of an authored angle, not by a projection.
 
-Implemented as `sky_gpu::SKY_ROTATION_RATE` / `SKY_ROTATION_TICK_SECONDS`, the
-`SkyFrame::sky_angles` pair, the `skyrot` uniform lane and the `sky_local()`
-shader function. The viewer advances the angles on the logic delta, so the drift
-rate matches a 30 Hz client and does not change with the frame rate.
+Implemented in PR #77 as `sky_gpu::SKY_SPHERE_ROTATION_RATE = 0.018`,
+a two-component `SkyFrame::sphere_angles` value, a separate `sphere_rot`
+uniform lane and `sky_local()`. The renderer advances both native X/Y
+accumulators from the logic delta, independently of the roof texture's
+`SKY_DRIFT_RATE = 0.003` translation. Primary and reflected sky use the same
+frame snapshot; sun, moon and flare overlays keep their unrotated view-ray
+directions. Regression coverage compares 30 Hz and 60 Hz accumulation.
+
 
 ### 8.2 The flare is fifteen screen-space sprites, and the tables are recovered
 
@@ -628,14 +632,16 @@ Two things are still unpinned and are why this is not implemented yet:
   dispatcher over ids `0xc8`..`0x191`, which is why three rounds of reading it
   in isolation produced nonsense operands.
 
-Both are cheap to settle now that `tools/recover-sky-client.py` resyncs a
-window onto the function boundary behind it (the client has no frame pointers,
-so the boundary is a `ret` followed by `int3`/`nop` padding, and the scan looks
-8 KiB back). The viewer keeps its six-ghost chain until
-then rather than shipping a second approximation: the retail flare is fifteen
-atlas cells within ~100 px of the sun with sizes up to 0.45 of a viewport
-dimension, i.e. far larger and far more concentrated than the current chain, and
-the tables above are enough to see that.
+The viewer now draws all fifteen atlas cells with the recovered per-sprite
+size, UV-origin/UV-size and signed axis-offset tables. Each centre is placed at
+`sun_screen + direction * axis_offset[i]` in pixels along the sun-to-screen-centre
+line; the old evenly spaced interpolation has been removed. The exact viewport
+dword used by the native size calculation and the camera-view direction input
+feeding the native vector helper are still not pinned, so the viewer provisionally
+uses viewport height and the screen-centre line. The native 54-point occlusion
+mask and off-screen accumulation/band-object path also remain incomplete and
+must not be described as full flare parity.
+
 
 ### 8.3 Which sky a zone uses - the star question
 
@@ -670,3 +676,15 @@ Tideborn by eye would be a guess dressed up as a recovery, so the viewer does
 not do it yet; what is now known is the exact set inventory, which of them are
 dark night art, and that the config-side ladder only ever produces clear,
 overcast or sunset.
+
+
+## Current viewer status — 2026-12-05
+
+The implementation notes in sections 6.2 and 8.2 describe an earlier viewer
+approximation and a candidate placement model; they are not current rendered
+behaviour. On `audit/original-effects-correctness`, the lens-flare path is
+intentionally disabled: `SkyGpu::flare_texture_present()` returns false and
+the sky shader contains no flare projection/compositing code. The Phase 5 GPU
+check now asserts that the reserved sun-flare lane is inert. The native
+15-sprite projection, exact viewport metric, 54-point occlusion mask,
+off-screen accumulation target and band-object pass remain unimplemented.

@@ -1054,6 +1054,17 @@ impl Manager {
         out
     }
 
+    /// Sum the active owners' world-space camera shake for the host view.
+    /// Each player's offset is already measured against the current camera and
+    /// is advanced by `effect_quads_with_ground` once for the main frame.
+    pub fn camera_shake(&self) -> glam::Vec3 {
+        self.owners
+            .iter()
+            .filter(|owner| matches!(owner.state, State::Live { .. }) && owner.request.active)
+            .filter_map(|owner| owner.player.as_ref())
+            .fold(glam::Vec3::ZERO, |sum, player| sum + player.camera_shake())
+    }
+
     /// Build the animated root for one visible owner, at most one per call, and
     /// record the failure once if it will not build.
     fn build_one_player(&mut self) {
@@ -1949,6 +1960,37 @@ mod tests {
     /// The world's effect placements are installed for the whole map at once, so
     /// the graph is built only for the owners inside the activation radius: one
     /// root per frame, in the same frame the loader admitted it.
+    #[test]
+    fn active_world_owners_contribute_camera_shake() {
+        let source = "MOXTVersion: 37\nDedaultScale: 1\nPlaySpeed: 1\nDefaultAlpha: 1\n\
+            Raytrace: 0\nFadeByDist: 0\nFadeStart: 0\nFadeEnd: 0\n\
+            Vec: 0, 0, 0\nVec: 1, 1, 1\nShakeCam: 1\n\
+            CtrlType: 112\nStartTime: 0\nEndTime: -1\nBufLen: 256\nAmplitude: 1\n\
+            WaveLen: 1\nPersistence: 0.25\nOctaveNum: 5\nGFXELEMENTCOUNT: 0\n";
+        let mut manager = Manager::with_reader(root("gfx/scene/shake.gfx", source));
+        manager
+            .insert(request_path(1, true, "gfx/scene/shake.gfx"))
+            .unwrap();
+        let mut publications = LightPublications::default();
+        manager.update(16, &mut publications); // admit and build the root
+        manager.effect_quads(16, &camera()); // advance its GFX clock and shake
+        let shake = manager.camera_shake();
+        assert!(shake.is_finite());
+        assert_ne!(
+            shake,
+            glam::Vec3::ZERO,
+            "the active owner is within 30 units"
+        );
+
+        // A state/time transition can happen before the render pass releases
+        // the old player. Stale players must not keep shaking the host camera.
+        assert!(manager.set_active(1, false));
+        assert_eq!(manager.camera_shake(), glam::Vec3::ZERO);
+        assert!(manager.set_active(1, true));
+        manager.owners[0].state = State::Failed;
+        assert_eq!(manager.camera_shake(), glam::Vec3::ZERO);
+    }
+
     #[test]
     fn an_active_owner_plays_its_root_and_the_quads_come_out() {
         let mut manager = Manager::with_reader(root("gfx/scene/torch.gfx", &torch_file()));

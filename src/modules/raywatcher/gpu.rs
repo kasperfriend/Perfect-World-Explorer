@@ -479,8 +479,10 @@ pub struct GbufPrepParams {
     pub water_heights: [[f32; 4]; 4],
 }
 
-/// CPU mirror of [`GBUF_PREP_SHADER`]'s plane-and-height water classification
-/// (`0.06` on native water, `0.92` on matte land).
+/// CPU mirror of [`GBUF_PREP_SHADER`]'s tolerance-aware water-plane classification.
+const WATER_BOUNDS_TOLERANCE: f32 = 0.25;
+const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
+
 pub fn classify_surface_roughness(
     normal: glam::Vec3,
     world_pos: glam::Vec3,
@@ -491,11 +493,11 @@ pub fn classify_surface_roughness(
     }
     for w in water.iter().take(16) {
         let [x0, x1, z0, z1] = w.bounds;
-        if world_pos.x >= x0
-            && world_pos.x <= x1
-            && world_pos.z >= z0
-            && world_pos.z <= z1
-            && (world_pos.y - w.height).abs() < 0.15
+        if world_pos.x >= x0 - WATER_BOUNDS_TOLERANCE
+            && world_pos.x <= x1 + WATER_BOUNDS_TOLERANCE
+            && world_pos.z >= z0 - WATER_BOUNDS_TOLERANCE
+            && world_pos.z <= z1 + WATER_BOUNDS_TOLERANCE
+            && (world_pos.y - w.height).abs() <= WATER_HEIGHT_TOLERANCE
         {
             return 0.06;
         }
@@ -554,6 +556,7 @@ struct PrepParams {
 @group(0) @binding(4) var out_norm: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var out_raster: texture_storage_2d<rgba16float, write>;
 
+const WATER_BOUNDS_TOLERANCE: f32 = 0.25;
 const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
 
 fn reconstruct_pos(px: vec2<i32>, z: f32, render: vec2<f32>) -> vec3<f32> {
@@ -659,9 +662,11 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var wi = 0u; wi < water_count; wi = wi + 1u) {
             let bounds = prep.water_planes[wi];
             let height = prep.water_heights[wi / 4u][wi % 4u];
-            if (p.x >= bounds.x && p.x <= bounds.y
-                && p.z >= bounds.z && p.z <= bounds.w
-                && abs(p.y - height) < 0.15)
+            if (p.x >= bounds.x - WATER_BOUNDS_TOLERANCE
+                && p.x <= bounds.y + WATER_BOUNDS_TOLERANCE
+                && p.z >= bounds.z - WATER_BOUNDS_TOLERANCE
+                && p.z <= bounds.w + WATER_BOUNDS_TOLERANCE
+                && abs(p.y - height) <= WATER_HEIGHT_TOLERANCE)
             {
                 roughness = 0.06;
                 // Keep the tagged water normal facing the camera on either side
@@ -6843,14 +6848,22 @@ mod phase_r1_tests {
             GBUF_PREP_SHADER.contains("view_dir.y < 0.0"),
             "the water normal must face the camera from above and below"
         );
+        // Small reconstruction drift at the plane edge must not punch a stripe
+        // through the water. The CPU and WGSL use the same one-world-unit tolerance.
         assert_eq!(
-            classify_surface_roughness(flat_normal, glam::Vec3::new(101.0, 10.0, 0.0), &water),
+            classify_surface_roughness(flat_normal, glam::Vec3::new(100.2, 10.2, 0.0), &water),
+            0.06
+        );
+        assert_eq!(
+            classify_surface_roughness(flat_normal, glam::Vec3::new(100.3, 10.0, 0.0), &water),
             0.92
         );
         assert_eq!(
-            classify_surface_roughness(flat_normal, glam::Vec3::new(0.0, 10.2, 0.0), &water),
+            classify_surface_roughness(flat_normal, glam::Vec3::new(0.0, 10.3, 0.0), &water),
             0.92
         );
+        assert!(GBUF_PREP_SHADER.contains("const WATER_BOUNDS_TOLERANCE: f32 = 0.25;"));
+        assert!(GBUF_PREP_SHADER.contains("const WATER_HEIGHT_TOLERANCE: f32 = 0.25;"));
         assert_eq!(
             classify_surface_roughness(slope_normal, glam::Vec3::new(0.0, 10.0, 0.0), &water),
             0.92
@@ -7492,9 +7505,12 @@ mod shader_optimization_regression_tests {
         assert!(shader.contains("textureSampleLevel(skies,smp,suv,glow,0.)"));
         assert!(shader.contains("p.moon_glow.z>0.5"));
         assert!(shader.contains("textureSampleLevel(skies,smp,halo_uv,glow,0.)"));
-        assert!(shader.contains("flare_chain("));
-        assert!(shader.contains("textureSampleLevel(skies,smp,sunflare_uv,ring,0.)"));
-        assert!(shader.contains("textureSampleLevel(skies,smp,uv,flare,0.)"));
+        // The off-axis lens-flare chain previously orbited with incorrect screen
+        // coordinates. Keep the native sun/moon discs and shine, but do not draw
+        // guessed flare ghosts until their projection and occlusion are recovered.
+        assert!(!shader.contains("flare_chain("));
+        assert!(!shader.contains("sunflare_uv"));
+        assert!(!shader.contains("flare_offset"));
     }
 
     #[test]

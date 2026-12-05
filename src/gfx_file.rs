@@ -944,19 +944,19 @@ pub struct Lightning {
 impl Default for Lightning {
     fn default() -> Self {
         Self {
-            deviation: 0.,
-            step_min: 0.,
-            step_max: 0.,
-            width_start: 0.,
-            width_end: 0.,
+            deviation: 30_f32.to_radians(),
+            step_min: 5.,
+            step_max: 6.,
+            width_start: 0.15,
+            width_end: 0.03,
             alpha_start: 1.,
             alpha_end: 0.,
-            stroke_amplitude: 0.,
+            stroke_amplitude: 0.4,
             max_steps: 1,
-            max_branches: 0,
+            max_branches: 1,
             interval: 100,
-            bolts_per_interval: 1,
-            circles: 1,
+            bolts_per_interval: 3,
+            circles: 3,
         }
     }
 }
@@ -1097,6 +1097,12 @@ pub struct Grid {
     /// One authored corner per cell, row-major and already in element-local
     /// space. Empty only for a grid that writes none, which no corpus file does.
     pub vertices: Vec<Vec3>,
+    /// Version 100+: apply the keypoint scale to the grid's local vertices.
+    pub affected_by_scale: bool,
+    /// Version 100+: build the grid in the camera-facing plane.
+    pub rot_from_view: bool,
+    /// Version 101+: vertical lift used by the per-vertex ground path.
+    pub offset_height: f32,
     pub cell_size: f32,
     pub z_offset: f32,
 }
@@ -1824,19 +1830,21 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
         140 => Spec::Cylinder(cylinder(&lookup)?),
         150 => Spec::Fractal(fractal(&lookup)?),
         151 => Spec::Lightning(Lightning {
-            deviation: lookup.number("Deviation", 0.)?,
-            step_min: lookup.number("StepMin", 0.)?,
-            step_max: lookup.number("StepMax", 0.)?,
-            width_start: lookup.number("WidthStart", 0.)?,
-            width_end: lookup.number("WidthEnd", 0.)?,
+            // A3DGFXLtnBolt's constructor defaults; its text loader overwrites
+            // only values actually present in the record.
+            deviation: lookup.number("Deviation", 30_f32.to_radians())?,
+            step_min: lookup.number("StepMin", 5.)?,
+            step_max: lookup.number("StepMax", 6.)?,
+            width_start: lookup.number("WidthStart", 0.15)?,
+            width_end: lookup.number("WidthEnd", 0.03)?,
             alpha_start: lookup.number("AlphaStart", 1.)?,
             alpha_end: lookup.number("AlphaEnd", 0.)?,
-            stroke_amplitude: lookup.number("StrokeAmp", 0.)?,
+            stroke_amplitude: lookup.number("StrokeAmp", 0.4)?,
             max_steps: clamp_u32(lookup.integer("MaxSteps", 1)?),
-            max_branches: clamp_u32(lookup.integer("MaxBranches", 0)?),
+            max_branches: clamp_u32(lookup.integer("MaxBranches", 1)?),
             interval: clamp_u32(lookup.integer("Interval", 100)?),
-            bolts_per_interval: clamp_u32(lookup.integer("PerBolts", 1)?),
-            circles: clamp_u32(lookup.integer("Circles", 1)?),
+            bolts_per_interval: clamp_u32(lookup.integer("PerBolts", 3)?),
+            circles: clamp_u32(lookup.integer("Circles", 3)?),
         }),
         152 => Spec::Trail(Trail {
             fractal: fractal(&lookup)?,
@@ -1954,7 +1962,7 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             loop_flag: lookup.flag("LoopFlag", true)?,
             play_speed: lookup.number("PlaySpeed", 1.)?,
         }),
-        210 | 211 => Spec::Grid(grid(&lookup)?),
+        210 | 211 => Spec::Grid(grid(&lookup, version)?),
         other => Spec::Unknown { id: other },
     })
 }
@@ -2257,7 +2265,7 @@ fn fractal(lookup: &Lookup) -> Result<Fractal, String> {
     })
 }
 
-fn grid(lookup: &Lookup) -> Result<Grid, String> {
+fn grid(lookup: &Lookup, version: u32) -> Result<Grid, String> {
     let columns = clamp_u32(lookup.integer("wNumber", 0)?);
     let rows = clamp_u32(lookup.integer("hNumber", 0)?);
     if columns == 0 || rows == 0 || columns > 64 || rows > 64 {
@@ -2305,6 +2313,13 @@ fn grid(lookup: &Lookup) -> Result<Grid, String> {
         rows,
         colors,
         vertices,
+        affected_by_scale: version >= 100 && lookup.flag("AffByScl", false)?,
+        rot_from_view: version >= 100 && lookup.flag("RotFromView", false)?,
+        offset_height: if version >= 101 {
+            lookup.number("fOffsetHeight", 0.1)?
+        } else {
+            0.1
+        },
         cell_size: lookup.number("fGridSize", 1.)?,
         z_offset: lookup.number("fZOffset", 0.)?,
     })
@@ -2557,6 +2572,7 @@ const KNOWN_KEYS: &[&str] = &[
     "Alpha",
     "AlphaCmp",
     "AlphaEnd",
+    "AffByScl",
     "AlphaSeg",
     "AlphaStart",
     "Ambient",
@@ -2685,6 +2701,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ZOffset",
     "dwColor",
     "fGridSize",
+    "fOffsetHeight",
     "fZOffset",
     "height",
     "isappend",
@@ -2724,6 +2741,24 @@ mod tests {
         StartTime: 0\r\nKEYPOINTCOUNT: 1\r\nInterpolateMode: 0\r\nTimeSpan: -1\r\n\
         Position: 1, 2, 3\r\nColor: -1\r\nScale: 2\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\n\
         CtrlMethodCount: 0\r\n";
+
+    #[test]
+    fn ltn_bolt_constructor_defaults_match_the_client() {
+        let bolt = Lightning::default();
+        assert!((bolt.deviation - 30_f32.to_radians()).abs() < 1e-6);
+        assert_eq!(bolt.step_min, 5.);
+        assert_eq!(bolt.step_max, 6.);
+        assert_eq!(bolt.width_start, 0.15);
+        assert_eq!(bolt.width_end, 0.03);
+        assert_eq!(bolt.alpha_start, 1.);
+        assert_eq!(bolt.alpha_end, 0.);
+        assert_eq!(bolt.stroke_amplitude, 0.4);
+        assert_eq!(bolt.max_steps, 1);
+        assert_eq!(bolt.max_branches, 1);
+        assert_eq!(bolt.interval, 100);
+        assert_eq!(bolt.bolts_per_interval, 3);
+        assert_eq!(bolt.circles, 3);
+    }
 
     #[test]
     fn version_37_sprite_root_reads_every_shared_and_class_key() {
