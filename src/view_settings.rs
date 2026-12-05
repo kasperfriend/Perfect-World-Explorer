@@ -23,11 +23,31 @@ pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool) 
 
 /// Standalone spatial antialiasing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Antialiasing { #[default] Off, Fxaa }
+pub enum Antialiasing {
+    #[default]
+    Off,
+    Fxaa,
+}
 impl Antialiasing {
-    pub fn label(self) -> &'static str { match self { Self::Off => "Off", Self::Fxaa => "FXAA" } }
-    fn parse(v: &str) -> Option<Self> { match v { "off" => Some(Self::Off), "fxaa" => Some(Self::Fxaa), _ => None } }
-    fn token(self) -> &'static str { match self { Self::Off => "off", Self::Fxaa => "fxaa" } }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fxaa => "FXAA",
+        }
+    }
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "off" => Some(Self::Off),
+            "fxaa" => Some(Self::Fxaa),
+            _ => None,
+        }
+    }
+    fn token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fxaa => "fxaa",
+        }
+    }
 }
 
 /// Which artwork a map surface shows.
@@ -483,8 +503,18 @@ impl ViewSettings {
                 "ambience_enabled" => flag!(s.ambience_enabled),
                 "minimap_range" => number!(s.minimap_range, 100., 600.),
                 "resolution_scale" => number!(s.resolution_scale, 10., 200.),
-                "antialiasing" => { if let Some(x) = Antialiasing::parse(v) { s.antialiasing = x; } }
-                "anisotropy" => { if let Ok(x) = v.parse::<u8>() { if [1,2,4,8,16].contains(&x) { s.anisotropy = x; } } }
+                "antialiasing" => {
+                    if let Some(x) = Antialiasing::parse(v) {
+                        s.antialiasing = x;
+                    }
+                }
+                "anisotropy" => {
+                    if let Ok(x) = v.parse::<u8>() {
+                        if [1, 2, 4, 8, 16].contains(&x) {
+                            s.anisotropy = x;
+                        }
+                    }
+                }
                 "upscaling" => {
                     if let Some(method) = UpscaleMethod::parse(v) {
                         s.upscaling = method;
