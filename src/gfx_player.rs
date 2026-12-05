@@ -5834,7 +5834,7 @@ fn oriented_basis(context: &ElementContext, direction: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Native `A3DParticleSystemEx::Fill_Vert_3D` facing branch
-/// (`A3DParticleSystemEx.cpp:945-960)): the width axis follows the particle's
+/// (`A3DParticleSystemEx.cpp:945-960): the width axis follows the particle's
 /// previous-to-current motion, while the height axis is the cross product of
 /// the camera-to-particle vector and its movement direction. All three inputs
 /// are element-local except the camera, so transform them before mixing.
@@ -9807,7 +9807,7 @@ mod tests {
         let common = Common::default();
         let mut context = spawn_context(&view, &common);
         context.placement = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
-        let mut particle = Particle::default();
+        let particle = Particle::default();
         let mut rng = Rng::new(7);
         let mut state = spawn_simple(&particle, &mut rng, &context);
         state.previous = Vec3::ZERO;
