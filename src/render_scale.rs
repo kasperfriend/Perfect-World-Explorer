@@ -576,6 +576,9 @@ pub struct RenderScale {
     /// Lazily allocated reference SMAA pass chain and lookup textures.
     smaa: Option<crate::smaa_gpu::SmaaGpu>,
     smaa_failed: bool,
+    /// Lazily built Intel CMAA2 compute passes and their bounded work lists.
+    cmaa2: Option<crate::cmaa2_gpu::Cmaa2Gpu>,
+    cmaa2_failed: bool,
     input_extent: (u32, u32),
     output_extent: (u32, u32),
 }
@@ -941,6 +944,8 @@ impl RenderScale {
             fsr1: None,
             smaa: None,
             smaa_failed: false,
+            cmaa2: None,
+            cmaa2_failed: false,
             input_extent: (w, h),
             output_extent: (output_w, output_h),
         }
@@ -961,6 +966,8 @@ impl RenderScale {
         self.fsr1 = None;
         self.smaa = None;
         self.smaa_failed = false;
+        self.cmaa2 = None;
+        self.cmaa2_failed = false;
         self.aa_frame = None;
         self.mlaa_edges = None;
         self.aa_extent = (0, 0);
@@ -1365,6 +1372,13 @@ impl RenderScale {
             }
             if let Some(smaa) = &mut self.smaa {
                 smaa.resize(device, self.output_extent);
+            }
+            if let Some(cmaa2) = &mut self.cmaa2 {
+                if let Err(error) = cmaa2.resize(device, self.output_extent) {
+                    eprintln!("CMAA2 could not resize; using the normal presentation filter: {error}");
+                    self.cmaa2 = None;
+                    self.cmaa2_failed = true;
+                }
             }
         }
     }
