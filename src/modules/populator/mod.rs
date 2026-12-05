@@ -885,6 +885,8 @@ struct Live {
     asset: Rc<ModelAsset>,
     /// Retained bone matrices and hierarchy scratch for this resident's poses.
     pose_scratch: crate::skeleton_pose::Pose,
+    /// Reused GPU-skinned mesh descriptor list; returned after each render pass.
+    mesh_scratch: Vec<PosedMesh>,
     /// Ordinary action index, used when `Playback` cannot schedule the
     /// template's combined action.
     action: Option<usize>,
@@ -980,8 +982,8 @@ impl Live {
                         world,
                         &mut self.pose_scratch,
                     ) {
-                        Ok(()) => match self.asset.gpu_meshes_from_pose(&self.pose_scratch) {
-                            Ok(meshes) => return Ok(meshes),
+                        Ok(()) => match self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch) {
+                            Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
                             Err(error) => {
                                 if self.pose_error.is_none() {
                                     self.pose_error = Some(error);
@@ -998,7 +1000,8 @@ impl Live {
             }
             self.asset
                 .bind_pose_into(world, &mut self.pose_scratch)?;
-            return self.asset.gpu_meshes_from_pose(&self.pose_scratch);
+            self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+            return Ok(std::mem::take(&mut self.mesh_scratch));
         }
         let idle_sample = self.playback.as_ref().and_then(Playback::sample);
         let fallback = self.action.map(|action| {
@@ -1016,8 +1019,8 @@ impl Live {
                 world,
                 &mut self.pose_scratch,
             ) {
-                Ok(()) => match self.asset.gpu_meshes_from_pose(&self.pose_scratch) {
-                    Ok(meshes) => return Ok(meshes),
+                Ok(()) => match self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch) {
+                    Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
                     Err(error) => {
                         if self.pose_error.is_none() {
                             self.pose_error = Some(error);
@@ -1036,7 +1039,8 @@ impl Live {
         }
         self.asset
             .bind_pose_into(world, &mut self.pose_scratch)?;
-        self.asset.gpu_meshes_from_pose(&self.pose_scratch)
+        self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+        Ok(std::mem::take(&mut self.mesh_scratch))
     }
 }
 
@@ -2982,6 +2986,7 @@ impl Populator {
             yaw,
             asset,
             pose_scratch: crate::skeleton_pose::Pose::default(),
+            mesh_scratch: Vec::new(),
             action,
             playback,
             clip,
@@ -4465,6 +4470,7 @@ mod tests {
             yaw: 0.,
             asset: std::sync::Arc::new(asset),
             pose_scratch: crate::skeleton_pose::Pose::default(),
+            mesh_scratch: Vec::new(),
             action: Some(0),
             playback: None,
             clip: Some(Clip {
