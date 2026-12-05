@@ -141,12 +141,15 @@ fn lanczos2(x: f32) -> f32 {
     let source = i.uv * vec2<f32>(size) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(source));
     let frac = source - floor(source);
+    // Widen the Lanczos support with the downsample footprint to suppress
+    // frequencies above the output Nyquist limit instead of merely sharpening.
+    let footprint = max(vec2<f32>(1.0), vec2<f32>(size) * abs(vec2<f32>(dpdx(i.uv).x, dpdy(i.uv).y))));
     var sum = vec4<f32>(0.0);
     var weight_sum = 0.0;
-    for (var y = -1; y <= 2; y = y + 1) {
-        let wy = lanczos2(f32(y) - frac.y);
-        for (var x = -1; x <= 2; x = x + 1) {
-            let weight = lanczos2(f32(x) - frac.x) * wy;
+    for (var y = -4; y <= 4; y = y + 1) {
+        let wy = lanczos2((f32(y) - frac.y) / footprint.y);
+        for (var x = -4; x <= 4; x = x + 1) {
+            let weight = lanczos2((f32(x) - frac.x) / footprint.x) * wy;
             let p = clamp(base + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
             sum += textureLoad(frame, p, 0) * weight;
             weight_sum += weight;
