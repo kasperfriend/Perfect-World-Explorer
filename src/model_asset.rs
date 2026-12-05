@@ -188,10 +188,14 @@ fn hook_world_matrix(hook: &skeleton::Hook, pose: &skeleton_pose::Pose) -> Resul
 /// duplicate their bone matrices for every submesh.
 #[derive(Clone)]
 pub struct GpuSkinPose {
-    pub palette: std::sync::Arc<Vec<Mat4>>,
-    /// Rigid SKI meshes use the direct skeleton blend-array index, not the
-    /// weighted v9 skin-name remap. The compute shader takes this matrix alone.
-    pub rigid: Option<Mat4>,
+    /// Sampled local transforms and immutable hierarchy data are evaluated by
+    /// the GPU before the existing vertex-skinning compute dispatch.
+    pub hierarchy: skeleton_pose::GpuPoseHierarchy,
+    /// Maps SKI joint slots to skeleton blend-array indices. The final entry
+    /// addresses the virtual model matrix, as in the CPU palette.
+    pub remap: std::sync::Arc<Vec<u32>>,
+    /// Rigid meshes index the full skeleton blend array directly.
+    pub rigid_bone: Option<u32>,
 }
 
 pub struct PosedMesh {
@@ -773,25 +777,32 @@ impl ModelAsset {
         meshes.clear();
         meshes.reserve(total);
         for (skin_index, asset) in self.skins.iter().enumerate() {
-            // This also validates every v9 skin-bone name, including on skins
-            // that happen to contain rigid meshes only.
-            let palette =
-                skeleton_pose::cached_palette(pose, &asset.data, &self.skeleton, skin_index)?;
+            let (hierarchy, remap) = skeleton_pose::gpu_hierarchy_for_skin(
+                pose,
+                &asset.data,
+                &self.skeleton,
+                skin_index,
+            )?;
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
-                let rigid = data
+                let rigid_bone = data
                     .rigid_bone
-                    .map(|bone| skeleton_pose::rigid_matrix(pose, bone))
+                    .map(|bone| {
+                        let index = usize::try_from(bone).map_err(|_| "negative rigid bone index")?;
+                        if index > self.skeleton.bones.len() {
+                            return Err("rigid bone index out of range".into());
+                        }
+                        u32::try_from(index).map_err(|_| "skeleton exceeds GPU bone index range".into())
+                    })
                     .transpose()?;
-                if rigid.is_none() {
-                    // Match the CPU path's palette validation: every stored
-                    // joint index must address the remapped palette even when
-                    // its corresponding weight is zero.
+                if rigid_bone.is_none() {
+                    // Validate all four stored indices, including zero-weight
+                    // entries, against the version-specific SKI remap.
                     for vertex in &data.vertices {
                         if !has_nonfinite_weights(vertex)
                             && vertex
                                 .joints
                                 .iter()
-                                .any(|&joint| palette.get(joint as usize).is_none())
+                                .any(|&joint| remap.get(joint as usize).is_none())
                         {
                             return Err("skin palette index out of bounds".into());
                         }
@@ -800,13 +811,11 @@ impl ModelAsset {
                 meshes.push(PosedMesh {
                     skin: skin_index,
                     mesh: mesh_index,
-                    // GPU consumers need only the source SKI stream and palette;
-                    // allocating one dummy CPU vertex per source vertex would
-                    // reintroduce per-frame geometry memory traffic.
                     vertices: Vec::new(),
                     gpu_skin: Some(GpuSkinPose {
-                        palette: palette.clone(),
-                        rigid,
+                        hierarchy: hierarchy.clone(),
+                        remap: remap.clone(),
+                        rigid_bone,
                     }),
                 });
             }
