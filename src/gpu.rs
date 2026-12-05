@@ -9099,7 +9099,13 @@ pub fn run(
     let slider_extent = crate::render_scale::scaled_extent(
         config.width,
         config.height,
-        if settings.upscaling == crate::UpscaleMethod::Off { settings.antialiasing.render_scale(settings.resolution_scale) } else { settings.resolution_scale },
+        if settings.upscaling == crate::UpscaleMethod::Off {
+            settings
+                .antialiasing
+                .render_scale(settings.resolution_scale)
+        } else {
+            settings.resolution_scale
+        },
         max_texture_dimension,
     );
     // The extent the world is actually drawn at. It equals `applied_extent`
