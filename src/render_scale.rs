@@ -411,11 +411,12 @@ impl RenderScale {
                 },
             ],
         });
-        let mlaa_blend_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("MLAA blend pipeline layout"),
-            bind_group_layouts: &[&mlaa_blend_layout],
-            push_constant_ranges: &[],
-        });
+        let mlaa_blend_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("MLAA blend pipeline layout"),
+                bind_group_layouts: &[&mlaa_blend_layout],
+                push_constant_ranges: &[],
+            });
         let mlaa_blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MLAA neighborhood blend WGSL"),
             source: wgpu::ShaderSource::Wgsl(MLAA_BLEND_SHADER.into()),
@@ -503,7 +504,11 @@ impl RenderScale {
         target: &wgpu::TextureView,
         source: &wgpu::TextureView,
     ) {
-        let edge_view = self.mlaa_edges.as_ref().unwrap().create_view(&Default::default());
+        let edge_view = self
+            .mlaa_edges
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
         let edge_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MLAA edge source"),
             layout: &self.layout,
@@ -640,7 +645,11 @@ impl RenderScale {
         let source = self.view();
         if antialiasing == crate::view_settings::Antialiasing::Mlaa {
             self.ensure_mlaa_targets(device);
-            let mlaa_view = self.mlaa_frame.as_ref().unwrap().create_view(&Default::default());
+            let mlaa_view = self
+                .mlaa_frame
+                .as_ref()
+                .unwrap()
+                .create_view(&Default::default());
             if upscaling == crate::UpscaleMethod::Fsr1
                 && crate::fsr1_eligible(self.input_extent, self.output_extent)
             {
@@ -697,7 +706,11 @@ impl RenderScale {
                 }
                 queue.submit(Some(encoder.finish()));
             }
-            let scaled_view = self.mlaa_frame.as_ref().unwrap().create_view(&Default::default());
+            let scaled_view = self
+                .mlaa_frame
+                .as_ref()
+                .unwrap()
+                .create_view(&Default::default());
             self.mlaa_present(device, queue, target, &scaled_view);
             return;
         }
@@ -750,11 +763,13 @@ impl RenderScale {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(if antialiasing == crate::view_settings::Antialiasing::Fxaa {
-                &self.fxaa_pipeline
-            } else {
-                &self.pipeline
-            });
+            pass.set_pipeline(
+                if antialiasing == crate::view_settings::Antialiasing::Fxaa {
+                    &self.fxaa_pipeline
+                } else {
+                    &self.pipeline
+                },
+            );
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -764,7 +779,10 @@ impl RenderScale {
 
 #[cfg(test)]
 mod tests {
-    use super::{mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER};
+    use super::{
+        mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER,
+        MLAA_EDGE_SHADER,
+    };
 
     #[test]
     fn mlaa_shaders_parse_and_validate() {
