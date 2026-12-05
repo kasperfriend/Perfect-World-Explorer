@@ -3362,16 +3362,17 @@ impl Populator {
                     && (live.rt_verts.is_empty()
                         || (time_advanced && pose_due(frame_index, live.spawn, 4)))
                 {
-                    if live.pose().is_ok() {
+                    if let Ok(meshes) = live.pose() {
                         live.rt_verts.clear();
-                        if let Ok(meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
+                        if let Ok(rt_meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
                             extract_actor_rt_verts(
                                 &live.asset,
-                                &meshes,
+                                &rt_meshes,
                                 &mut live.rt_verts,
                                 POPULATOR_RT_TRIS_PER_ACTOR,
                             );
                         }
+                        live.mesh_scratch = meshes;
                     }
                 }
                 continue;
@@ -3422,16 +3423,15 @@ impl Populator {
             let unchanged = live.uploaded_stamp.is_some() && live.uploaded_stamp == live.pose_stamp;
             match (live.draw.take(), self.posed_scratch[index].take()) {
                 (Some(draw), Some(meshes)) if unchanged => {
-                    drop(meshes);
                     match draw.update_constants(queue, asset.as_ref(), frame) {
                         Ok(()) => live.draw = Some(draw),
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (Some(mut draw), Some(meshes)) => {
-                    // Topology is fixed for a retained rig, so this skips
-                    // `model_draw::prepare`'s per-frame re-validation and
-                    // converts the pose straight into the vertex buffer.
+                    // The retained source mesh and palette are updated by the
+                    // GPU skinning pass; CPU vertex deformation is not repeated.
                     match draw.update_posed_gpu(queue, encoder, asset.as_ref(), &meshes, frame) {
                         Ok(()) => {
                             live.uploaded_stamp = live.pose_stamp;
@@ -3439,6 +3439,7 @@ impl Populator {
                         }
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (Some(draw), None) => {
                     // Posed by an earlier pass of this frame: only this pass's
@@ -3469,6 +3470,7 @@ impl Populator {
                         }
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (None, None) => {}
             }
