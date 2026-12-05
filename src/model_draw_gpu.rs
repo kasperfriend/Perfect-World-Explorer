@@ -975,6 +975,7 @@ impl Draw {
                 gpu.mesh.update_staged(upload, scratch)?;
             }
         }
+        self.write_uniforms_staged(upload, slot, &constants)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -1062,7 +1063,6 @@ impl Draw {
                 gpu.mesh.update(queue, scratch)?;
             }
         }
-        self.write_uniforms_staged(upload, slot, &constants)?;
         self.write_uniforms(queue, slot, &constants)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
