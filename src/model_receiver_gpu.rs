@@ -347,10 +347,28 @@ impl Mesh {
     ) -> Result<Self, String> {
         let rigid = pose.rigid.is_some();
         let palette_count = if rigid { 1 } else { pose.palette.len() };
+        let initial_params = SkinParams {
+            vertex_count: source.vertices.len() as u32,
+            palette_count: palette_count as u32,
+            rigid: u32::from(rigid),
+            fog: 0.0,
+            rigid_matrix: pose
+                .rigid
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .to_cols_array_2d(),
+        };
+        let params_size = std::mem::size_of::<SkinParams>() as u64;
+        let params_stride = aligned_uniform_stride(
+            params_size,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
+        let mut params_bytes = vec![0u8; params_stride as usize];
+        params_bytes[..params_size as usize]
+            .copy_from_slice(bytemuck::bytes_of(&initial_params));
         let params_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("GPU model skin dispatch constants"),
-                contents: bytemuck::bytes_of(&initial_params),
+                contents: &params_bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
@@ -377,6 +395,66 @@ impl Mesh {
         params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
         params_offset: u64,
     ) -> Result<Self, String> {
+        if source.vertices.is_empty()
+            || indices.is_empty()
+            || indices.len() % 3 != 0
+            || indices.iter().any(|&i| i as usize >= source.vertices.len())
+        {
+            return Err("invalid GPU-skinned model triangle data".into());
+        }
+        let rigid = pose.rigid.is_some();
+        let palette_count = if rigid { 1 } else { pose.palette.len() };
+        if palette_count == 0
+            || palette_count != palette.palette_count
+            || rigid != palette.rigid
+            || (!rigid && pose.palette.iter().any(|matrix| !matrix.is_finite()))
+            || (rigid && pose.rigid.is_none_or(|matrix| !matrix.is_finite()))
+        {
+            return Err("GPU skinning palette does not match the retained SKI".into());
+        }
+        let mut input = Vec::with_capacity(source.vertices.len());
+        for vertex in &source.vertices {
+            if !vertex
+                .position
+                .iter()
+                .chain(vertex.normal.iter())
+                .chain(vertex.uv.iter())
+                .all(|value| value.is_finite())
+            {
+                return Err("nonfinite GPU skin source vertex".into());
+            }
+            if !rigid
+                && !crate::model_asset::has_nonfinite_weights(vertex)
+                && vertex
+                    .joints
+                    .iter()
+                    .any(|&joint| joint as usize >= palette_count)
+            {
+                return Err("skin palette index out of bounds".into());
+            }
+            input.push(SkinSourceVertex {
+                position: [
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    1.0,
+                ],
+                normal: [vertex.normal[0], vertex.normal[1], vertex.normal[2], 0.0],
+                uv: [vertex.uv[0], vertex.uv[1], 0.0, 0.0],
+                joints: vertex.joints.map(u32::from),
+                // Retail uses only the first three stored weights; the fourth
+                // is computed as 1-w0-w1-w2 in the shader.
+                weights: [vertex.weights[0], vertex.weights[1], vertex.weights[2], 0.0],
+            });
+        }
+        let params_size = std::mem::size_of::<SkinParams>() as u64;
+        let params_end = params_offset
+            .checked_add(params_size)
+            .ok_or("GPU model skin parameter offset overflow")?;
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        if params_offset % alignment != 0 || params_end > params_buffer.size() {
+            return Err("GPU model skin parameter arena range/alignment is invalid".into());
+        }
         let source_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("immutable source vertices for GPU model skinning"),
@@ -404,14 +482,6 @@ impl Mesh {
             }),
             crate::mem_stats::Category::Other,
         );
-        let params_end = params_offset
-            .checked_add(std::mem::size_of::<SkinParams>() as u64)
-            .ok_or("GPU model skin parameter offset overflow")?;
-        if params_offset % u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1) != 0
-            || params_end > params_buffer.size()
-        {
-            return Err("GPU model skin parameter arena range/alignment is invalid".into());
-        }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("retained GPU model skinning resources"),
             layout,
@@ -433,9 +503,7 @@ impl Mesh {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &params_buffer,
                         offset: params_offset,
-                        size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<SkinParams>() as u64
-                        ),
+                        size: std::num::NonZeroU64::new(params_size),
                     }),
                 },
             ],
