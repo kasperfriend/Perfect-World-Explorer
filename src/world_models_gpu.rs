@@ -1075,7 +1075,7 @@ impl World {
             })
             .collect();
         for slot in &mut slots {
-            if let Ok(transform) = slot.transform {
+            if let Some(transform) = slot.transform.as_ref().ok().copied() {
                 let determinant = transform.determinant();
                 if determinant.is_finite() && determinant.abs() >= 1.0e-8 {
                     let inverse = transform.inverse();
@@ -2713,7 +2713,6 @@ impl World {
                 };
                 instance_transforms.clear();
                 let mut valid = true;
-                let base_transpose = base_transform.transpose();
                 for &(_, _, _, index) in batch {
                     let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
                         valid = false;
@@ -2726,7 +2725,16 @@ impl World {
                             valid = false;
                             break;
                         };
-                        (transform * base_inverse, target_normal * base_transpose)
+                        let Some(pair) = relative_instance_transforms(
+                            transform,
+                            target_normal,
+                            base_transform,
+                            base_inverse,
+                        ) else {
+                            valid = false;
+                            break;
+                        };
+                        pair
                     };
                     if !relative.is_finite() || !normal.is_finite() {
                         valid = false;
