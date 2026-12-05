@@ -2439,7 +2439,7 @@ impl World {
                 // Main-view culling may defer a model that a mirror/refraction
                 // view can still see. Its playback clock has already advanced;
                 // evaluate the current sample only when this view submits it.
-                let sample = instance.playback.as_ref().ok().and_then(Playback::sample);
+                let sample = instance.playback.as_ref().ok().and_then(crate::model_playback::Playback::sample);
                 let (mut pose, mut meshes) = match slot.posed.take() {
                     Some(Ok(previous)) => (previous.pose, previous.meshes),
                     _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
