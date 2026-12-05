@@ -592,6 +592,46 @@ mod tests {
     }
 
     #[test]
+    fn gpu_pose_inputs_reproduce_cpu_hierarchy_and_v9_remapping() {
+        let skeleton = skeleton();
+        let tracks = [track(1, 5.), track(0, 3.)];
+        let model = Mat4::from_translation(Vec3::X * 10.);
+        let mut cpu = Pose::default();
+        let mut gpu = Pose::default();
+        evaluate_into(&skeleton, &tracks, 0.0, model, &mut cpu).unwrap();
+        evaluate_gpu_into(&skeleton, &tracks, 0.0, model, &mut gpu).unwrap();
+
+        assert_eq!(gpu.local_matrices(), cpu.local_matrices());
+        assert!(cpu.has_cpu_composed_matrices());
+        assert!(!gpu.has_cpu_composed_matrices());
+
+        let skin = Skin {
+            version: 9,
+            bones: vec!["root".into(), "child".into()],
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+        };
+        let (hierarchy, remap) =
+            gpu_hierarchy_for_skin(&gpu, &skin, &skeleton, 0).unwrap();
+        assert_eq!(hierarchy.parents.as_slice(), &[1, -1]);
+        assert_eq!(remap.as_slice(), &[1, 0, 2]);
+        assert_eq!(hierarchy.model, model);
+
+        // This is the same parent-chain multiplication performed by POSE_WGSL.
+        for bone in 0..skeleton.bones.len() {
+            let mut accumulated = hierarchy.local[bone];
+            let mut parent = hierarchy.parents[bone];
+            while parent >= 0 {
+                accumulated = hierarchy.local[parent as usize] * accumulated;
+                parent = hierarchy.parents[parent as usize];
+            }
+            let evaluated = (hierarchy.model * accumulated) * hierarchy.inverse_bind[bone];
+            assert_eq!(evaluated, cpu.skin[bone]);
+        }
+    }
+
+    #[test]
     fn joint_to_bone_remapping_parent_order_and_inverse_bind_are_independent() {
         let s = skeleton();
         let pose = evaluate(
