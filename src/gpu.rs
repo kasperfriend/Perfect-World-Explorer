@@ -9043,6 +9043,24 @@ pub fn run(
         adapter.get_info().device_type == wgpu::DeviceType::Cpu,
     );
     let sdk_report = crate::probe_sdk(&settings.upscale_sdk_dir);
+    let native_aa_provider = match settings.antialiasing {
+        crate::view_settings::Antialiasing::Dlaa => Some(crate::UpscaleMethod::Dlss),
+        crate::view_settings::Antialiasing::Fsr3NativeAa => Some(crate::UpscaleMethod::Fsr3),
+        crate::view_settings::Antialiasing::Fsr4NativeAa => Some(crate::UpscaleMethod::Fsr4),
+        crate::view_settings::Antialiasing::XessNativeAa => Some(crate::UpscaleMethod::Xess),
+        _ => None,
+    };
+    if let Some(provider) = native_aa_provider {
+        if settings.upscaling != provider
+            || !crate::support(provider, &gpu_facts, &sdk_report).is_available()
+            || !crate::quality_available(provider, crate::UpscaleQuality::NativeAa)
+        {
+            settings.antialiasing = crate::view_settings::Antialiasing::Off;
+            settings.upscaling = crate::UpscaleMethod::Off;
+        } else {
+            settings.upscale_quality = crate::UpscaleQuality::NativeAa;
+        }
+    }
     // The axial card rule is read by the player, not by this loop, so it has to
     // be published before the first effect is built as well as on every change.
     crate::gfx_player::set_shaft_mode(settings.effect_shaft);
