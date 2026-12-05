@@ -143,7 +143,7 @@ fn lanczos2(x: f32) -> f32 {
     let frac = source - floor(source);
     // Widen the Lanczos support with the downsample footprint to suppress
     // frequencies above the output Nyquist limit instead of merely sharpening.
-    let footprint = max(vec2<f32>(1.0), vec2<f32>(size) * abs(vec2<f32>(dpdx(i.uv).x, dpdy(i.uv).y))));
+    let footprint = max(vec2<f32>(1.0), vec2<f32>(size) * abs(vec2<f32>(dpdx(i.uv).x, dpdy(i.uv).y)));
     var sum = vec4<f32>(0.0);
     var weight_sum = 0.0;
     for (var y = -4; y <= 4; y = y + 1) {
