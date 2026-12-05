@@ -257,6 +257,7 @@ struct TaaParams {
     jitter_delta: vec2<f32>,
     history_weight: f32,
     _pad2: f32,
+    _pad3: vec2<u32>,
 };
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -512,6 +513,7 @@ struct TaaParams {
     jitter_delta: [f32; 2],
     history_weight: f32,
     pad2: f32,
+    tail_pad: [u32; 2],
 }
 
 /// Offscreen world target plus the fullscreen bilinear upscale pipeline.
@@ -1032,6 +1034,7 @@ impl RenderScale {
             ],
             history_weight: 0.90,
             pad2: 0.0,
+            tail_pad: [0; 2],
         };
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
 
