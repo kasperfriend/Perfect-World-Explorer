@@ -191,12 +191,21 @@ fn pose_params(pose: &crate::model_asset::GpuSkinPose) -> Result<PoseParams, Str
         || pose.remap.is_empty()
         || !hierarchy.model.is_finite()
         || hierarchy.local.iter().any(|matrix| !matrix.is_finite())
-        || hierarchy.inverse_bind.iter().any(|matrix| !matrix.is_finite())
-        || hierarchy.parents.iter().enumerate().any(|(index, &parent)| {
-            parent < -1 || parent >= bone_count as i32 || parent == index as i32
-        })
+        || hierarchy
+            .inverse_bind
+            .iter()
+            .any(|matrix| !matrix.is_finite())
+        || hierarchy
+            .parents
+            .iter()
+            .enumerate()
+            .any(|(index, &parent)| {
+                parent < -1 || parent >= bone_count as i32 || parent == index as i32
+            })
         || pose.remap.iter().any(|&index| index as usize > bone_count)
-        || pose.rigid_bone.is_some_and(|bone| bone as usize > bone_count)
+        || pose
+            .rigid_bone
+            .is_some_and(|bone| bone as usize > bone_count)
     {
         return Err("GPU pose hierarchy is invalid or does not match its skeleton".into());
     }
@@ -277,13 +286,23 @@ fn create_skin_palette_buffer(
     let params = pose_params(pose)?;
     let bone_count = pose.hierarchy.local.len();
     let palette_count = pose.remap.len();
-    let mut local_data: Vec<_> = pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let mut local_data: Vec<_> = pose
+        .hierarchy
+        .local
+        .iter()
+        .map(|matrix| matrix.to_cols_array_2d())
+        .collect();
     let parent_data = if pose.hierarchy.parents.is_empty() {
         vec![-1]
     } else {
         pose.hierarchy.parents.as_ref().clone()
     };
-    let mut inverse_data: Vec<_> = pose.hierarchy.inverse_bind.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let mut inverse_data: Vec<_> = pose
+        .hierarchy
+        .inverse_bind
+        .iter()
+        .map(|matrix| matrix.to_cols_array_2d())
+        .collect();
     if local_data.is_empty() {
         local_data.push(glam::Mat4::IDENTITY.to_cols_array_2d());
     }
@@ -343,11 +362,26 @@ fn create_skin_palette_buffer(
         label: Some("GPU model skeleton hierarchy resources"),
         layout: pose_layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: local.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: parents.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: inverse_bind.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: pose_params.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: local.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: parents.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: inverse_bind.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: pose_params.as_entire_binding(),
+            },
         ],
     });
     Ok(std::sync::Arc::new(SkinPaletteBuffer {
@@ -483,7 +517,10 @@ impl Mesh {
             || pose.hierarchy.local.len() != palette.bone_count
             || pose.hierarchy.parents.len() != palette.bone_count
             || pose.hierarchy.inverse_bind.len() != palette.bone_count
-            || rigid && pose.rigid_bone.is_some_and(|bone| bone as usize > palette.bone_count)
+            || rigid
+                && pose
+                    .rigid_bone
+                    .is_some_and(|bone| bone as usize > palette.bone_count)
         {
             return Err("GPU skinning hierarchy does not match the retained SKI".into());
         }
@@ -1056,31 +1093,51 @@ impl Receiver {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -1234,7 +1291,14 @@ impl Receiver {
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Mesh, String> {
-        Mesh::new_skinned(device, &self.skin_layout, &self.pose_layout, source, indices, pose)
+        Mesh::new_skinned(
+            device,
+            &self.skin_layout,
+            &self.pose_layout,
+            source,
+            indices,
+            pose,
+        )
     }
 
     pub fn create_skin_palette(
@@ -1284,18 +1348,29 @@ impl Receiver {
         mesh: &Mesh,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<(), String> {
-        let skin = mesh.skin.as_ref().ok_or("GPU skin palette update used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin palette update used with a CPU mesh")?;
         if pose.remap.len() != skin.palette.palette_count
             || pose.hierarchy.local.len() != skin.palette.bone_count
             || pose.rigid_bone.is_some() != skin.rigid
         {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin.palette.local_scratch.lock()
+        let mut scratch = skin
+            .palette
+            .local_scratch
+            .lock()
             .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
         if !pose.hierarchy.local.is_empty() {
             scratch.clear();
-            scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+            scratch.extend(
+                pose.hierarchy
+                    .local
+                    .iter()
+                    .map(|matrix| matrix.to_cols_array_2d()),
+            );
             upload.write(&skin.palette.local, bytemuck::cast_slice(&scratch))?;
         }
         let params = pose_params(pose)?;
@@ -1383,7 +1458,10 @@ impl Receiver {
         pass: &mut wgpu::ComputePass<'a>,
         mesh: &'a Mesh,
     ) -> Result<(), String> {
-        let skin = mesh.skin.as_ref().ok_or("GPU pose dispatch used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU pose dispatch used with a CPU mesh")?;
         pass.set_bind_group(0, &skin.palette.pose_bind, &[]);
         pass.dispatch_workgroups((skin.palette.bone_count as u32 + 1).div_ceil(64), 1, 1);
         Ok(())
