@@ -834,9 +834,10 @@ impl TexturePool {
 
 pub struct World {
     assets: Assets,
-    /// Authored local-space bounds for static assets; animated rigs retain the
-    /// conservative legacy sphere because their bind bounds do not cover motion.
-    asset_bounds: Vec<Option<([f32; 3], f32)>>,
+    /// Static placements' world-space bounds, computed once when the world loads.
+    /// Animated rigs retain the conservative legacy sphere because bind bounds
+    /// do not cover motion.
+    static_world_bounds: Vec<Option<([f32; 3], f32)>>,
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -1068,7 +1069,13 @@ impl World {
             })
             .collect();
         let hooked_pose_slots = vec![false; slots.len()];
-        let asset_bounds = assets.assets.iter().map(|asset| model_local_sphere(asset)).collect();
+        let asset_bounds: Vec<_> = assets.assets.iter().map(model_local_sphere).collect();
+        let static_world_bounds = assets.instances.iter().zip(&slots).map(|(instance, slot)| {
+            if instance.playback.is_ok() { return None; }
+            let (center, radius) = asset_bounds.get(instance.asset).copied().flatten()?;
+            let transform = *slot.transform.as_ref().ok()?;
+            transform_sphere(transform, center, radius)
+        }).collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1080,7 +1087,7 @@ impl World {
         });
         Ok(Self {
             assets,
-            asset_bounds,
+            static_world_bounds,
             keep_unbounded: false,
             slots,
             read: Box::new(read),
@@ -2472,7 +2479,7 @@ impl World {
         };
         let Self {
             assets,
-            asset_bounds,
+            static_world_bounds,
             slots,
             read,
             textures,
@@ -2542,19 +2549,7 @@ impl World {
                     // actual asset bounds instead of the old 128-unit catch-all.
                     // Animated rigs keep the conservative sphere: bind-pose bounds
                     // cannot safely reject an animation's extended limbs or hooks.
-                    let precise = if instance.playback.is_err() {
-                        asset_bounds
-                            .get(instance.asset)
-                            .and_then(|bounds| *bounds)
-                            .and_then(|(center, radius)| {
-                                slot.transform
-                                    .as_ref()
-                                    .ok()
-                                    .and_then(|transform| transform_sphere(*transform, center, radius))
-                            })
-                    } else {
-                        None
-                    };
+                    let precise = static_world_bounds.get(index).copied().flatten();
                     precise.map_or_else(
                         || sphere_in_frustum(&planes, instance.placement.position, 128.0),
                         |(center, radius)| sphere_in_frustum(&planes, center, radius),
@@ -3178,14 +3173,9 @@ fn model_local_sphere(asset: &crate::model_asset::ModelAsset) -> Option<([f32; 3
         return None;
     }
     let center = (min + max) * 0.5;
-    let mut radius_squared = 0.0f32;
-    for vertex in asset.skins.iter().flat_map(|skin| &skin.data.meshes).flat_map(|mesh| &mesh.vertices) {
-        let point = glam::Vec3::from_array(vertex.position);
-        if point.is_finite() {
-            radius_squared = radius_squared.max(point.distance_squared(center));
-        }
-    }
-    let radius = radius_squared.sqrt();
+    // The AABB's half-diagonal encloses every finite vertex. It is slightly
+    // looser than a minimum enclosing sphere, but needs only one vertex pass.
+    let radius = (max - center).length();
     (center.is_finite() && radius.is_finite()).then_some((center.to_array(), radius))
 }
 
