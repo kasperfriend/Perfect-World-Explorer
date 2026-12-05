@@ -1192,6 +1192,16 @@ impl Draw {
             return;
         }
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
+        if self.opaque_instanced_count == count {
+            if let Some(bundle) = self
+                .opaque_instanced_bundles
+                .as_ref()
+                .and_then(|bundles| bundles.get(slot))
+            {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
+        }
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else { continue };
