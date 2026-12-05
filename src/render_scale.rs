@@ -1754,7 +1754,7 @@ mod tests {
 
     #[test]
     fn taa_uniform_layout_and_halton_jitter_are_stable() {
-        assert_eq!(std::mem::size_of::<TaaParams>(), 160);
+        assert_eq!(std::mem::size_of::<TaaParams>(), 176);
         for sample in 1..=8 {
             let x = halton(sample, 2);
             let y = halton(sample, 3);
