@@ -208,6 +208,16 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
 }
+fn catmull_rom_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
+    );
+}
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(frame));
     let p = clamp_pixel(vec2<i32>(i.pos.xy), size);
@@ -280,9 +290,24 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     let output_extent = vec2<f32>(output_size);
     let render_size = vec2<f32>(size);
     let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / output_extent;
-    let render_pixel = clamp_pixel(vec2<i32>(uv * render_size), size);
-    let current = textureSampleLevel(frame, samp, uv, 0.0);
-    let p = render_pixel;
+    let render_position = uv * render_size - vec2<f32>(0.5);
+    let base_pixel = vec2<i32>(floor(render_position));
+    let fraction = fract(render_position);
+    let weights_x = catmull_rom_weights(fraction.x);
+    let weights_y = catmull_rom_weights(fraction.y);
+    let p = clamp_pixel(vec2<i32>(round(render_position)), size);
+    var reconstructed = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var oy = -1; oy <= 2; oy = oy + 1) {
+        for (var ox = -1; ox <= 2; ox = ox + 1) {
+            let sample_weight = weights_x[u32(ox + 1)] * weights_y[u32(oy + 1)];
+            let sample_pixel = clamp_pixel(base_pixel + vec2<i32>(ox, oy), size);
+            reconstructed += textureLoad(frame, sample_pixel, 0).rgb * sample_weight;
+            weight_sum += sample_weight;
+        }
+    }
+    let current_alpha = textureSampleLevel(frame, samp, uv, 0.0).a;
+    let current = vec4<f32>(reconstructed / max(weight_sum, 1e-5), current_alpha);
     let depth = textureLoad(scene_depth, p, 0);
     let covered = textureLoad(object_coverage, p, 0).r;
 
