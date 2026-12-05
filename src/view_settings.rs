@@ -21,7 +21,7 @@ pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool) 
     })
 }
 
-/// Standalone spatial antialiasing.
+/// Antialiasing selection; vendor-native modes delegate to their temporal upscaler.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Antialiasing {
     #[default]
@@ -1704,7 +1704,9 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             ("fsr4_native_aa", Antialiasing::Fsr4NativeAa),
             ("xess_native_aa", Antialiasing::XessNativeAa),
         ] {
-            assert_eq!(ViewSettings::decode(&format!("antialiasing={token}")).antialiasing, mode);
+            let decoded = ViewSettings::decode(&format!("antialiasing={token}"));
+            assert_eq!(decoded.antialiasing, mode);
+            assert_eq!(ViewSettings::decode(&decoded.encode()).antialiasing, mode);
         }
         assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
         assert!(Antialiasing::Taa.is_fixed_scale());
