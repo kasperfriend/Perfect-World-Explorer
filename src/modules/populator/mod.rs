@@ -2050,8 +2050,7 @@ impl MotionProbe {
 /// noise does not read as movement. A frozen animation repeats it exactly.
 fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let step = (pose.skin.len() / 16).max(1);
-    for matrix in pose.skin.iter().step_by(step).take(16) {
+    for matrix in &pose.skin {
         for value in matrix.to_cols_array() {
             hash ^= (value * 100.0) as i64 as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
