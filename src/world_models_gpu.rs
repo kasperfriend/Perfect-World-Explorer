@@ -3076,7 +3076,29 @@ fn refresh_cached_point_light(
     grid: &StaticGrid,
     night: f32,
 ) -> Option<CachedPointLight> {
-    let point = refresh_cached_point_light(slot, position, grid, night);
+    let point_position = position.map(f32::to_bits);
+    let grid_revision = grid.revision();
+    let night_bits = night.to_bits();
+    let point = if slot.light_cache_valid
+        && slot.light_cache_revision == grid_revision
+        && slot.light_cache_night == night_bits
+        && slot.light_cache_position == point_position
+    {
+        slot.light_cache
+    } else {
+        let point = grid.query(position, night).map(|point| CachedPointLight {
+            ambient: point.ambient,
+            diffuse: point.diffuse,
+            position: point.position,
+            attenuation: point.stored_attenuation,
+        });
+        slot.light_cache_valid = true;
+        slot.light_cache_revision = grid_revision;
+        slot.light_cache_night = night_bits;
+        slot.light_cache_position = point_position;
+        slot.light_cache = point;
+        point
+    };
     point
 }
 
@@ -3113,29 +3135,7 @@ fn draw_one(
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let point_position = position.map(f32::to_bits);
-    let grid_revision = grid.revision();
-    let night_bits = night.to_bits();
-    let point = if slot.light_cache_valid
-        && slot.light_cache_revision == grid_revision
-        && slot.light_cache_night == night_bits
-        && slot.light_cache_position == point_position
-    {
-        slot.light_cache
-    } else {
-        let point = grid.query(position, night).map(|point| CachedPointLight {
-            ambient: point.ambient,
-            diffuse: point.diffuse,
-            position: point.position,
-            attenuation: point.stored_attenuation,
-        });
-        slot.light_cache_valid = true;
-        slot.light_cache_revision = grid_revision;
-        slot.light_cache_night = night_bits;
-        slot.light_cache_position = point_position;
-        slot.light_cache = point;
-        point
-    };
+    let point = refresh_cached_point_light(slot, position, grid, night);
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
