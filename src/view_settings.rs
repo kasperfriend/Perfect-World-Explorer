@@ -1666,6 +1666,11 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(s.anisotropy, 8);
         assert_eq!(ViewSettings::decode(&s.encode()), s);
         assert_eq!(ViewSettings::decode("antialiasing=fxaa").antialiasing, Antialiasing::Fxaa);
+        assert_eq!(ViewSettings::decode("antialiasing=ssaa2x").antialiasing, Antialiasing::Ssaa2x);
+        assert_eq!(ViewSettings::decode("antialiasing=ssaa4x").antialiasing, Antialiasing::Ssaa4x);
+        assert!((Antialiasing::Ssaa2x.render_scale(100.0) - 141.4).abs() < 0.01);
+        assert_eq!(Antialiasing::Ssaa4x.render_scale(100.0), 200.0);
+        assert!(Antialiasing::Ssaa4x.is_supersampling());
         assert_eq!(
             ViewSettings::decode("antialiasing=unknown").antialiasing,
             Antialiasing::Off
