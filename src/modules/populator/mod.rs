@@ -2151,18 +2151,14 @@ impl Populator {
         }
         let r2 = POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS;
         self.rt_nearby_scratch.clear();
-        self.rt_nearby_scratch.extend(
-            self.live
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, live)| {
-                    if live.failure.is_some() || live.rt_verts.is_empty() {
-                        return None;
-                    }
-                    let d2 = (live.position - eye).length_squared();
-                    (d2 <= r2).then_some((d2, idx))
-                }),
-        );
+        self.rt_nearby_scratch
+            .extend(self.live.iter().enumerate().filter_map(|(idx, live)| {
+                if live.failure.is_some() || live.rt_verts.is_empty() {
+                    return None;
+                }
+                let d2 = (live.position - eye).length_squared();
+                (d2 <= r2).then_some((d2, idx))
+            }));
         self.rt_nearby_scratch
             .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut remaining_verts = max_tris.saturating_mul(3);
