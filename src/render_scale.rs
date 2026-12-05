@@ -39,6 +39,17 @@ pub fn scaled_extent(w: u32, h: u32, percent: f32, max_dimension: u32) -> (u32, 
     (scale(w), scale(h))
 }
 
+fn halton(mut index: u64, base: u64) -> f32 {
+    let mut fraction = 1.0f32 / base as f32;
+    let mut value = 0.0f32;
+    while index > 0 {
+        value += (index % base) as f32 * fraction;
+        index /= base;
+        fraction /= base as f32;
+    }
+    value
+}
+
 /// LOD (mip) bias for the world pass, stored as `f32` bits (`0` = no bias).
 ///
 /// The world atlases are mipmapped, so an upscaled frame would otherwise pick
@@ -76,6 +87,244 @@ pub fn mip_gradient_scale() -> f32 {
     mip_bias().exp2()
 }
 
+const FXAA_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+ var o: VOut; let x=f32((id<<1u)&2u); let y=f32(id&2u);
+ o.pos=vec4<f32>(x*2.0-1.0,1.0-y*2.0,0.0,1.0); o.uv=vec2<f32>(x,y); return o;
+}
+fn luma(c:vec3<f32>)->f32{return dot(c,vec3<f32>(0.299,0.587,0.114));}
+@fragment fn fs(i:VOut)->@location(0) vec4<f32>{
+ let t=1.0/vec2<f32>(textureDimensions(frame));
+ let m=textureSample(frame,samp,i.uv).rgb;
+ let nw=textureSample(frame,samp,i.uv+vec2<f32>(-1.0,-1.0)*t).rgb;
+ let ne=textureSample(frame,samp,i.uv+vec2<f32>(1.0,-1.0)*t).rgb;
+ let sw=textureSample(frame,samp,i.uv+vec2<f32>(-1.0,1.0)*t).rgb;
+ let se=textureSample(frame,samp,i.uv+vec2<f32>(1.0,1.0)*t).rgb;
+ let lm=luma(m); let lnw=luma(nw); let lne=luma(ne); let lsw=luma(sw); let lse=luma(se);
+ let lo=min(lm,min(min(lnw,lne),min(lsw,lse))); let hi=max(lm,max(max(lnw,lne),max(lsw,lse)));
+ var d=vec2<f32>(-((lnw+lne)-(lsw+lse)),(lnw+lsw)-(lne+lse));
+ let reduce=max((lnw+lne+lsw+lse)*0.03125,0.0078125);
+ d=clamp(d/(min(abs(d.x),abs(d.y))+reduce),vec2<f32>(-8.0),vec2<f32>(8.0))*t;
+ let a=0.5*(textureSample(frame,samp,i.uv+d*(1.0/3.0-0.5)).rgb+textureSample(frame,samp,i.uv+d*(2.0/3.0-0.5)).rgb);
+ let b=a*0.5+0.25*(textureSample(frame,samp,i.uv+d*-0.5).rgb+textureSample(frame,samp,i.uv+d*0.5).rgb);
+ let lb=luma(b); return vec4<f32>(select(b,a,lb<lo||lb>hi),1.0);
+}
+"#;
+
+const MLAA_EDGE_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(frame));
+    let center = luma(textureSampleLevel(frame, samp, i.uv, 0.0).rgb);
+    let left = luma(textureSampleLevel(frame, samp, i.uv - vec2<f32>(texel.x, 0.0), 0.0).rgb);
+    let right = luma(textureSampleLevel(frame, samp, i.uv + vec2<f32>(texel.x, 0.0), 0.0).rgb);
+    let top = luma(textureSampleLevel(frame, samp, i.uv - vec2<f32>(0.0, texel.y), 0.0).rgb);
+    let bottom = luma(textureSampleLevel(frame, samp, i.uv + vec2<f32>(0.0, texel.y), 0.0).rgb);
+    let low = min(center, min(min(left, right), min(top, bottom)));
+    let high = max(center, max(max(left, right), max(top, bottom)));
+    let threshold = max(0.045, (high - low) * 0.12);
+    let vertical_edge = max(abs(center - left), abs(center - right));
+    let horizontal_edge = max(abs(center - top), abs(center - bottom));
+    return vec4<f32>(
+        smoothstep(threshold, threshold * 2.5, vertical_edge),
+        smoothstep(threshold, threshold * 2.5, horizontal_edge),
+        0.0,
+        1.0
+    );
+}
+"#;
+
+const MLAA_BLEND_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var edges: texture_2d<f32>;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
+    return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(frame));
+    let p = clamp_pixel(vec2<i32>(i.pos.xy), size);
+    let center = textureLoad(frame, p, 0);
+    let left_p = clamp_pixel(p + vec2<i32>(-1, 0), size);
+    let right_p = clamp_pixel(p + vec2<i32>(1, 0), size);
+    let top_p = clamp_pixel(p + vec2<i32>(0, -1), size);
+    let bottom_p = clamp_pixel(p + vec2<i32>(0, 1), size);
+    let left_edge = textureLoad(edges, left_p, 0).r;
+    let right_edge = textureLoad(edges, p, 0).r;
+    let top_edge = textureLoad(edges, top_p, 0).g;
+    let bottom_edge = textureLoad(edges, p, 0).g;
+    var wl = left_edge * 0.30 * (1.0 - max(top_edge, bottom_edge) * 0.35);
+    var wr = right_edge * 0.30 * (1.0 - max(top_edge, bottom_edge) * 0.35);
+    var wt = top_edge * 0.30 * (1.0 - max(left_edge, right_edge) * 0.35);
+    var wb = bottom_edge * 0.30 * (1.0 - max(left_edge, right_edge) * 0.35);
+    let total = wl + wr + wt + wb;
+    let scale = min(1.0, 0.62 / max(total, 0.0001));
+    wl *= scale; wr *= scale; wt *= scale; wb *= scale;
+    let result = (center
+        + textureLoad(frame, left_p, 0) * wl
+        + textureLoad(frame, right_p, 0) * wr
+        + textureLoad(frame, top_p, 0) * wt
+        + textureLoad(frame, bottom_p, 0) * wb) / (1.0 + wl + wr + wt + wb);
+    return vec4<f32>(result.rgb, center.a);
+}
+"#;
+
+const TAA_SHADER: &str = r#"
+struct TaaParams {
+    inv_vp: mat4x4<f32>,
+    prev_vp: mat4x4<f32>,
+    render_size: vec2<f32>,
+    history_valid: u32,
+    _pad: u32,
+    jitter_delta: vec2<f32>,
+    history_weight: f32,
+    _pad2: f32,
+};
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var object_mv: texture_2d<f32>;
+@group(0) @binding(4) var object_coverage: texture_2d<f32>;
+@group(0) @binding(5) var history_color: texture_2d<f32>;
+@group(0) @binding(6) var history_depth: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> params: TaaParams;
+
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+struct TaaOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: f32,
+};
+fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
+    return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+}
+@fragment fn fs(i: VOut) -> TaaOut {
+    let size = vec2<i32>(textureDimensions(frame));
+    let p = clamp_pixel(vec2<i32>(i.pos.xy), size);
+    let render_size = vec2<f32>(size);
+    let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / render_size;
+    let current = textureSampleLevel(frame, samp, uv, 0.0);
+    let depth = textureLoad(scene_depth, p, 0);
+    let covered = textureLoad(object_coverage, p, 0).r;
+
+    var previous_uv = uv;
+    var expected_previous_depth = depth;
+    var reprojection_valid = false;
+    if params.history_valid != 0u {
+        let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+        var previous_clip: vec4<f32>;
+        if depth <= 1e-6 {
+            // Reproject sky at infinity using rotation only.
+            let p_far = params.inv_vp * vec4<f32>(ndc_xy, 0.0, 1.0);
+            let p_near = params.inv_vp * vec4<f32>(ndc_xy, 1.0, 1.0);
+            let dir = p_far.xyz * (1.0 / max(abs(p_far.w), 1e-8)) * sign(p_far.w)
+                    - p_near.xyz * (1.0 / max(abs(p_near.w), 1e-8)) * sign(p_near.w);
+            previous_clip = params.prev_vp * vec4<f32>(dir, 0.0);
+            expected_previous_depth = 0.0;
+        } else {
+            let world = params.inv_vp * vec4<f32>(ndc_xy, depth, 1.0);
+            previous_clip = params.prev_vp * world;
+        }
+        if abs(previous_clip.w) > 1e-8 {
+            let previous_ndc = previous_clip.xy / previous_clip.w;
+            previous_uv = vec2<f32>(
+                (previous_ndc.x + 1.0) * 0.5,
+                (1.0 - previous_ndc.y) * 0.5
+            );
+            if depth > 1e-6 {
+                expected_previous_depth = previous_clip.z / previous_clip.w;
+            }
+            reprojection_valid = true;
+        }
+    }
+
+    // Dynamic surfaces provide their own unjittered pixel-space motion.
+    // Convert it to the actual jittered history coordinates.
+    if covered > 0.5 {
+        let object_motion = textureLoad(object_mv, p, 0).xy;
+        previous_uv = uv + (object_motion + params.jitter_delta) / render_size;
+        reprojection_valid = true;
+    }
+
+    let half_texel = vec2<f32>(0.5) / render_size;
+    let inside = all(previous_uv >= half_texel) && all(previous_uv <= vec2<f32>(1.0) - half_texel);
+    var history_weight = 0.0;
+    if params.history_valid != 0u && reprojection_valid && inside {
+        if covered > 0.5 {
+            // The object motion attachment is authoritative; use a lower
+            // feedback weight because it does not carry a previous depth.
+            history_weight = min(params.history_weight, 0.60);
+        } else {
+            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * render_size), size);
+            let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
+            let depth_tolerance = max(0.001, abs(expected_previous_depth) * 0.025);
+            if abs(stored_depth - expected_previous_depth) <= depth_tolerance {
+                history_weight = params.history_weight;
+            }
+        }
+    }
+
+    // Neighborhood clipping prevents stale history from producing trails
+    // outside the current frame's local color envelope.
+    var neighborhood_min = current.rgb;
+    var neighborhood_max = current.rgb;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let q = clamp_pixel(p + vec2<i32>(ox, oy), size);
+            let sample_color = textureLoad(frame, q, 0).rgb;
+            neighborhood_min = min(neighborhood_min, sample_color);
+            neighborhood_max = max(neighborhood_max, sample_color);
+        }
+    }
+    let previous_color = textureSampleLevel(
+        history_color,
+        samp,
+        clamp(previous_uv, half_texel, vec2<f32>(1.0) - half_texel),
+        0.0
+    ).rgb;
+    let clamped_history = clamp(
+        previous_color,
+        neighborhood_min - vec3<f32>(0.04),
+        neighborhood_max + vec3<f32>(0.04)
+    );
+    let resolved = mix(current.rgb, clamped_history, history_weight);
+
+    var out: TaaOut;
+    out.color = vec4<f32>(resolved, current.a);
+    out.depth = depth;
+    return out;
+}
+"#;
+
 const SHADER: &str = r#"
 @group(0) @binding(0) var frame:texture_2d<f32>;
 @group(0) @binding(1) var samp:sampler;
@@ -91,6 +340,50 @@ struct VOut { @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32> };
  return vec4<f32>(textureSample(frame,samp,i.uv).rgb,1.);
 }
 "#;
+
+fn edge_texture(device: &wgpu::Device, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    crate::mem_stats::TrackedGpuTexture::new(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("MLAA edge map"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+        crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1),
+    )
+}
+
+fn taa_depth_texture(device: &wgpu::Device, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
+    let format = wgpu::TextureFormat::R32Float;
+    crate::mem_stats::TrackedGpuTexture::new(
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("TAA history depth"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }),
+        crate::mem_stats::Category::RenderTarget,
+        crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1),
+    )
+}
 
 fn target_texture(
     device: &wgpu::Device,
@@ -126,12 +419,44 @@ fn target_texture(
     )
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TaaParams {
+    inv_vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    render_size: [f32; 2],
+    history_valid: u32,
+    pad: u32,
+    jitter_delta: [f32; 2],
+    history_weight: f32,
+    pad2: f32,
+}
+
 /// Offscreen world target plus the fullscreen bilinear upscale pipeline.
 pub struct RenderScale {
     format: wgpu::TextureFormat,
     frame: Option<crate::mem_stats::TrackedGpuTexture>,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
+    mlaa_edge_pipeline: wgpu::RenderPipeline,
+    mlaa_blend_pipeline: wgpu::RenderPipeline,
+    mlaa_blend_layout: wgpu::BindGroupLayout,
+    mlaa_frame: Option<crate::mem_stats::TrackedGpuTexture>,
+    mlaa_edges: Option<crate::mem_stats::TrackedGpuTexture>,
+    mlaa_extent: (u32, u32),
+    taa_layout: wgpu::BindGroupLayout,
+    taa_pipeline: wgpu::RenderPipeline,
+    taa_params: crate::mem_stats::TrackedGpuBuffer,
+    taa_history_color: [Option<crate::mem_stats::TrackedGpuTexture>; 2],
+    taa_history_depth: [Option<crate::mem_stats::TrackedGpuTexture>; 2],
+    taa_extent: (u32, u32),
+    taa_history_index: usize,
+    taa_history_valid: bool,
+    taa_previous_vp: Option<glam::Mat4>,
+    taa_previous_jitter: (f32, f32),
+    taa_current_jitter: (f32, f32),
+    taa_frame_index: u64,
     layout: wgpu::BindGroupLayout,
     /// Lazily built FSR 1 spatial upscaler; only used while
     /// `upscaling == Fsr1` and both axes are inside EASU's supported range.
@@ -201,6 +526,243 @@ impl RenderScale {
             multisample: Default::default(),
             multiview: None,
         });
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FXAA spatial antialiasing WGSL"),
+            source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
+        });
+        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("FXAA spatial antialiasing"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &fxaa_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fxaa_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let mlaa_edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MLAA edge detection WGSL"),
+            source: wgpu::ShaderSource::Wgsl(MLAA_EDGE_SHADER.into()),
+        });
+        let mlaa_edge_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("MLAA edge detection"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mlaa_edge_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mlaa_edge_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let mlaa_blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MLAA blend layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let mlaa_blend_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("MLAA blend pipeline layout"),
+                bind_group_layouts: &[&mlaa_blend_layout],
+                push_constant_ranges: &[],
+            });
+        let mlaa_blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MLAA neighborhood blend WGSL"),
+            source: wgpu::ShaderSource::Wgsl(MLAA_BLEND_SHADER.into()),
+        });
+        let mlaa_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("MLAA neighborhood blend"),
+            layout: Some(&mlaa_blend_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mlaa_blend_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mlaa_blend_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("TAA temporal resolve layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let taa_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("TAA temporal resolve pipeline layout"),
+            bind_group_layouts: &[&taa_layout],
+            push_constant_ranges: &[],
+        });
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TAA temporal resolve WGSL"),
+            source: wgpu::ShaderSource::Wgsl(TAA_SHADER.into()),
+        });
+        let taa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("TAA temporal resolve"),
+            layout: Some(&taa_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &taa_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &taa_shader,
+                entry_point: "fs",
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let taa_params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("TAA temporal resolve parameters"),
+                size: std::mem::size_of::<TaaParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("resolution scale sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -214,6 +776,25 @@ impl RenderScale {
             frame: None,
             sampler,
             pipeline,
+            fxaa_pipeline,
+            mlaa_edge_pipeline,
+            mlaa_blend_pipeline,
+            mlaa_blend_layout,
+            mlaa_frame: None,
+            mlaa_edges: None,
+            mlaa_extent: (0, 0),
+            taa_layout,
+            taa_pipeline,
+            taa_params,
+            taa_history_color: [None, None],
+            taa_history_depth: [None, None],
+            taa_extent: (0, 0),
+            taa_history_index: 0,
+            taa_history_valid: false,
+            taa_previous_vp: None,
+            taa_previous_jitter: (0.0, 0.0),
+            taa_current_jitter: (0.0, 0.0),
+            taa_frame_index: 0,
             layout,
             fsr1: None,
             input_extent: (w, h),
@@ -234,6 +815,335 @@ impl RenderScale {
     pub fn release_frame(&mut self) {
         self.frame = None;
         self.fsr1 = None;
+        self.mlaa_frame = None;
+        self.mlaa_edges = None;
+        self.mlaa_extent = (0, 0);
+    }
+
+    /// Invalidate accumulated frames after a camera cut, world switch, or
+    /// disabling standalone TAA. The next TAA frame starts without history.
+    pub fn reset_taa_history(&mut self) {
+        self.taa_history_valid = false;
+        self.taa_previous_vp = None;
+        self.taa_previous_jitter = (0.0, 0.0);
+        self.taa_frame_index = 0;
+    }
+
+    /// Release the ping-pong images when TAA is not selected. This avoids
+    /// retaining two full-resolution color and depth histories after a toggle.
+    pub fn release_taa_history(&mut self) {
+        self.reset_taa_history();
+        self.taa_history_color = [None, None];
+        self.taa_history_depth = [None, None];
+        self.taa_extent = (0, 0);
+    }
+
+    fn ensure_taa_targets(&mut self, device: &wgpu::Device) {
+        if self.taa_extent != self.input_extent || self.taa_history_color[0].is_none() {
+            let (w, h) = self.input_extent;
+            self.taa_history_color = [
+                Some(target_texture(device, self.format, w, h)),
+                Some(target_texture(device, self.format, w, h)),
+            ];
+            self.taa_history_depth = [
+                Some(taa_depth_texture(device, w, h)),
+                Some(taa_depth_texture(device, w, h)),
+            ];
+            self.taa_extent = self.input_extent;
+            self.taa_history_index = 0;
+            self.taa_history_valid = false;
+            self.taa_previous_vp = None;
+            self.taa_frame_index = 0;
+        }
+    }
+
+    /// Apply an 8-phase Halton jitter to the main world view for standalone TAA.
+    /// The sequence advances only after the matching history resolve is submitted.
+    pub fn taa_jittered_matrix(&mut self, matrix: glam::Mat4, reset: bool) -> glam::Mat4 {
+        if reset || self.taa_extent != self.input_extent {
+            self.reset_taa_history();
+        }
+        let sample = self.taa_frame_index % 8 + 1;
+        let jitter = (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5);
+        self.taa_current_jitter = jitter;
+        let mut shear = glam::Mat4::IDENTITY;
+        shear.w_axis = glam::Vec4::new(
+            2.0 * jitter.0 / self.input_extent.0.max(1) as f32,
+            -2.0 * jitter.1 / self.input_extent.1.max(1) as f32,
+            0.0,
+            1.0,
+        );
+        shear * matrix
+    }
+
+    pub fn taa_jitter(&self) -> (f32, f32) {
+        self.taa_current_jitter
+    }
+
+    /// Reproject and accumulate the current frame using reversed-Z depth and
+    /// the same object-motion/coverage attachments consumed by the vendor
+    /// upscalers. History is clamped to a 3x3 current-frame color envelope.
+    pub fn taa_present(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        depth: &wgpu::Texture,
+        object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
+        current_vp: glam::Mat4,
+        camera_cut: bool,
+    ) {
+        self.ensure_taa_targets(device);
+        if camera_cut {
+            self.taa_history_valid = false;
+            self.taa_previous_vp = None;
+        }
+
+        let next_index = 1 - self.taa_history_index;
+        let previous_vp = self.taa_previous_vp.unwrap_or(current_vp);
+        let params = TaaParams {
+            inv_vp: current_vp.inverse().to_cols_array_2d(),
+            prev_vp: previous_vp.to_cols_array_2d(),
+            render_size: [self.input_extent.0 as f32, self.input_extent.1 as f32],
+            history_valid: u32::from(self.taa_history_valid),
+            pad: 0,
+            jitter_delta: [
+                self.taa_previous_jitter.0 - self.taa_current_jitter.0,
+                self.taa_previous_jitter.1 - self.taa_current_jitter.1,
+            ],
+            history_weight: 0.90,
+            pad2: 0.0,
+        };
+        queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
+
+        let current_view = self.view();
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::All,
+            ..Default::default()
+        });
+        let previous_color_view = self.taa_history_color[self.taa_history_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let previous_depth_view = self.taa_history_depth[self.taa_history_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let resolved_color_view = self.taa_history_color[next_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let resolved_depth_view = self.taa_history_depth[next_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+
+        let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TAA temporal resolve bindings"),
+            layout: &self.taa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&current_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&previous_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&previous_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.taa_params.as_entire_binding(),
+                },
+            ],
+        });
+        let present_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TAA resolved frame presentation"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&resolved_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("TAA resolve and present"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("TAA temporal accumulation"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &resolved_color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &resolved_depth_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.taa_pipeline);
+            pass.set_bind_group(0, &resolve_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("TAA resolved frame present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &present_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+
+        self.taa_history_index = next_index;
+        self.taa_history_valid = true;
+        self.taa_previous_vp = Some(current_vp);
+        self.taa_previous_jitter = self.taa_current_jitter;
+        self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
+        self.fsr1 = None;
+    }
+
+    fn ensure_mlaa_targets(&mut self, device: &wgpu::Device) {
+        if self.mlaa_extent != self.output_extent || self.mlaa_frame.is_none() {
+            let (w, h) = self.output_extent;
+            self.mlaa_frame = Some(target_texture(device, self.format, w, h));
+            self.mlaa_edges = Some(edge_texture(device, w, h));
+            self.mlaa_extent = self.output_extent;
+        }
+    }
+
+    fn mlaa_present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        source: &wgpu::TextureView,
+    ) {
+        let edge_view = self
+            .mlaa_edges
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let edge_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("MLAA edge source"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let blend_source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("MLAA neighborhood source"),
+            layout: &self.mlaa_blend_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&edge_view),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("MLAA edge and neighborhood passes"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("MLAA edge detection"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &edge_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.mlaa_edge_pipeline);
+            pass.set_bind_group(0, &edge_source, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("MLAA neighborhood blend"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.mlaa_blend_pipeline);
+            pass.set_bind_group(0, &blend_source, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
     }
 
     /// Reallocate the offscreen target when the window or the scale changes.
@@ -295,8 +1205,80 @@ impl RenderScale {
         target: &wgpu::TextureView,
         upscaling: crate::UpscaleMethod,
         sharpness_stops: f32,
+        antialiasing: crate::view_settings::Antialiasing,
     ) {
         let source = self.view();
+        if antialiasing == crate::view_settings::Antialiasing::Mlaa {
+            self.ensure_mlaa_targets(device);
+            let mlaa_view = self
+                .mlaa_frame
+                .as_ref()
+                .unwrap()
+                .create_view(&Default::default());
+            if upscaling == crate::UpscaleMethod::Fsr1
+                && crate::fsr1_eligible(self.input_extent, self.output_extent)
+            {
+                let size = self.output_extent;
+                let format = self.format;
+                let fsr1 = self
+                    .fsr1
+                    .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
+                fsr1.present(
+                    device,
+                    queue,
+                    &source,
+                    &mlaa_view,
+                    self.input_extent,
+                    sharpness_stops,
+                );
+            } else {
+                self.fsr1 = None;
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("MLAA scaled source"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&source),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("MLAA input scaling"),
+                });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("MLAA input scaling"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &mlaa_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+            let scaled_view = self
+                .mlaa_frame
+                .as_ref()
+                .unwrap()
+                .create_view(&Default::default());
+            self.mlaa_present(device, queue, target, &scaled_view);
+            return;
+        }
         if upscaling == crate::UpscaleMethod::Fsr1
             && crate::fsr1_eligible(self.input_extent, self.output_extent)
         {
@@ -346,7 +1328,13 @@ impl RenderScale {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(
+                if antialiasing == crate::view_settings::Antialiasing::Fxaa {
+                    &self.fxaa_pipeline
+                } else {
+                    &self.pipeline
+                },
+            );
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -356,7 +1344,48 @@ impl RenderScale {
 
 #[cfg(test)]
 mod tests {
-    use super::{mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias};
+    use super::{
+        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, TaaParams,
+        MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
+    };
+
+    #[test]
+    fn mlaa_shaders_parse_and_validate() {
+        for shader in [MLAA_EDGE_SHADER, MLAA_BLEND_SHADER] {
+            let module = naga::front::wgsl::parse_str(shader)
+                .unwrap_or_else(|error| panic!("invalid MLAA WGSL: {error}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("MLAA WGSL validation");
+        }
+    }
+
+    #[test]
+    fn taa_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(TAA_SHADER)
+            .unwrap_or_else(|error| panic!("invalid TAA WGSL: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("TAA WGSL validation");
+    }
+
+    #[test]
+    fn taa_uniform_layout_and_halton_jitter_are_stable() {
+        assert_eq!(std::mem::size_of::<TaaParams>(), 160);
+        for sample in 1..=8 {
+            let x = halton(sample, 2);
+            let y = halton(sample, 3);
+            assert!((0.0..1.0).contains(&x));
+            assert!((0.0..1.0).contains(&y));
+        }
+        assert_ne!(halton(1, 2), halton(2, 2));
+    }
 
     #[test]
     fn native_scale_is_identity() {
