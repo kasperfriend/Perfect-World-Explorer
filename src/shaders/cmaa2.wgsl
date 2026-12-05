@@ -46,10 +46,10 @@
 //   the reference calls it. Luma edge detection (CMAA2_EDGE_DETECTION_LUMA_PATH 1) and
 //   CMAA2_COLLECT_EXPAND_BLEND_ITEMS, CMAA2_DEFERRED_APPLY_THREADGROUP_SWAP are enabled.
 //   Colors are packed with the R11G11B10 E4 format (non-HDR range), clamped to [0, 1.99].
-// * Quality presets and CMAA2_EXTRA_SHARPNESS are pipeline-overridable constants.
+// * The quality constants are fixed to the conservative baseline in this portable WGSL path.
 
-override THRESHOLD: f32 = 0.07;
-override EXTRA_SHARPNESS: bool = false;
+const THRESHOLD: f32 = 0.07;
+const EXTRA_SHARPNESS: bool = false;
 
 @group(0) @binding(0) var color_in: texture_2d<f32>;
 @group(0) @binding(3) var<storage, read_write> edge_store: array<u32>;
