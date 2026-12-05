@@ -2467,17 +2467,16 @@ impl World {
             *current_visibility_revision = (*current_visibility_revision).wrapping_add(1).max(1);
         }
 
-        for &index in &cache.candidates {
+        // Resolve the pose and exact point-light key before batching. Every
+        // actor retains its own CPU pose for hook attachments, but shared opaque
+        // batches need only the representative's GPU skinning and vertex uploads.
+        for &index in current_draw_indices.iter() {
             let instance = &assets.instances[index];
             let slot = &mut slots[index];
             if slot.failed {
-                if advance {
-                    set_slot_visible(slot, false, &mut alpha_changed);
-                }
-                counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let previous_generation = slot.draw_generation;
+            refresh_cached_point_light(slot, instance.placement.position, grid, night);
             let asset = &assets.assets[instance.asset];
             if slot.pose_stale {
                 // Main-view culling may defer a model that a mirror/refraction
@@ -2514,40 +2513,6 @@ impl World {
                 slot.posed = Some(refreshed);
                 slot.pose_stale = false;
                 slot.geometry_dirty = true;
-            }
-            let outcome = draw_one(
-                device,
-                queue,
-                frame,
-                night,
-                instance.placement.position,
-                asset,
-                slot,
-                grid,
-                sampler,
-                *format,
-                read,
-                textures,
-                content_textures.as_ref(),
-                receivers,
-                encoder.as_deref_mut(),
-            );
-            if slot.draw_generation != previous_generation {
-                alpha_changed = true;
-            }
-            if let Err(e) = outcome {
-                counters.draw_errors.fetch_add(1, Ordering::Relaxed);
-                reported.push(format!(
-                    "world model {} ({}): {e}",
-                    instance.placement.export_id, instance.placement.path
-                ));
-                slot.failed = true;
-                if slot.draw.take().is_some() {
-                    alpha_changed = true;
-                }
-                if advance {
-                    set_slot_visible(slot, false, &mut alpha_changed);
-                }
             }
         }
         // Group opaque, unlit-by-point-light placements that share the exact
@@ -2632,19 +2597,71 @@ impl World {
                 if !valid || instance_transforms.len() != batch.len() {
                     continue;
                 }
-                let Some(draw) = slots[representative].draw.as_mut() else {
-                    continue;
-                };
-                if draw
-                    .set_instances(device, queue, instance_transforms)
-                    .is_ok()
-                {
+                let batched = slots[representative]
+                    .draw
+                    .as_mut()
+                    .is_some_and(|draw| {
+                        draw.set_instances(device, queue, instance_transforms).is_ok()
+                    });
+                if batched {
                     for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
+                        // Keep this draw dirty in case the actor leaves the batch.
+                        slots[index].geometry_dirty = true;
                     }
                 }
             }
             start = end;
+        }
+        for &index in current_draw_indices.iter() {
+            if instanced_members.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let instance = &assets.instances[index];
+            let slot = &mut slots[index];
+            if slot.failed {
+                if advance {
+                    set_slot_visible(slot, false, &mut alpha_changed);
+                }
+                counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let previous_generation = slot.draw_generation;
+            let asset = &assets.assets[instance.asset];
+            let outcome = draw_one(
+                device,
+                queue,
+                frame,
+                night,
+                instance.placement.position,
+                asset,
+                slot,
+                grid,
+                sampler,
+                *format,
+                read,
+                textures,
+                content_textures.as_ref(),
+                receivers,
+                encoder.as_deref_mut(),
+            );
+            if slot.draw_generation != previous_generation {
+                alpha_changed = true;
+            }
+            if let Err(e) = outcome {
+                counters.draw_errors.fetch_add(1, Ordering::Relaxed);
+                reported.push(format!(
+                    "world model {} ({}): {e}",
+                    instance.placement.export_id, instance.placement.path
+                ));
+                slot.failed = true;
+                if slot.draw.take().is_some() {
+                    alpha_changed = true;
+                }
+                if advance {
+                    set_slot_visible(slot, false, &mut alpha_changed);
+                }
+            }
         }
         if alpha_changed {
             *alpha_revision = alpha_revision.wrapping_add(1);
@@ -2996,6 +3013,16 @@ fn sphere_visible_in_any_frustum(
     frusta
         .iter()
         .any(|planes| sphere_in_frustum(planes, center, radius))
+}
+
+fn refresh_cached_point_light(
+    slot: &mut Slot,
+    position: [f32; 3],
+    grid: &StaticGrid,
+    night: f32,
+) -> Option<CachedPointLight> {
+    let point = refresh_cached_point_light(slot, position, grid, night);
+    point
 }
 
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`

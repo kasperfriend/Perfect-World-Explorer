@@ -317,7 +317,12 @@ fn palette_into_mapped(
         }
         matrices.reserve(indices.len() + 1);
         for &index in indices {
-            matrices.push(*pose.skin.get(index).ok_or("cached skin bone remap is invalid")?);
+            matrices.push(
+                *pose
+                    .skin
+                    .get(index)
+                    .ok_or("cached skin bone remap is invalid")?,
+            );
         }
     } else {
         matrices.reserve(pose.skin.len() + 1);
