@@ -2519,7 +2519,7 @@ impl World {
                 .posed
                 .as_ref()
                 .and_then(|posed| posed.as_ref().ok())
-                .map(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
+                .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
             let pose_ready = slot.posed.as_ref().is_some_and(|posed| posed.is_ok());
             if slot.visible
                 && !slot.failed
