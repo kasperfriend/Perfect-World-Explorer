@@ -1095,10 +1095,11 @@ impl Draw {
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
         let scratch = self.scratch_vertices.get_mut();
-        let uploaded_palettes = &mut self.palette_upload_scratch;
-        uploaded_palettes.clear();
         let mut has_gpu_skin = false;
-        for (index, gpu) in self.meshes.iter().enumerate() {
+        {
+            let uploaded_palettes = &mut self.palette_upload_scratch;
+            uploaded_palettes.clear();
+            for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
             };
@@ -1123,6 +1124,7 @@ impl Draw {
                     },
                 ));
                 gpu.mesh.update_staged(upload, scratch)?;
+                }
             }
         }
         self.write_uniforms_staged(upload, slot, &constants)?;
@@ -1131,7 +1133,7 @@ impl Draw {
         }
         if has_gpu_skin {
             let mut pose_pass = self.receiver.begin_pose_compute_pass(upload.encoder_mut());
-            for &(_, index) in uploaded_palettes.iter() {
+            for &(_, index) in self.palette_upload_scratch.iter() {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU hierarchy batch lost its retained mesh")?;
@@ -1217,7 +1219,6 @@ impl Draw {
         let scratch = self.scratch_vertices.get_mut();
         let uploaded_palettes = &mut self.palette_upload_scratch;
         uploaded_palettes.clear();
-        let mut hierarchy_mesh_indices = Vec::new();
         let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -1252,7 +1253,7 @@ impl Draw {
         }
         if has_gpu_skin {
             let mut pose_pass = self.receiver.begin_pose_compute_pass(encoder);
-            for &index in &hierarchy_mesh_indices {
+            for &(_, index) in self.palette_upload_scratch.iter() {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU hierarchy batch lost its retained mesh")?;
