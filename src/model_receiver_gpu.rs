@@ -1930,16 +1930,25 @@ mod uniform_ring_tests {
 
     #[test]
     fn production_skin_compute_shader_validates() {
-        let module =
+        let validator = || {
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+        };
+        let skin_module =
             naga::front::wgsl::parse_str(SKIN_WGSL).expect("production model skinning WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("production model skinning WGSL validates");
+        validator()
+            .validate(&skin_module)
+            .expect("production model skinning WGSL validates");
+        let pose_module =
+            naga::front::wgsl::parse_str(POSE_WGSL).expect("production model pose WGSL parses");
+        validator()
+            .validate(&pose_module)
+            .expect("production model pose WGSL validates");
         assert_eq!(std::mem::size_of::<GpuVertex>(), 48);
         assert_eq!(std::mem::size_of::<SkinSourceVertex>(), 80);
-        assert_eq!(std::mem::size_of::<SkinParams>(), 80);
+        assert_eq!(std::mem::size_of::<SkinParams>(), 32);
+        assert_eq!(std::mem::size_of::<PoseParams>(), 80);
     }
 }
