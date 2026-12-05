@@ -27,18 +27,21 @@ pub enum Antialiasing {
     #[default]
     Off,
     Fxaa,
+    Mlaa,
 }
 impl Antialiasing {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
+            Self::Mlaa => "MLAA",
         }
     }
     fn parse(v: &str) -> Option<Self> {
         match v {
             "off" => Some(Self::Off),
             "fxaa" => Some(Self::Fxaa),
+            "mlaa" => Some(Self::Mlaa),
             _ => None,
         }
     }
@@ -46,6 +49,7 @@ impl Antialiasing {
         match self {
             Self::Off => "off",
             Self::Fxaa => "fxaa",
+            Self::Mlaa => "mlaa",
         }
     }
 }
