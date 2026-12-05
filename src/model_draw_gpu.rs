@@ -1100,30 +1100,30 @@ impl Draw {
             let uploaded_palettes = &mut self.palette_upload_scratch;
             uploaded_palettes.clear();
             for (index, gpu) in self.meshes.iter().enumerate() {
-            let Some(gpu) = gpu else {
-                continue;
-            };
-            let pose = &poses[self.pose_of[index]];
-            if let Some(gpu_skin) = &pose.gpu_skin {
-                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
-                if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
-                    self.receiver
-                        .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
-                    uploaded_palettes.push((palette_key, index));
-                }
-                has_gpu_skin = true;
-            } else {
-                let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
-                scratch.clear();
-                scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
-                    |(source, posed)| raster::Vertex {
-                        position: posed.position,
-                        normal: posed.normal,
-                        uv: source.uv,
-                        fog: frame.vertex_fog,
-                    },
-                ));
-                gpu.mesh.update_staged(upload, scratch)?;
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if let Some(gpu_skin) = &pose.gpu_skin {
+                    let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
+                    if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
+                        self.receiver
+                            .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
+                        uploaded_palettes.push((palette_key, index));
+                    }
+                    has_gpu_skin = true;
+                } else {
+                    let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
+                    scratch.clear();
+                    scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
+                        |(source, posed)| raster::Vertex {
+                            position: posed.position,
+                            normal: posed.normal,
+                            uv: source.uv,
+                            fog: frame.vertex_fog,
+                        },
+                    ));
+                    gpu.mesh.update_staged(upload, scratch)?;
                 }
             }
         }
@@ -1137,7 +1137,8 @@ impl Draw {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU hierarchy batch lost its retained mesh")?;
-                self.receiver.dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+                self.receiver
+                    .dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
             }
         }
         if has_gpu_skin {
