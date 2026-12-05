@@ -181,7 +181,6 @@ fn pipeline(
 /// SMAA 1x: luma edge detection, reference area/search lookups and
 /// neighborhood blending. The lookup textures are uploaded once per instance.
 pub struct SmaaGpu {
-    format: wgpu::TextureFormat,
     extent: (u32, u32),
     edge_target: crate::mem_stats::TrackedGpuTexture,
     weight_target: crate::mem_stats::TrackedGpuTexture,
@@ -305,7 +304,6 @@ impl SmaaGpu {
             crate::mem_stats::Category::Other,
         );
         Ok(Self {
-            format,
             extent,
             edge_target: tracked_target(
                 device,
@@ -359,7 +357,6 @@ impl SmaaGpu {
     pub fn present(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
@@ -403,7 +400,7 @@ impl SmaaGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: self.subsample_indices.binding(),
+                    resource: self.subsample_indices.as_entire_binding(),
                 },
             ],
         });
