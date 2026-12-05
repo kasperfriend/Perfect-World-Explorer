@@ -186,8 +186,7 @@ struct PoseParams {
 fn pose_params(pose: &crate::model_asset::GpuSkinPose) -> Result<PoseParams, String> {
     let hierarchy = &pose.hierarchy;
     let bone_count = hierarchy.local.len();
-    if bone_count == 0
-        || hierarchy.parents.len() != bone_count
+    if hierarchy.parents.len() != bone_count
         || hierarchy.inverse_bind.len() != bone_count
         || pose.remap.is_empty()
         || !hierarchy.model.is_finite()
@@ -278,8 +277,19 @@ fn create_skin_palette_buffer(
     let params = pose_params(pose)?;
     let bone_count = pose.hierarchy.local.len();
     let palette_count = pose.remap.len();
-    let local_data: Vec<_> = pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
-    let inverse_data: Vec<_> = pose.hierarchy.inverse_bind.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let mut local_data: Vec<_> = pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let parent_data = if pose.hierarchy.parents.is_empty() {
+        vec![-1]
+    } else {
+        pose.hierarchy.parents.as_ref().clone()
+    };
+    let mut inverse_data: Vec<_> = pose.hierarchy.inverse_bind.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    if local_data.is_empty() {
+        local_data.push(glam::Mat4::IDENTITY.to_cols_array_2d());
+    }
+    if inverse_data.is_empty() {
+        inverse_data.push(glam::Mat4::IDENTITY.to_cols_array_2d());
+    }
     let local = crate::mem_stats::TrackedGpuBuffer::new(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sampled local model bone transforms"),
@@ -291,7 +301,7 @@ fn create_skin_palette_buffer(
     let parents = crate::mem_stats::TrackedGpuBuffer::new(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("validated model bone parent indices"),
-            contents: bytemuck::cast_slice(pose.hierarchy.parents.as_slice()),
+            contents: bytemuck::cast_slice(&parent_data),
             usage: wgpu::BufferUsages::STORAGE,
         }),
         crate::mem_stats::Category::Other,
@@ -1283,9 +1293,11 @@ impl Receiver {
         }
         let mut scratch = skin.palette.local_scratch.lock()
             .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
-        scratch.clear();
-        scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
-        upload.write(&skin.palette.local, bytemuck::cast_slice(&scratch))?;
+        if !pose.hierarchy.local.is_empty() {
+            scratch.clear();
+            scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+            upload.write(&skin.palette.local, bytemuck::cast_slice(&scratch))?;
+        }
         let params = pose_params(pose)?;
         upload.write(&skin.palette.pose_params, bytemuck::bytes_of(&params))
     }
@@ -1305,9 +1317,11 @@ impl Receiver {
         }
         let mut scratch = skin.palette.local_scratch.lock()
             .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
-        scratch.clear();
-        scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
-        queue.write_buffer(&skin.palette.local, 0, bytemuck::cast_slice(&scratch));
+        if !pose.hierarchy.local.is_empty() {
+            scratch.clear();
+            scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+            queue.write_buffer(&skin.palette.local, 0, bytemuck::cast_slice(&scratch));
+        }
         let params = pose_params(pose)?;
         queue.write_buffer(&skin.palette.pose_params, 0, bytemuck::bytes_of(&params));
         Ok(())
