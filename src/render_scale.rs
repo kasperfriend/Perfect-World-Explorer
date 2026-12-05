@@ -394,7 +394,8 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
             // The object motion attachment is authoritative; reduce feedback
             // as per-frame motion grows because it carries no previous depth.
             let object_motion = textureLoad(object_mv, p, 0).xy;
-            let motion_confidence = clamp(1.0 - length(object_motion) * 0.06, 0.10, 1.0);
+            let output_motion = object_motion * output_extent / render_size;
+            let motion_confidence = clamp(1.0 - length(output_motion) * 0.06, 0.10, 1.0);
             history_weight = min(params.history_weight, 0.60) * motion_confidence;
         } else {
             let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * output_extent), output_size);
