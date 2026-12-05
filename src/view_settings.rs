@@ -1604,6 +1604,16 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(!s.encode().contains("fsr_version"));
     }
     #[test]
+    fn antialiasing_and_anisotropy_settings_round_trip_and_validate() {
+        let s = ViewSettings::decode("antialiasing=fxaa\\nanisotropy=8");
+        assert_eq!(s.antialiasing, Antialiasing::Fxaa);
+        assert_eq!(s.anisotropy, 8);
+        assert_eq!(ViewSettings::decode(&s.encode()), s);
+        assert_eq!(ViewSettings::decode("antialiasing=unknown").antialiasing, Antialiasing::Off);
+        assert_eq!(ViewSettings::decode("anisotropy=3").anisotropy, 16);
+    }
+
+    #[test]
     fn every_independent_post_effect_activates_the_renderer_chain() {
         // bloom, sharpen, underwater and the scene-chain ramp each allocate the
         // chain on their own; the screen-space fog diagnostic does not.
