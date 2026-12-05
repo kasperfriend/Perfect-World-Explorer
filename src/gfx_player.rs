@@ -654,6 +654,10 @@ struct ParticleState {
     previous: Vec3,
     /// node+0x44
     direction: Vec3,
+    /// Last non-zero normalized `oldPos - pos`, matching m_vOldMoveDir.
+    /// The native emitter seeds it from m_vMoveDir and refreshes it only when
+    /// a tick produces measurable displacement.
+    old_move_direction: Vec3,
     /// node+0x50: accumulated displacement, controller 104's moving target.
     displacement: Vec3,
     /// Where this particle was born, before any controller moved it. Controller
@@ -5656,6 +5660,10 @@ fn emit_particles(
         // `age >= ttl` unlinks the node (0x71a247).
         particles.retain_mut(|state| {
             state.age += dt;
+            let last_motion = state.previous - state.position;
+            if last_motion.length_squared() > 1e-12 {
+                state.old_move_direction = last_motion.normalize();
+            }
             state.previous = state.position;
             if particle.ttl > 0. && state.age >= particle.ttl {
                 return false;
@@ -5834,23 +5842,35 @@ fn oriented_basis(context: &ElementContext, direction: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Native `A3DParticleSystemEx::Fill_Vert_3D` facing branch
-/// (`A3DParticleSystemEx.cpp:945-960): the width axis follows the particle's
-/// previous-to-current motion, while the height axis is the cross product of
-/// the camera-to-particle vector and its movement direction. All three inputs
-/// are element-local except the camera, so transform them before mixing.
+/// (`A3DParticleSystemEx.cpp:945-982`): both the width vector and the
+/// camera cross-product use normalized `oldPos - pos`. The emitter's
+/// `m_vOldMoveDir` is only the fallback when the current segment is stationary.
 fn facing_particle_basis(state: &ParticleState, context: &ElementContext) -> (Vec3, Vec3) {
     let current = context.placement.transform_point3(state.position);
-    let previous = context.placement.transform_point3(state.previous);
-    let movement = context.placement.transform_vector3(state.direction);
+    let local_motion = (state.previous - state.position).normalize_or_zero();
+    let local_motion = if local_motion.length_squared() > 1e-12 {
+        local_motion
+    } else {
+        state.old_move_direction.normalize_or_zero()
+    };
+    let rotation = Quat::from_mat4(&normalize_basis(context.placement));
+    let width = (rotation * local_motion).normalize_or_zero();
     let view = current - context.view.position;
-    let width = (previous - current).normalize_or_zero();
-    let height = view.cross(movement).normalize_or_zero();
+    let height = view.cross(width).normalize_or_zero();
 
-    // The native basis is undefined when a particle is stationary or travels
-    // directly along the view ray. Keep a finite, useful orientation in those
-    // degenerate frames rather than emitting NaN vertices.
-    if width.length_squared() <= 1e-9 || height.length_squared() <= 1e-9 {
-        particle_basis(movement, context.view)
+    if width.length_squared() <= 1e-12 {
+        particle_basis(rotation * state.direction, context.view)
+    } else if height.length_squared() <= 1e-12 {
+        // Native Normalize() leaves a degenerate cross-product at zero. Keep
+        // the quad finite and orthogonal when the camera looks down its axis.
+        let projected_up = context.view.up - width * context.view.up.dot(width);
+        let up = projected_up.normalize_or_zero();
+        let up = if up.length_squared() > 1e-12 {
+            up
+        } else {
+            (context.view.right - width * context.view.right.dot(width)).normalize_or_zero()
+        };
+        (width, up)
     } else {
         (width, height)
     }
@@ -6231,6 +6251,7 @@ fn spawn(
         position,
         previous: position,
         direction,
+        old_move_direction: direction,
         displacement: Vec3::ZERO,
         origin: position,
         acc_speed: 0.,
@@ -9814,6 +9835,10 @@ mod tests {
         state.position = Vec3::X;
         state.direction = Vec3::X;
 
+        // The emitter's current direction is intentionally different. The
+        // native Facing branch uses the particle's actual old-to-current segment
+        // for both axes, not m_vMoveDir while a segment is available.
+        state.direction = Vec3::Z;
         let (right, up) = facing_particle_basis(&state, &context);
         assert!(
             (right + Vec3::Y).length() < 1e-5,
@@ -9821,15 +9846,18 @@ mod tests {
         );
         assert!(
             (up - Vec3::X).length() < 1e-5,
-            "height is view cross movement: {up:?}"
+            "height is view cross the same motion axis: {up:?}"
         );
         assert!(right.dot(up).abs() < 1e-5, "facing axes must be orthogonal");
 
-        // A stationary particle or a particle moving exactly along the view ray
-        // has no native cross-product frame; it must still produce finite axes.
+        // Native m_vOldMoveDir preserves the last non-zero segment for a
+        // stationary particle. It is not replaced by the current m_vMoveDir.
         state.previous = state.position;
-        state.direction = Vec3::ZERO;
+        state.old_move_direction = Vec3::X;
+        state.direction = Vec3::Z;
         let (right, up) = facing_particle_basis(&state, &context);
+        assert!((right + Vec3::Y).length() < 1e-5);
+        assert!((up - Vec3::X).length() < 1e-5);
         assert!(right.is_finite() && up.is_finite());
         assert!((right.length() - 1.).abs() < 1e-4);
         assert!((up.length() - 1.).abs() < 1e-4);
