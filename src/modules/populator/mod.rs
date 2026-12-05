@@ -68,6 +68,10 @@ const LIVE_WORLD_MIN_SEPARATION: f32 = 4.5;
 const LIVE_WORLD_SAMPLE_SPACING: f32 = 0.35;
 const LIVE_WORLD_MAX_ROUTE_RADIUS: f32 = 14.0;
 const LIVE_WORLD_RUN_SPEED: f32 = 1.9;
+/// Fixed simulation cadence for crowd movement and playback. Rendering remains
+/// frame-rate independent through interpolation between simulation states.
+const POPULATOR_SIM_STEP: f32 = 1.0 / 30.0;
+const POPULATOR_MAX_FRAME_DELTA: f32 = 0.25;
 /// Refresh the cached nearest set only after a useful batch has accumulated;
 /// rescanning and sorting the whole world for every generated citizen would
 /// defeat the existing stream-cache optimization.
@@ -871,6 +875,12 @@ struct Live {
     /// Index into [`Population::spawns`].
     spawn: usize,
     position: Vec3,
+    /// Previous fixed-tick position, used to interpolate rendering without
+    /// feeding fractional frame time back into collision or route simulation.
+    previous_position: Vec3,
+    /// Interpolated render-only position; authoritative simulation stays in
+    /// `position` and `previous_position`.
+    render_position: Vec3,
     yaw: f32,
     asset: Rc<ModelAsset>,
     /// Ordinary action index, used when `Playback` cannot schedule the
@@ -937,7 +947,7 @@ struct Live {
 
 impl Live {
     fn world(&self) -> Mat4 {
-        transform(self.position, self.yaw)
+        transform(self.render_position, self.yaw)
     }
 
     /// Posed meshes for this frame. `Playback` supplies the native scene clock
@@ -2061,6 +2071,8 @@ pub struct Populator {
     /// Whether the last update advanced the world clock. A paused viewer shows
     /// the pose already on the GPU instead of skinning the same frame again.
     time_advanced: bool,
+    /// Fractional time retained between fixed simulation ticks.
+    simulation_accumulator: f32,
     /// The last placement search and the camera/settings it was run for.
     stream_cache: Option<StreamCache>,
     /// The client's own overhead-name font, read from `configs/fonts.txt` and
@@ -2116,6 +2128,7 @@ impl Default for Populator {
             posed_scratch: Vec::new(),
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
+            simulation_accumulator: 0.,
             stream_cache: None,
             name_font: None,
         }
@@ -2844,6 +2857,8 @@ impl Populator {
         Some(Live {
             spawn: index,
             position,
+            previous_position: position,
+            render_position: position,
             yaw,
             asset,
             action,
@@ -2909,9 +2924,23 @@ impl Populator {
     }
 
     fn advance(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
-        self.time_advanced = delta.is_finite() && delta > 0.;
-        if !self.time_advanced {
+        self.time_advanced = false;
+        if !delta.is_finite() || delta <= 0. {
             return;
+        }
+        // Bound catch-up after a stall, but simulate all of the accepted time
+        // at a stable 30 Hz. The fractional remainder drives render interpolation.
+        self.simulation_accumulator += delta.min(POPULATOR_MAX_FRAME_DELTA);
+        while self.simulation_accumulator >= POPULATOR_SIM_STEP {
+            self.advance_step(POPULATOR_SIM_STEP, floors);
+            self.simulation_accumulator -= POPULATOR_SIM_STEP;
+            self.time_advanced = true;
+        }
+    }
+
+    fn advance_step(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
+        for live in &mut self.live {
+            live.previous_position = live.position;
         }
         self.resolve_floors(floors);
         // A label's occlusion changes when the camera or the actor moves, not
@@ -3145,6 +3174,7 @@ impl Populator {
         let frame_index = self.frame_index;
         let eye = self.eye;
         let time_advanced = self.time_advanced;
+        let interpolation = (self.simulation_accumulator / POPULATOR_SIM_STEP).clamp(0., 1.);
         // Evaluate every pose before touching GPU state, so one broken rig
         // cannot stop the rest of the population from appearing.
         self.posed_scratch.resize_with(self.live.len(), || None);
@@ -3153,14 +3183,15 @@ impl Populator {
         }
         for index in 0..self.live.len() {
             let live = &mut self.live[index];
+            live.render_position = live.previous_position.lerp(live.position, interpolation);
             if live.failure.is_some() || live.wedged {
                 live.visible = false;
                 continue;
             }
             // Nothing off screen is posed, uploaded or submitted: a crowd behind
             // the camera costs nothing.
-            live.visible = on_screen(view_projection, live.position, live.head);
-            let dist_sq = (live.position - eye).length_squared();
+            live.visible = on_screen(view_projection, live.render_position, live.head);
+            let dist_sq = (live.render_position - eye).length_squared();
             if dist_sq > (POPULATOR_RT_RADIUS + 8.0) * (POPULATOR_RT_RADIUS + 8.0)
                 && !live.rt_verts.is_empty()
             {
@@ -4254,6 +4285,8 @@ mod tests {
         let mut live = Live {
             spawn: 0,
             position: Vec3::new(4., 0., 7.),
+            previous_position: Vec3::new(4., 0., 7.),
+            render_position: Vec3::new(4., 0., 7.),
             yaw: 0.,
             asset: std::sync::Arc::new(asset),
             action: Some(0),
