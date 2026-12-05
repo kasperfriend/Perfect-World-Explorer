@@ -1691,9 +1691,9 @@ impl World {
             self.update_effect_frame(queue, frame);
         }
         self.draw_models(device, queue, frame, night, advance, encoder);
-        if advance {
-            self.rebuild_alpha_order(center);
-        }
+        // Alpha sorting is view-dependent too: reflection/refraction must use
+        // their own visible candidate set and eye, not the main-view queue.
+        self.rebuild_alpha_order(center);
     }
     /// Install the surface query the effect pass needs to drape a
     /// ground-matched decal over the terrain.
@@ -2310,6 +2310,8 @@ impl World {
             reported,
             counters,
             draw_visibility,
+            current_draw_indices,
+            current_visibility_revision,
             instance_candidates,
             instance_transforms,
             instanced_members,
@@ -2411,6 +2413,11 @@ impl World {
         counters
             .draw_frustum_culls
             .fetch_add(cache.frustum_culled, Ordering::Relaxed);
+        if current_draw_indices.as_slice() != cache.candidates.as_slice() {
+            current_draw_indices.clear();
+            current_draw_indices.extend_from_slice(&cache.candidates);
+            *current_visibility_revision = (*current_visibility_revision).wrapping_add(1).max(1);
+        }
 
         for &index in &cache.candidates {
             let instance = &assets.instances[index];
@@ -2468,7 +2475,9 @@ impl World {
         instanced_members.resize(slots.len(), false);
         instanced_members.fill(false);
         instance_candidates.clear();
-        for (index, (instance, slot)) in assets.instances.iter().zip(slots.iter()).enumerate() {
+        for &index in current_draw_indices.iter() {
+            let instance = &assets.instances[index];
+            let slot = &slots[index];
             if let Some(draw) = &slot.draw {
                 draw.reset_instance_count();
             }
@@ -2478,8 +2487,7 @@ impl World {
                 .and_then(|posed| posed.as_ref().ok())
                 .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
             let pose_ready = slot.posed.as_ref().is_some_and(|posed| posed.is_ok());
-            if slot.visible
-                && !slot.failed
+            if !slot.failed
                 && pose_ready
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
@@ -2556,8 +2564,10 @@ impl World {
         if alpha_cache_is_current(
             self.alpha_cached_eye,
             self.alpha_cached_revision,
+            self.alpha_cached_visibility_revision,
             eye,
             self.alpha_revision,
+            self.current_visibility_revision,
         ) {
             self.counters
                 .alpha_invisible_skips
@@ -2575,11 +2585,12 @@ impl World {
         let mut invisible = 0usize;
         let mut unready = 0usize;
         let mut missing_bounds = 0usize;
-        for (slot, entry) in self.slots.iter().enumerate() {
-            if !entry.visible {
-                invisible += 1;
-                continue;
-            }
+        invisible = self
+            .slots
+            .len()
+            .saturating_sub(self.current_draw_indices.len());
+        for &slot in &self.current_draw_indices {
+            let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
                 unready += 1;
                 continue;
@@ -2650,6 +2661,7 @@ impl World {
         if self.scratch_failures.is_empty() {
             self.alpha_cached_eye = Some(eye_key);
             self.alpha_cached_revision = self.alpha_revision;
+            self.alpha_cached_visibility_revision = self.current_visibility_revision;
         } else {
             // A failed slot was removed during this pass; rebuild against the
             // updated slot state on the next call instead of caching stale input.
@@ -2772,6 +2784,9 @@ impl World {
             }
         }
         for candidate in &self.alpha {
+            if self.current_draw_indices.binary_search(&candidate.slot).is_err() {
+                continue;
+            }
             if let Some(Some(draw)) = self.slots.get(candidate.slot).map(|s| &s.draw) {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
