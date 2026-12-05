@@ -238,6 +238,7 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
 
     var previous_uv = uv;
     var expected_previous_depth = depth;
+    var reprojection_valid = false;
     if params.history_valid != 0u {
         let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
         var previous_clip: vec4<f32>;
@@ -262,6 +263,7 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
             if depth > 1e-6 {
                 expected_previous_depth = previous_clip.z / previous_clip.w;
             }
+            reprojection_valid = true;
         }
     }
 
@@ -270,12 +272,13 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
         previous_uv = uv + (object_motion + params.jitter_delta) / render_size;
+        reprojection_valid = true;
     }
 
     let half_texel = vec2<f32>(0.5) / render_size;
     let inside = all(previous_uv >= half_texel) && all(previous_uv <= vec2<f32>(1.0) - half_texel);
     var history_weight = 0.0;
-    if params.history_valid != 0u && inside {
+    if params.history_valid != 0u && reprojection_valid && inside {
         if covered > 0.5 {
             // The object motion attachment is authoritative; use a lower
             // feedback weight because it does not carry a previous depth.
