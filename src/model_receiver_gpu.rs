@@ -1056,13 +1056,14 @@ impl Receiver {
         device: &wgpu::Device,
         meshes: &[(&Mesh, &Binding)],
     ) -> wgpu::RenderBundle {
-        self.opaque_bundle_for_slot(device, meshes, 0)
+        self.opaque_bundle_for_slot(device, meshes, 0, 1)
     }
     fn opaque_bundle_for_slot(
         &self,
         device: &wgpu::Device,
         meshes: &[(&Mesh, &Binding)],
         slot: usize,
+        instances: u32,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(self.format)];
         let depth_stencil = self
@@ -1085,7 +1086,7 @@ impl Receiver {
             encoder.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
             encoder.set_vertex_buffer(0, mesh.vertex.slice(..));
             encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
-            encoder.draw_indexed(0..mesh.count, 0, 0..1);
+            encoder.draw_indexed(0..mesh.count, 0, 0..instances);
         }
         encoder.finish(&wgpu::RenderBundleDescriptor {
             label: Some("retained opaque model commands for view slot"),
@@ -1100,12 +1101,12 @@ impl Receiver {
         // multi-mesh character/world-model path benefits from parallel copies.
         if meshes.len() < 4 {
             return Ok((0..VIEW_UNIFORM_SLOTS)
-                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot))
+                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot, 1))
                 .collect());
         }
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
-                .map(|slot| scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot)))
+                .map(|slot| scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot, 1)))
                 .collect();
             let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
             for handle in handles {
@@ -1118,6 +1119,38 @@ impl Receiver {
             Ok(bundles)
         })
     }
+    pub fn opaque_instanced_bundles_parallel(
+        &self,
+        device: &wgpu::Device,
+        meshes: &[(&Mesh, &Binding)],
+        instances: u32,
+    ) -> Result<Vec<wgpu::RenderBundle>, String> {
+        if instances < 2 {
+            return Err("instanced render bundle requires at least two instances".into());
+        }
+        if meshes.len() < 4 {
+            return Ok((0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot, instances))
+                .collect());
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
+                .map(|slot| {
+                    scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot, instances))
+                })
+                .collect();
+            let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
+            for handle in handles {
+                bundles.push(
+                    handle
+                        .join()
+                        .map_err(|_| "parallel instanced model render-bundle recording panicked")?,
+                );
+            }
+            Ok(bundles)
+        })
+    }
+
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
