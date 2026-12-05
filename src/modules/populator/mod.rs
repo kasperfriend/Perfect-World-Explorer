@@ -2073,6 +2073,9 @@ pub struct Populator {
     time_advanced: bool,
     /// Fractional time retained between fixed simulation ticks.
     simulation_accumulator: f32,
+    /// Fractional milliseconds carried between playback ticks so the integer
+    /// playback API does not drift at a 30 Hz simulation cadence.
+    playback_millis_remainder: f32,
     /// The last placement search and the camera/settings it was run for.
     stream_cache: Option<StreamCache>,
     /// The client's own overhead-name font, read from `configs/fonts.txt` and
@@ -2129,6 +2132,7 @@ impl Default for Populator {
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
             simulation_accumulator: 0.,
+            playback_millis_remainder: 0.,
             stream_cache: None,
             name_font: None,
         }
@@ -2447,6 +2451,8 @@ impl Populator {
             self.idle_report = IdleReport::default();
             self.reported_idle = false;
             self.motion_seconds = 0.;
+            self.simulation_accumulator = 0.;
+            self.playback_millis_remainder = 0.;
             self.reported_motion = false;
             self.reported_pose_errors = 0;
             if let Some(renderer) = self.renderer.as_mut() {
@@ -2951,7 +2957,9 @@ impl Populator {
             self.update_name_visibility(floors);
         }
         self.motion_seconds += delta;
-        let delta_ms = (delta * 1000.).round().clamp(0., u32::MAX as f32) as u32;
+        let playback_millis = delta * 1000. + self.playback_millis_remainder;
+        let delta_ms = playback_millis.floor().clamp(0., u32::MAX as f32) as u32;
+        self.playback_millis_remainder = playback_millis - delta_ms as f32;
         let mut occupied = std::mem::take(&mut self.occupied_scratch);
         occupied.clear();
         occupied.extend(self.live.iter().map(|live| live.position));
@@ -3135,6 +3143,8 @@ impl Populator {
             };
             debug_assert_eq!(live.spawn, spawn_index);
             live.position = placement.position;
+            live.previous_position = placement.position;
+            live.render_position = placement.position;
             live.on_floor = placement.on_floor;
             live.nudged = placement.nudged;
             live.wedged = placement.wedged;
