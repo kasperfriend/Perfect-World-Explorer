@@ -9032,6 +9032,7 @@ pub fn run(
     }
     crate::terrain_upload::set_anisotropy(settings.anisotropy);
     crate::vegetation_material::set_anisotropy(settings.anisotropy);
+    crate::world_models_gpu::set_anisotropy(settings.anisotropy);
     // Facts for the Graphics-tab upscaler gating. The adapter is not moved
     // into the renderer, so it is still available here.
     let gpu_facts = crate::GpuFacts::from_parts(
