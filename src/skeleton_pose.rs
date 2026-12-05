@@ -70,6 +70,7 @@ use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 /// This turns every subsequent frame into a tight track-sampling pass followed
 /// by a linear walk over a prevalidated parent-before-child order.
 struct CompiledPosePlan {
+    track_ids: Vec<i32>,
     track_bones: Vec<usize>,
     bind_local: Vec<Mat4>,
     initial: Vec<Mat4>,
@@ -87,9 +88,11 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
     }
 
     let count = s.bones.len();
+    let mut track_ids = Vec::with_capacity(tracks.len());
     let mut track_bones = Vec::with_capacity(tracks.len());
     let mut assigned = vec![false; count];
     for track in tracks {
+        track_ids.push(track.id);
         let joint = usize::try_from(track.id)
             .ok()
             .and_then(|index| s.joints.get(index))
@@ -140,6 +143,7 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
     }
 
     Ok(CompiledPosePlan {
+        track_ids,
         track_bones,
         bind_local,
         initial,
@@ -157,7 +161,7 @@ pub struct Pose {
     /// Compiled immutable rig/action data. The hierarchy, inverse-bind matrices
     /// and joint-to-bone mapping are resolved once per skeleton/action pair.
     plan: Option<CompiledPosePlan>,
-    plan_key: Option<(usize, usize, usize, usize)>,
+    plan_key: Option<(usize, usize)>,
     /// Per-track keyframe interval cursors, retained while the action is stable.
     track_cursors: Vec<(usize, usize)>,
     /// Per-rig SKI palettes. The World clears the previous frame's posed-mesh
@@ -218,13 +222,19 @@ pub fn evaluate_into(
         return Err("nonfinite pose input".into());
     }
 
-    let key = (
-        s as *const Skeleton as usize,
-        tracks.as_ptr() as usize,
-        s.bones.len(),
-        tracks.len(),
-    );
-    if pose.plan_key != Some(key) {
+    // Track IDs, rather than the slice address, identify an action's
+    // skeleton mapping. Track slices can be temporary or their allocation can
+    // be reused after an action change; pointer-only caching would be unsafe.
+    let key = (s as *const Skeleton as usize, s.bones.len());
+    let action_matches = pose.plan.as_ref().is_some_and(|plan| {
+        plan.track_ids.len() == tracks.len()
+            && plan
+                .track_ids
+                .iter()
+                .copied()
+                .eq(tracks.iter().map(|track| track.id))
+    });
+    if pose.plan_key != Some(key) || !action_matches {
         pose.plan = Some(compile_pose_plan(s, tracks)?);
         pose.plan_key = Some(key);
         pose.track_cursors.clear();
