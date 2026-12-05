@@ -372,6 +372,25 @@ impl StaticBvh {
     }
 }
 
+fn resident_frustum_candidate(
+    index: usize,
+    resident: &[usize],
+    bounds: &[Option<([f32; 3], f32)>],
+    planes: &[[f32; 4]; 6],
+) -> bool {
+    if resident.binary_search(&index).is_err() {
+        return false;
+    }
+    // Missing static bounds are intentional for animated models and failed
+    // placements. They were already admitted through the conservative
+    // fallback test above; do not accidentally discard them here.
+    bounds
+        .get(index)
+        .copied()
+        .flatten()
+        .map_or(true, |(center, radius)| sphere_in_frustum(planes, center, radius))
+}
+
 fn promote_failed_model_to_visibility_fallback(
     index: usize,
     bounds: &mut [Option<([f32; 3], f32)>],
@@ -2797,12 +2816,7 @@ impl World {
                 }
                 candidates.sort_unstable();
                 candidates.retain(|index| {
-                    resident.binary_search(index).is_ok()
-                        && static_world_bounds
-                            .get(*index)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|(center, radius)| sphere_in_frustum(&planes, center, radius))
+                    resident_frustum_candidate(*index, &resident, static_world_bounds, &planes)
                 });
             } else {
                 candidates.extend_from_slice(&resident);
@@ -3956,6 +3970,29 @@ fn event_milliseconds(event: &crate::ecmodel::EcmEvent, key: &str) -> Result<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conservative_visibility_fallback_keeps_unbounded_candidates() {
+        let planes = [[0.0; 4]; 6];
+        let resident = [0, 1];
+        let bounds = [None, Some(([1000.0, 0.0, 0.0], 1.0))];
+        assert!(resident_frustum_candidate(0, &resident, &bounds, &planes));
+        assert!(resident_frustum_candidate(1, &resident, &bounds, &planes));
+        assert!(!resident_frustum_candidate(2, &resident, &bounds, &planes));
+        let rejecting_planes = [
+            [1.0, 0.0, 0.0, -100.0],
+            [-1.0, 0.0, 0.0, 100.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+        ];
+        assert!(!resident_frustum_candidate(1, &resident, &bounds, &rejecting_planes));
+        // A fallback candidate with no static sphere is retained after its
+        // conservative broad-phase admission, even when the static list has
+        // no bound to test.
+        assert!(resident_frustum_candidate(0, &resident, &bounds, &rejecting_planes));
+    }
 
     #[test]
     fn texture_digest_aliases_only_identical_source_bytes() {
