@@ -1684,9 +1684,6 @@ fn live_world_ground_point(
     Some(feet)
 }
 
-/// Project a complete candidate circuit before admitting it. Every waypoint
-/// and short segment is checked against terrain, water, building hulls, and
-/// currently occupied actors. A failed candidate is discarded and retried.
 /// Persistent coarse spatial hash for crowd collision/placement checks. Buckets
 /// retain their allocations across ticks; route validation visits only nearby
 /// cells instead of scanning every resident for every sampled path point.
@@ -1777,6 +1774,9 @@ impl OccupancyGrid {
     }
 }
 
+/// Project a complete candidate circuit before admitting it. Every waypoint
+/// and short segment is checked against terrain, water, building hulls, and
+/// nearby occupied actors. A failed candidate is discarded and retried.
 fn build_live_world_route(
     start: Vec3,
     seed: u64,
