@@ -39,6 +39,17 @@ pub fn scaled_extent(w: u32, h: u32, percent: f32, max_dimension: u32) -> (u32, 
     (scale(w), scale(h))
 }
 
+fn halton(mut index: u64, base: u64) -> f32 {
+    let mut fraction = 1.0f32 / base as f32;
+    let mut value = 0.0f32;
+    while index > 0 {
+        value += (index % base) as f32 * fraction;
+        index /= base;
+        fraction /= base as f32;
+    }
+    value
+}
+
 /// LOD (mip) bias for the world pass, stored as `f32` bits (`0` = no bias).
 ///
 /// The world atlases are mipmapped, so an upscaled frame would otherwise pick
@@ -809,6 +820,233 @@ impl RenderScale {
         self.mlaa_frame = None;
         self.mlaa_edges = None;
         self.mlaa_extent = (0, 0);
+    }
+
+    /// Invalidate accumulated frames after a camera cut, world switch, or
+    /// disabling standalone TAA. The next TAA frame starts without history.
+    pub fn reset_taa_history(&mut self) {
+        self.taa_history_valid = false;
+        self.taa_previous_vp = None;
+        self.taa_previous_jitter = (0.0, 0.0);
+        self.taa_frame_index = 0;
+    }
+
+    fn ensure_taa_targets(&mut self, device: &wgpu::Device) {
+        if self.taa_extent != self.input_extent || self.taa_history_color[0].is_none() {
+            let (w, h) = self.input_extent;
+            self.taa_history_color = [
+                Some(target_texture(device, self.format, w, h)),
+                Some(target_texture(device, self.format, w, h)),
+            ];
+            self.taa_history_depth = [
+                Some(taa_depth_texture(device, w, h)),
+                Some(taa_depth_texture(device, w, h)),
+            ];
+            self.taa_extent = self.input_extent;
+            self.taa_history_index = 0;
+            self.taa_history_valid = false;
+            self.taa_previous_vp = None;
+            self.taa_frame_index = 0;
+        }
+    }
+
+    /// Apply an 8-phase Halton jitter to the main world view for standalone TAA.
+    /// The sequence advances only after the matching history resolve is submitted.
+    pub fn taa_jittered_matrix(&mut self, matrix: glam::Mat4, reset: bool) -> glam::Mat4 {
+        if reset {
+            self.reset_taa_history();
+        }
+        let sample = self.taa_frame_index % 8 + 1;
+        let jitter = (
+            halton(sample, 2) - 0.5,
+            halton(sample, 3) - 0.5,
+        );
+        self.taa_current_jitter = jitter;
+        let mut shear = glam::Mat4::IDENTITY;
+        shear.w_axis = glam::Vec4::new(
+            2.0 * jitter.0 / self.input_extent.0.max(1) as f32,
+            -2.0 * jitter.1 / self.input_extent.1.max(1) as f32,
+            0.0,
+            1.0,
+        );
+        shear * matrix
+    }
+
+    pub fn taa_jitter(&self) -> (f32, f32) {
+        self.taa_current_jitter
+    }
+
+    /// Reproject and accumulate the current frame using reversed-Z depth and
+    /// the same object-motion/coverage attachments consumed by the vendor
+    /// upscalers. History is clamped to a 3x3 current-frame color envelope.
+    pub fn taa_present(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        depth: &wgpu::Texture,
+        object_mv: &wgpu::TextureView,
+        object_coverage: &wgpu::TextureView,
+        current_vp: glam::Mat4,
+        camera_cut: bool,
+    ) {
+        self.ensure_taa_targets(device);
+        if camera_cut {
+            self.taa_history_valid = false;
+            self.taa_previous_vp = None;
+        }
+
+        let next_index = 1 - self.taa_history_index;
+        let previous_vp = self.taa_previous_vp.unwrap_or(current_vp);
+        let params = TaaParams {
+            inv_vp: current_vp.inverse().to_cols_array_2d(),
+            prev_vp: previous_vp.to_cols_array_2d(),
+            render_size: [self.input_extent.0 as f32, self.input_extent.1 as f32],
+            history_valid: u32::from(self.taa_history_valid),
+            pad: 0,
+            jitter_delta: [
+                self.taa_previous_jitter.0 - self.taa_current_jitter.0,
+                self.taa_previous_jitter.1 - self.taa_current_jitter.1,
+            ],
+            history_weight: 0.90,
+            pad2: 0.0,
+        };
+        queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
+
+        let current_view = self.view();
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::All,
+            ..Default::default()
+        });
+        let previous_color_view = self.taa_history_color[self.taa_history_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let previous_depth_view = self.taa_history_depth[self.taa_history_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let resolved_color_view = self.taa_history_color[next_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        let resolved_depth_view = self.taa_history_depth[next_index]
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+
+        let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TAA temporal resolve bindings"),
+            layout: &self.taa_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&current_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(object_mv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(object_coverage),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&previous_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&previous_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.taa_params.as_entire_binding(),
+                },
+            ],
+        });
+        let present_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TAA resolved frame presentation"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&resolved_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("TAA resolve and present"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("TAA temporal accumulation"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &resolved_color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &resolved_depth_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.taa_pipeline);
+            pass.set_bind_group(0, &resolve_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("TAA resolved frame present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &present_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+
+        self.taa_history_index = next_index;
+        self.taa_history_valid = true;
+        self.taa_previous_vp = Some(current_vp);
+        self.taa_previous_jitter = self.taa_current_jitter;
+        self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
+        self.fsr1 = None;
     }
 
     fn ensure_mlaa_targets(&mut self, device: &wgpu::Device) {
