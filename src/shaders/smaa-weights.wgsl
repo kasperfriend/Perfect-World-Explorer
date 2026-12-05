@@ -331,7 +331,7 @@ fn smaaDetectHorizontalCornerPattern(
   factor.y -= rounding.x * smaaSampleLevelZeroOffset(edgesTex, edgesSampler, texelSize, texCoord.xy, vec2f(0.0, -2.0)).r;
   factor.y -= rounding.y * smaaSampleLevelZeroOffset(edgesTex, edgesSampler, texelSize, texCoord.zw, vec2f(1.0, -2.0)).r;
 
-  return weights * saturate(factor);
+  return weights * clamp(factor, vec2f(0.0), vec2f(1.0));
 }
 
 fn smaaDetectVerticalCornerPattern(
