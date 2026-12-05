@@ -1341,8 +1341,8 @@ impl RenderScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER,
-        MLAA_EDGE_SHADER,
+        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER,
+        MLAA_EDGE_SHADER, TAA_SHADER, TaaParams,
     };
 
     #[test]
@@ -1357,6 +1357,30 @@ mod tests {
             .validate(&module)
             .expect("MLAA WGSL validation");
         }
+    }
+
+    #[test]
+    fn taa_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(TAA_SHADER)
+            .unwrap_or_else(|error| panic!("invalid TAA WGSL: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("TAA WGSL validation");
+    }
+
+    #[test]
+    fn taa_uniform_layout_and_halton_jitter_are_stable() {
+        assert_eq!(std::mem::size_of::<TaaParams>(), 160);
+        for sample in 1..=8 {
+            let x = halton(sample, 2);
+            let y = halton(sample, 3);
+            assert!((0.0..1.0).contains(&x));
+            assert!((0.0..1.0).contains(&y));
+        }
+        assert_ne!(halton(1, 2), halton(2, 2));
     }
 
     #[test]
