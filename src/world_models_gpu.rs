@@ -834,6 +834,9 @@ impl TexturePool {
 
 pub struct World {
     assets: Assets,
+    /// Authored local-space bounds for static assets; animated rigs retain the
+    /// conservative legacy sphere because their bind bounds do not cover motion.
+    asset_bounds: Vec<Option<([f32; 3], f32)>>,
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -1065,6 +1068,7 @@ impl World {
             })
             .collect();
         let hooked_pose_slots = vec![false; slots.len()];
+        let asset_bounds = assets.assets.iter().map(|asset| model_local_sphere(asset)).collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1076,6 +1080,7 @@ impl World {
         });
         Ok(Self {
             assets,
+            asset_bounds,
             keep_unbounded: false,
             slots,
             read: Box::new(read),
@@ -2467,6 +2472,7 @@ impl World {
         };
         let Self {
             assets,
+            asset_bounds,
             slots,
             read,
             textures,
@@ -2532,7 +2538,27 @@ impl World {
                     continue;
                 }
                 let in_frustum = if let Some(planes) = visibility_key.frustum {
-                    sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                    // Static placements have immutable geometry, so use their
+                    // actual asset bounds instead of the old 128-unit catch-all.
+                    // Animated rigs keep the conservative sphere: bind-pose bounds
+                    // cannot safely reject an animation's extended limbs or hooks.
+                    let precise = if instance.playback.is_err() {
+                        asset_bounds
+                            .get(instance.asset)
+                            .and_then(|bounds| *bounds)
+                            .and_then(|(center, radius)| {
+                                slot.transform
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|transform| transform_sphere(*transform, center, radius))
+                            })
+                    } else {
+                        None
+                    };
+                    precise.map_or_else(
+                        || sphere_in_frustum(&planes, instance.placement.position, 128.0),
+                        |(center, radius)| sphere_in_frustum(&planes, center, radius),
+                    )
                 } else {
                     true
                 };
@@ -3132,6 +3158,75 @@ impl World {
             }
         }
         status
+    }
+}
+
+fn model_local_sphere(asset: &crate::model_asset::ModelAsset) -> Option<([f32; 3], f32)> {
+    let mut min = glam::Vec3::splat(f32::INFINITY);
+    let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for vertex in asset.skins.iter().flat_map(|skin| &skin.data.meshes).flat_map(|mesh| &mesh.vertices) {
+        let point = glam::Vec3::from_array(vertex.position);
+        if !point.is_finite() {
+            continue;
+        }
+        min = min.min(point);
+        max = max.max(point);
+        found = true;
+    }
+    if !found {
+        return None;
+    }
+    let center = (min + max) * 0.5;
+    let mut radius_squared = 0.0f32;
+    for vertex in asset.skins.iter().flat_map(|skin| &skin.data.meshes).flat_map(|mesh| &mesh.vertices) {
+        let point = glam::Vec3::from_array(vertex.position);
+        if point.is_finite() {
+            radius_squared = radius_squared.max(point.distance_squared(center));
+        }
+    }
+    let radius = radius_squared.sqrt();
+    (center.is_finite() && radius.is_finite()).then_some((center.to_array(), radius))
+}
+
+fn transform_sphere(
+    transform: glam::Mat4,
+    center: [f32; 3],
+    radius: f32,
+) -> Option<([f32; 3], f32)> {
+    if !transform.is_finite() || !radius.is_finite() || radius < 0.0 {
+        return None;
+    }
+    let center = transform.transform_point3(glam::Vec3::from_array(center));
+    let scale = transform
+        .x_axis
+        .truncate()
+        .length()
+        .max(transform.y_axis.truncate().length())
+        .max(transform.z_axis.truncate().length());
+    let radius = radius * scale + 1.0;
+    (center.is_finite() && radius.is_finite()).then_some((center.to_array(), radius))
+}
+
+#[cfg(test)]
+mod model_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn transformed_asset_sphere_accounts_for_translation_and_scale() {
+        let transform = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::splat(2.0),
+            glam::Quat::IDENTITY,
+            glam::Vec3::new(10.0, 3.0, -4.0),
+        );
+        let (center, radius) = transform_sphere(transform, [1.0, 0.0, 0.0], 2.0).unwrap();
+        assert_eq!(center, [12.0, 3.0, -4.0]);
+        assert!((radius - 5.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn invalid_transform_falls_back_to_the_conservative_visibility_path() {
+        assert!(transform_sphere(glam::Mat4::NAN, [0.0; 3], 1.0).is_none());
     }
 }
 
