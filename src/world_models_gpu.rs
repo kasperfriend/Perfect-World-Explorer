@@ -307,6 +307,21 @@ impl StaticBvh {
     }
 }
 
+fn promote_failed_model_to_visibility_fallback(
+    index: usize,
+    bounds: &mut [Option<([f32; 3], f32)>],
+    bvh: &mut StaticBvh,
+) {
+    if let Some(bound) = bounds.get_mut(index) {
+        if bound.take().is_some() {
+            // Failures are rare and permanent for this slot. Rebuild once so
+            // later camera changes keep the old "failed models are candidates"
+            // behavior without scanning the complete static placement set.
+            *bvh = StaticBvh::build(bounds);
+        }
+    }
+}
+
 fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
     planes.iter().all(|&[a, b, c, d]| {
         let x = if a >= 0.0 { max[0] } else { min[0] };
@@ -2958,6 +2973,11 @@ impl World {
                         instance.placement.export_id, instance.placement.path
                     ));
                     slots[representative].failed = true;
+                    promote_failed_model_to_visibility_fallback(
+                        representative,
+                        static_world_bounds,
+                        static_bvh,
+                    );
                     preupdated_slots[representative] = true;
                     if slots[representative].draw.take().is_some() {
                         alpha_changed = true;
@@ -3039,6 +3059,7 @@ impl World {
                     instance.placement.export_id, instance.placement.path
                 ));
                 slot.failed = true;
+                promote_failed_model_to_visibility_fallback(index, static_world_bounds, static_bvh);
                 if slot.draw.take().is_some() {
                     alpha_changed = true;
                 }
@@ -3147,6 +3168,11 @@ impl World {
                 entry.failed = true;
                 entry.draw = None;
             }
+            promote_failed_model_to_visibility_fallback(
+                *slot,
+                &mut self.static_world_bounds,
+                &mut self.static_bvh,
+            );
             self.alpha.retain(|candidate| candidate.slot != *slot);
         }
         self.alpha_cached_missing_bounds = missing_bounds;
