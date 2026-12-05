@@ -2072,7 +2072,7 @@ fn pose_signature_local_from_pose(pose: &crate::skeleton_pose::Pose) -> Option<u
             if !value.is_finite() {
                 return None;
             }
-            hash ^= (value * 100.0) as i64 as u64;
+            hash ^= value.to_bits() as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
