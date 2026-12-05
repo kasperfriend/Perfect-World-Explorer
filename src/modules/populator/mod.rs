@@ -885,6 +885,8 @@ struct Live {
     asset: Rc<ModelAsset>,
     /// Retained bone matrices and hierarchy scratch for this resident's poses.
     pose_scratch: crate::skeleton_pose::Pose,
+    /// Signature of the local sampled pose, excluding this actor's placement.
+    local_pose_stamp: Option<u64>,
     /// Reused GPU-skinned mesh descriptor list; returned after each render pass.
     mesh_scratch: Vec<PosedMesh>,
     /// Ordinary action index, used when `Playback` cannot schedule the
@@ -2143,6 +2145,10 @@ pub struct Populator {
     occupancy_dirty: bool,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
+    /// Reused same-asset/same-local-pose ordering for crowd instancing.
+    instance_candidates: Vec<(usize, u64, usize)>,
+    instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
+    instanced_members: Vec<bool>,
     /// Reused two-phase placement results while streamed building floors change.
     floor_scratch: Vec<Option<(usize, Placement)>>,
     eye: Vec3,
@@ -2225,6 +2231,9 @@ impl Default for Populator {
             occupancy_spawns: Vec::new(),
             occupancy_dirty: true,
             occupied_scratch: Vec::new(),
+            instance_candidates: Vec::new(),
+            instance_transforms: Vec::with_capacity(crate::model_receiver_gpu::InstanceData::CAPACITY),
+            instanced_members: Vec::new(),
             floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
             reload_pending: false,
@@ -2986,6 +2995,7 @@ impl Populator {
             yaw,
             asset,
             pose_scratch: crate::skeleton_pose::Pose::default(),
+            local_pose_stamp: None,
             mesh_scratch: Vec::new(),
             action,
             playback,
@@ -3393,6 +3403,7 @@ impl Populator {
             match live.pose() {
                 Ok(meshes) => {
                     let signature = pose_signature_from_pose(&live.pose_scratch);
+                    live.local_pose_stamp = pose_signature_local_from_pose(&live.pose_scratch);
                     live.motion.observe(signature);
                     live.pose_stamp = Some(signature);
                     live.pose_index = Some(frame_index);
@@ -4472,6 +4483,7 @@ mod tests {
             yaw: 0.,
             asset: std::sync::Arc::new(asset),
             pose_scratch: crate::skeleton_pose::Pose::default(),
+            local_pose_stamp: None,
             mesh_scratch: Vec::new(),
             action: Some(0),
             playback: None,
