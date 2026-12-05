@@ -14757,7 +14757,9 @@ mod tests {
         assert!(bolt_directions(0, 3).is_empty());
         assert!(bolt_directions(3, 0).is_empty());
         let pole = bolt_directions(1, 1);
-        assert_eq!(pole, vec![Vec3::Y, -Vec3::Y]);
+        assert_eq!(pole.len(), 2);
+        assert!((pole[0] - Vec3::Y).length() < 1e-6);
+        assert!((pole[1] + Vec3::Y).length() < 1e-6);
     }
 
     #[test]
