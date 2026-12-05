@@ -234,6 +234,10 @@ pub struct Draw {
     /// Immutable opaque commands recorded once; mutable GPU buffer contents are
     /// still updated in place for animation and per-view constants.
     opaque_bundles: Vec<wgpu::RenderBundle>,
+    /// Per-view bundles for the current opaque instance count; rebuilt only
+    /// when batch membership changes, never when instance transforms move.
+    opaque_instanced_bundles: std::cell::RefCell<Option<Vec<wgpu::RenderBundle>>>,
+    opaque_instanced_count: std::cell::Cell<u32>,
     active_uniform_slot: AtomicU32,
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
@@ -578,6 +582,8 @@ impl Draw {
             pose_of,
             alpha_meshes,
             opaque_bundles,
+            opaque_instanced_bundles: std::cell::RefCell::new(None),
+            opaque_instanced_count: std::cell::Cell::new(1),
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
             instance_count: std::cell::Cell::new(1),
             instance_cache: std::cell::RefCell::new(Vec::new()),
@@ -1050,6 +1056,13 @@ impl Draw {
         mut visible: impl FnMut((usize, usize)) -> bool,
     ) {
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
+        if self.opaque_instanced_count.get() == count {
+            let bundles = self.opaque_instanced_bundles.borrow();
+            if let Some(bundle) = bundles.as_ref().and_then(|bundles| bundles.get(slot)) {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
+        }
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else {
@@ -1087,6 +1100,7 @@ impl Draw {
     }
     pub fn set_instances(
         &self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         instances: &[raster::InstanceData],
     ) -> Result<(), String> {
@@ -1108,7 +1122,26 @@ impl Draw {
             cached.clear();
             cached.extend_from_slice(instances);
         }
-        self.instance_count.set(instances.len() as u32);
+        let count = instances.len() as u32;
+        if self.opaque_instanced_count.get() != count {
+            let opaque_meshes: Vec<_> = self
+                .meshes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mesh)| {
+                    if self.alpha_meshes.binary_search(&index).is_ok() {
+                        return None;
+                    }
+                    mesh.as_ref().map(|mesh| (&mesh.mesh, &mesh.binding))
+                })
+                .collect();
+            let bundles = self
+                .receiver
+                .opaque_instanced_bundles_parallel(device, &opaque_meshes, count)?;
+            *self.opaque_instanced_bundles.borrow_mut() = Some(bundles);
+            self.opaque_instanced_count.set(count);
+        }
+        self.instance_count.set(count);
         Ok(())
     }
     pub fn set_instances_staged(
