@@ -341,12 +341,15 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     let current = vec4<f32>(current_rgb, current_alpha);
     let depth = textureLoad(scene_depth, p, 0);
     let covered = textureLoad(object_coverage, p, 0).r;
+    // Reprojection must start from the render-resolution sample that supplied
+    // this depth/motion, not the output pixel center used for reconstruction.
+    let render_uv = (vec2<f32>(p) + vec2<f32>(0.5)) / render_size;
 
     var previous_uv = uv;
     var expected_previous_depth = depth;
     var reprojection_valid = false;
     if params.history_valid != 0u {
-        let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+        let ndc_xy = vec2<f32>(render_uv.x * 2.0 - 1.0, (1.0 - render_uv.y) * 2.0 - 1.0);
         var previous_clip: vec4<f32>;
         if depth <= 1e-6 {
             // Reproject sky at infinity using rotation only.
@@ -377,7 +380,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     // Convert it to the actual jittered history coordinates.
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
-        previous_uv = uv + (object_motion + params.jitter_delta) / render_size;
+        previous_uv = render_uv + (object_motion + params.jitter_delta) / render_size;
         reprojection_valid = true;
     }
 
