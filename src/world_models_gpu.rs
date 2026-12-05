@@ -846,7 +846,6 @@ pub struct World {
     frustum: Option<[[f32; 4]; 6]>,
     /// Conservative union of views that consume this frame's pose: main plus
     /// every visible reflected view. Refraction shares the main frustum.
-    pose_visibility_frusta: Vec<[[f32; 4]; 6]>,
     /// Incremented once when the normalized main-view frustum changes.
     frustum_revision: u64,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
@@ -1044,7 +1043,6 @@ impl World {
             alpha: Vec::new(),
             reported: Vec::new(),
             frustum: None,
-            pose_visibility_frusta: Vec::with_capacity(17),
             frustum_revision: 0,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             current_draw_indices: Vec::new(),
@@ -1096,15 +1094,6 @@ impl World {
             self.frustum_revision = self.frustum_revision.wrapping_add(1).max(1);
             self.frustum = frustum;
         }
-    }
-
-    /// Supply the union of views that may consume this frame's pose. The caller
-    /// sends main + visible mirrors before the advancing main pass; refraction
-    /// shares the main projection. Retained capacity avoids steady-frame growth.
-    pub fn set_pose_visibility_frusta(&mut self, frusta: &[[[f32; 4]; 6]]) {
-        self.pose_visibility_frusta.clear();
-        self.pose_visibility_frusta
-            .extend(frusta.iter().copied().map(normalize_frustum_planes));
     }
 
     /// Defer pose work only when a model is outside every active view.
@@ -2079,17 +2068,15 @@ impl World {
         self.owners.effect_warnings().to_vec()
     }
 
-    /// Advance fixed-rate playback clocks and evaluate poses visible to any
-    /// active view. Hook parents remain evaluated even when no view sees them.
+    /// Advance fixed-rate clocks. Hook parents are posed immediately for effect
+    /// attachments; other poses are deferred until a view actually submits them.
     fn advance_poses(&mut self, delta_ms: u32) {
         let fixed_steps = self.simulation_clock.advance(delta_ms);
         let interpolation = self.simulation_clock.alpha();
         let bounds = self.resident_bounds;
-        let frustum = self.frustum;
-        let pose_frusta = &self.pose_visibility_frusta;
-        // Only models that actually own a hook-attached producer need their
-        // off-screen bone matrices. Other off-screen actors still advance their
-        // playback clocks but defer pose and mesh generation.
+        // Only hook parents need poses before draw submission because effect
+        // attachments consume their bone matrices earlier in the frame. Other
+        // poses stay lazy so an instanced crowd can evaluate one representative.
         let len = self.slots.len();
         if self.has_hooked_producers {
             mark_hooked_pose_slots(
@@ -2101,7 +2088,7 @@ impl World {
             );
         }
         let hooked_pose_slots = self.hooked_pose_slots.as_slice();
-        let defer_offscreen_poses = self.pose_culling;
+        let defer_non_hook_poses = self.pose_culling;
         let threads = pose_worker_count(len);
         if threads > 1 {
             let assets = &self.assets.assets;
@@ -2158,18 +2145,6 @@ impl World {
                                     continue;
                                 }
                             };
-                            if defer_offscreen_poses
-                                && !hooked_parent
-                                && !sphere_visible_in_any_frustum(
-                                    pose_frusta,
-                                    frustum,
-                                    instance.placement.position,
-                                    128.0,
-                                )
-                            {
-                                slot.pose_stale = true;
-                                continue;
-                            }
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
                                     if previous.sample == sample {
@@ -2177,6 +2152,10 @@ impl World {
                                         continue;
                                     }
                                 }
+                            }
+                            if defer_non_hook_poses && !hooked_parent {
+                                slot.pose_stale = true;
+                                continue;
                             }
                             let (mut pose, mut meshes) = match slot.posed.take() {
                                 Some(Ok(previous)) => (previous.pose, previous.meshes),
@@ -2260,22 +2239,14 @@ impl World {
                     continue;
                 }
             };
-            if defer_offscreen_poses
-                && !hooked_parent
-                && !sphere_visible_in_any_frustum(
-                    pose_frusta,
-                    frustum,
-                    instance.placement.position,
-                    128.0,
-                )
-            {
-                slot.pose_stale = true;
-                continue;
-            }
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
             {
                 unchanged_skips += 1;
+                continue;
+            }
+            if defer_non_hook_poses && !hooked_parent {
+                slot.pose_stale = true;
                 continue;
             }
             let (mut pose, mut meshes) = match slot.posed.take() {
@@ -2521,9 +2492,9 @@ impl World {
             *current_visibility_revision = (*current_visibility_revision).wrapping_add(1).max(1);
         }
 
-        // Resolve the pose and exact point-light key before batching. Every
-        // actor retains its own CPU pose for hook attachments, but shared opaque
-        // batches need only the representative's GPU skinning and vertex uploads.
+        // Resolve point-light keys and playback samples before batching. Hook
+        // parents already have poses for attachments; ordinary poses stay lazy
+        // until a model is actually submitted to a view.
         instance_candidates.clear();
         for &index in current_draw_indices.iter() {
             let instance = &assets.instances[index];
@@ -2535,51 +2506,18 @@ impl World {
                 draw.reset_instance_count();
             }
             refresh_cached_point_light(slot, instance.placement.position, grid, night);
-            let asset = &assets.assets[instance.asset];
-            if slot.pose_stale {
-                // Main-view culling may defer a model that a mirror/refraction
-                // view can still see. Its playback clock has already advanced;
-                // evaluate the current sample only when this view submits it.
-                let sample = instance
-                    .playback
-                    .as_ref()
-                    .ok()
-                    .and_then(crate::model_playback::Playback::sample);
-                let (mut pose, mut meshes) = match slot.posed.take() {
-                    Some(Ok(previous)) => (previous.pose, previous.meshes),
-                    _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
-                };
-                meshes.clear();
-                let refreshed = (|| -> Result<SlotPose, String> {
-                    let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                    match sample {
-                        Some((action, time)) => {
-                            asset.action_pose_into(action, time, transform, &mut pose)?
-                        }
-                        None => asset.bind_pose_into(transform, &mut pose)?,
-                    }
-                    Ok(SlotPose {
-                        sample,
-                        pose,
-                        meshes,
-                        meshes_ready: false,
-                    })
-                })();
-                slot.posed = Some(refreshed);
-                slot.pose_stale = false;
-                slot.geometry_dirty = true;
-            }
-            let sample = slot
-                .posed
+            let sample = instance
+                .playback
                 .as_ref()
-                .and_then(|posed| posed.as_ref().ok())
-                .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
-            if slot.posed.as_ref().is_some_and(|posed| posed.is_ok())
+                .ok()
+                .and_then(crate::model_playback::Playback::sample);
+            let sample_key = sample.map(|(action, time)| (action, time.to_bits()));
+            if instance.playback.is_ok()
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
                 && slot.transform.is_ok()
             {
-                instance_candidates.push((instance.asset, sample, index));
+                instance_candidates.push((instance.asset, sample_key, index));
             }
         }
         // Group opaque, unlit-by-point-light placements that share the exact
@@ -2645,11 +2583,17 @@ impl World {
                 let instance = &assets.instances[representative];
                 let asset = &assets.assets[instance.asset];
                 let previous_generation = slots[representative].draw_generation;
+                let sample = instance
+                    .playback
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::model_playback::Playback::sample);
                 let outcome = draw_one(
                     device,
                     queue,
                     frame,
                     instance.placement.position,
+                    sample,
                     asset,
                     &mut slots[representative],
                     sampler,
@@ -2726,11 +2670,17 @@ impl World {
             }
             let previous_generation = slot.draw_generation;
             let asset = &assets.assets[instance.asset];
+            let sample = instance
+                .playback
+                .as_ref()
+                .ok()
+                .and_then(crate::model_playback::Playback::sample);
             let outcome = draw_one(
                 device,
                 queue,
                 frame,
                 instance.placement.position,
+                sample,
                 asset,
                 slot,
                 sampler,
@@ -3118,6 +3068,7 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
 
 /// A pose may be deferred only when every active view rejects its conservative
 /// sphere. An empty supplied union falls back to the current pass's frustum.
+#[cfg(test)]
 fn sphere_visible_in_any_frustum(
     frusta: &[[[f32; 4]; 6]],
     fallback: Option<[[f32; 4]; 6]>,
@@ -3173,6 +3124,7 @@ fn draw_one(
     queue: &wgpu::Queue,
     frame: Frame,
     position: [f32; 3],
+    sample: Option<(usize, f32)>,
     asset: &crate::model_asset::ModelAsset,
     slot: &mut Slot,
     sampler: &wgpu::Sampler,
@@ -3191,6 +3143,31 @@ fn draw_one(
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
+    if slot.pose_stale {
+        let (mut pose, mut meshes) = match slot.posed.take() {
+            Some(Ok(previous)) => (previous.pose, previous.meshes),
+            _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+        };
+        meshes.clear();
+        let refreshed = (|| -> Result<SlotPose, String> {
+            let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+            match sample {
+                Some((action, time)) => {
+                    asset.action_pose_into(action, time, transform, &mut pose)?
+                }
+                None => asset.bind_pose_into(transform, &mut pose)?,
+            }
+            Ok(SlotPose {
+                sample,
+                pose,
+                meshes,
+                meshes_ready: false,
+            })
+        })();
+        slot.posed = Some(refreshed);
+        slot.pose_stale = false;
+        slot.geometry_dirty = true;
+    }
     if let Some(Ok(posed)) = slot.posed.as_mut() {
         if !posed.meshes_ready {
             if encoder.is_some() {
