@@ -176,8 +176,8 @@ struct HookBinding {
     local: glam::Mat4,
 }
 
-/// This frame's pose and deformed meshes for one slot. Secondary views reuse
-/// it so reflection/refraction never advance playback or re-sample a hook.
+/// This frame's pose and lazily materialized deformed meshes. Secondary views
+/// reuse both so reflections/refractions never advance playback or re-sample a hook.
 struct SlotPose {
     sample: Option<(usize, f32)>,
     pose: crate::skeleton_pose::Pose,
@@ -876,8 +876,7 @@ pub struct World {
     alpha_cached_eye: Option<[u32; 3]>,
     alpha_cached_invisible: usize,
     alpha_cached_unready: usize,
-    /// Defer pose work only when the conservative sphere misses every supplied
-    /// main/reflection/refraction view. Hook parents remain exempt.
+    /// Defer non-hook poses until a view submits them. Hook parents remain exempt.
     pose_culling: bool,
     /// Fixed 125-Hz model simulation; poses are sampled at display rate.
     simulation_clock: crate::model_playback::FixedStepClock,
@@ -1096,7 +1095,7 @@ impl World {
         }
     }
 
-    /// Defer pose work only when a model is outside every active view.
+    /// Defer non-hook skeleton evaluation until a model is submitted to a view.
     pub fn set_pose_culling(&mut self, enabled: bool) {
         self.pose_culling = enabled;
     }
@@ -2513,6 +2512,7 @@ impl World {
                 .and_then(crate::model_playback::Playback::sample);
             let sample_key = sample.map(|(action, time)| (action, time.to_bits()));
             if instance.playback.is_ok()
+                && (slot.pose_stale || !matches!(&slot.posed, Some(Err(_))))
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
                 && slot.transform.is_ok()
@@ -3115,9 +3115,8 @@ fn refresh_cached_point_light(
     point
 }
 
-/// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
-/// so the alpha-order snapshot and the attachment parent are read from the same
-/// pose the pass draws.
+/// Prepare and upload one slot. Pose and mesh data are materialized lazily at
+/// submission; hook parents may already have a pose for attachment resolution.
 #[allow(clippy::too_many_arguments)]
 fn draw_one(
     device: &wgpu::Device,
