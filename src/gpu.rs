@@ -11783,6 +11783,8 @@ pub fn run(
                                                         let taa=ui.add_enabled(settings.upscaling==crate::UpscaleMethod::Off,egui::SelectableLabel::new(settings.antialiasing==Aa::Taa,"TAA"));
                                                         if taa.clicked(){settings.antialiasing=Aa::Taa;}
                                                         for (mode, label) in [
+                                                            (Aa::Ssaa1_1x,"SSAA 1.1x (105%)"),
+                                                            (Aa::Ssaa1_2x,"SSAA 1.2x (110%)"),
                                                             (Aa::Ssaa1_25x,"SSAA 1.25x (112%)"),
                                                             (Aa::Ssaa1_5x,"SSAA 1.5x (123%)"),
                                                             (Aa::Ssaa2x,"SSAA 2x (141%)"),
