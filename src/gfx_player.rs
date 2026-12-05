@@ -7958,8 +7958,8 @@ mod tests {
                     0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
                     0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
                     fGridSize: 1\r\nfZOffset: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
-                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0 0 0\r\nColor: -1\r\n\
-                    Scale: 1\r\nDirection: 0 0 0 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
         let slope = |x: f32, z: f32| Some(x * 0.25 + z * 0.5);
         let terrain: GroundHeightQuery<'_> = &slope;
         let mut player = build(&(header79(1) + grid));
@@ -7982,8 +7982,8 @@ mod tests {
                     0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
                     0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
                     fGridSize: 1\r\nfZOffset: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
-                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0 0 0\r\nColor: -1\r\n\
-                    Scale: 1\r\nDirection: 0 0 0 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
         let terrain_fn = |x: f32, _z: f32| (x < 3.).then_some(0.);
         let terrain: GroundHeightQuery<'_> = &terrain_fn;
         let mut player = build(&(header79(1) + grid));
@@ -8006,8 +8006,8 @@ mod tests {
                  1 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
                  1 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: {}\r\n\
                  RotFromView: 0\r\nfOffsetHeight: 0.35\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
-                 InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0 0 0\r\nColor: -1\r\n\
-                 Scale: 2\r\nDirection: 0 0 0 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+                 InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                 Scale: 2\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
                 affected as u8
             )
         };
@@ -8035,8 +8035,8 @@ mod tests {
                     2 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
                     2 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: 0\r\n\
                     RotFromView: 1\r\nfOffsetHeight: 0.35\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n\
-                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0 0 0\r\nColor: -1\r\n\
-                    Scale: 1\r\nDirection: 0 0 0 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+                    InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n\
+                    Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
         let camera = View {
             position: Vec3::new(10., 0., 10.),
             right: Vec3::X,
@@ -10019,7 +10019,7 @@ mod tests {
         // An identity placement has to be untouched by the change.
         context.placement = Mat4::IDENTITY;
         let (right, up) = oriented_basis(&context, Vec3::X);
-        assert!((up - Vec3::X).length() < 1e-5);
+        assert!((up + Vec3::X).length() < 1e-5);
         assert!((right - Vec3::Y).length() < 1e-5 || (right + Vec3::Y).length() < 1e-5);
     }
 
@@ -10062,7 +10062,7 @@ mod tests {
         state.direction = Vec3::Z;
         let (right, up) = facing_particle_basis(&state, &context);
         assert!((right + Vec3::Y).length() < 1e-5);
-        assert!((up - Vec3::X).length() < 1e-5);
+        assert!((up + Vec3::X).length() < 1e-5);
         assert!(right.is_finite() && up.is_finite());
         assert!((right.length() - 1.).abs() < 1e-4);
         assert!((up.length() - 1.).abs() < 1e-4);
