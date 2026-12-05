@@ -34,6 +34,8 @@ pub enum Antialiasing {
     Fsr4NativeAa,
     XessNativeAa,
     Taa,
+    Ssaa1_1x,
+    Ssaa1_2x,
     Ssaa1_25x,
     Ssaa1_5x,
     Ssaa2x,
@@ -52,6 +54,8 @@ impl Antialiasing {
             Self::Fsr4NativeAa => "FSR 4.1 Native AA",
             Self::XessNativeAa => "XeSS Native AA",
             Self::Taa => "TAA",
+            Self::Ssaa1_1x => "SSAA 1.1x",
+            Self::Ssaa1_2x => "SSAA 1.2x",
             Self::Ssaa1_25x => "SSAA 1.25x",
             Self::Ssaa1_5x => "SSAA 1.5x",
             Self::Ssaa2x => "SSAA 2x",
@@ -70,6 +74,8 @@ impl Antialiasing {
             "fsr4_native_aa" => Some(Self::Fsr4NativeAa),
             "xess_native_aa" => Some(Self::XessNativeAa),
             "taa" => Some(Self::Taa),
+            "ssaa1_1x" => Some(Self::Ssaa1_1x),
+            "ssaa1_2x" => Some(Self::Ssaa1_2x),
             "ssaa1_25x" => Some(Self::Ssaa1_25x),
             "ssaa1_5x" => Some(Self::Ssaa1_5x),
             "ssaa2x" => Some(Self::Ssaa2x),
@@ -89,6 +95,8 @@ impl Antialiasing {
             Self::Fsr4NativeAa => "fsr4_native_aa",
             Self::XessNativeAa => "xess_native_aa",
             Self::Taa => "taa",
+            Self::Ssaa1_1x => "ssaa1_1x",
+            Self::Ssaa1_2x => "ssaa1_2x",
             Self::Ssaa1_25x => "ssaa1_25x",
             Self::Ssaa1_5x => "ssaa1_5x",
             Self::Ssaa2x => "ssaa2x",
@@ -102,6 +110,8 @@ impl Antialiasing {
     pub fn render_scale(self, slider: f32) -> f32 {
         match self {
             Self::Taa => 100.0,
+            Self::Ssaa1_1x => 104.9,
+            Self::Ssaa1_2x => 109.5,
             Self::Ssaa1_25x => 111.8,
             Self::Ssaa1_5x => 122.5,
             Self::Ssaa2x => 141.4,
@@ -114,7 +124,7 @@ impl Antialiasing {
     pub fn is_supersampling(self) -> bool {
         matches!(
             self,
-            Self::Ssaa1_25x | Self::Ssaa1_5x | Self::Ssaa2x | Self::Ssaa3x | Self::Ssaa4x
+            Self::Ssaa1_1x | Self::Ssaa1_2x | Self::Ssaa1_25x | Self::Ssaa1_5x | Self::Ssaa2x | Self::Ssaa3x | Self::Ssaa4x
         )
     }
 
@@ -122,6 +132,8 @@ impl Antialiasing {
         matches!(
             self,
             Self::Taa
+                | Self::Ssaa1_1x
+                | Self::Ssaa1_2x
                 | Self::Ssaa1_25x
                 | Self::Ssaa1_5x
                 | Self::Ssaa2x
@@ -1742,6 +1754,8 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
         assert!(Antialiasing::Taa.is_fixed_scale());
         for (token, mode, scale) in [
+            ("ssaa1_1x", Antialiasing::Ssaa1_1x, 104.9),
+            ("ssaa1_2x", Antialiasing::Ssaa1_2x, 109.5),
             ("ssaa1_25x", Antialiasing::Ssaa1_25x, 111.8),
             ("ssaa1_5x", Antialiasing::Ssaa1_5x, 122.5),
             ("ssaa2x", Antialiasing::Ssaa2x, 141.4),
