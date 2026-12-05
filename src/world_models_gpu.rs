@@ -3794,7 +3794,9 @@ mod static_bvh_tests {
         let bounds: Vec<_> = (0..129)
             .map(|index| Some(([index as f32 * 3.0, 0.0, 0.0], 2.0)))
             .collect();
-        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let positions: Vec<_> = (0..bounds.len())
+            .map(|index| [index as f32, 0.0, 0.0])
+            .collect();
         let bvh = StaticBvh::build(&bounds, &positions);
         assert!(bvh.nodes.len() > 1);
         for node in &bvh.nodes {
