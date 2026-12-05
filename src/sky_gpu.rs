@@ -477,7 +477,13 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
  if is_sun {return clamp(out+t.rgb*disc_brightness()*alpha,vec3<f32>(0.),vec3<f32>(1.));}
  return mix(out,t.rgb*disc_brightness()*0.5,t.a*alpha);
 }
-// The client's flare chain, in screen space.
+// Reverse-engineering notes for the client's screen-space flare chain.
+//
+// This path is intentionally NOT rendered by the current shader. The recovered
+// evidence identifies the stream/target sizes and the 54-point occlusion call,
+// but the exact projection inputs, occlusion result, accumulation target state,
+// and viewport metric are not fully pinned. The placement model below is a
+// hypothesis for future implementation, not current viewer behaviour.
 //
 // `CECSunMoon::Init` owns a flare stream (90 vertices, drawn as a strip at
 // `0x4b5b74`), a flare-alpha stream (68 vertices, 1604 indices) and the
@@ -486,28 +492,24 @@ fn celestial(color:vec3<f32>,d:vec3<f32>,params:vec4<f32>,disc:i32,glow:i32,nigh
 //
 // The stream that places those sprites is filled at run time from the sun's
 // screen position and a 54-point occlusion mask; that fill
-// (`0x4b4290`-`0x4b5ef4`) is not reduced, so the ghost positions below are the
-// viewer's. They follow the only model a lens flare has: sprites on the line
-// from the sun through the screen centre, at `t = 0.35 .. 2.6` of that line, so
-// they slide and mirror as the camera turns instead of riding on the disc. A
-// single sprite pinned to the sun reads as a fixed artifact, which is what the
-// previous revision did.
+// (`0x4b4290`-`0x4b5ef4`) has not been recovered. A candidate placement model
+// puts sprites on the line from the sun through the screen centre, at
+// `t = 0.35 .. 2.6` of that line, so they slide and mirror as the camera turns
+// instead of riding on the disc. This remains unverified.
 //
 // Neither flare BMP has an alpha channel, so their own colour is the alpha the
 // client accumulates, and the sprite colour is the object colour: the same half
 // colour and region light tint as the disc and the shine strip.
-// The client's flare stream: fifteen pre-transformed quads, `0x4b6270`
+// The client's flare stream has fifteen pre-transformed quads, `0x4b6270`
 // (`add ebx, 0xc0` per sprite = six 32-byte vertices, `cmp ebp, 0x3c` =
-// fifteen iterations), each one a cell of the 4x4 `flares.bmp` atlas. The four
-// constant tables are copied verbatim from the builder's prologue.
+// fifteen iterations), each one a cell of the 4x4 `flares.bmp` atlas. The
+// builder prologue contains four constant tables; their values are not yet
+// wired into the viewer.
 //
-// Sprite i sits `offset[i]` pixels from the sun along the direction that runs
-// from the sun towards the screen centre, and its half extent is
-// `metric * size[i]` where the metric is a viewport dimension read as an integer
-// from the host block (`fild qword [esp+0x5c]`, `fmul [esp+ebp+0x194]`). Which
-// of that block's six dwords is the metric is the one value still unpinned - it
-// is the fifth (`[esp+0x290]`) - so the viewer takes the viewport height, the
-// reading that keeps the largest sprite a little over twice the sun disc.
+// Sprite i's candidate offset is `offset[i]` pixels from the sun along the
+// direction towards the screen centre, with half extent `metric * size[i]`.
+// The metric is read from a viewport dimension in the host block, but which
+// dimension is still unpinned; the current viewer does not guess or render it.
 @fragment fn fs(i:O)->@location(0) vec4<f32>{
  let v=p.inv*vec4<f32>(i.clip,1.,1.);let d=normalize(v.xyz/v.w);
  // Layers 0..8 are the three `sky.lst` sets (clear, overcast, sunset);
