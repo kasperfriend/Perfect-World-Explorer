@@ -2579,7 +2579,7 @@ impl World {
                 let Some(draw) = slots[representative].draw.as_ref() else {
                     continue;
                 };
-                if draw.set_instances(queue, instance_transforms).is_ok() {
+                if draw.set_instances(device, queue, instance_transforms).is_ok() {
                     for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
                     }
