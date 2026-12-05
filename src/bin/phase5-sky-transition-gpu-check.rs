@@ -581,9 +581,13 @@ fn main() {
                 "sunshine.bmp strip missing: mirrored={mirrored}, pitch={pitch}"
             );
 
-            // sunflare.bmp and the flares.bmp atlas each have a unique channel.
-            sun_params[23] = 1.;
-            let sun_flare_pixels = render(
+            // The native lens-flare projection/occlusion chain is not implemented.
+            // Keep its reserved sun lane inert until the 54-point mask and
+            // accumulation target are recovered; do not mistake the source
+            // textures being present for a rendered flare.
+            let mut flare_params = sun_params;
+            flare_params[23] = 1.;
+            let flare_lane_pixels = render(
                 &device,
                 &queue,
                 &pipeline,
@@ -592,15 +596,11 @@ fn main() {
                 &sampler,
                 &roof_sampler,
                 &t,
-                &sun_params,
+                &flare_params,
             );
-            assert!(
-                channel_delta(&sun_flare_pixels, &shine_pixels, 2) > 0,
-                "sunflare.bmp sprite missing: mirrored={mirrored}, pitch={pitch}"
-            );
-            assert!(
-                channel_delta(&sun_flare_pixels, &shine_pixels, 1) > 0,
-                "flares.bmp atlas ghosts missing: mirrored={mirrored}, pitch={pitch}"
+            assert_eq!(
+                flare_lane_pixels, shine_pixels,
+                "unimplemented sun flare lane changed output: mirrored={mirrored}, pitch={pitch}"
             );
 
             // Only the moon halo enable lane differs between these two renders.
@@ -643,7 +643,7 @@ fn main() {
             );
         }
     }
-    println!("sunshine strip, moon halo, sunflare sprite and flares atlas rendered across normal/reflected views");
+    println!("sunshine strip and moon halo rendered; native lens-flare chain remains disabled across normal/reflected views");
 
     // Empty terrain must reveal the authored fog, not the sky texture's pale
     // bottom row. All pixels face down so this also catches double encoding.
