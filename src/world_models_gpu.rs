@@ -469,6 +469,10 @@ struct Slot {
     draw_generation: u64,
     failed: bool,
     transform: Result<glam::Mat4, String>,
+    /// Immutable placement inverse and inverse-transpose, prepared once for
+    /// relative instance batches instead of inverting every member per frame.
+    transform_inverse: Option<glam::Mat4>,
+    normal_transform: Option<glam::Mat4>,
     /// Last evaluated pose, reused by every pass of the same frame.
     posed: Option<Result<SlotPose, String>>,
     geometry_dirty: bool,
@@ -1055,6 +1059,8 @@ impl World {
                 draw_generation: 0,
                 failed: false,
                 transform: crate::world_models::transform(&i.placement),
+                transform_inverse: None,
+                normal_transform: None,
                 posed: None,
                 geometry_dirty: true,
                 pose_stale: false,
@@ -1068,6 +1074,19 @@ impl World {
                 light_cache_batch_hash: None,
             })
             .collect();
+        for slot in &mut slots {
+            if let Ok(transform) = slot.transform {
+                let determinant = transform.determinant();
+                if determinant.is_finite() && determinant.abs() >= 1.0e-8 {
+                    let inverse = transform.inverse();
+                    let normal = inverse.transpose();
+                    if inverse.is_finite() && normal.is_finite() {
+                        slot.transform_inverse = Some(inverse);
+                        slot.normal_transform = Some(normal);
+                    }
+                }
+            }
+        }
         let hooked_pose_slots = vec![false; slots.len()];
         let asset_bounds: Vec<_> = assets.assets.iter().map(model_local_sphere).collect();
         let static_world_bounds = assets.instances.iter().zip(&slots).map(|(instance, slot)| {
@@ -2689,29 +2708,34 @@ impl World {
                 else {
                     continue;
                 };
-                let base_inverse = base_transform.inverse();
-                if !base_inverse.is_finite() {
+                let Some(base_inverse) = slots[representative].transform_inverse else {
                     continue;
-                }
+                };
                 instance_transforms.clear();
                 let mut valid = true;
+                let base_transpose = base_transform.transpose();
                 for &(_, _, _, index) in batch {
                     let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
                         valid = false;
                         break;
                     };
-                    let relative = if index == representative {
-                        glam::Mat4::IDENTITY
+                    let (relative, normal) = if index == representative {
+                        (glam::Mat4::IDENTITY, glam::Mat4::IDENTITY)
                     } else {
-                        transform * base_inverse
-                    };
-                    match crate::model_receiver_gpu::InstanceData::from_model(relative) {
-                        Ok(instance) => instance_transforms.push(instance),
-                        Err(_) => {
+                        let Some(target_normal) = slots[index].normal_transform else {
                             valid = false;
                             break;
-                        }
+                        };
+                        (transform * base_inverse, target_normal * base_transpose)
+                    };
+                    if !relative.is_finite() || !normal.is_finite() {
+                        valid = false;
+                        break;
                     }
+                    instance_transforms.push(crate::model_receiver_gpu::InstanceData {
+                        model: relative.to_cols_array_2d(),
+                        normal: normal.to_cols_array_2d(),
+                    });
                 }
                 if !valid || instance_transforms.len() != batch.len() {
                     continue;
@@ -3156,6 +3180,17 @@ impl World {
     }
 }
 
+fn relative_instance_transforms(
+    target: glam::Mat4,
+    target_normal: glam::Mat4,
+    base: glam::Mat4,
+    base_inverse: glam::Mat4,
+) -> Option<(glam::Mat4, glam::Mat4)> {
+    let model = target * base_inverse;
+    let normal = target_normal * base.transpose();
+    (model.is_finite() && normal.is_finite()).then_some((model, normal))
+}
+
 fn model_local_sphere(asset: &crate::model_asset::ModelAsset) -> Option<([f32; 3], f32)> {
     let mut min = glam::Vec3::splat(f32::INFINITY);
     let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
@@ -3227,6 +3262,30 @@ mod model_bounds_tests {
         let (_, radius) = transform_sphere(transform, [0.0; 3], 1.0).unwrap();
         for direction in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::ONE.normalize()] {
             assert!(radius - 1.0 >= transform.transform_vector3(direction).length());
+        }
+    }
+
+    #[test]
+    fn cached_relative_normal_matches_inverse_transpose_of_relative_model() {
+        let base = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(2.0, 3.0, 0.5),
+            glam::Quat::from_rotation_y(0.4),
+            glam::Vec3::new(5.0, 2.0, -1.0),
+        );
+        let target = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(0.75, 1.5, 2.0),
+            glam::Quat::from_rotation_x(-0.2),
+            glam::Vec3::new(-3.0, 8.0, 4.0),
+        );
+        let (relative, normal) = relative_instance_transforms(
+            target,
+            target.inverse().transpose(),
+            base,
+            base.inverse(),
+        ).unwrap();
+        let expected = relative.inverse().transpose();
+        for (a, b) in normal.to_cols_array().iter().zip(expected.to_cols_array()) {
+            assert!((a - b).abs() < 1.0e-4);
         }
     }
 
