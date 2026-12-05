@@ -2781,7 +2781,14 @@ impl World {
                     }
                 }
                 candidates.sort_unstable();
-                candidates.retain(|index| resident.binary_search(index).is_ok());
+                candidates.retain(|index| {
+                    resident.binary_search(index).is_ok()
+                        && static_world_bounds
+                            .get(*index)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(center, radius)| sphere_in_frustum(&planes, center, radius))
+                });
             } else {
                 candidates.extend_from_slice(&resident);
             }
@@ -3641,6 +3648,26 @@ mod static_bvh_tests {
         let bvh = StaticBvh::build(&bounds, &positions);
         assert_eq!(bvh.fallback, vec![1, 3]);
         assert_eq!(bvh.indices.len(), 2);
+    }
+
+    #[test]
+    fn resident_query_matches_the_half_open_placement_window() {
+        let bounds: Vec<_> = (0..128)
+            .map(|index| Some(([index as f32, 0.0, 0.0], 1.0)))
+            .collect();
+        let positions: Vec<_> = (0..128)
+            .map(|index| [index as f32 - 64.0, 0.0, (index % 7) as f32 - 3.0])
+            .collect();
+        let bvh = StaticBvh::build(&bounds, &positions);
+        let window = Some([-12.0, 18.0, -2.0, 3.0]);
+        let mut actual = Vec::new();
+        bvh.query_resident(window, &mut actual);
+        let expected: Vec<_> = positions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, position)| cutoff_residency::contains(window, *position).then_some(index))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
