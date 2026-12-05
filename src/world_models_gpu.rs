@@ -2596,10 +2596,6 @@ impl World {
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
                 && slot.transform.is_ok()
-                && slot
-                    .draw
-                    .as_ref()
-                    .is_some_and(|draw| draw.supports_instancing())
             {
                 instance_candidates.push((instance.asset, sample, index));
             }
@@ -2652,17 +2648,73 @@ impl World {
                 if !valid || instance_transforms.len() != batch.len() {
                     continue;
                 }
+                // A batch needs GPU geometry only for its representative.
+                // On first visibility, create that Draw now instead of creating
+                // a full set of mesh buffers for every instance before grouping.
+                if slots[representative].draw.is_none() {
+                    let instance = &assets.instances[representative];
+                    let asset = &assets.assets[instance.asset];
+                    let previous_generation = slots[representative].draw_generation;
+                    let outcome = draw_one(
+                        device,
+                        queue,
+                        frame,
+                        night,
+                        instance.placement.position,
+                        asset,
+                        &mut slots[representative],
+                        grid,
+                        sampler,
+                        *format,
+                        read,
+                        textures,
+                        content_textures.as_ref(),
+                        receivers,
+                        encoder.as_deref_mut(),
+                    );
+                    if slots[representative].draw_generation != previous_generation {
+                        alpha_changed = true;
+                    }
+                    if let Err(error) = outcome {
+                        counters.draw_errors.fetch_add(1, Ordering::Relaxed);
+                        reported.push(format!(
+                            "world model {} ({}): {error}",
+                            instance.placement.export_id, instance.placement.path
+                        ));
+                        slots[representative].failed = true;
+                        if slots[representative].draw.take().is_some() {
+                            alpha_changed = true;
+                        }
+                        if advance {
+                            set_slot_visible(
+                                &mut slots[representative],
+                                false,
+                                &mut alpha_changed,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                if !slots[representative]
+                    .draw
+                    .as_ref()
+                    .is_some_and(|draw| draw.supports_instancing())
+                {
+                    continue;
+                }
                 let batched = slots[representative]
                     .draw
                     .as_mut()
-                    .is_some_and(|draw| {
-                        draw.set_instances(device, queue, instance_transforms).is_ok()
-                    });
+                    .is_some_and(|draw| draw.set_instances(device, queue, instance_transforms).is_ok());
                 if batched {
                     for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
-                        // Keep this draw dirty in case the actor leaves the batch.
                         slots[index].geometry_dirty = true;
+                        // The representative owns the shared GPU-skinned mesh
+                        // buffers; release duplicate per-instance Draws now.
+                        if slots[index].draw.take().is_some() {
+                            alpha_changed = true;
+                        }
                     }
                 }
             }
