@@ -1367,6 +1367,9 @@ impl RenderScale {
         }
         if self.output_extent != (output_w, output_h) {
             self.output_extent = (output_w, output_h);
+            if self.cmaa2.is_none() {
+                self.cmaa2_failed = false;
+            }
             if let Some(fsr1) = &mut self.fsr1 {
                 fsr1.resize(device, self.output_extent);
             }
