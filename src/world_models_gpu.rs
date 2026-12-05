@@ -2552,10 +2552,15 @@ impl World {
                             meshes.clear();
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                                match sample {
-                                    Some((action, time)) => asset
-                                        .action_pose_into(action, time, transform, &mut pose)?,
-                                    None => asset.bind_pose_into(transform, &mut pose)?,
+                                match (sample, hooked_parent) {
+                                    (Some((action, time)), true) => {
+                                        asset.action_pose_into(action, time, transform, &mut pose)?
+                                    }
+                                    (Some((action, time)), false) => {
+                                        asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+                                    }
+                                    (None, true) => asset.bind_pose_into(transform, &mut pose)?,
+                                    (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
                                 }
                                 Ok(SlotPose {
                                     sample,
@@ -2650,11 +2655,15 @@ impl World {
             meshes.clear();
             let result = (|| -> Result<SlotPose, String> {
                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                match sample {
-                    Some((action, time)) => {
+                match (sample, hooked_parent) {
+                    (Some((action, time)), true) => {
                         asset.action_pose_into(action, time, transform, &mut pose)?
                     }
-                    None => asset.bind_pose_into(transform, &mut pose)?,
+                    (Some((action, time)), false) => {
+                        asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+                    }
+                    (None, true) => asset.bind_pose_into(transform, &mut pose)?,
+                    (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
                 }
                 Ok(SlotPose {
                     sample,
