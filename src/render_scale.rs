@@ -363,11 +363,7 @@ fn edge_texture(device: &wgpu::Device, w: u32, h: u32) -> crate::mem_stats::Trac
     )
 }
 
-fn taa_depth_texture(
-    device: &wgpu::Device,
-    w: u32,
-    h: u32,
-) -> crate::mem_stats::TrackedGpuTexture {
+fn taa_depth_texture(device: &wgpu::Device, w: u32, h: u32) -> crate::mem_stats::TrackedGpuTexture {
     let format = wgpu::TextureFormat::R32Float;
     crate::mem_stats::TrackedGpuTexture::new(
         device.create_texture(&wgpu::TextureDescriptor {
@@ -381,8 +377,7 @@ fn taa_depth_texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }),
         crate::mem_stats::Category::RenderTarget,
@@ -869,10 +864,7 @@ impl RenderScale {
             self.reset_taa_history();
         }
         let sample = self.taa_frame_index % 8 + 1;
-        let jitter = (
-            halton(sample, 2) - 0.5,
-            halton(sample, 3) - 0.5,
-        );
+        let jitter = (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5);
         self.taa_current_jitter = jitter;
         let mut shear = glam::Mat4::IDENTITY;
         shear.w_axis = glam::Vec4::new(
@@ -1353,8 +1345,8 @@ impl RenderScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER,
-        MLAA_EDGE_SHADER, TAA_SHADER, TaaParams,
+        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, TaaParams,
+        MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
     };
 
     #[test]
