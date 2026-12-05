@@ -667,15 +667,15 @@ impl WaterGpu {
         };
         let (water_pipeline, blit_pipeline, edge_layout, edge_near, edge_far, edge_clear) =
             if let Some(shared) = shared.as_ref() {
-            (
-                std::sync::Arc::clone(&shared.water_pipeline),
-                std::sync::Arc::clone(&shared.blit_pipeline),
-                std::sync::Arc::clone(&shared.edge_layout),
-                std::sync::Arc::clone(&shared.edge_near),
-                std::sync::Arc::clone(&shared.edge_far),
-                std::sync::Arc::clone(&shared.edge_clear),
-            )
-        } else {
+                (
+                    std::sync::Arc::clone(&shared.water_pipeline),
+                    std::sync::Arc::clone(&shared.blit_pipeline),
+                    std::sync::Arc::clone(&shared.edge_layout),
+                    std::sync::Arc::clone(&shared.edge_near),
+                    std::sync::Arc::clone(&shared.edge_far),
+                    std::sync::Arc::clone(&shared.edge_clear),
+                )
+            } else {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("experimental water"),
                 source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
