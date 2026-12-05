@@ -303,7 +303,7 @@ impl StaticBvh {
             return;
         };
         if !self.nodes.is_empty() {
-            let mut stack = [0usize; usize::BITS as usize];
+            let mut stack = [0usize; 128];
             let mut stack_len = 1usize;
             while stack_len != 0 {
                 stack_len -= 1;
@@ -348,7 +348,7 @@ impl StaticBvh {
         // The tree is median-split and balanced, so a depth-first traversal
         // needs at most one pending sibling per level. A fixed stack avoids a
         // heap allocation every time the camera frustum changes.
-        let mut stack = [0usize; usize::BITS as usize];
+        let mut stack = [0usize; 128];
         let mut stack_len = 1usize;
         while stack_len != 0 {
             stack_len -= 1;
@@ -3648,6 +3648,20 @@ mod static_bvh_tests {
         let bvh = StaticBvh::build(&bounds, &positions);
         assert_eq!(bvh.fallback, vec![1, 3]);
         assert_eq!(bvh.indices.len(), 2);
+    }
+
+    #[test]
+    fn resident_query_keeps_fallback_only_worlds() {
+        let bounds = vec![None, None, None];
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [50.0, 0.0, 0.0],
+            [-5.0, 0.0, 2.0],
+        ];
+        let bvh = StaticBvh::build(&bounds, &positions);
+        let mut resident = Vec::new();
+        bvh.query_resident(Some([-10.0, 10.0, -10.0, 10.0]), &mut resident);
+        assert_eq!(resident, vec![0, 2]);
     }
 
     #[test]
