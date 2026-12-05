@@ -700,7 +700,8 @@ impl Draw {
             skin_params_stride,
             skin_params_upload_scratch: std::cell::RefCell::new(vec![
                 0;
-                skin_params_stride as usize * prepared.len().max(1)
+                skin_params_stride as usize
+                    * prepared.len().max(1)
             ]),
             textures,
         })

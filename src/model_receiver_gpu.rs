@@ -363,8 +363,7 @@ impl Mesh {
             u64::from(device.limits().min_uniform_buffer_offset_alignment),
         );
         let mut params_bytes = vec![0u8; params_stride as usize];
-        params_bytes[..params_size as usize]
-            .copy_from_slice(bytemuck::bytes_of(&initial_params));
+        params_bytes[..params_size as usize].copy_from_slice(bytemuck::bytes_of(&initial_params));
         let params_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("GPU model skin dispatch constants"),
@@ -1192,7 +1191,11 @@ impl Receiver {
             .skin
             .as_ref()
             .ok_or("GPU skin update used with a CPU mesh")?;
-        upload.write_at(&skin.params, skin.params_offset, bytemuck::bytes_of(&params))
+        upload.write_at(
+            &skin.params,
+            skin.params_offset,
+            bytemuck::bytes_of(&params),
+        )
     }
 
     pub fn write_skin_params(
