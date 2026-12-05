@@ -980,7 +980,7 @@ impl Live {
                         world,
                         &mut self.pose_scratch,
                     ) {
-                        Ok(()) => match self.asset.meshes_from_pose(&self.pose_scratch) {
+                        Ok(()) => match self.asset.gpu_meshes_from_pose(&self.pose_scratch) {
                             Ok(meshes) => return Ok(meshes),
                             Err(error) => {
                                 if self.pose_error.is_none() {
@@ -998,7 +998,7 @@ impl Live {
             }
             self.asset
                 .bind_pose_into(world, &mut self.pose_scratch)?;
-            return self.asset.meshes_from_pose(&self.pose_scratch);
+            return self.asset.gpu_meshes_from_pose(&self.pose_scratch);
         }
         let idle_sample = self.playback.as_ref().and_then(Playback::sample);
         let fallback = self.action.map(|action| {
@@ -1016,7 +1016,7 @@ impl Live {
                 world,
                 &mut self.pose_scratch,
             ) {
-                Ok(()) => match self.asset.meshes_from_pose(&self.pose_scratch) {
+                Ok(()) => match self.asset.gpu_meshes_from_pose(&self.pose_scratch) {
                     Ok(meshes) => return Ok(meshes),
                     Err(error) => {
                         if self.pose_error.is_none() {
@@ -1036,7 +1036,7 @@ impl Live {
         }
         self.asset
             .bind_pose_into(world, &mut self.pose_scratch)?;
-        self.asset.meshes_from_pose(&self.pose_scratch)
+        self.asset.gpu_meshes_from_pose(&self.pose_scratch)
     }
 }
 
@@ -2048,20 +2048,13 @@ impl MotionProbe {
 
 /// Cheap fingerprint of a posed rig: a spread of vertices, quantised so float
 /// noise does not read as movement. A frozen animation repeats it exactly.
-fn pose_signature(meshes: &[PosedMesh]) -> u64 {
+fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut sampled = 0;
-    for mesh in meshes {
-        let step = (mesh.vertices.len() / 8).max(1);
-        for vertex in mesh.vertices.iter().step_by(step).take(8) {
-            for axis in vertex.position {
-                hash ^= (axis * 100.0) as i64 as u64;
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            sampled += 1;
-        }
-        if sampled >= 16 {
-            break;
+    let step = (pose.skin.len() / 16).max(1);
+    for matrix in pose.skin.iter().step_by(step).take(16) {
+        for value in matrix.to_cols_array() {
+            hash ^= (value * 100.0) as i64 as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
     hash
