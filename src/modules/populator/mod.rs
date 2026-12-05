@@ -986,7 +986,10 @@ impl Live {
                         world,
                         &mut self.pose_scratch,
                     ) {
-                        Ok(()) => match self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch) {
+                        Ok(()) => match self
+                            .asset
+                            .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)
+                        {
                             Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
                             Err(error) => {
                                 if self.pose_error.is_none() {
@@ -1002,9 +1005,9 @@ impl Live {
                     }
                 }
             }
+            self.asset.bind_pose_into(world, &mut self.pose_scratch)?;
             self.asset
-                .bind_pose_into(world, &mut self.pose_scratch)?;
-            self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+                .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
             return Ok(std::mem::take(&mut self.mesh_scratch));
         }
         let idle_sample = self.playback.as_ref().and_then(Playback::sample);
@@ -1017,13 +1020,14 @@ impl Live {
         });
         let samples = [idle_sample, fallback, None];
         for (action, seconds) in samples.into_iter().flatten() {
-            match self.asset.action_pose_into(
-                action,
-                seconds,
-                world,
-                &mut self.pose_scratch,
-            ) {
-                Ok(()) => match self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch) {
+            match self
+                .asset
+                .action_pose_into(action, seconds, world, &mut self.pose_scratch)
+            {
+                Ok(()) => match self
+                    .asset
+                    .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)
+                {
                     Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
                     Err(error) => {
                         if self.pose_error.is_none() {
@@ -1041,9 +1045,9 @@ impl Live {
                 }
             }
         }
+        self.asset.bind_pose_into(world, &mut self.pose_scratch)?;
         self.asset
-            .bind_pose_into(world, &mut self.pose_scratch)?;
-        self.asset.gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+            .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
         Ok(std::mem::take(&mut self.mesh_scratch))
     }
 }
@@ -1738,7 +1742,10 @@ impl OccupancyGrid {
     }
 
     fn insert_index(&mut self, index: usize, position: Vec3) {
-        self.cells.entry(Self::cell(position)).or_default().push(index);
+        self.cells
+            .entry(Self::cell(position))
+            .or_default()
+            .push(index);
     }
 
     fn rebuild(&mut self, positions: &[Vec3]) {
@@ -2057,9 +2064,8 @@ impl MotionProbe {
 /// Cheap fingerprint of a posed rig: a spread of vertices, quantised so float
 /// noise does not read as movement. A frozen animation repeats it exactly.
 fn interpolate_angle(from: f32, to: f32, alpha: f32) -> f32 {
-    let delta = (to - from + std::f32::consts::PI)
-        .rem_euclid(std::f32::consts::TAU)
-        - std::f32::consts::PI;
+    let delta =
+        (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
     from + delta * alpha
 }
 
@@ -2273,7 +2279,9 @@ impl Default for Populator {
             occupancy_dirty: true,
             occupied_scratch: Vec::new(),
             instance_candidates: Vec::new(),
-            instance_transforms: Vec::with_capacity(crate::model_receiver_gpu::InstanceData::CAPACITY),
+            instance_transforms: Vec::with_capacity(
+                crate::model_receiver_gpu::InstanceData::CAPACITY,
+            ),
             instanced_members: Vec::new(),
             floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
@@ -3115,7 +3123,11 @@ impl Populator {
         for live in &mut self.live {
             live.clock += delta;
             live.gait_clock += delta;
-            if live.playback.as_mut().is_some_and(|playback| playback.tick(delta_ms).is_err()) {
+            if live
+                .playback
+                .as_mut()
+                .is_some_and(|playback| playback.tick(delta_ms).is_err())
+            {
                 live.playback = None;
             } else if let Some(playback) = live.playback.as_mut() {
                 if playback.stopped() {
@@ -3507,7 +3519,13 @@ impl Populator {
                         |path| library.texture_candidates(path),
                     ) {
                         Ok(mut draw) => {
-                            match draw.update_posed_gpu(queue, encoder, asset.as_ref(), &meshes, frame) {
+                            match draw.update_posed_gpu(
+                                queue,
+                                encoder,
+                                asset.as_ref(),
+                                &meshes,
+                                frame,
+                            ) {
                                 Ok(()) => {
                                     live.uploaded_stamp = live.pose_stamp;
                                     live.draw = Some(draw);
@@ -3584,8 +3602,11 @@ impl Populator {
             };
             draw.reset_instance_count();
             if draw.supports_instancing() {
-                self.instance_candidates
-                    .push((Rc::as_ptr(&live.asset) as usize, local_pose, index));
+                self.instance_candidates.push((
+                    Rc::as_ptr(&live.asset) as usize,
+                    local_pose,
+                    index,
+                ));
             }
         }
         self.instance_candidates.sort_unstable();
@@ -3597,7 +3618,10 @@ impl Populator {
             );
             let mut end = start + 1;
             while end < self.instance_candidates.len()
-                && (self.instance_candidates[end].0, self.instance_candidates[end].1) == key
+                && (
+                    self.instance_candidates[end].0,
+                    self.instance_candidates[end].1,
+                ) == key
             {
                 end += 1;
             }
@@ -4732,10 +4756,7 @@ mod tests {
     #[test]
     fn occupancy_grid_queries_local_cells_and_tracks_incremental_moves() {
         let mut grid = OccupancyGrid::default();
-        grid.rebuild(&[
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(40.0, 0.0, 40.0),
-        ]);
+        grid.rebuild(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 40.0)]);
         assert!(!grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
         assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, Some(0)));
         assert!(grid.is_clear(Vec3::new(20.0, 0.0, 20.0), 1.0, None));
