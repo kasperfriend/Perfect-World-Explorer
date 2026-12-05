@@ -242,3 +242,9 @@ changes the values. The viewer has no such driver, so the flags do not create
 autonomous movement, geometry or material changes. They remain unread fields
 in the complete census, but must be excluded from the visual-blocker ranking.
 The historical greedy percentages above are not a current visual-parity score.
+
+
+The same correction applies to two other unread fields: `Use3DCam` is dead
+because `A3DGFXModel::IsForceUse3DCamera` returns false unconditionally, and
+`RenderSide` is loaded/clamped but never read after construction. The census
+retains both for field completeness and excludes them from visual blockers.
