@@ -76,6 +76,33 @@ pub fn mip_gradient_scale() -> f32 {
     mip_bias().exp2()
 }
 
+const FXAA_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+ var o: VOut; let x=f32((id<<1u)&2u); let y=f32(id&2u);
+ o.pos=vec4<f32>(x*2.0-1.0,1.0-y*2.0,0.0,1.0); o.uv=vec2<f32>(x,y); return o;
+}
+fn luma(c:vec3<f32>)->f32{return dot(c,vec3<f32>(0.299,0.587,0.114));}
+@fragment fn fs(i:VOut)->@location(0) vec4<f32>{
+ let t=1.0/vec2<f32>(textureDimensions(frame));
+ let m=textureSample(frame,samp,i.uv).rgb;
+ let nw=textureSample(frame,samp,i.uv+vec2<f32>(-1.0,-1.0)*t).rgb;
+ let ne=textureSample(frame,samp,i.uv+vec2<f32>(1.0,-1.0)*t).rgb;
+ let sw=textureSample(frame,samp,i.uv+vec2<f32>(-1.0,1.0)*t).rgb;
+ let se=textureSample(frame,samp,i.uv+vec2<f32>(1.0,1.0)*t).rgb;
+ let lm=luma(m); let lnw=luma(nw); let lne=luma(ne); let lsw=luma(sw); let lse=luma(se);
+ let lo=min(lm,min(min(lnw,lne),min(lsw,lse))); let hi=max(lm,max(max(lnw,lne),max(lsw,lse)));
+ var d=vec2<f32>(-((lnw+lne)-(lsw+lse)),(lnw+lsw)-(lne+lse));
+ let reduce=max((lnw+lne+lsw+lse)*0.03125,0.0078125);
+ d=clamp(d/(min(abs(d.x),abs(d.y))+reduce),vec2<f32>(-8.0),vec2<f32>(8.0))*t;
+ let a=0.5*(textureSample(frame,samp,i.uv+d*(1.0/3.0-0.5)).rgb+textureSample(frame,samp,i.uv+d*(2.0/3.0-0.5)).rgb);
+ let b=a*0.5+0.25*(textureSample(frame,samp,i.uv+d*-0.5).rgb+textureSample(frame,samp,i.uv+d*0.5).rgb);
+ let lb=luma(b); return vec4<f32>(select(b,a,lb<lo||lb>hi),1.0);
+}
+"#;
+
 const SHADER: &str = r#"
 @group(0) @binding(0) var frame:texture_2d<f32>;
 @group(0) @binding(1) var samp:sampler;
@@ -132,6 +159,7 @@ pub struct RenderScale {
     frame: Option<crate::mem_stats::TrackedGpuTexture>,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     /// Lazily built FSR 1 spatial upscaler; only used while
     /// `upscaling == Fsr1` and both axes are inside EASU's supported range.
@@ -201,6 +229,18 @@ impl RenderScale {
             multisample: Default::default(),
             multiview: None,
         });
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("FXAA spatial antialiasing WGSL"),
+            source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
+        });
+        let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("FXAA spatial antialiasing"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &fxaa_shader, entry_point: "vs", buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &fxaa_shader, entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("resolution scale sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -214,6 +254,7 @@ impl RenderScale {
             frame: None,
             sampler,
             pipeline,
+            fxaa_pipeline,
             layout,
             fsr1: None,
             input_extent: (w, h),
@@ -295,6 +336,7 @@ impl RenderScale {
         target: &wgpu::TextureView,
         upscaling: crate::UpscaleMethod,
         sharpness_stops: f32,
+        fxaa: bool,
     ) {
         let source = self.view();
         if upscaling == crate::UpscaleMethod::Fsr1
@@ -346,7 +388,7 @@ impl RenderScale {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(if fxaa { &self.fxaa_pipeline } else { &self.pipeline });
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
