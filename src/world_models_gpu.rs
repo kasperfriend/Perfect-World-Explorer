@@ -197,6 +197,125 @@ struct DrawVisibilityCache {
     main_visibility_ready: bool,
 }
 
+const STATIC_BVH_LEAF_SIZE: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct StaticBvhNode {
+    min: [f32; 3],
+    max: [f32; 3],
+    left: Option<usize>,
+    right: Option<usize>,
+    start: usize,
+    count: usize,
+}
+
+/// Immutable acceleration structure for non-animated model placements.
+/// Animated/invalid bounds are kept in a separate conservative list.
+struct StaticBvh {
+    nodes: Vec<StaticBvhNode>,
+    indices: Vec<usize>,
+    fallback: Vec<usize>,
+}
+
+impl StaticBvh {
+    fn build(bounds: &[Option<([f32; 3], f32)>]) -> Self {
+        let mut indices = Vec::new();
+        let mut fallback = Vec::new();
+        for (index, bound) in bounds.iter().enumerate() {
+            if bound.is_some() {
+                indices.push(index);
+            } else {
+                fallback.push(index);
+            }
+        }
+        let mut result = Self {
+            nodes: Vec::with_capacity(indices.len().saturating_mul(2) / STATIC_BVH_LEAF_SIZE.max(1) + 1),
+            indices,
+            fallback,
+        };
+        if !result.indices.is_empty() {
+            let len = result.indices.len();
+            result.build_node(bounds, 0, len);
+        }
+        result
+    }
+
+    fn build_node(&mut self, bounds: &[Option<([f32; 3], f32)>], start: usize, end: usize) -> usize {
+        let mut min = glam::Vec3::splat(f32::INFINITY);
+        let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+        let mut centroid_min = glam::Vec3::splat(f32::INFINITY);
+        let mut centroid_max = glam::Vec3::splat(f32::NEG_INFINITY);
+        for &index in &self.indices[start..end] {
+            let (center, radius) = bounds[index].expect("BVH index has a finite bound");
+            let center = glam::Vec3::from_array(center);
+            let extent = glam::Vec3::splat(radius);
+            min = min.min(center - extent);
+            max = max.max(center + extent);
+            centroid_min = centroid_min.min(center);
+            centroid_max = centroid_max.max(center);
+        }
+        let node_index = self.nodes.len();
+        self.nodes.push(StaticBvhNode {
+            min: min.to_array(),
+            max: max.to_array(),
+            ..Default::default()
+        });
+        if end - start <= STATIC_BVH_LEAF_SIZE {
+            self.nodes[node_index].start = start;
+            self.nodes[node_index].count = end - start;
+            return node_index;
+        }
+        let extent = centroid_max - centroid_min;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        self.indices[start..end].sort_unstable_by(|a, b| {
+            let ca = bounds[*a].expect("BVH bound").0[axis];
+            let cb = bounds[*b].expect("BVH bound").0[axis];
+            ca.total_cmp(&cb)
+        });
+        let middle = start + (end - start) / 2;
+        let left = self.build_node(bounds, start, middle);
+        let right = self.build_node(bounds, middle, end);
+        self.nodes[node_index].left = Some(left);
+        self.nodes[node_index].right = Some(right);
+        node_index
+    }
+
+    fn query(&self, planes: &[[f32; 4]; 6], output: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = Vec::with_capacity(32);
+        stack.push(0usize);
+        while let Some(index) = stack.pop() {
+            let node = &self.nodes[index];
+            if !aabb_in_frustum(planes, node.min, node.max) {
+                continue;
+            }
+            if node.count != 0 {
+                output.extend_from_slice(&self.indices[node.start..node.start + node.count]);
+            } else {
+                if let Some(left) = node.left { stack.push(left); }
+                if let Some(right) = node.right { stack.push(right); }
+            }
+        }
+    }
+}
+
+fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
+    planes.iter().all(|&[a, b, c, d]| {
+        let x = if a >= 0.0 { max[0] } else { min[0] };
+        let y = if b >= 0.0 { max[1] } else { min[1] };
+        let z = if c >= 0.0 { max[2] } else { min[2] };
+        a * x + b * y + c * z + d >= 0.0
+    })
+}
+
 const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
 
 fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
@@ -842,6 +961,7 @@ pub struct World {
     /// Animated rigs retain the conservative legacy sphere because bind bounds
     /// do not cover motion.
     static_world_bounds: Vec<Option<([f32; 3], f32)>>,
+    static_bvh: StaticBvh,
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -1095,6 +1215,7 @@ impl World {
             let transform = *slot.transform.as_ref().ok()?;
             transform_sphere(transform, center, radius)
         }).collect();
+        let static_bvh = StaticBvh::build(&static_world_bounds);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1107,6 +1228,7 @@ impl World {
         Ok(Self {
             assets,
             static_world_bounds,
+            static_bvh,
             keep_unbounded: false,
             slots,
             read: Box::new(read),
@@ -2499,6 +2621,7 @@ impl World {
         let Self {
             assets,
             static_world_bounds,
+            static_bvh,
             slots,
             read,
             textures,
@@ -2533,60 +2656,84 @@ impl World {
                 draw_visibility.push(cache);
             }
         } else {
-            let mut candidates = Vec::with_capacity(assets.instances.len());
+            let mut candidates = Vec::with_capacity(assets.instances.len().min(4096));
             let mut outside_bounds = 0usize;
             let mut frustum_culled = 0usize;
-            for (index, (instance, slot)) in
-                assets.instances.iter().zip(slots.iter_mut()).enumerate()
-            {
-                let in_resident_bounds =
-                    cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
-                if !in_resident_bounds {
-                    if advance {
-                        set_slot_visible(slot, false, &mut alpha_changed);
-                    }
-                    if !visibility_key.keep_unbounded {
-                        if slot.draw.take().is_some() {
-                            alpha_changed = true;
+            if visibility_key.bounds.is_none() {
+                // Common world view: query the immutable BVH instead of walking
+                // every placement whenever the camera frustum changes.
+                if let Some(planes) = visibility_key.frustum {
+                    static_bvh.query(&planes, &mut candidates);
+                    for &index in &static_bvh.fallback {
+                        let instance = &assets.instances[index];
+                        if sphere_in_frustum(&planes, instance.placement.position, 128.0) {
+                            candidates.push(index);
                         }
-                        slot.posed = None;
                     }
-                    outside_bounds += 1;
-                    continue;
-                }
-                // Preserve the original gate order: failed models are counted
-                // before the frustum test and checked in the candidate loop.
-                if slot.failed {
-                    if advance {
-                        set_slot_visible(slot, false, &mut alpha_changed);
-                    }
-                    candidates.push(index);
-                    continue;
-                }
-                let in_frustum = if let Some(planes) = visibility_key.frustum {
-                    // Static placements have immutable geometry, so use their
-                    // actual asset bounds instead of the old 128-unit catch-all.
-                    // Animated rigs keep the conservative sphere: bind-pose bounds
-                    // cannot safely reject an animation's extended limbs or hooks.
-                    let precise = static_world_bounds.get(index).copied().flatten();
-                    precise.map_or_else(
-                        || sphere_in_frustum(&planes, instance.placement.position, 128.0),
-                        |(center, radius)| sphere_in_frustum(&planes, center, radius),
-                    )
+                    candidates.sort_unstable();
+                    frustum_culled = assets.instances.len().saturating_sub(candidates.len());
                 } else {
-                    true
-                };
-                if !in_frustum {
-                    if advance {
-                        set_slot_visible(slot, false, &mut alpha_changed);
-                    }
-                    frustum_culled += 1;
-                    continue;
+                    candidates.extend(0..assets.instances.len());
                 }
                 if advance {
-                    set_slot_visible(slot, true, &mut alpha_changed);
+                    for &index in current_draw_indices.iter() {
+                        if let Some(slot) = slots.get_mut(index) {
+                            set_slot_visible(slot, false, &mut alpha_changed);
+                        }
+                    }
+                    for &index in &candidates {
+                        if let Some(slot) = slots.get_mut(index) {
+                            set_slot_visible(slot, !slot.failed, &mut alpha_changed);
+                        }
+                    }
                 }
-                candidates.push(index);
+            } else {
+                // A changing residency window must also release draws which
+                // leave the window, so retain the complete correctness path there.
+                for (index, (instance, slot)) in
+                    assets.instances.iter().zip(slots.iter_mut()).enumerate()
+                {
+                    let in_resident_bounds =
+                        cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
+                    if !in_resident_bounds {
+                        if advance {
+                            set_slot_visible(slot, false, &mut alpha_changed);
+                        }
+                        if !visibility_key.keep_unbounded {
+                            if slot.draw.take().is_some() {
+                                alpha_changed = true;
+                            }
+                            slot.posed = None;
+                        }
+                        outside_bounds += 1;
+                        continue;
+                    }
+                    if slot.failed {
+                        if advance {
+                            set_slot_visible(slot, false, &mut alpha_changed);
+                        }
+                        candidates.push(index);
+                        continue;
+                    }
+                    let in_frustum = visibility_key.frustum.map_or(true, |planes| {
+                        let precise = static_world_bounds.get(index).copied().flatten();
+                        precise.map_or_else(
+                            || sphere_in_frustum(&planes, instance.placement.position, 128.0),
+                            |(center, radius)| sphere_in_frustum(&planes, center, radius),
+                        )
+                    });
+                    if !in_frustum {
+                        if advance {
+                            set_slot_visible(slot, false, &mut alpha_changed);
+                        }
+                        frustum_culled += 1;
+                        continue;
+                    }
+                    if advance {
+                        set_slot_visible(slot, true, &mut alpha_changed);
+                    }
+                    candidates.push(index);
+                }
             }
             if draw_visibility.len() == DRAW_VISIBILITY_CACHE_LIMIT {
                 draw_visibility.remove(0);
