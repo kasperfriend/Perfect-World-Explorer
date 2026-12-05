@@ -11,11 +11,13 @@ the selected one.
 |---|---|---|
 | Antialiasing: Off | **Works** | No additional spatial pass. Vendor temporal upscalers retain their own reconstruction/AA. |
 | Antialiasing: FXAA | **Implemented** | Single-pass FXAA-style luma edge detection and directional filtering in the final native/bilinear resolution-scale blit. Not stacked on successful DLSS, FSR 2/3/4 or XeSS reconstruction. |
+| Antialiasing: MLAA | **Implemented** | Two-stage morphological edge detection and neighborhood resolve at display resolution. The edge-aware resolve is applied after native/bilinear scaling and after FSR 1 EASU/RCAS; successful temporal DLSS, FSR 2/3/4 and XeSS paths retain their own temporal AA. |
 | Anisotropic filtering: 1x–16x | **Implemented** | Sets the anisotropy clamp on terrain colour and far-tree samplers. The selected level is persisted and applied when samplers are next created; restart after changing it. |
 
-Resolution scale up to 200% remains available as supersampling when Upscaling is
-Off. FXAA is an inexpensive alternative for native-resolution edges; it is
-generally unnecessary when rendering above native resolution.
+Resolution scale above 100% is supersampling (SSAA): 141% is approximately
+2x total samples per output pixel and 200% is 4x. It remains independent of
+the FXAA/MLAA selector when no temporal provider is active. FXAA is the cheaper
+single-pass option; MLAA performs a separate edge map and resolve pass.
 
 ## Upscaling
 
