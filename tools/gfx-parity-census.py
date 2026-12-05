@@ -56,10 +56,9 @@ UNREAD = {
     ],
     'sprite': [('MaxExtent', None)],
     # Parameter-enable flags are runtime host-driver hooks, not render gates.
-    # The viewer has no such external parameter driver, so these flags do not
-    # change the static endpoints/material and are not visual parity gaps. See
-    # Findings/agent-lists-review-2026-11-09.md §3.
-    'ribbon': [],
+    # The viewer has no such external parameter driver; retain them in the
+    # unread-field census but exclude them from visual blockers below.
+    'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
     # Average-generation keys are consumed by `gfx_player::average_sample`.
     'particle': [
         ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
@@ -70,13 +69,13 @@ UNREAD = {
         ('Theta', None),
     ],
     # The fractal position-enable flags are the same host-driver hooks.
-    'fractal': [],
+    'fractal': [('Pos1Enable', True), ('Pos2Enable', True)],
     'lightning': [('StrokeAmp', None)],
     'trail': [('RenderSide', None)],
     'model': [('AlphaCmp', True), ('Use3DCam', True)],
     'sound': [('Force2D', True), ('IsLoop', True), ('MinDist', None), ('MaxDist', None)],
     # Wave parameter-enable flags also only expose host-driven parameters.
-    'wave': [],
+    'wave': [('EnableMat', True), ('PosEnabled', None)],
 }
 # Group names are the viewer's, per the class table in
 # `Findings/World-effects-2026-11-09.md`: 140 is the ring that the player calls a
@@ -117,7 +116,8 @@ DEFAULTS = {
 #                                   client `0x4250c0`) and the corpus authors
 #                                   `LightType: 1` with the rest at zero
 NOT_VISUAL = {'MinDist', 'MaxDist', 'MaxExtent', 'NoDownSample', 'IsLoop', 'Force2D',
-              'AlphaSeg', 'BetaSeg',
+              'AlphaSeg', 'BetaSeg', 'EnableMat', 'EnableOrgPos1', 'EnableOrgPos2',
+              'Pos1Enable', 'Pos2Enable', 'PosEnabled',
               'Attenuation0', 'Attenuation1', 'Attenuation2', 'FallOff', 'Phi', 'Theta'}
 
 
