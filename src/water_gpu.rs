@@ -850,7 +850,7 @@ impl WaterGpu {
                     std::sync::Arc::new(edge_far),
                     std::sync::Arc::new(edge_clear),
                 )
-        };
+            };
         // Edge uniforms/bind groups are map-specific even though the binding
         // layout and pipelines are shared at device lifetime.
         let edge_uniform = crate::mem_stats::TrackedGpuBuffer::new(
