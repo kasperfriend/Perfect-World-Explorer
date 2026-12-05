@@ -882,6 +882,7 @@ struct Live {
     /// `position` and `previous_position`.
     render_position: Vec3,
     yaw: f32,
+    previous_yaw: f32,
     asset: Rc<ModelAsset>,
     /// Retained bone matrices and hierarchy scratch for this resident's poses.
     pose_scratch: crate::skeleton_pose::Pose,
@@ -952,8 +953,19 @@ struct Live {
 }
 
 impl Live {
+    fn render_yaw(&self) -> f32 {
+        let alpha = if self.time_advanced {
+            self.render_alpha
+        } else {
+            1.
+        };
+        let delta = (self.yaw - self.previous_yaw + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        self.previous_yaw + delta * alpha
+    }
     fn world(&self) -> Mat4 {
-        transform(self.render_position, self.yaw)
+        transform(self.render_position, self.render_yaw())
     }
 
     /// Posed meshes for this frame. `Playback` supplies the native scene clock
@@ -3007,6 +3019,7 @@ impl Populator {
             previous_position: position,
             render_position: position,
             yaw,
+            previous_yaw: yaw,
             asset,
             pose_scratch: crate::skeleton_pose::Pose::default(),
             local_pose_stamp: None,
@@ -3127,6 +3140,7 @@ impl Populator {
     fn advance_step(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
         for live in &mut self.live {
             live.previous_position = live.position;
+            live.previous_yaw = live.yaw;
         }
         self.sync_occupancy_grid();
         self.resolve_floors(floors);
@@ -4582,6 +4596,7 @@ mod tests {
             previous_position: Vec3::new(4., 0., 7.),
             render_position: Vec3::new(4., 0., 7.),
             yaw: 0.,
+            previous_yaw: 0.,
             asset: std::sync::Arc::new(asset),
             pose_scratch: crate::skeleton_pose::Pose::default(),
             local_pose_stamp: None,
