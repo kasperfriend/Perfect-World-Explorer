@@ -1842,10 +1842,8 @@ impl World {
         // resident set. Releasing that compact set avoids scanning the entire
         // world whenever the streaming window moves.
         for &index in &self.resident_indices {
-            if !cutoff_residency::contains(
-                bounds,
-                self.assets.instances[index].placement.position,
-            ) {
+            if !cutoff_residency::contains(bounds, self.assets.instances[index].placement.position)
+            {
                 let slot = &mut self.slots[index];
                 if slot.draw.take().is_some() {
                     alpha_changed = true;
