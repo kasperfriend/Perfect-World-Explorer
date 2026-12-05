@@ -232,7 +232,9 @@ impl StaticBvh {
             }
         }
         let mut result = Self {
-            nodes: Vec::with_capacity(indices.len().saturating_mul(2) / STATIC_BVH_LEAF_SIZE.max(1) + 1),
+            nodes: Vec::with_capacity(
+                indices.len().saturating_mul(2) / STATIC_BVH_LEAF_SIZE.max(1) + 1,
+            ),
             indices,
             fallback,
             placement_positions: placement_positions.to_vec(),
@@ -244,7 +246,12 @@ impl StaticBvh {
         result
     }
 
-    fn build_node(&mut self, bounds: &[Option<([f32; 3], f32)>], start: usize, end: usize) -> usize {
+    fn build_node(
+        &mut self,
+        bounds: &[Option<([f32; 3], f32)>],
+        start: usize,
+        end: usize,
+    ) -> usize {
         let mut min = glam::Vec3::splat(f32::INFINITY);
         let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
         let mut centroid_min = glam::Vec3::splat(f32::INFINITY);
@@ -259,7 +266,10 @@ impl StaticBvh {
             max = max.max(center + extent);
             centroid_min = centroid_min.min(center);
             centroid_max = centroid_max.max(center);
-            let placement = glam::Vec2::new(self.placement_positions[index][0], self.placement_positions[index][2]);
+            let placement = glam::Vec2::new(
+                self.placement_positions[index][0],
+                self.placement_positions[index][2],
+            );
             placement_min = placement_min.min(placement);
             placement_max = placement_max.max(placement);
         }
@@ -388,7 +398,9 @@ fn resident_frustum_candidate(
         .get(index)
         .copied()
         .flatten()
-        .map_or(true, |(center, radius)| sphere_in_frustum(planes, center, radius))
+        .map_or(true, |(center, radius)| {
+            sphere_in_frustum(planes, center, radius)
+        })
 }
 
 fn promote_failed_model_to_visibility_fallback(
@@ -1830,7 +1842,10 @@ impl World {
         // resident set. Releasing that compact set avoids scanning the entire
         // world whenever the streaming window moves.
         for &index in &self.resident_indices {
-            if !cutoff_residency::contains(bounds, self.assets.instances[index].placement.position) {
+            if !cutoff_residency::contains(
+                bounds,
+                self.assets.instances[index].placement.position,
+            ) {
                 let slot = &mut self.slots[index];
                 if slot.draw.take().is_some() {
                     alpha_changed = true;
@@ -2536,7 +2551,8 @@ impl World {
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
                                     if previous.sample == sample
-                                        && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
+                                        && (!hooked_parent
+                                            || previous.pose.has_cpu_composed_matrices())
                                     {
                                         unchanged_skips += 1;
                                         continue;
@@ -2555,14 +2571,14 @@ impl World {
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
                                 match (sample, hooked_parent) {
-                                    (Some((action, time)), true) => {
-                                        asset.action_pose_into(action, time, transform, &mut pose)?
-                                    }
-                                    (Some((action, time)), false) => {
-                                        asset.gpu_action_pose_into(action, time, transform, &mut pose)?
-                                    }
+                                    (Some((action, time)), true) => asset
+                                        .action_pose_into(action, time, transform, &mut pose)?,
+                                    (Some((action, time)), false) => asset
+                                        .gpu_action_pose_into(action, time, transform, &mut pose)?,
                                     (None, true) => asset.bind_pose_into(transform, &mut pose)?,
-                                    (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
+                                    (None, false) => {
+                                        asset.gpu_bind_pose_into(transform, &mut pose)?
+                                    }
                                 }
                                 Ok(SlotPose {
                                     sample,
@@ -2832,7 +2848,8 @@ impl World {
                     }
                     let slot = &slots[index];
                     let instance = &assets.instances[index];
-                    if slot.failed || sphere_in_frustum(&planes, instance.placement.position, 128.0) {
+                    if slot.failed || sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                    {
                         candidates.push(index);
                     }
                 }
@@ -2851,7 +2868,10 @@ impl World {
             // the complete placement set for a later transition back to bounded.
             if !visibility_key.keep_unbounded {
                 for &index in resident_indices.iter() {
-                    if !cutoff_residency::contains(visibility_key.bounds, assets.instances[index].placement.position) {
+                    if !cutoff_residency::contains(
+                        visibility_key.bounds,
+                        assets.instances[index].placement.position,
+                    ) {
                         let slot = &mut slots[index];
                         if slot.draw.take().is_some() {
                             alpha_changed = true;
@@ -3626,7 +3646,8 @@ mod model_bounds_tests {
             target.inverse().transpose(),
             base,
             base.inverse(),
-        ).unwrap();
+        )
+        .unwrap();
         let expected = relative.inverse().transpose();
         for (a, b) in normal.to_cols_array().iter().zip(expected.to_cols_array()) {
             assert!((a - b).abs() < 1.0e-4);
@@ -3686,7 +3707,9 @@ mod static_bvh_tests {
                 Some(([x, y, z], 0.5 + (index % 9) as f32))
             })
             .collect();
-        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let positions: Vec<_> = (0..bounds.len())
+            .map(|index| [index as f32, 0.0, 0.0])
+            .collect();
         let bvh = StaticBvh::build(&bounds, &positions);
         let planes = box_frustum();
         let mut candidates = Vec::new();
@@ -3697,7 +3720,10 @@ mod static_bvh_tests {
                 continue;
             };
             if sphere_in_frustum(&planes, *center, *radius) {
-                assert!(candidates.contains(&index), "BVH omitted intersecting sphere {index}");
+                assert!(
+                    candidates.contains(&index),
+                    "BVH omitted intersecting sphere {index}"
+                );
             }
         }
     }
@@ -3710,7 +3736,9 @@ mod static_bvh_tests {
             Some(([50.0, 0.0, 0.0], 1.0)),
             None,
         ];
-        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let positions: Vec<_> = (0..bounds.len())
+            .map(|index| [index as f32, 0.0, 0.0])
+            .collect();
         let bvh = StaticBvh::build(&bounds, &positions);
         assert_eq!(bvh.fallback, vec![1, 3]);
         assert_eq!(bvh.indices.len(), 2);
@@ -3719,11 +3747,7 @@ mod static_bvh_tests {
     #[test]
     fn resident_query_keeps_fallback_only_worlds() {
         let bounds = vec![None, None, None];
-        let positions = vec![
-            [0.0, 0.0, 0.0],
-            [50.0, 0.0, 0.0],
-            [-5.0, 0.0, 2.0],
-        ];
+        let positions = vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [-5.0, 0.0, 2.0]];
         let bvh = StaticBvh::build(&bounds, &positions);
         let mut resident = Vec::new();
         bvh.query_resident(Some([-10.0, 10.0, -10.0, 10.0]), &mut resident);
@@ -3745,18 +3769,19 @@ mod static_bvh_tests {
         let expected: Vec<_> = positions
             .iter()
             .enumerate()
-            .filter_map(|(index, position)| cutoff_residency::contains(window, *position).then_some(index))
+            .filter_map(|(index, position)| {
+                cutoff_residency::contains(window, *position).then_some(index)
+            })
             .collect();
         assert_eq!(actual, expected);
     }
 
     #[test]
     fn failed_static_models_are_promoted_to_the_fallback_list() {
-        let mut bounds = vec![
-            Some(([100.0, 0.0, 0.0], 2.0)),
-            Some(([0.0, 0.0, 0.0], 2.0)),
-        ];
-        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let mut bounds = vec![Some(([100.0, 0.0, 0.0], 2.0)), Some(([0.0, 0.0, 0.0], 2.0))];
+        let positions: Vec<_> = (0..bounds.len())
+            .map(|index| [index as f32, 0.0, 0.0])
+            .collect();
         let mut bvh = StaticBvh::build(&bounds, &positions);
         promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
         assert!(bounds[0].is_none());
@@ -4030,11 +4055,21 @@ mod tests {
             [0.0; 4],
             [0.0; 4],
         ];
-        assert!(!resident_frustum_candidate(1, &resident, &bounds, &rejecting_planes));
+        assert!(!resident_frustum_candidate(
+            1,
+            &resident,
+            &bounds,
+            &rejecting_planes
+        ));
         // A fallback candidate with no static sphere is retained after its
         // conservative broad-phase admission, even when the static list has
         // no bound to test.
-        assert!(resident_frustum_candidate(0, &resident, &bounds, &rejecting_planes));
+        assert!(resident_frustum_candidate(
+            0,
+            &resident,
+            &bounds,
+            &rejecting_planes
+        ));
     }
 
     #[test]
