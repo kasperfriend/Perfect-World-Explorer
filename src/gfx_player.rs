@@ -8006,7 +8006,9 @@ fn build_bolt_stroke(
     points[8] = deviated_end;
     for index in 1..8 {
         let ratio = index as f32 / 8.;
-        let sample_x = noise_start + (index - 1) as f32 * noise_step;
+        // BuildPath samples noise index 0 for the first inner vertex,
+        // continuing through index 7 for the last one.
+        let sample_x = noise_start + index as f32 * noise_step;
         let angle = bolt_noise_value(&noise, 0, sample_x) * std::f32::consts::TAU;
         let amplitude = bolt_noise_value(&noise, 1, sample_x) * bolt.stroke_amplitude;
         let random_up = rotate_about(up, deviated_direction, angle);
