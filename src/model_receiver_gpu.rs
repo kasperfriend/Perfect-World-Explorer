@@ -1851,6 +1851,18 @@ mod instance_data_tests {
             ..pose.hierarchy.clone()
         };
         assert!(pose_params(&invalid).is_err());
+
+        let empty = crate::model_asset::GpuSkinPose {
+            hierarchy: crate::skeleton_pose::GpuPoseHierarchy {
+                local: std::sync::Arc::new(Vec::new()),
+                parents: std::sync::Arc::new(Vec::new()),
+                inverse_bind: std::sync::Arc::new(Vec::new()),
+                model: glam::Mat4::IDENTITY,
+            },
+            remap: std::sync::Arc::new(vec![0]),
+            rigid_bone: Some(0),
+        };
+        assert_eq!(pose_params(&empty).unwrap().bone_count, 0);
     }
 
     #[test]
