@@ -1540,7 +1540,9 @@ impl RenderScale {
                 match crate::cmaa2_gpu::Cmaa2Gpu::new(device, self.format, self.output_extent) {
                     Ok(cmaa2) => self.cmaa2 = Some(cmaa2),
                     Err(error) => {
-                        eprintln!("CMAA2 could not initialize; using the normal presentation filter: {error}");
+                        eprintln!(
+                            "CMAA2 could not initialize; using the normal presentation filter: {error}"
+                        );
                         self.cmaa2_failed = true;
                     }
                 }
