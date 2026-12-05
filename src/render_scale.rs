@@ -1449,12 +1449,8 @@ impl RenderScale {
                 queue.submit(Some(encoder.finish()));
             }
             if self.smaa.is_none() && !self.smaa_failed {
-                match crate::smaa_gpu::SmaaGpu::new(
-                    device,
-                    queue,
-                    self.format,
-                    self.output_extent,
-                ) {
+                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent)
+            {
                     Ok(smaa) => self.smaa = Some(smaa),
                     Err(error) => {
                         eprintln!("SMAA could not initialize; using the normal presentation filter: {error}");
