@@ -3128,6 +3128,7 @@ impl Populator {
         for live in &mut self.live {
             live.previous_position = live.position;
         }
+        self.sync_occupancy_grid();
         self.resolve_floors(floors);
         // A label's occlusion changes when the camera or the actor moves, not
         // every frame, and testing it is a hull raycast per actor.
@@ -3137,7 +3138,6 @@ impl Populator {
             self.update_name_visibility(floors);
         }
         self.motion_seconds += delta;
-        self.sync_occupancy_grid();
         let occupancy_grid = &mut self.occupancy_grid;
         for (live_index, live) in self.live.iter_mut().enumerate() {
             if live.failure.is_some() || live.wedged {
