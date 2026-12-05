@@ -3470,6 +3470,71 @@ fn normalize_frustum_planes(mut planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
     planes
 }
 
+#[cfg(test)]
+mod static_bvh_tests {
+    use super::*;
+
+    fn box_frustum() -> [[f32; 4]; 6] {
+        [
+            [1.0, 0.0, 0.0, 10.0],
+            [-1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ]
+    }
+
+    #[test]
+    fn bvh_query_never_drops_a_sphere_that_intersects_the_frustum() {
+        let bounds: Vec<_> = (0..257)
+            .map(|index| {
+                let x = (index as f32 * 17.0).sin() * 35.0;
+                let y = (index as f32 * 7.0).cos() * 28.0;
+                let z = (index as f32 * 3.0).sin() * 40.0;
+                Some(([x, y, z], 0.5 + (index % 9) as f32))
+            })
+            .collect();
+        let bvh = StaticBvh::build(&bounds);
+        let planes = box_frustum();
+        let mut candidates = Vec::new();
+        bvh.query(&planes, &mut candidates);
+        let candidates: std::collections::HashSet<_> = candidates.into_iter().collect();
+        for (index, (center, radius)) in bounds.iter().enumerate() {
+            if sphere_in_frustum(&planes, *center, *radius) {
+                assert!(candidates.contains(&index), "BVH omitted intersecting sphere {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_and_animated_bounds_remain_in_the_conservative_fallback() {
+        let bounds = vec![
+            Some(([0.0, 0.0, 0.0], 2.0)),
+            None,
+            Some(([50.0, 0.0, 0.0], 1.0)),
+            None,
+        ];
+        let bvh = StaticBvh::build(&bounds);
+        assert_eq!(bvh.fallback, vec![1, 3]);
+        assert_eq!(bvh.indices.len(), 2);
+    }
+
+    #[test]
+    fn bvh_leaf_and_internal_node_bounds_are_conservative() {
+        let bounds: Vec<_> = (0..129)
+            .map(|index| Some(([index as f32 * 3.0, 0.0, 0.0], 2.0)))
+            .collect();
+        let bvh = StaticBvh::build(&bounds);
+        assert!(bvh.nodes.len() > 1);
+        for node in &bvh.nodes {
+            assert!(node.min[0] <= node.max[0]);
+            assert!(node.min[1] <= node.max[1]);
+            assert!(node.min[2] <= node.max[2]);
+        }
+    }
+}
+
 fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> bool {
     for &[a, b, c, d] in planes {
         // Planes are normalized by set_frustum; the hot loop is just a dot
