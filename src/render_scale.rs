@@ -284,6 +284,20 @@ struct TaaOut {
 fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
 }
+fn rgb_to_ycocg(rgb: vec3<f32>) -> vec3<f32> {
+    let co = rgb.r - rgb.b;
+    let t = rgb.b + co * 0.5;
+    let cg = rgb.g - t;
+    let y = t + cg * 0.5;
+    return vec3<f32>(y, co, cg);
+}
+fn ycocg_to_rgb(value: vec3<f32>) -> vec3<f32> {
+    let t = value.x - value.z * 0.5;
+    let g = value.z + t;
+    let b = t - value.y * 0.5;
+    let r = b + value.y;
+    return vec3<f32>(r, g, b);
+}
 fn catmull_rom_weights(t: f32) -> vec4<f32> {
     let t2 = t * t;
     let t3 = t2 * t;
@@ -372,9 +386,11 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     var history_weight = 0.0;
     if params.history_valid != 0u && reprojection_valid && inside {
         if covered > 0.5 {
-            // The object motion attachment is authoritative; use a lower
-            // feedback weight because it does not carry a previous depth.
-            history_weight = min(params.history_weight, 0.60);
+            // The object motion attachment is authoritative; reduce feedback
+            // as per-frame motion grows because it carries no previous depth.
+            let object_motion = textureLoad(object_mv, p, 0).xy;
+            let motion_confidence = clamp(1.0 - length(object_motion) * 0.06, 0.10, 1.0);
+            history_weight = min(params.history_weight, 0.60) * motion_confidence;
         } else {
             let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * output_extent), output_size);
             let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
@@ -387,12 +403,12 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
 
     // Neighborhood clipping prevents stale history from producing trails
     // outside the current frame's local color envelope.
-    var neighborhood_min = current.rgb;
-    var neighborhood_max = current.rgb;
+    var neighborhood_min = rgb_to_ycocg(current.rgb);
+    var neighborhood_max = neighborhood_min;
     for (var oy = -1; oy <= 1; oy = oy + 1) {
         for (var ox = -1; ox <= 1; ox = ox + 1) {
             let q = clamp_pixel(p + vec2<i32>(ox, oy), size);
-            let sample_color = textureLoad(frame, q, 0).rgb;
+            let sample_color = rgb_to_ycocg(textureLoad(frame, q, 0).rgb);
             neighborhood_min = min(neighborhood_min, sample_color);
             neighborhood_max = max(neighborhood_max, sample_color);
         }
@@ -403,12 +419,13 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
         clamp(previous_uv, half_texel, vec2<f32>(1.0) - half_texel),
         0.0
     ).rgb;
-    let clamped_history = clamp(
-        previous_color,
-        neighborhood_min - vec3<f32>(0.04),
-        neighborhood_max + vec3<f32>(0.04)
+    let previous_ycocg = rgb_to_ycocg(previous_color);
+    let clipped_history = clamp(
+        previous_ycocg,
+        neighborhood_min - vec3<f32>(0.02, 0.04, 0.04),
+        neighborhood_max + vec3<f32>(0.02, 0.04, 0.04)
     );
-    let resolved = mix(current.rgb, clamped_history, history_weight);
+    let resolved = mix(current.rgb, ycocg_to_rgb(clipped_history), history_weight);
 
     var out: TaaOut;
     out.color = vec4<f32>(resolved, current.a);
