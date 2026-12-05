@@ -14793,7 +14793,6 @@ mod tests {
                 bolt.width_end,
                 bolt.alpha_start,
                 bolt.alpha_end,
-                1.,
             );
             state.segments
         }
