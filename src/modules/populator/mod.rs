@@ -3358,13 +3358,16 @@ impl Populator {
                     && (live.rt_verts.is_empty()
                         || (time_advanced && pose_due(frame_index, live.spawn, 4)))
                 {
-                    if let Ok(meshes) = live.pose() {
-                        extract_actor_rt_verts(
-                            &live.asset,
-                            &meshes,
-                            &mut live.rt_verts,
-                            POPULATOR_RT_TRIS_PER_ACTOR,
-                        );
+                    if live.pose().is_ok() {
+                        live.rt_verts.clear();
+                        if let Ok(meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
+                            extract_actor_rt_verts(
+                                &live.asset,
+                                &meshes,
+                                &mut live.rt_verts,
+                                POPULATOR_RT_TRIS_PER_ACTOR,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -3384,17 +3387,20 @@ impl Populator {
             }
             match live.pose() {
                 Ok(meshes) => {
-                    let signature = pose_signature(&meshes);
+                    let signature = pose_signature_from_pose(&live.pose_scratch);
                     live.motion.observe(signature);
                     live.pose_stamp = Some(signature);
                     live.pose_index = Some(frame_index);
                     if dist_sq <= POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS {
-                        extract_actor_rt_verts(
-                            &live.asset,
-                            &meshes,
-                            &mut live.rt_verts,
-                            POPULATOR_RT_TRIS_PER_ACTOR,
-                        );
+                        live.rt_verts.clear();
+                        if let Ok(rt_meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
+                            extract_actor_rt_verts(
+                                &live.asset,
+                                &rt_meshes,
+                                &mut live.rt_verts,
+                                POPULATOR_RT_TRIS_PER_ACTOR,
+                            );
+                        }
                     }
                     self.posed_scratch[index] = Some(meshes);
                 }
@@ -3422,7 +3428,7 @@ impl Populator {
                     // Topology is fixed for a retained rig, so this skips
                     // `model_draw::prepare`'s per-frame re-validation and
                     // converts the pose straight into the vertex buffer.
-                    match draw.update_posed(queue, asset.as_ref(), &meshes, frame) {
+                    match draw.update_posed_gpu(queue, encoder, asset.as_ref(), &meshes, frame) {
                         Ok(()) => {
                             live.uploaded_stamp = live.pose_stamp;
                             live.draw = Some(draw);
@@ -3448,9 +3454,14 @@ impl Populator {
                         frame,
                         |path| library.texture_candidates(path),
                     ) {
-                        Ok(draw) => {
-                            live.uploaded_stamp = live.pose_stamp;
-                            live.draw = Some(draw);
+                        Ok(mut draw) => {
+                            match draw.update_posed_gpu(queue, encoder, asset.as_ref(), &meshes, frame) {
+                                Ok(()) => {
+                                    live.uploaded_stamp = live.pose_stamp;
+                                    live.draw = Some(draw);
+                                }
+                                Err(error) => live.failure = Some(error),
+                            }
                         }
                         Err(error) => live.failure = Some(error),
                     }
