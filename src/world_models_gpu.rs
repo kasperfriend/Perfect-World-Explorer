@@ -864,6 +864,8 @@ pub struct World {
     /// Non-representative slots are skipped while their representative issues
     /// one instanced draw for the complete same-asset batch.
     instanced_members: Vec<bool>,
+    /// Batch representatives already had their draw updated before instance binding.
+    preupdated_slots: Vec<bool>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
     alpha_cached_missing_bounds: usize,
@@ -1052,6 +1054,7 @@ impl World {
                 crate::model_receiver_gpu::InstanceData::CAPACITY,
             ),
             instanced_members: Vec::new(),
+            preupdated_slots: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             alpha_cached_missing_bounds: 0,
@@ -2413,6 +2416,7 @@ impl World {
             instance_candidates,
             instance_transforms,
             instanced_members,
+            preupdated_slots,
             alpha_revision,
             ..
         } = self;
@@ -2586,6 +2590,8 @@ impl World {
         // submission per mesh while preserving independent animation samples.
         instanced_members.resize(slots.len(), false);
         instanced_members.fill(false);
+        preupdated_slots.resize(slots.len(), false);
+        preupdated_slots.fill(false);
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
@@ -2634,53 +2640,50 @@ impl World {
                 if !valid || instance_transforms.len() != batch.len() {
                     continue;
                 }
-                // A batch needs GPU geometry only for its representative.
-                // On first visibility, create that Draw now instead of creating
-                // a full set of mesh buffers for every instance before grouping.
-                if slots[representative].draw.is_none() {
-                    let instance = &assets.instances[representative];
-                    let asset = &assets.assets[instance.asset];
-                    let previous_generation = slots[representative].draw_generation;
-                    let outcome = draw_one(
-                        device,
-                        queue,
-                        frame,
-                        night,
-                        instance.placement.position,
-                        asset,
-                        &mut slots[representative],
-                        grid,
-                        sampler,
-                        *format,
-                        read,
-                        textures,
-                        content_textures.as_ref(),
-                        receivers,
-                        encoder.as_deref_mut(),
-                    );
-                    if slots[representative].draw_generation != previous_generation {
+                // Update/create the representative's draw before binding the
+                // batch. Member draws and mesh palettes are never materialized.
+                let instance = &assets.instances[representative];
+                let asset = &assets.assets[instance.asset];
+                let previous_generation = slots[representative].draw_generation;
+                let outcome = draw_one(
+                    device,
+                    queue,
+                    frame,
+                    instance.placement.position,
+                    asset,
+                    &mut slots[representative],
+                    sampler,
+                    *format,
+                    read,
+                    textures,
+                    content_textures.as_ref(),
+                    receivers,
+                    encoder.as_deref_mut(),
+                );
+                if slots[representative].draw_generation != previous_generation {
+                    alpha_changed = true;
+                }
+                if let Err(error) = outcome {
+                    counters.draw_errors.fetch_add(1, Ordering::Relaxed);
+                    reported.push(format!(
+                        "world model {} ({}): {error}",
+                        instance.placement.export_id, instance.placement.path
+                    ));
+                    slots[representative].failed = true;
+                    preupdated_slots[representative] = true;
+                    if slots[representative].draw.take().is_some() {
                         alpha_changed = true;
                     }
-                    if let Err(error) = outcome {
-                        counters.draw_errors.fetch_add(1, Ordering::Relaxed);
-                        reported.push(format!(
-                            "world model {} ({}): {error}",
-                            instance.placement.export_id, instance.placement.path
-                        ));
-                        slots[representative].failed = true;
-                        if slots[representative].draw.take().is_some() {
-                            alpha_changed = true;
-                        }
-                        if advance {
-                            set_slot_visible(
-                                &mut slots[representative],
-                                false,
-                                &mut alpha_changed,
-                            );
-                        }
-                        continue;
+                    if advance {
+                        set_slot_visible(
+                            &mut slots[representative],
+                            false,
+                            &mut alpha_changed,
+                        );
                     }
+                    continue;
                 }
+                preupdated_slots[representative] = true;
                 if !slots[representative]
                     .draw
                     .as_ref()
@@ -2707,7 +2710,9 @@ impl World {
             start = end;
         }
         for &index in current_draw_indices.iter() {
-            if instanced_members.get(index).copied().unwrap_or(false) {
+            if instanced_members.get(index).copied().unwrap_or(false)
+                || preupdated_slots.get(index).copied().unwrap_or(false)
+            {
                 continue;
             }
             let instance = &assets.instances[index];
@@ -2725,11 +2730,9 @@ impl World {
                 device,
                 queue,
                 frame,
-                night,
                 instance.placement.position,
                 asset,
                 slot,
-                grid,
                 sampler,
                 *format,
                 read,
@@ -3169,11 +3172,9 @@ fn draw_one(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     frame: Frame,
-    night: f32,
     position: [f32; 3],
     asset: &crate::model_asset::ModelAsset,
     slot: &mut Slot,
-    grid: &StaticGrid,
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -3188,7 +3189,8 @@ fn draw_one(
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
     mut encoder: Option<&mut wgpu::CommandEncoder>,
 ) -> Result<(), String> {
-    let point = refresh_cached_point_light(slot, position, grid, night);
+    debug_assert!(slot.light_cache_valid);
+    let point = slot.light_cache;
     if let Some(Ok(posed)) = slot.posed.as_mut() {
         if !posed.meshes_ready {
             if encoder.is_some() {
