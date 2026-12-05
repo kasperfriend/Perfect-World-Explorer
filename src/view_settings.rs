@@ -1744,6 +1744,11 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             ViewSettings::decode("antialiasing=taa").antialiasing,
             Antialiasing::Taa
         );
+        assert_eq!(ViewSettings::decode("antialiasing=taau").antialiasing, Antialiasing::TaaU);
+        assert_eq!(ViewSettings::decode(&ViewSettings::decode("antialiasing=taau").encode()).antialiasing, Antialiasing::TaaU);
+        assert_eq!(Antialiasing::TaaU.render_scale(65.0), 65.0);
+        assert!(!Antialiasing::TaaU.is_fixed_scale());
+        assert!(!Antialiasing::TaaU.is_supersampling());
         for (token, mode) in [
             ("smaa", Antialiasing::Smaa),
             ("dlaa", Antialiasing::Dlaa),
