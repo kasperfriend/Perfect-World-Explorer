@@ -1557,7 +1557,8 @@ impl RenderScale {
                     Ok(cmaa2) => self.cmaa2 = Some(cmaa2),
                     Err(error) => {
                         eprintln!(
-                            "CMAA2 could not initialize; using the normal presentation filter: {error}"
+                            "CMAA2 could not initialize; using the normal presentation filter: \
+                             {error}"
                         );
                         self.cmaa2_failed = true;
                     }
