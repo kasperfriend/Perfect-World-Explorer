@@ -182,6 +182,7 @@ struct SlotPose {
     sample: Option<(usize, f32)>,
     pose: crate::skeleton_pose::Pose,
     meshes: Vec<crate::model_asset::PosedMesh>,
+    meshes_ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1757,7 +1758,7 @@ impl World {
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, encoder.is_some());
+            self.advance_poses(delta_ms);
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -2077,7 +2078,7 @@ impl World {
 
     /// Advance fixed-rate playback clocks and evaluate poses visible to any
     /// active view. Hook parents remain evaluated even when no view sees them.
-    fn advance_poses(&mut self, delta_ms: u32, gpu_skinning: bool) {
+    fn advance_poses(&mut self, delta_ms: u32) {
         let fixed_steps = self.simulation_clock.advance(delta_ms);
         let interpolation = self.simulation_clock.alpha();
         let bounds = self.resident_bounds;
@@ -2178,6 +2179,7 @@ impl World {
                                 Some(Ok(previous)) => (previous.pose, previous.meshes),
                                 _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
                             };
+                            meshes.clear();
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
                                 match sample {
@@ -2185,15 +2187,11 @@ impl World {
                                         .action_pose_into(action, time, transform, &mut pose)?,
                                     None => asset.bind_pose_into(transform, &mut pose)?,
                                 }
-                                if gpu_skinning {
-                                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
-                                } else {
-                                    meshes = asset.meshes_from_pose(&pose)?;
-                                }
                                 Ok(SlotPose {
                                     sample,
                                     pose,
                                     meshes,
+                                    meshes_ready: false,
                                 })
                             })();
                             slot.geometry_dirty = true;
@@ -2281,6 +2279,7 @@ impl World {
                 Some(Ok(previous)) => (previous.pose, previous.meshes),
                 _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
             };
+            meshes.clear();
             let result = (|| -> Result<SlotPose, String> {
                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
                 match sample {
@@ -2289,15 +2288,11 @@ impl World {
                     }
                     None => asset.bind_pose_into(transform, &mut pose)?,
                 }
-                if gpu_skinning {
-                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
-                } else {
-                    meshes = asset.meshes_from_pose(&pose)?;
-                }
                 Ok(SlotPose {
                     sample,
                     pose,
                     meshes,
+                    meshes_ready: false,
                 })
             })();
             slot.geometry_dirty = true;
@@ -2550,6 +2545,7 @@ impl World {
                     Some(Ok(previous)) => (previous.pose, previous.meshes),
                     _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
                 };
+                meshes.clear();
                 let refreshed = (|| -> Result<SlotPose, String> {
                     let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
                     match sample {
@@ -2558,15 +2554,11 @@ impl World {
                         }
                         None => asset.bind_pose_into(transform, &mut pose)?,
                     }
-                    if encoder.is_some() {
-                        asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
-                    } else {
-                        meshes = asset.meshes_from_pose(&pose)?;
-                    }
                     Ok(SlotPose {
                         sample,
                         pose,
                         meshes,
+                        meshes_ready: false,
                     })
                 })();
                 slot.posed = Some(refreshed);
@@ -3197,6 +3189,16 @@ fn draw_one(
     mut encoder: Option<&mut wgpu::CommandEncoder>,
 ) -> Result<(), String> {
     let point = refresh_cached_point_light(slot, position, grid, night);
+    if let Some(Ok(posed)) = slot.posed.as_mut() {
+        if !posed.meshes_ready {
+            if encoder.is_some() {
+                asset.gpu_meshes_from_pose_into(&posed.pose, &mut posed.meshes)?;
+            } else {
+                posed.meshes = asset.meshes_from_pose(&posed.pose)?;
+            }
+            posed.meshes_ready = true;
+        }
+    }
     let posed = match &slot.posed {
         Some(Ok(posed)) => posed,
         Some(Err(e)) => return Err(e.clone()),
