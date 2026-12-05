@@ -141,7 +141,7 @@ accumulator (`0x429378`). The viewer's `client_weather` clock and
 | `src/environment.rs` | AutoFamily `autoscene.cfg` fog is now read with `angelica_pck` instead of the retail reader. |
 | `src/sky_gpu.rs` | reads `sky.lst` + `autoscene.cfg` through `angelica_pck`; loads the three `sky.lst` sets into atlas layers 0..8; exposes `day_set()`/`night_set()`; draws the sun disc and `sunshine.bmp` strip. Flare textures may be discovered, but `flare_texture_present()` is false and the current shader has no flare chain. |
 | `src/sky_transition.rs` | `Triple::NIGHT = 1` (overcast), `Triple::folder()` returns the `sky.lst` folders, documentation updated. |
-| `src/gpu.rs` | installs the `sky_id_day`/`sky_id_night` pair into the transition machine after the sky is created; the celestial status line reports the moon halo/flare chain. |
+| `src/gpu.rs` | installs the `sky_id_day`/`sky_id_night` pair into the transition machine after the sky is created; the celestial status line reports the current disabled flare state rather than claiming a rendered chain. |
 
 ### Former flare-chain approximation (disabled in the current branch)
 
