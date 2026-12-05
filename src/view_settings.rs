@@ -1639,7 +1639,10 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(s.antialiasing, Antialiasing::Fxaa);
         assert_eq!(s.anisotropy, 8);
         assert_eq!(ViewSettings::decode(&s.encode()), s);
-        assert_eq!(ViewSettings::decode("antialiasing=unknown").antialiasing, Antialiasing::Off);
+        assert_eq!(
+            ViewSettings::decode("antialiasing=unknown").antialiasing,
+            Antialiasing::Off
+        );
         assert_eq!(ViewSettings::decode("anisotropy=3").anisotropy, 16);
     }
 
