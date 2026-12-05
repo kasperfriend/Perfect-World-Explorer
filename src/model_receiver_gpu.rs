@@ -197,16 +197,21 @@ fn fill_skin_palette_scratch(
     Ok(())
 }
 
-struct SkinBuffers {
-    source: crate::mem_stats::TrackedGpuBuffer,
-    palette: crate::mem_stats::TrackedGpuBuffer,
-    params: crate::mem_stats::TrackedGpuBuffer,
-    bind: wgpu::BindGroup,
+/// One GPU palette shared by every mesh in one SKI.
+pub struct SkinPaletteBuffer {
+    buffer: crate::mem_stats::TrackedGpuBuffer,
     palette_count: usize,
     rigid: bool,
-    /// Reused matrix-layout conversion storage; skinning no longer allocates
-    /// two temporary palette Vecs every time a model is posed.
-    palette_scratch: Mutex<Vec<[[f32; 4]; 4]>>,
+    /// Reused matrix conversion storage; uploaded once for the whole SKI.
+    scratch: Mutex<Vec<[[f32; 4]; 4]>>,
+}
+
+struct SkinBuffers {
+    source: crate::mem_stats::TrackedGpuBuffer,
+    palette: std::sync::Arc<SkinPaletteBuffer>,
+    params: crate::mem_stats::TrackedGpuBuffer,
+    bind: wgpu::BindGroup,
+    rigid: bool,
 }
 fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
     vertices
@@ -218,6 +223,37 @@ fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
         })
         .collect()
 }
+fn create_skin_palette_buffer(
+    device: &wgpu::Device,
+    pose: &crate::model_asset::GpuSkinPose,
+) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
+    let rigid = pose.rigid.is_some();
+    let palette: Vec<glam::Mat4> = if let Some(matrix) = pose.rigid {
+        vec![matrix]
+    } else {
+        pose.palette.as_ref().clone()
+    };
+    if palette.is_empty() || palette.iter().any(|matrix| !matrix.is_finite()) {
+        return Err("GPU skinning requires a finite, non-empty bone palette".into());
+    }
+    let scratch: Vec<[[f32; 4]; 4]> =
+        palette.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shared GPU model skin palette"),
+            contents: bytemuck::cast_slice(&scratch),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        }),
+        crate::mem_stats::Category::Other,
+    );
+    Ok(std::sync::Arc::new(SkinPaletteBuffer {
+        buffer,
+        palette_count: palette.len(),
+        rigid,
+        scratch: Mutex::new(scratch),
+    }))
+}
+
 impl Mesh {
     pub fn new(
         device: &wgpu::Device,
@@ -262,6 +298,18 @@ impl Mesh {
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Self, String> {
+        let palette = create_skin_palette_buffer(device, pose)?;
+        Self::new_skinned_with_palette(device, layout, source, indices, pose, palette)
+    }
+
+    fn new_skinned_with_palette(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        source: &crate::skin::Mesh,
+        indices: &[u16],
+        pose: &crate::model_asset::GpuSkinPose,
+        palette: std::sync::Arc<SkinPaletteBuffer>,
+    ) -> Result<Self, String> {
         if source.vertices.is_empty()
             || indices.is_empty()
             || indices.len() % 3 != 0
@@ -270,48 +318,58 @@ impl Mesh {
             return Err("invalid GPU-skinned model triangle data".into());
         }
         let rigid = pose.rigid.is_some();
-        let palette: Vec<glam::Mat4> = if let Some(matrix) = pose.rigid {
-            vec![matrix]
-        } else {
-            pose.palette.as_ref().clone()
-        };
-        if palette.is_empty() || palette.iter().any(|m| !m.is_finite()) {
-            return Err("GPU skinning requires a finite, non-empty bone palette".into());
+        let palette_count = if rigid { 1 } else { pose.palette.len() };
+        if palette_count == 0
+            || palette_count != palette.palette_count
+            || rigid != palette.rigid
+            || (!rigid && pose.palette.iter().any(|matrix| !matrix.is_finite()))
+            || (rigid && pose.rigid.is_none_or(|matrix| !matrix.is_finite()))
+        {
+            return Err("GPU skinning palette does not match the retained SKI".into());
         }
         let mut input = Vec::with_capacity(source.vertices.len());
-        for v in &source.vertices {
-            if !v
+        for vertex in &source.vertices {
+            if !vertex
                 .position
                 .iter()
-                .chain(v.normal.iter())
-                .chain(v.uv.iter())
-                .all(|x| x.is_finite())
+                .chain(vertex.normal.iter())
+                .chain(vertex.uv.iter())
+                .all(|value| value.is_finite())
             {
                 return Err("nonfinite GPU skin source vertex".into());
             }
             if !rigid
-                && !crate::model_asset::has_nonfinite_weights(v)
-                && v.joints
+                && !crate::model_asset::has_nonfinite_weights(vertex)
+                && vertex
+                    .joints
                     .iter()
-                    .any(|&joint| joint as usize >= palette.len())
+                    .any(|&joint| joint as usize >= palette_count)
             {
                 return Err("skin palette index out of bounds".into());
             }
             input.push(SkinSourceVertex {
-                position: [v.position[0], v.position[1], v.position[2], 1.0],
-                normal: [v.normal[0], v.normal[1], v.normal[2], 0.0],
-                uv: [v.uv[0], v.uv[1], 0.0, 0.0],
-                joints: v.joints.map(u32::from),
+                position: [
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    1.0,
+                ],
+                normal: [
+                    vertex.normal[0],
+                    vertex.normal[1],
+                    vertex.normal[2],
+                    0.0,
+                ],
+                uv: [vertex.uv[0], vertex.uv[1], 0.0, 0.0],
+                joints: vertex.joints.map(u32::from),
                 // Retail uses only the first three stored weights; the fourth
                 // is computed as 1-w0-w1-w2 in the shader.
-                weights: [v.weights[0], v.weights[1], v.weights[2], 0.0],
+                weights: [vertex.weights[0], vertex.weights[1], vertex.weights[2], 0.0],
             });
         }
-        let palette_arrays: Vec<[[f32; 4]; 4]> =
-            palette.iter().map(|m| m.to_cols_array_2d()).collect();
         let initial_params = SkinParams {
             vertex_count: source.vertices.len() as u32,
-            palette_count: palette.len() as u32,
+            palette_count: palette_count as u32,
             rigid: u32::from(rigid),
             fog: 0.0,
             rigid_matrix: pose
@@ -324,14 +382,6 @@ impl Mesh {
                 label: Some("immutable source vertices for GPU model skinning"),
                 contents: bytemuck::cast_slice(&input),
                 usage: wgpu::BufferUsages::STORAGE,
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let palette_buffer = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("retained GPU model skin palette"),
-                contents: bytemuck::cast_slice(&palette_arrays),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -372,7 +422,7 @@ impl Mesh {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: palette_buffer.as_entire_binding(),
+                    resource: palette.buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -391,12 +441,10 @@ impl Mesh {
             vertices: source.vertices.len(),
             skin: Some(SkinBuffers {
                 source: source_buffer,
-                palette: palette_buffer,
+                palette,
                 params: params_buffer,
                 bind,
-                palette_count: palette.len(),
                 rigid,
-                palette_scratch: Mutex::new(palette_arrays),
             }),
         })
     }
@@ -970,7 +1018,72 @@ impl Receiver {
     ) -> Result<Mesh, String> {
         Mesh::new_skinned(device, &self.skin_layout, source, indices, pose)
     }
-    pub fn update_skin_staged(
+
+    pub fn create_skin_palette(
+        &self,
+        device: &wgpu::Device,
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
+        create_skin_palette_buffer(device, pose)
+    }
+
+    pub fn new_skinned_mesh_with_palette(
+        &self,
+        device: &wgpu::Device,
+        source: &crate::skin::Mesh,
+        indices: &[u16],
+        pose: &crate::model_asset::GpuSkinPose,
+        palette: std::sync::Arc<SkinPaletteBuffer>,
+    ) -> Result<Mesh, String> {
+        Mesh::new_skinned_with_palette(device, &self.skin_layout, source, indices, pose, palette)
+    }
+    /// Upload the shared bone palette once for all submeshes using this SKI.
+    pub fn update_skin_palette_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin palette update used with a CPU mesh")?;
+        if pose.rigid.is_some() != skin.rigid {
+            return Err("GPU model skin pose changed type".into());
+        }
+        let mut scratch = skin
+            .palette
+            .scratch
+            .lock()
+            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
+        fill_skin_palette_scratch(pose, skin.palette.palette_count, &mut scratch)?;
+        upload.write(&skin.palette.buffer, bytemuck::cast_slice(&scratch))
+    }
+
+    pub fn update_skin_palette(
+        &self,
+        queue: &wgpu::Queue,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin palette update used with a CPU mesh")?;
+        if pose.rigid.is_some() != skin.rigid {
+            return Err("GPU model skin pose changed type".into());
+        }
+        let mut scratch = skin
+            .palette
+            .scratch
+            .lock()
+            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
+        fill_skin_palette_scratch(pose, skin.palette.palette_count, &mut scratch)?;
+        queue.write_buffer(&skin.palette.buffer, 0, bytemuck::cast_slice(&scratch));
+        Ok(())
+    }
+
+    pub fn update_skin_staged_without_palette(
         &self,
         upload: &mut UploadContext<'_>,
         mesh: &Mesh,
@@ -984,14 +1097,13 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let mut matrix_arrays = skin
-            .palette_scratch
-            .lock()
-            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
-        fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
+        let palette_count = if skin.rigid { 1 } else { pose.palette.len() };
+        if palette_count != skin.palette.palette_count {
+            return Err("GPU model skin palette changed size".into());
+        }
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
-            palette_count: matrix_arrays.len() as u32,
+            palette_count: palette_count as u32,
             rigid: u32::from(skin.rigid),
             fog,
             rigid_matrix: pose
@@ -999,7 +1111,6 @@ impl Receiver {
                 .unwrap_or(glam::Mat4::IDENTITY)
                 .to_cols_array_2d(),
         };
-        upload.write(&skin.palette, bytemuck::cast_slice(&matrix_arrays))?;
         upload.write(&skin.params, bytemuck::bytes_of(&params))?;
         let mut pass = upload
             .encoder
@@ -1012,10 +1123,19 @@ impl Receiver {
         pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
         Ok(())
     }
-    /// Update a retained skinned mesh and record its vertex deformation into
-    /// the caller's frame encoder. Queue writes are ordered before the encoder
-    /// submission, so the compute result is ready before the following draw pass.
-    pub fn update_skin(
+
+    pub fn update_skin_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        self.update_skin_palette_staged(upload, mesh, pose)?;
+        self.update_skin_staged_without_palette(upload, mesh, pose, fog)
+    }
+
+    pub fn update_skin_without_palette(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -1030,14 +1150,13 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let mut matrix_arrays = skin
-            .palette_scratch
-            .lock()
-            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
-        fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
+        let palette_count = if skin.rigid { 1 } else { pose.palette.len() };
+        if palette_count != skin.palette.palette_count {
+            return Err("GPU model skin palette changed size".into());
+        }
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
-            palette_count: matrix_arrays.len() as u32,
+            palette_count: palette_count as u32,
             rigid: u32::from(skin.rigid),
             fog,
             rigid_matrix: pose
@@ -1045,7 +1164,6 @@ impl Receiver {
                 .unwrap_or(glam::Mat4::IDENTITY)
                 .to_cols_array_2d(),
         };
-        queue.write_buffer(&skin.palette, 0, bytemuck::cast_slice(&matrix_arrays));
         queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("production model skinning dispatch"),
@@ -1055,6 +1173,18 @@ impl Receiver {
         pass.set_bind_group(0, &skin.bind, &[]);
         pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
         Ok(())
+    }
+
+    pub fn update_skin(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        self.update_skin_palette(queue, mesh, pose)?;
+        self.update_skin_without_palette(queue, encoder, mesh, pose, fog)
     }
 
     pub fn set_pipeline<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
