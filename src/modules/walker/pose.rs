@@ -258,11 +258,11 @@ pub fn evaluate_controlled(
             return Err("cyclic character pose hierarchy".into());
         }
     }
-    Ok(Pose {
-        absolute,
-        skin,
-        model,
-    })
+    let mut pose = Pose::default();
+    pose.absolute = absolute;
+    pose.skin = skin;
+    pose.model = model;
+    Ok(pose)
 }
 
 #[cfg(test)]
