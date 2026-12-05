@@ -48,18 +48,49 @@ impl Buffers {
         let edge_bytes = quads * 4;
         if edge_bytes > max_binding {
             return Err(format!(
-                "CMAA2 needs {edge_bytes} bytes for edge and quad-head buffers, above this device's {max_binding}-byte storage-binding limit"
+                "CMAA2 needs {edge_bytes} bytes for edge and quad-head buffers, above this device's \
+                 {max_binding}-byte storage-binding limit"
             ));
         }
         let candidate_bytes = (pixels.div_ceil(4).max(16) * 4).min(max_binding);
         let item_bytes = (pixels.div_ceil(2).max(32) * 8).min(max_binding);
         Ok(Self {
-            edges: storage_buffer(device, "CMAA2 packed edge map", edge_bytes, wgpu::BufferUsages::empty()),
-            control: storage_buffer(device, "CMAA2 atomic counters", CONTROL_BYTES, wgpu::BufferUsages::COPY_DST),
-            arguments: storage_buffer(device, "CMAA2 indirect dispatch arguments", ARGUMENT_BYTES, wgpu::BufferUsages::INDIRECT),
-            candidates: storage_buffer(device, "CMAA2 shape candidates", candidate_bytes, wgpu::BufferUsages::empty()),
-            heads: storage_buffer(device, "CMAA2 per-quad blend-list heads", edge_bytes, wgpu::BufferUsages::empty()),
-            items: storage_buffer(device, "CMAA2 deferred blend items", item_bytes, wgpu::BufferUsages::empty()),
+            edges: storage_buffer(
+                device,
+                "CMAA2 packed edge map",
+                edge_bytes,
+                wgpu::BufferUsages::empty(),
+            ),
+            control: storage_buffer(
+                device,
+                "CMAA2 atomic counters",
+                CONTROL_BYTES,
+                wgpu::BufferUsages::COPY_DST,
+            ),
+            arguments: storage_buffer(
+                device,
+                "CMAA2 indirect dispatch arguments",
+                ARGUMENT_BYTES,
+                wgpu::BufferUsages::INDIRECT,
+            ),
+            candidates: storage_buffer(
+                device,
+                "CMAA2 shape candidates",
+                candidate_bytes,
+                wgpu::BufferUsages::empty(),
+            ),
+            heads: storage_buffer(
+                device,
+                "CMAA2 per-quad blend-list heads",
+                edge_bytes,
+                wgpu::BufferUsages::empty(),
+            ),
+            items: storage_buffer(
+                device,
+                "CMAA2 deferred blend items",
+                item_bytes,
+                wgpu::BufferUsages::empty(),
+            ),
         })
     }
 }
@@ -158,41 +189,92 @@ impl Cmaa2Gpu {
             label: Some("CMAA2 edge inputs"),
             layout: &self.edge_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.buffers.edges.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.buffers.control.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.buffers.candidates.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.buffers.heads.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.buffers.edges.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.buffers.control.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.buffers.candidates.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.buffers.heads.as_entire_binding(),
+                },
             ],
         });
         let args_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("CMAA2 candidate argument inputs"),
             layout: &self.args_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 4, resource: self.buffers.control.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.buffers.candidates.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 9, resource: self.buffers.arguments.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.buffers.control.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.buffers.candidates.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: self.buffers.arguments.as_entire_binding(),
+                },
             ],
         });
         let candidates_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("CMAA2 candidate processing inputs"),
             layout: &self.candidates_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.buffers.edges.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.buffers.control.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.buffers.candidates.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.buffers.heads.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: self.buffers.items.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.buffers.edges.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.buffers.control.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.buffers.candidates.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.buffers.heads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.buffers.items.as_entire_binding(),
+                },
             ],
         });
         let present_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("CMAA2 deferred blend inputs"),
             layout: &self.present_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 10, resource: self.buffers.heads.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 11, resource: self.buffers.items.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: self.buffers.heads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: self.buffers.items.as_entire_binding(),
+                },
             ],
         });
 
