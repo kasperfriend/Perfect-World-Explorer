@@ -1785,6 +1785,9 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         }
         assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
         assert!(Antialiasing::Taa.is_fixed_scale());
+        assert_eq!(Antialiasing::SmaaTaa.render_scale(175.0), 100.0);
+        assert!(Antialiasing::SmaaTaa.is_fixed_scale());
+        assert!(!Antialiasing::SmaaTaa.is_supersampling());
         for (token, mode, scale) in [
             ("ssaa1_1x", Antialiasing::Ssaa1_1x, 104.9),
             ("ssaa1_2x", Antialiasing::Ssaa1_2x, 109.5),
