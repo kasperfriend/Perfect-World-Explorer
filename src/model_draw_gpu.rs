@@ -238,6 +238,8 @@ pub struct Draw {
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
     instance_count: std::cell::Cell<u32>,
+    /// Last submitted transforms; static instance groups upload only on change.
+    instance_cache: std::cell::RefCell<Vec<raster::InstanceData>>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
     /// Exact Frame key per view ring slot; immutable Draw materials need no rebuild on a hit.
@@ -578,6 +580,7 @@ impl Draw {
             opaque_bundles,
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
             instance_count: std::cell::Cell::new(1),
+            instance_cache: std::cell::RefCell::new(Vec::new()),
             constant_scratch: std::cell::RefCell::new(Vec::new()),
             last_frames: std::cell::RefCell::new([None; raster::VIEW_UNIFORM_SLOTS]),
             scratch_vertices: std::cell::RefCell::new(Vec::new()),
@@ -1099,7 +1102,12 @@ impl Draw {
             .flatten()
             .next()
             .ok_or("instanced model has no retained mesh")?;
-        binding.binding.update_instances(queue, instances)?;
+        let mut cached = self.instance_cache.borrow_mut();
+        if cached.as_slice() != instances {
+            binding.binding.update_instances(queue, instances)?;
+            cached.clear();
+            cached.extend_from_slice(instances);
+        }
         self.instance_count.set(instances.len() as u32);
         Ok(())
     }
@@ -1120,7 +1128,12 @@ impl Draw {
             .flatten()
             .next()
             .ok_or("instanced model has no retained mesh")?;
-        binding.binding.update_instances_staged(upload, instances)?;
+        let mut cached = self.instance_cache.borrow_mut();
+        if cached.as_slice() != instances {
+            binding.binding.update_instances_staged(upload, instances)?;
+            cached.clear();
+            cached.extend_from_slice(instances);
+        }
         self.instance_count.set(instances.len() as u32);
         Ok(())
     }
