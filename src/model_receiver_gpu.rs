@@ -32,7 +32,7 @@ pub struct InstanceData {
     pub normal: [[f32; 4]; 4],
 }
 impl InstanceData {
-    pub const CAPACITY: usize = 64;
+    pub const CAPACITY: usize = 256;
     pub fn from_model(model: glam::Mat4) -> Result<Self, String> {
         let determinant = model.determinant();
         if !model.is_finite() || !determinant.is_finite() || determinant.abs() < 1.0e-8 {
