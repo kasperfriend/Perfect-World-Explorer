@@ -1082,6 +1082,27 @@ impl Draw {
             && self.alpha_meshes.is_empty()
             && self.meshes.iter().any(Option::is_some)
     }
+    pub fn set_instances(
+        &self,
+        queue: &wgpu::Queue,
+        instances: &[raster::InstanceData],
+    ) -> Result<(), String> {
+        if !self.supports_instancing() {
+            return Err("model draw is not eligible for opaque instancing".into());
+        }
+        if instances.len() < 2 || instances.len() > raster::InstanceData::CAPACITY {
+            return Err("opaque model instance batch size is outside the supported range".into());
+        }
+        let binding = self
+            .meshes
+            .iter()
+            .flatten()
+            .next()
+            .ok_or("instanced model has no retained mesh")?;
+        binding.binding.update_instances(queue, instances)?;
+        self.instance_count.set(instances.len() as u32);
+        Ok(())
+    }
     pub fn set_instances_staged(
         &self,
         upload: &mut raster::UploadContext<'_>,
