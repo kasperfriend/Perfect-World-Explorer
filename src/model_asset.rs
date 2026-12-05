@@ -935,14 +935,13 @@ mod tests {
     }
 
     fn hook_pose() -> skeleton_pose::Pose {
-        skeleton_pose::Pose {
-            absolute: vec![
-                Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
-                Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
-            ],
-            skin: Vec::new(),
-            model: Mat4::from_translation(glam::Vec3::new(5., 0., 0.)),
-        }
+        let mut pose = skeleton_pose::Pose::default();
+        pose.absolute = vec![
+            Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
+            Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
+        ];
+        pose.model = Mat4::from_translation(glam::Vec3::new(5., 0., 0.));
+        pose
     }
 
     #[test]
