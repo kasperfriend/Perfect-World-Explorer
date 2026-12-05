@@ -1535,7 +1535,7 @@ mod tests {
     #[test]
     fn lanczos_ssaa_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(LANCZOS_SHADER)
-            .unwrap_or_else(|error| panic!("invalid Lanczos WGSL: {error}"));
+            .unwrap_or_else(|error| panic!("invalid Lanczos WGSL: {}", error.emit_to_string(LANCZOS_SHADER)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
