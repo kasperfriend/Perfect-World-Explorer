@@ -3198,12 +3198,14 @@ fn transform_sphere(
         return None;
     }
     let center = transform.transform_point3(glam::Vec3::from_array(center));
-    let scale = transform
-        .x_axis
-        .truncate()
-        .length()
-        .max(transform.y_axis.truncate().length())
-        .max(transform.z_axis.truncate().length());
+    // The placement basis may be non-orthogonal (the source reader preserves
+    // authored up/direction skew), so max-axis scale alone can underestimate
+    // the transformed sphere. The Frobenius norm is a conservative bound on
+    // the 3x3 linear transform's largest singular value.
+    let scale = (transform.x_axis.truncate().length_squared()
+        + transform.y_axis.truncate().length_squared()
+        + transform.z_axis.truncate().length_squared())
+    .sqrt();
     let radius = radius * scale + 1.0;
     (center.is_finite() && radius.is_finite()).then_some((center.to_array(), radius))
 }
@@ -3221,7 +3223,21 @@ mod model_bounds_tests {
         );
         let (center, radius) = transform_sphere(transform, [1.0, 0.0, 0.0], 2.0).unwrap();
         assert_eq!(center, [12.0, 3.0, -4.0]);
-        assert!((radius - 5.0).abs() < 1.0e-5);
+        assert!((radius - (2.0 * 12.0f32.sqrt() + 1.0)).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn non_orthogonal_basis_uses_a_conservative_scale_bound() {
+        let transform = glam::Mat4::from_cols(
+            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.5, 1.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+            glam::Vec4::W,
+        );
+        let (_, radius) = transform_sphere(transform, [0.0; 3], 1.0).unwrap();
+        for direction in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::ONE.normalize()] {
+            assert!(radius - 1.0 >= transform.transform_vector3(direction).length());
+        }
     }
 
     #[test]
