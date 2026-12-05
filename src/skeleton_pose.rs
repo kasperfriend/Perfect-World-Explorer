@@ -79,6 +79,9 @@ pub struct Pose {
     /// Per-rig SKI palettes. The World clears the previous frame's posed-mesh
     /// descriptors before rebuilding, letting Arc::make_mut reuse each vector.
     palette_cache: RefCell<Vec<Arc<Vec<Mat4>>>>,
+    /// Immutable v9 SKI bone-name remaps are resolved once per skin, not on
+    /// every animation frame while refreshing the palette.
+    palette_indices_cache: RefCell<Vec<Option<Vec<usize>>>>,
 }
 
 impl Default for Pose {
@@ -92,6 +95,7 @@ impl Default for Pose {
             children: Vec::new(),
             queue: VecDeque::new(),
             palette_cache: RefCell::new(Vec::new()),
+            palette_indices_cache: RefCell::new(Vec::new()),
         }
     }
 }
@@ -267,12 +271,40 @@ pub fn rigid_matrix(pose: &Pose, bone: i32) -> Result<Mat4, String> {
     Ok(matrix)
 }
 
-/// Fill a skin-specific palette from the sampled skeleton pose. The output
-/// vector is caller-owned so a resident rig can reuse its allocation per frame.
-pub fn palette_into(
+/// Resolve a version-9 skin's names to skeleton indices. Earlier SKI
+/// versions use the skeleton's native order and need no remap table.
+fn palette_indices(skin: &Skin, skeleton: &Skeleton) -> Result<Vec<usize>, String> {
+    if skin.version < 9 {
+        return Ok(Vec::new());
+    }
+    skin.bones
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            if skeleton
+                .bones
+                .get(slot)
+                .is_some_and(|bone| bone.name == *name)
+            {
+                Ok(slot)
+            } else {
+                skeleton
+                    .bones
+                    .iter()
+                    .position(|bone| bone.name == *name)
+                    .ok_or_else(|| format!("skin bone not found in skeleton: {name}"))
+            }
+        })
+        .collect()
+}
+
+/// Fill a palette using a pre-resolved skin-to-skeleton map. The output vector
+/// is caller-owned so a resident rig can reuse its allocation every frame.
+fn palette_into_mapped(
     skin: &Skin,
     skeleton: &Skeleton,
     pose: &Pose,
+    indices: &[usize],
     matrices: &mut Vec<Mat4>,
 ) -> Result<(), String> {
     if pose.skin.len() != skeleton.bones.len() {
@@ -280,22 +312,12 @@ pub fn palette_into(
     }
     matrices.clear();
     if skin.version >= 9 {
-        matrices.reserve(skin.bones.len() + 1);
-        for (slot, name) in skin.bones.iter().enumerate() {
-            let index = if skeleton
-                .bones
-                .get(slot)
-                .is_some_and(|bone| bone.name == *name)
-            {
-                slot
-            } else {
-                skeleton
-                    .bones
-                    .iter()
-                    .position(|bone| bone.name == *name)
-                    .ok_or_else(|| format!("skin bone not found in skeleton: {name}"))?
-            };
-            matrices.push(pose.skin[index]);
+        if indices.len() != skin.bones.len() {
+            return Err("cached skin bone remap changed size".into());
+        }
+        matrices.reserve(indices.len() + 1);
+        for &index in indices {
+            matrices.push(*pose.skin.get(index).ok_or("cached skin bone remap is invalid")?);
         }
     } else {
         matrices.reserve(pose.skin.len() + 1);
@@ -305,18 +327,43 @@ pub fn palette_into(
     Ok(())
 }
 
-/// Return a shared, cached palette for one SKI. In the normal world update the
-/// prior frame's PosedMesh references are dropped before this is called, so
-/// Arc::make_mut updates the retained storage without cloning or reallocating.
+/// Fill a skin-specific palette for one-shot consumers.
+pub fn palette_into(
+    skin: &Skin,
+    skeleton: &Skeleton,
+    pose: &Pose,
+    matrices: &mut Vec<Mat4>,
+) -> Result<(), String> {
+    let indices = palette_indices(skin, skeleton)?;
+    palette_into_mapped(skin, skeleton, pose, &indices, matrices)
+}
+
+/// Return a shared, cached palette for one SKI. The v9 name remap is retained
+/// per rig, avoiding repeated linear bone-name searches every animation frame.
+/// In the normal world update prior PosedMesh references are dropped first, so
+/// Arc::make_mut reuses the palette allocation.
 pub fn cached_palette(
     pose: &Pose,
     skin: &Skin,
     skeleton: &Skeleton,
     skin_index: usize,
 ) -> Result<Arc<Vec<Mat4>>, String> {
+    let mut mappings = pose.palette_indices_cache.borrow_mut();
+    mappings.resize_with(skin_index + 1, || None);
+    if mappings[skin_index].is_none() {
+        mappings[skin_index] = Some(palette_indices(skin, skeleton)?);
+    }
+    let indices = mappings[skin_index].as_deref().unwrap_or(&[]);
+
     let mut cache = pose.palette_cache.borrow_mut();
     cache.resize_with(skin_index + 1, || Arc::new(Vec::new()));
-    palette_into(skin, skeleton, pose, Arc::make_mut(&mut cache[skin_index]))?;
+    palette_into_mapped(
+        skin,
+        skeleton,
+        pose,
+        indices,
+        Arc::make_mut(&mut cache[skin_index]),
+    )?;
     Ok(cache[skin_index].clone())
 }
 
@@ -452,6 +499,37 @@ mod tests {
         assert_eq!(
             allocations, 0,
             "warmed cached SKI palettes must reuse storage when prior descriptors are released"
+        );
+    }
+
+    #[test]
+    fn cached_v9_skin_remap_reuses_indices_without_frame_allocations() {
+        let skeleton = skeleton();
+        let mut pose = Pose::default();
+        evaluate_into(&skeleton, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        let skin = Skin {
+            version: 9,
+            bones: vec!["root".into(), "child".into()],
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+        };
+        let first = cached_palette(&pose, &skin, &skeleton, 0).unwrap();
+        assert_eq!(first[0], pose.skin[1]);
+        assert_eq!(first[1], pose.skin[0]);
+        drop(first);
+
+        let allocations = allocation_probe::count_allocations(|| {
+            for _ in 0..256 {
+                let palette = cached_palette(&pose, &skin, &skeleton, 0).unwrap();
+                assert_eq!(palette[0], pose.skin[1]);
+                assert_eq!(palette[1], pose.skin[0]);
+                drop(palette);
+            }
+        });
+        assert_eq!(
+            allocations, 0,
+            "warmed v9 palette refresh must reuse both its palette and bone-index remap"
         );
     }
 
