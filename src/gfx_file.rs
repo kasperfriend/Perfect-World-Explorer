@@ -1097,6 +1097,12 @@ pub struct Grid {
     /// One authored corner per cell, row-major and already in element-local
     /// space. Empty only for a grid that writes none, which no corpus file does.
     pub vertices: Vec<Vec3>,
+    /// Version 100+: apply the keypoint scale to the grid's local vertices.
+    pub affected_by_scale: bool,
+    /// Version 100+: build the grid in the camera-facing plane.
+    pub rot_from_view: bool,
+    /// Version 101+: vertical lift used by the per-vertex ground path.
+    pub offset_height: f32,
     pub cell_size: f32,
     pub z_offset: f32,
 }
@@ -1954,7 +1960,7 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
             loop_flag: lookup.flag("LoopFlag", true)?,
             play_speed: lookup.number("PlaySpeed", 1.)?,
         }),
-        210 | 211 => Spec::Grid(grid(&lookup)?),
+        210 | 211 => Spec::Grid(grid(&lookup, version)?),
         other => Spec::Unknown { id: other },
     })
 }
@@ -2257,7 +2263,7 @@ fn fractal(lookup: &Lookup) -> Result<Fractal, String> {
     })
 }
 
-fn grid(lookup: &Lookup) -> Result<Grid, String> {
+fn grid(lookup: &Lookup, version: u32) -> Result<Grid, String> {
     let columns = clamp_u32(lookup.integer("wNumber", 0)?);
     let rows = clamp_u32(lookup.integer("hNumber", 0)?);
     if columns == 0 || rows == 0 || columns > 64 || rows > 64 {
@@ -2305,6 +2311,13 @@ fn grid(lookup: &Lookup) -> Result<Grid, String> {
         rows,
         colors,
         vertices,
+        affected_by_scale: version >= 100 && lookup.flag("AffByScl", false)?,
+        rot_from_view: version >= 100 && lookup.flag("RotFromView", false)?,
+        offset_height: if version >= 101 {
+            lookup.number("fOffsetHeight", 0.1)?
+        } else {
+            0.1
+        },
         cell_size: lookup.number("fGridSize", 1.)?,
         z_offset: lookup.number("fZOffset", 0.)?,
     })
@@ -2557,6 +2570,7 @@ const KNOWN_KEYS: &[&str] = &[
     "Alpha",
     "AlphaCmp",
     "AlphaEnd",
+    "AffByScl",
     "AlphaSeg",
     "AlphaStart",
     "Ambient",
@@ -2685,6 +2699,7 @@ const KNOWN_KEYS: &[&str] = &[
     "ZOffset",
     "dwColor",
     "fGridSize",
+    "fOffsetHeight",
     "fZOffset",
     "height",
     "isappend",

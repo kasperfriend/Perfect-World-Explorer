@@ -4056,7 +4056,7 @@ fn emit_clock(
     match &element.spec {
         Spec::Sprite(sprite) => emit_sprite(sprite, context, stats, out, drape),
         Spec::Cylinder(cylinder) => emit_cylinder(cylinder, context, out),
-        Spec::Grid(grid) => emit_grid(grid, context, out),
+        Spec::Grid(grid) => emit_grid(grid, context, out, drape),
         Spec::Light(_) => {
             stats.lights += 1;
             // Lights are published even when world effects are switched off, so
@@ -5467,14 +5467,25 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         }
     }
 }
-fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
+fn emit_grid(
+    grid: &Grid,
+    context: &ElementContext,
+    out: &mut Vec<EffectQuad>,
+    drape: Option<GroundSampler<'_>>,
+) {
     let Ok(texture) = texture_path(&context.common.texture) else {
         return;
     };
-    // `A3DGridDecalEx.cpp:445`/`:477` build `GetTranMatrix(kp) * GetParentTM()`,
-    // default axis `_unit_z`, so a grid sheet takes the keypoint spin like any
-    // other class.
-    let matrix = context.element_matrix(Vec3::Z);
+    // `A3DGridDecalEx::Fill_Verts_3D` (Angelica 1.5.2 source) keeps the
+    // keypoint scale out of the world matrix unless `AffByScl` is set. The
+    // root/placement scale is already in `context.placement`.
+    let keypoint_scale = if grid.affected_by_scale {
+        context.scale
+    } else {
+        1.
+    };
+    let matrix = context.element_matrix(Vec3::Z)
+        * Mat4::from_scale(Vec3::splat(keypoint_scale));
     // A grid decal is a class of its own (`A3DGridDecalEx`, ids 210/211) and it
     // scrolls its sheet from `TexSpeed` whatever `TexRow`/`TexCol` say: the
     // curtain fixtures author `TexRow: 1`, `TexCol: 1`, `TexSpeed: -0.4`, and a
@@ -5504,7 +5515,10 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // The authored positions are already element-local, so they take the
     // element matrix but not the `scale` the flat fallback multiplies in.
     let authored = !grid.vertices.is_empty();
-    let cell = grid.cell_size * context.scale;
+    // A grid that authors vertices uses those positions directly. The fallback
+    // lattice uses the same local grid spacing and receives keypoint scale only
+    // through the native `AffByScl` matrix above.
+    let cell = grid.cell_size;
     if !authored && (!cell.is_finite() || cell <= 0.) {
         return;
     }
@@ -5523,6 +5537,73 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // other rather than one sheet flowing.
     let (u_start, v_start) = (rect[0][0], rect[0][1]);
     let (u_span, v_span) = (rect[1][0] - rect[0][0], rect[2][1] - rect[0][1]);
+
+    // The native grid ground branch is separate from sprite draping:
+    // `AlwaysOnGround || (GroundNormal && IsCloseToGrnd && MatchGrnd)`.
+    // AlwaysOnGround arrived at version 114, beyond this parser's version
+    // ceiling, so the supported-client gate is exactly the common MatchGrnd
+    // flag plus the owner's near-ground result.
+    let ground_requested =
+        authored && context.common.match_ground && drape.is_some_and(|ground| ground.near_ground);
+    let ground_vertices = if ground_requested {
+        drape.and_then(|ground| {
+            grid.vertices
+                .iter()
+                .map(|vertex| {
+                    let world = matrix.transform_point3(*vertex);
+                    let height = (ground.height)(world.x, world.z)?;
+                    height.is_finite().then_some(Vec3::new(
+                        world.x,
+                        height + grid.offset_height,
+                        world.z,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+    } else {
+        None
+    };
+
+    // The native RotFromView branch emits world-space points rather than a
+    // local mesh plus world matrix. Its width follows the camera cross product;
+    // its height follows the element's transformed local -Y axis.
+    let view_vertices = if authored && grid.rot_from_view && !ground_requested {
+        let centre = context.placement.transform_point3(Vec3::ZERO);
+        let direction = context
+            .placement
+            .transform_vector3(Vec3::Z)
+            .normalize_or_zero();
+        let toward_camera = centre - context.view.position;
+        let mut up = toward_camera.cross(direction).normalize_or_zero();
+        if up.length_squared() <= 1e-12 {
+            let projected = context.view.up - direction * context.view.up.dot(direction);
+            up = projected.normalize_or_zero();
+        }
+        if up.length_squared() <= 1e-12 {
+            let projected = context.view.right - direction * context.view.right.dot(direction);
+            up = projected.normalize_or_zero();
+        }
+        if direction.length_squared() > 1e-12 && up.length_squared() > 1e-12 {
+            let view_axis = direction.cross(up).normalize_or_zero();
+            let parent_scale = context.placement.x_axis.truncate().length();
+            let scale = parent_scale * keypoint_scale;
+            Some(
+                grid.vertices
+                    .iter()
+                    .map(|vertex| {
+                        centre
+                            + (-vertex.y * direction + vertex.x * up + vertex.z * view_axis)
+                                * scale
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     for row in 0..span_z {
         for col in 0..span_x {
             let index = (row * grid.columns + col) as usize;
@@ -5580,8 +5661,21 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
                     Vec3::new(x + half, grid.z_offset, z + half),
                 ]
             };
+            let vertex_indices = [
+                index,
+                index + 1,
+                index + columns,
+                index + columns + 1,
+            ];
             for (slot, corner) in corners.into_iter().enumerate() {
-                positions[slot] = matrix.transform_point3(corner).to_array();
+                let world = if let Some(vertices) = ground_vertices.as_ref() {
+                    vertices[vertex_indices[slot]]
+                } else if let Some(vertices) = view_vertices.as_ref() {
+                    vertices[vertex_indices[slot]]
+                } else {
+                    matrix.transform_point3(corner)
+                };
+                positions[slot] = world.to_array();
             }
             let ua = u_start + u_span * col as f32 / span_x as f32;
             let ub = u_start + u_span * (col + 1) as f32 / span_x as f32;
@@ -7857,6 +7951,117 @@ mod tests {
     /// lying on the floor, which is what the waterfall rendered as: a motionless
     /// white rectangle. And because `TexSpeed` scrolls its map, that sheet must
     /// move every frame.
+    #[test]
+    fn a_ground_matched_grid_projects_each_vertex_to_terrain_plus_offset() {
+        let grid = "GFXELEMENTID: 210\\r\\nName: grounded\\r\\nSrcBlend: 5\\r\\nDestBlend: 2\\r\\n\\
+                    MatchGrnd: 1\\r\\nGroundHeight: 0\\r\\nwNumber: 2\\r\\nhNumber: 2\\r\\n\\
+                    0 0 0\\r\\ndwColor: ffffffff\\r\\n2 0 0\\r\\ndwColor: ffffffff\\r\\n\\
+                    0 0 2\\r\\ndwColor: ffffffff\\r\\n2 0 2\\r\\ndwColor: ffffffff\\r\\n\\
+                    fGridSize: 1\\r\\nfZOffset: 0\\r\\nStartTime: 0\\r\\nKEYPOINTCOUNT: 1\\r\\n\\
+                    InterpolateMode: 0\\r\\nTimeSpan: -1\\r\\nPosition: 0 0 0\\r\\nColor: -1\\r\\n\\
+                    Scale: 1\\r\\nDirection: 0 0 0 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 0\\r\\n";
+        let slope = |x: f32, z: f32| Some(x * 0.25 + z * 0.5);
+        let terrain: GroundHeightQuery<'_> = &slope;
+        let mut player = build(&(header79(1) + grid));
+        step_draped(&mut player, Mat4::IDENTITY, Some(terrain));
+        let quads = player.quads();
+        assert_eq!(quads.len(), 1);
+        for point in quads[0].positions {
+            let expected = point[0] * 0.25 + point[2] * 0.5 + 0.1;
+            assert!(
+                (point[1] - expected).abs() < 1e-4,
+                "ground grid vertex {point:?} should be 0.1 above its sampled surface ({expected})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ground_matched_grid_stays_wholly_unsnapped_when_a_vertex_misses() {
+        let grid = "GFXELEMENTID: 210\\r\\nName: grounded\\r\\nSrcBlend: 5\\r\\nDestBlend: 2\\r\\n\\
+                    MatchGrnd: 1\\r\\nGroundHeight: 0\\r\\nwNumber: 2\\r\\nhNumber: 2\\r\\n\\
+                    0 0 0\\r\\ndwColor: ffffffff\\r\\n2 0 0\\r\\ndwColor: ffffffff\\r\\n\\
+                    0 0 2\\r\\ndwColor: ffffffff\\r\\n2 0 2\\r\\ndwColor: ffffffff\\r\\n\\
+                    fGridSize: 1\\r\\nfZOffset: 0\\r\\nStartTime: 0\\r\\nKEYPOINTCOUNT: 1\\r\\n\\
+                    InterpolateMode: 0\\r\\nTimeSpan: -1\\r\\nPosition: 0 0 0\\r\\nColor: -1\\r\\n\\
+                    Scale: 1\\r\\nDirection: 0 0 0 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 0\\r\\n";
+        let terrain_fn = |x: f32, _z: f32| (x < 3.).then_some(0.);
+        let terrain: GroundHeightQuery<'_> = &terrain_fn;
+        let mut player = build(&(header79(1) + grid));
+        step_draped(&mut player, Mat4::IDENTITY, Some(terrain));
+        let quads = player.quads();
+        assert_eq!(quads.len(), 1);
+        assert!(
+            quads[0].positions.iter().all(|point| point[1].abs() < 1e-5),
+            "one missing vertex must not leave a partially draped grid: {:?}",
+            quads[0].positions
+        );
+    }
+
+    #[test]
+    fn grid_keypoint_scale_is_applied_only_with_affby_scl() {
+        let grid = |affected: bool| {
+            format!(
+                "GFXELEMENTID: 210\\r\\nName: scaled\\r\\nSrcBlend: 5\\r\\nDestBlend: 2\\r\\n\\
+                 wNumber: 2\\r\\nhNumber: 2\\r\\n0 0 0\\r\\ndwColor: ffffffff\\r\\n\\
+                 1 0 0\\r\\ndwColor: ffffffff\\r\\n0 1 0\\r\\ndwColor: ffffffff\\r\\n\\
+                 1 1 0\\r\\ndwColor: ffffffff\\r\\nfGridSize: 1\\r\\nAffByScl: {}\\r\\n\\
+                 RotFromView: 0\\r\\nfOffsetHeight: 0.35\\r\\nStartTime: 0\\r\\nKEYPOINTCOUNT: 1\\r\\n\\
+                 InterpolateMode: 0\\r\\nTimeSpan: -1\\r\\nPosition: 0 0 0\\r\\nColor: -1\\r\\n\\
+                 Scale: 2\\r\\nDirection: 0 0 0 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 0\\r\\n",
+                affected as u8
+            )
+        };
+        let extent = |affected: bool| {
+            let mut player = build(&(header103(1) + &grid(affected)));
+            step(&mut player, 0.);
+            let mut low = f32::MAX;
+            let mut high = f32::MIN;
+            for quad in player.quads() {
+                for point in quad.positions {
+                    low = low.min(point[0]);
+                    high = high.max(point[0]);
+                }
+            }
+            high - low
+        };
+        assert!((extent(false) - 2.).abs() < 1e-4, "keypoint scale is ignored by default");
+        assert!((extent(true) - 4.).abs() < 1e-4, "AffByScl doubles the local width");
+    }
+
+    #[test]
+    fn grid_rot_from_view_uses_the_camera_facing_plane() {
+        let grid = "GFXELEMENTID: 210\\r\\nName: facing\\r\\nSrcBlend: 5\\r\\nDestBlend: 2\\r\\n\\
+                    wNumber: 2\\r\\nhNumber: 2\\r\\n0 0 0\\r\\ndwColor: ffffffff\\r\\n\\
+                    2 0 0\\r\\ndwColor: ffffffff\\r\\n0 1 0\\r\\ndwColor: ffffffff\\r\\n\\
+                    2 1 0\\r\\ndwColor: ffffffff\\r\\nfGridSize: 1\\r\\nAffByScl: 0\\r\\n\\
+                    RotFromView: 1\\r\\nfOffsetHeight: 0.35\\r\\nStartTime: 0\\r\\nKEYPOINTCOUNT: 1\\r\\n\\
+                    InterpolateMode: 0\\r\\nTimeSpan: -1\\r\\nPosition: 0 0 0\\r\\nColor: -1\\r\\n\\
+                    Scale: 1\\r\\nDirection: 0 0 0 1\\r\\nRad_2D: 0\\r\\nCtrlMethodCount: 0\\r\\n";
+        let camera = View {
+            position: Vec3::new(10., 0., 10.),
+            right: Vec3::X,
+            up: Vec3::Y,
+            forward: Vec3::new(-0.70710677, 0., -0.70710677),
+        };
+        let mut player = build(&(header103(1) + grid));
+        player
+            .advance_with_terrain(0., &camera, Mat4::IDENTITY, 1., 1., None, None)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let points: Vec<Vec3> = player
+            .quads()
+            .iter()
+            .flat_map(|quad| quad.positions.map(Vec3::from_array))
+            .collect();
+        let bounds = |axis: usize| {
+            let low = points.iter().map(|point| point.to_array()[axis]).fold(f32::MAX, f32::min);
+            let high = points.iter().map(|point| point.to_array()[axis]).fold(f32::MIN, f32::max);
+            high - low
+        };
+        assert!((bounds(1) - 4.).abs() < 1e-4, "local X becomes camera-plane up");
+        assert!((bounds(2) - 2.).abs() < 1e-4, "local Y follows the element axis");
+        assert!(bounds(0).abs() < 1e-4);
+    }
+
     #[test]
     fn a_grid_builds_its_authored_sheet_and_scrolls_it() {
         // `gfx/场景/瀑布.gfx` authors `TileMode: 1` beside the 1x1 atlas, and it
@@ -13090,6 +13295,11 @@ mod tests {
             .replace("Raytrace: 0", "Raytrace: 0\r\nFaceToViewer: 0")
             .replace("UseAABB: 0", "UseAABB: 0\r\nAccurateAABB: 0")
             .replace("ShakeCam: 0", "ShakeCam: 0\r\nShakeDamp: 0")
+    }
+
+    /// A version-103 root for the Angelica grid flags introduced at 100/101.
+    fn header103(elements: u32) -> String {
+        header93(elements).replace("MOXTVersion: 93", "MOXTVersion: 103")
     }
 
     /// A trail (element 152) at version 79, where all five trail keys are read.
