@@ -767,6 +767,20 @@ mod tests {
     use super::{mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias};
 
     #[test]
+    fn mlaa_shaders_parse_and_validate() {
+        for shader in [MLAA_EDGE_SHADER, MLAA_BLEND_SHADER] {
+            let module = naga::front::wgsl::parse_str(shader)
+                .unwrap_or_else(|error| panic!("invalid MLAA WGSL: {error}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("MLAA WGSL validation");
+        }
+    }
+
+    #[test]
     fn native_scale_is_identity() {
         assert_eq!(scaled_extent(1920, 1080, 100., 8192), (1920, 1080));
         assert_eq!(scaled_extent(1, 1, 100., 8192), (1, 1));
