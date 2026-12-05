@@ -297,6 +297,28 @@ mod tests {
         }
     }
     #[test]
+    fn evaluate_into_has_zero_allocations_after_warmup() {
+        let skeleton = skeleton();
+        let tracks = vec![track(1, 5.), track(0, 3.)];
+        let model = Mat4::from_translation(Vec3::X * 10.);
+        let mut pose = Pose::default();
+
+        evaluate_into(&skeleton, &tracks, 0.0, model, &mut pose).unwrap();
+        evaluate_into(&skeleton, &tracks, 0.5, model, &mut pose).unwrap();
+
+        let allocations = crate::allocation_probe::count_allocations(|| {
+            for step in 0..256 {
+                let seconds = step as f32 * (1.0 / 60.0);
+                evaluate_into(&skeleton, &tracks, seconds, model, &mut pose).unwrap();
+            }
+        });
+        assert_eq!(
+            allocations, 0,
+            "warmed Pose::evaluate_into must reuse all hierarchy and matrix storage"
+        );
+    }
+
+    #[test]
     fn joint_to_bone_remapping_parent_order_and_inverse_bind_are_independent() {
         let s = skeleton();
         let pose = evaluate(
