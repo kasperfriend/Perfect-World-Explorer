@@ -1106,7 +1106,9 @@ impl Receiver {
         }
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
-                .map(|slot| scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot, 1)))
+                .map(|slot| {
+                    scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot, 1))
+                })
                 .collect();
             let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
             for handle in handles {
