@@ -944,3 +944,16 @@ Added by the field census, in the order the corpus says they matter:
 ## 2026-12-04 follow-up
 
 The viewer now also restores A3DSkySphere's independent X/Y rotation at 0.018 radians/second, while preserving the roof texture matrix's 0.003 drift and leaving celestial overlays on their unrotated directions. The flare shader consumes the recovered signed 15-entry axis-offset table for its sprite centres. These changes do not close the native flare viewport-metric, camera-view-vector, 54-point occlusion or off-screen accumulation paths. The current branch's ResetLoopEnd implementation is trail-only (element 152); ribbon, child and emitter overrides remain open pending their own call-site gates.
+
+
+## 2026-12-05 correction: parameter-enable flags
+
+The 9 November Angelica source review resolves the earlier uncertainty around
+`EnableMat`, `EnableOrgPos1`, `EnableOrgPos2`, `Pos1Enable`,
+`Pos2Enable` and wave `PosEnabled`: these are `ID_PARAM_*` host-driver
+hooks. `UpdateParam` marks the path dirty for rebuilding when an external
+driver changes the values. The viewer has no such external parameter driver,
+so these flags do not create autonomous visual behaviour and are not renderer
+parity blockers. They remain visible in the full unread-field census, but are
+excluded from its visual-blocker set. See
+`Findings/agent-lists-review-2026-11-09.md` §3.
