@@ -312,13 +312,15 @@ fn promote_failed_model_to_visibility_fallback(
     bounds: &mut [Option<([f32; 3], f32)>],
     bvh: &mut StaticBvh,
 ) {
-    if let Some(bound) = bounds.get_mut(index) {
-        if bound.take().is_some() {
-            // Failures are rare and permanent for this slot. Rebuild once so
-            // later camera changes keep the old "failed models are candidates"
-            // behavior without scanning the complete static placement set.
-            *bvh = StaticBvh::build(bounds);
-        }
+    let changed = match bounds.get_mut(index) {
+        Some(bound) => bound.take().is_some(),
+        None => false,
+    };
+    if changed {
+        // Failures are rare and permanent for this slot. Rebuild once so
+        // later camera changes keep the old "failed models are candidates"
+        // behavior without scanning the complete static placement set.
+        *bvh = StaticBvh::build(bounds);
     }
 }
 
