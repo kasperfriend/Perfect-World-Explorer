@@ -14,7 +14,7 @@ the selected one.
 | Antialiasing: MLAA | **Implemented** | Two-stage morphological edge detection and neighborhood resolve at display resolution. The edge-aware resolve is applied after native/bilinear scaling and after FSR 1 EASU/RCAS; successful temporal DLSS, FSR 2/3/4 and XeSS paths retain their own temporal AA. |
 | Antialiasing: TAA | **Implemented** | Native-resolution 8-phase Halton jitter with reversed-Z depth reprojection, the renderer's object-motion/coverage attachments, history-depth rejection at disocclusions, and 3×3 neighborhood-clamped history. History resets on camera cuts/resizes and is not layered over vendor temporal reconstruction. |
 | Antialiasing: SSAA 2x / 4x | **Implemented** | Reuses the existing supersampled world-render target at 141.4% / 200% per axis (2x / 4x total samples). Presets are enabled only with Upscaling Off and override the Resolution scale slider. |
-| Anisotropic filtering: 1x–16x | **Implemented** | Sets the anisotropy clamp on terrain colour and far-tree samplers. The selected level is persisted and applied when samplers are next created; restart after changing it. |
+| Anisotropic filtering: 1x–16x | **Implemented** | One persisted setting drives terrain colour, far-tree, ordinary world-model, Walker and Populator model samplers. The selected level is applied when samplers are created; restart after changing it. |
 
 Resolution scale above 100% is supersampling (SSAA): 141% is approximately
 2x total samples per output pixel and 200% is 4x. It remains independent of
