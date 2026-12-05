@@ -76,6 +76,10 @@ pub struct Pose {
     assigned: Vec<bool>,
     children: Vec<Vec<usize>>,
     queue: VecDeque<usize>,
+    /// Per-track keyframe interval cursors. Display playback is monotonic for
+    /// almost every frame, so sampling advances these indices instead of doing
+    /// a binary search for every position and rotation track.
+    track_cursors: Vec<(usize, usize)>,
     /// Per-rig SKI palettes. The World clears the previous frame's posed-mesh
     /// descriptors before rebuilding, letting Arc::make_mut reuse each vector.
     palette_cache: RefCell<Vec<Arc<Vec<Mat4>>>>,
@@ -94,6 +98,7 @@ impl Default for Pose {
             assigned: Vec::new(),
             children: Vec::new(),
             queue: VecDeque::new(),
+            track_cursors: Vec::new(),
             palette_cache: RefCell::new(Vec::new()),
             palette_indices_cache: RefCell::new(Vec::new()),
         }
@@ -159,7 +164,8 @@ pub fn evaluate_into(
     );
     pose.assigned.resize(count, false);
     pose.assigned.fill(false);
-    for track in tracks {
+    pose.track_cursors.resize(tracks.len(), (0, 0));
+    for (track_index, track) in tracks.iter().enumerate() {
         let joint = usize::try_from(track.id)
             .ok()
             .and_then(|i| s.joints.get(i))
@@ -172,13 +178,14 @@ pub fn evaluate_into(
             return Err("multiple sampled joints target one bone".into());
         }
         pose.assigned[bone] = true;
+        let cursors = &mut pose.track_cursors[track_index];
         let position = track
             .position
-            .sample(seconds)
+            .sample_from_cursor(seconds, &mut cursors.0)
             .ok_or("missing/nonfinite position track")?;
         let rotation = track
             .rotation
-            .sample(seconds)
+            .sample_from_cursor(seconds, &mut cursors.1)
             .ok_or("missing/nonfinite rotation track")?;
         // Data is a complete local transform, not a delta multiplied by bind pose.
         pose.local[bone] =
