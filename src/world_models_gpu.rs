@@ -302,10 +302,8 @@ impl StaticBvh {
             output.extend(0..self.placement_positions.len());
             return;
         };
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = [0usize; usize::BITS as usize];
+        if !self.nodes.is_empty() {
+            let mut stack = [0usize; usize::BITS as usize];
         let mut stack_len = 1usize;
         while stack_len != 0 {
             stack_len -= 1;
@@ -333,6 +331,7 @@ impl StaticBvh {
                     stack_len += 1;
                 }
             }
+        }
         }
         for &index in &self.fallback {
             if cutoff_residency::contains(bounds, self.placement_positions[index]) {
@@ -1393,7 +1392,12 @@ impl World {
         .expect("an empty world model set cannot be invalid")
     }
     pub fn set_keep_unbounded(&mut self, keep: bool) {
-        self.keep_unbounded = keep;
+        if self.keep_unbounded != keep {
+            self.keep_unbounded = keep;
+            // A previously cached secondary view may have the same frustum but
+            // a different retention policy. Force the next draw to reconcile it.
+            self.draw_visibility.clear();
+        }
     }
 
     pub fn set_frustum(&mut self, frustum: Option<[[f32; 4]; 6]>) {
@@ -1782,8 +1786,12 @@ impl World {
         }
         self.resident_bounds = bounds;
         let mut alpha_changed = false;
-        for (instance, slot) in self.assets.instances.iter().zip(&mut self.slots) {
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
+        // Draws are created only from visible placements in the previous
+        // resident set. Releasing that compact set avoids scanning the entire
+        // world whenever the streaming window moves.
+        for &index in &self.resident_indices {
+            if !cutoff_residency::contains(bounds, self.assets.instances[index].placement.position) {
+                let slot = &mut self.slots[index];
                 if slot.draw.take().is_some() {
                     alpha_changed = true;
                 }
@@ -1791,6 +1799,10 @@ impl World {
                 slot.geometry_dirty = true;
             }
         }
+        let mut resident = Vec::with_capacity(self.resident_indices.len().max(256));
+        self.static_bvh.query_resident(bounds, &mut resident);
+        self.resident_indices.clone_from(&resident);
+        self.draw_visibility.clear();
         if alpha_changed {
             self.alpha_revision = self.alpha_revision.wrapping_add(1);
         }
@@ -3637,7 +3649,8 @@ mod static_bvh_tests {
             Some(([100.0, 0.0, 0.0], 2.0)),
             Some(([0.0, 0.0, 0.0], 2.0)),
         ];
-        let mut bvh = StaticBvh::build(&bounds);
+        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let mut bvh = StaticBvh::build(&bounds, &positions);
         promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
         assert!(bounds[0].is_none());
         assert_eq!(bvh.fallback, vec![0]);
