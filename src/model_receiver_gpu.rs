@@ -212,11 +212,14 @@ fn pose_params(pose: &crate::model_asset::GpuSkinPose) -> Result<PoseParams, Str
 pub struct SkinPaletteBuffer {
     buffer: crate::mem_stats::TrackedGpuBuffer,
     local: crate::mem_stats::TrackedGpuBuffer,
+    parents: crate::mem_stats::TrackedGpuBuffer,
+    inverse_bind: crate::mem_stats::TrackedGpuBuffer,
     pose_params: crate::mem_stats::TrackedGpuBuffer,
     pose_bind: wgpu::BindGroup,
     remap: crate::mem_stats::TrackedGpuBuffer,
     palette_count: usize,
     bone_count: usize,
+    local_scratch: Mutex<Vec<[[f32; 4]; 4]>>,
 }
 
 pub(crate) fn skin_dispatch_params(
@@ -340,11 +343,14 @@ fn create_skin_palette_buffer(
     Ok(std::sync::Arc::new(SkinPaletteBuffer {
         buffer,
         local,
+        parents,
+        inverse_bind,
         pose_params,
         pose_bind,
         remap,
         palette_count,
         bone_count,
+        local_scratch: Mutex::new(local_data),
     }))
 }
 
@@ -1268,20 +1274,20 @@ impl Receiver {
         mesh: &Mesh,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<(), String> {
-        let skin = mesh
-            .skin
-            .as_ref()
-            .ok_or("GPU skin palette update used with a CPU mesh")?;
-        if pose.rigid.is_some() != skin.rigid {
-            return Err("GPU model skin pose changed type".into());
+        let skin = mesh.skin.as_ref().ok_or("GPU skin palette update used with a CPU mesh")?;
+        if pose.remap.len() != skin.palette.palette_count
+            || pose.hierarchy.local.len() != skin.palette.bone_count
+            || pose.rigid_bone.is_some() != skin.rigid
+        {
+            return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin
-            .palette
-            .scratch
-            .lock()
-            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
-        fill_skin_palette_scratch(pose, skin.palette.palette_count, &mut scratch)?;
-        upload.write(&skin.palette.buffer, bytemuck::cast_slice(&scratch))
+        let mut scratch = skin.palette.local_scratch.lock()
+            .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
+        scratch.clear();
+        scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+        upload.write(&skin.palette.local, bytemuck::cast_slice(&scratch))?;
+        let params = pose_params(pose)?;
+        upload.write(&skin.palette.pose_params, bytemuck::bytes_of(&params))
     }
 
     pub fn update_skin_palette(
@@ -1290,20 +1296,20 @@ impl Receiver {
         mesh: &Mesh,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<(), String> {
-        let skin = mesh
-            .skin
-            .as_ref()
-            .ok_or("GPU skin palette update used with a CPU mesh")?;
-        if pose.rigid.is_some() != skin.rigid {
-            return Err("GPU model skin pose changed type".into());
+        let skin = mesh.skin.as_ref().ok_or("GPU skin palette update used with a CPU mesh")?;
+        if pose.remap.len() != skin.palette.palette_count
+            || pose.hierarchy.local.len() != skin.palette.bone_count
+            || pose.rigid_bone.is_some() != skin.rigid
+        {
+            return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin
-            .palette
-            .scratch
-            .lock()
-            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
-        fill_skin_palette_scratch(pose, skin.palette.palette_count, &mut scratch)?;
-        queue.write_buffer(&skin.palette.buffer, 0, bytemuck::cast_slice(&scratch));
+        let mut scratch = skin.palette.local_scratch.lock()
+            .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
+        scratch.clear();
+        scratch.extend(pose.hierarchy.local.iter().map(|matrix| matrix.to_cols_array_2d()));
+        queue.write_buffer(&skin.palette.local, 0, bytemuck::cast_slice(&scratch));
+        let params = pose_params(pose)?;
+        queue.write_buffer(&skin.palette.pose_params, 0, bytemuck::bytes_of(&params));
         Ok(())
     }
 
@@ -1343,6 +1349,29 @@ impl Receiver {
             skin.params_offset,
             bytemuck::bytes_of(&params),
         );
+        Ok(())
+    }
+
+    pub fn begin_pose_compute_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("batched GPU skeleton hierarchy evaluation"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pose_pipeline);
+        pass
+    }
+
+    pub fn dispatch_pose_hierarchy<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        mesh: &'a Mesh,
+    ) -> Result<(), String> {
+        let skin = mesh.skin.as_ref().ok_or("GPU pose dispatch used with a CPU mesh")?;
+        pass.set_bind_group(0, &skin.palette.pose_bind, &[]);
+        pass.dispatch_workgroups((skin.palette.bone_count as u32 + 1).div_ceil(64), 1, 1);
         Ok(())
     }
 
@@ -1393,6 +1422,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.update_skin_palette_staged(upload, mesh, pose)?;
+        {
+            let mut pass = self.begin_pose_compute_pass(upload.encoder_mut());
+            self.dispatch_pose_hierarchy(&mut pass, mesh)?;
+        }
         self.update_skin_staged_without_palette(upload, mesh, pose, fog)
     }
 
@@ -1418,6 +1451,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.update_skin_palette(queue, mesh, pose)?;
+        {
+            let mut pass = self.begin_pose_compute_pass(encoder);
+            self.dispatch_pose_hierarchy(&mut pass, mesh)?;
+        }
         self.update_skin_without_palette(queue, encoder, mesh, pose, fog)
     }
 
