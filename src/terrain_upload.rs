@@ -2,6 +2,14 @@
 //! removed for terrain (the terrain shader reads RGB only), while preserving
 //! every decoded RGB value in its four-colour block palette.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
+pub fn set_anisotropy(level: u8) {
+    let value = if [1, 2, 4, 8, 16].contains(&level) { level } else { 16 };
+    ANISOTROPY.store(u32::from(value), Ordering::Relaxed);
+}
+pub fn anisotropy() -> u16 { ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16 }
+
 /// One reusable 64 MiB upload buffer for terrain texture copies. Rows are
 /// padded to wgpu's 256-byte copy alignment, and batches are submitted before
 /// the fixed staging budget would be exceeded.
@@ -168,7 +176,7 @@ pub fn color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::FilterMode::Linear,
-        anisotropy_clamp: 1,
+        anisotropy_clamp: anisotropy(),
         ..Default::default()
     })
 }
