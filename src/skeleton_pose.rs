@@ -79,9 +79,7 @@ struct CompiledPosePlan {
 }
 
 fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPosePlan, String> {
-    if s.bones.iter().any(|bone| bone.flags > 1)
-        || s.joints.iter().any(|joint| joint.class != 15)
-    {
+    if s.bones.iter().any(|bone| bone.flags > 1) || s.joints.iter().any(|joint| joint.class != 15) {
         return Err(
             "scale/constraint bone controller or non-animation joint is unsupported".into(),
         );
