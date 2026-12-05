@@ -633,7 +633,6 @@ impl ViewSettings {
         s.upscaling = upscaling;
         s.upscale_quality = upscale_quality;
         s.frame_generation = frame_generation;
-        crate::terrain_upload::set_anisotropy(s.anisotropy);
         s
     }
     fn encode(&self) -> String {
@@ -663,12 +662,14 @@ impl ViewSettings {
     pub fn load_with_default_fog(fog_enabled: bool) -> Self {
         let mut defaults = Self::default();
         defaults.atmospheric_fog = fog_enabled;
-        Self::file()
+        let settings = Self::file()
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() <= 16384)
             .and_then(|b| String::from_utf8(b).ok())
             .map(|text| Self::decode_with_fog_default(&text, fog_enabled))
-            .unwrap_or(defaults)
+            .unwrap_or(defaults);
+        crate::terrain_upload::set_anisotropy(settings.anisotropy);
+        settings
     }
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = Self::file() else {
