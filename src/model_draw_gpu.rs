@@ -1040,9 +1040,7 @@ impl Draw {
         }
         self.write_uniforms_staged(upload, slot, &constants)?;
         if has_gpu_skin {
-            let mut pass = self
-                .receiver
-                .begin_skin_compute_pass(upload.encoder_mut());
+            let mut pass = self.receiver.begin_skin_compute_pass(upload.encoder_mut());
             for (index, gpu) in self.meshes.iter().enumerate() {
                 let Some(gpu) = gpu else {
                     continue;
@@ -1133,12 +1131,8 @@ impl Draw {
                         .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
                 }
-                self.receiver.write_skin_params(
-                    queue,
-                    &gpu.mesh,
-                    gpu_skin,
-                    frame.vertex_fog,
-                )?;
+                self.receiver
+                    .write_skin_params(queue, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
                 has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];

@@ -268,8 +268,10 @@ fn create_skin_palette_buffer(
     if palette.is_empty() || palette.iter().any(|matrix| !matrix.is_finite()) {
         return Err("GPU skinning requires a finite, non-empty bone palette".into());
     }
-    let scratch: Vec<[[f32; 4]; 4]> =
-        palette.iter().map(|matrix| matrix.to_cols_array_2d()).collect();
+    let scratch: Vec<[[f32; 4]; 4]> = palette
+        .iter()
+        .map(|matrix| matrix.to_cols_array_2d())
+        .collect();
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shared GPU model skin palette"),
@@ -386,12 +388,7 @@ impl Mesh {
                     vertex.position[2],
                     1.0,
                 ],
-                normal: [
-                    vertex.normal[0],
-                    vertex.normal[1],
-                    vertex.normal[2],
-                    0.0,
-                ],
+                normal: [vertex.normal[0], vertex.normal[1], vertex.normal[2], 0.0],
                 uv: [vertex.uv[0], vertex.uv[1], 0.0, 0.0],
                 joints: vertex.joints.map(u32::from),
                 // Retail uses only the first three stored weights; the fourth
@@ -1123,7 +1120,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         let params = skin_dispatch_params(mesh, pose, fog)?;
-        let skin = mesh.skin.as_ref().ok_or("GPU skin update used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin update used with a CPU mesh")?;
         upload.write(&skin.params, bytemuck::bytes_of(&params))
     }
 
@@ -1135,7 +1135,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         let params = skin_dispatch_params(mesh, pose, fog)?;
-        let skin = mesh.skin.as_ref().ok_or("GPU skin update used with a CPU mesh")?;
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin update used with a CPU mesh")?;
         queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
         Ok(())
     }
