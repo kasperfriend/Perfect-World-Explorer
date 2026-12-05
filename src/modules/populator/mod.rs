@@ -1687,13 +1687,102 @@ fn live_world_ground_point(
 /// Project a complete candidate circuit before admitting it. Every waypoint
 /// and short segment is checked against terrain, water, building hulls, and
 /// currently occupied actors. A failed candidate is discarded and retried.
+/// Persistent coarse spatial hash for crowd collision/placement checks. Buckets
+/// retain their allocations across ticks; route validation visits only nearby
+/// cells instead of scanning every resident for every sampled path point.
+#[derive(Default)]
+struct OccupancyGrid {
+    positions: Vec<Vec3>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl OccupancyGrid {
+    const CELL_SIZE: f32 = 8.0;
+
+    fn cell(position: Vec3) -> (i32, i32) {
+        (
+            (position.x / Self::CELL_SIZE).floor() as i32,
+            (position.z / Self::CELL_SIZE).floor() as i32,
+        )
+    }
+
+    fn insert_index(&mut self, index: usize, position: Vec3) {
+        self.cells.entry(Self::cell(position)).or_default().push(index);
+    }
+
+    fn rebuild(&mut self, positions: &[Vec3]) {
+        self.positions.clear();
+        self.positions.extend_from_slice(positions);
+        for bucket in self.cells.values_mut() {
+            bucket.clear();
+        }
+        for (index, &position) in self.positions.iter().enumerate() {
+            self.insert_index(index, position);
+        }
+    }
+
+    fn push(&mut self, position: Vec3) -> usize {
+        let index = self.positions.len();
+        self.positions.push(position);
+        self.insert_index(index, position);
+        index
+    }
+
+    fn update(&mut self, index: usize, position: Vec3) {
+        let Some(previous) = self.positions.get(index).copied() else {
+            return;
+        };
+        let previous_cell = Self::cell(previous);
+        let next_cell = Self::cell(position);
+        if previous_cell != next_cell {
+            if let Some(bucket) = self.cells.get_mut(&previous_cell) {
+                if let Some(offset) = bucket.iter().position(|&entry| entry == index) {
+                    bucket.swap_remove(offset);
+                }
+            }
+            self.cells.entry(next_cell).or_default().push(index);
+        }
+        self.positions[index] = position;
+    }
+
+    fn is_clear(&self, position: Vec3, radius: f32, ignore: Option<usize>) -> bool {
+        if !position.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+        let min_x = ((position.x - radius) / Self::CELL_SIZE).floor() as i32;
+        let max_x = ((position.x + radius) / Self::CELL_SIZE).floor() as i32;
+        let min_z = ((position.z - radius) / Self::CELL_SIZE).floor() as i32;
+        let max_z = ((position.z + radius) / Self::CELL_SIZE).floor() as i32;
+        let radius_squared = radius * radius;
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
+                let Some(bucket) = self.cells.get(&(x, z)) else {
+                    continue;
+                };
+                for &index in bucket {
+                    if Some(index) == ignore {
+                        continue;
+                    }
+                    let other = self.positions[index];
+                    let dx = other.x - position.x;
+                    let dz = other.z - position.z;
+                    if dx * dx + dz * dz < radius_squared {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 fn build_live_world_route(
     start: Vec3,
     seed: u64,
     zone: &CityZone,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     ignore_actor: Option<usize>,
 ) -> Option<Route> {
     let grounded = live_world_ground_point(start.x, start.z, map, floors)?;
@@ -1786,7 +1875,7 @@ fn ambient_path_safe(
     to: Vec3,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     ignore_actor: Option<usize>,
 ) -> bool {
     let dx = to.x - from.x;
@@ -1808,11 +1897,7 @@ fn ambient_path_safe(
         if (point.y - previous_y).abs() > 0.8 {
             return false;
         }
-        if occupied.iter().enumerate().any(|(index, other)| {
-            let dx = other.x - point.x;
-            let dz = other.z - point.z;
-            Some(index) != ignore_actor && dx * dx + dz * dz < 1.0
-        }) {
+        if !occupied.is_clear(point, 1.0, ignore_actor) {
             return false;
         }
         previous_y = point.y;
@@ -1831,7 +1916,7 @@ fn build_live_world_spawn(
     name_tokens: &LiveWorldNameTokens,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     zone: &CityZone,
 ) -> Option<(Spawn, Route)> {
     if template_sources.is_empty() {
@@ -1868,11 +1953,7 @@ fn build_live_world_spawn(
             continue;
         }
         let min_sep2 = LIVE_WORLD_MIN_SEPARATION * LIVE_WORLD_MIN_SEPARATION;
-        if occupied.iter().any(|other| {
-            let dx = other.x - x;
-            let dz = other.z - z;
-            dx * dx + dz * dz < min_sep2
-        }) {
+        if !occupied.is_clear(start, LIVE_WORLD_MIN_SEPARATION, None) {
             continue;
         }
         let Some(route) =
@@ -2033,6 +2114,8 @@ pub struct Populator {
     live: Vec<Live>,
     /// Reused nearest-actor ordering for dynamic ray-tracing geometry.
     rt_nearby_scratch: Vec<(f32, usize)>,
+    /// Persistent spatial hash used by ambient crowd placement and movement.
+    occupancy_grid: OccupancyGrid,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
     /// Reused two-phase placement results while streamed building floors change.
@@ -2113,6 +2196,7 @@ impl Default for Populator {
             renderer: None,
             live: Vec::new(),
             rt_nearby_scratch: Vec::new(),
+            occupancy_grid: OccupancyGrid::default(),
             occupied_scratch: Vec::new(),
             floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
@@ -2611,6 +2695,7 @@ impl Populator {
                 .iter()
                 .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1])),
         );
+        self.occupancy_grid.rebuild(&self.occupied_scratch);
         let started = std::time::Instant::now();
         while self.live_world_cursor < end {
             let generation = self.live_world_cursor;
@@ -2630,11 +2715,12 @@ impl Populator {
                     &self.live_world_name_tokens,
                     map,
                     floor_source,
-                    &self.occupied_scratch,
+                    &self.occupancy_grid,
                     zone,
                 ) {
-                    self.occupied_scratch
-                        .push(Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]));
+                    let position = Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]);
+                    self.occupied_scratch.push(position);
+                    self.occupancy_grid.push(position);
                     spawn.route = Some(population.routes.len());
                     population.spawns.push(spawn);
                     population.routes.push(route);
@@ -2960,9 +3046,11 @@ impl Populator {
         let playback_millis = delta * 1000. + self.playback_millis_remainder;
         let delta_ms = playback_millis.floor().clamp(0., u32::MAX as f32) as u32;
         self.playback_millis_remainder = playback_millis - delta_ms as f32;
-        let mut occupied = std::mem::take(&mut self.occupied_scratch);
-        occupied.clear();
-        occupied.extend(self.live.iter().map(|live| live.position));
+        self.occupied_scratch.clear();
+        self.occupied_scratch
+            .extend(self.live.iter().map(|live| live.position));
+        self.occupancy_grid.rebuild(&self.occupied_scratch);
+        let occupancy_grid = &mut self.occupancy_grid;
         for (live_index, live) in self.live.iter_mut().enumerate() {
             if live.failure.is_some() || live.wedged {
                 continue;
@@ -2995,7 +3083,7 @@ impl Populator {
                         zone,
                         map,
                         floors,
-                        &occupied,
+                        occupancy_grid,
                         Some(live_index),
                     ) {
                         live.follow = Follow::new(&route).ok();
@@ -3022,7 +3110,7 @@ impl Populator {
                                 live.position,
                                 map,
                                 floors,
-                                &occupied,
+                                occupancy_grid,
                                 Some(live_index),
                             )
                         });
@@ -3030,7 +3118,7 @@ impl Populator {
                             live.position = before;
                             live.follow = None;
                             live.route_retry_seconds = 0.2;
-                            occupied[live_index] = live.position;
+                            occupancy_grid.update(live_index, live.position);
                             continue;
                         }
                     }
@@ -3047,9 +3135,8 @@ impl Populator {
                 }
                 Motion::Waiting => {}
             }
-            occupied[live_index] = live.position;
+            occupancy_grid.update(live_index, live.position);
         }
-        self.occupied_scratch = occupied;
     }
 
     /// Re-resolves placements the host's hull loader has caught up with.
@@ -3917,11 +4004,14 @@ mod tests {
         };
         let map = flat_map();
         let clear = OneFloor(None, 1, false);
-        let occupied = population
-            .spawns
-            .iter()
-            .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
-            .collect::<Vec<_>>();
+        let mut occupied = OccupancyGrid::default();
+        occupied.rebuild(
+            &population
+                .spawns
+                .iter()
+                .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
+                .collect::<Vec<_>>(),
+        );
         let (resident, route) = build_live_world_spawn(
             &population,
             0,
@@ -4005,7 +4095,15 @@ mod tests {
         };
         let start = Vec3::new(-10., 0., 0.);
         let route = (0..16).find_map(|seed| {
-            build_live_world_route(start, seed, &zone, &map, &EastBlocked, &[], None)
+            build_live_world_route(
+                start,
+                seed,
+                &zone,
+                &map,
+                &EastBlocked,
+                &OccupancyGrid::default(),
+                None,
+            )
         });
         let route = route.expect("a clear candidate should survive retries");
         assert!(route.waypoints.iter().all(|point| point.position[0] <= 0.));
@@ -4428,7 +4526,7 @@ mod tests {
             Vec3::new(2., 0., 0.),
             &map,
             &WaterSurface(Some(3.0)),
-            &[],
+            &OccupancyGrid::default(),
             None,
         ));
     }
