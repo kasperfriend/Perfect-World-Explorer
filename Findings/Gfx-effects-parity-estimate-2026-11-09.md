@@ -228,3 +228,17 @@ the player is already pinned by the sweep in
 The honest headline is the pair, 100% / 86.0%: the loader understands every
 record in the archive and every class reaches a draw call, and the renderer is
 missing one rule — `DummyEle` — that reaches four roots in ten.
+
+
+## 2026-12-05 correction: host parameter flags are not visual blockers
+
+The greedy table above predates the source review in
+`Findings/agent-lists-review-2026-11-09.md`. It counts ribbon
+`EnableMat`/`EnableOrgPos1`/`EnableOrgPos2` and fractal
+`Pos1Enable`/`Pos2Enable` as if they were missing renderer behaviour.
+The Angelica `ID_PARAM_*` implementation shows these are host-driven
+parameter hooks: `UpdateParam` marks the path dirty when an external driver
+changes the values. The viewer has no such driver, so the flags do not create
+autonomous movement, geometry or material changes. They remain unread fields
+in the complete census, but must be excluded from the visual-blocker ranking.
+The historical greedy percentages above are not a current visual-parity score.
