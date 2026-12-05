@@ -286,9 +286,9 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
 }
 @fragment fn fs(i: VOut) -> TaaOut {
     let size = vec2<i32>(textureDimensions(frame));
-    let output_size = vec2<i32>(textureDimensions(history_color));
+    let output_extent = params.output_size;
+    let output_size = vec2<i32>(output_extent);
     let output_pixel = clamp_pixel(vec2<i32>(i.pos.xy), output_size);
-    let output_extent = vec2<f32>(output_size);
     let render_size = vec2<f32>(size);
     let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / output_extent;
     let render_position = uv * render_size - vec2<f32>(0.5);
