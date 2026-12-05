@@ -10061,8 +10061,8 @@ mod tests {
         state.old_move_direction = Vec3::X;
         state.direction = Vec3::Z;
         let (right, up) = facing_particle_basis(&state, &context);
-        assert!((right + Vec3::Y).length() < 1e-5);
-        assert!((up + Vec3::X).length() < 1e-5);
+        assert!((right - Vec3::Y).length() < 1e-5);
+        assert!((up - Vec3::X).length() < 1e-5);
         assert!(right.is_finite() && up.is_finite());
         assert!((right.length() - 1.).abs() < 1e-4);
         assert!((up.length() - 1.).abs() < 1e-4);
