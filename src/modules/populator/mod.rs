@@ -1716,7 +1716,8 @@ impl OccupancyGrid {
         for bucket in self.cells.values_mut() {
             bucket.clear();
         }
-        for (index, &position) in self.positions.iter().enumerate() {
+        for index in 0..self.positions.len() {
+            let position = self.positions[index];
             self.insert_index(index, position);
         }
     }
@@ -1952,7 +1953,6 @@ fn build_live_world_spawn(
         if city_zone_at(start.x, start.z, std::slice::from_ref(zone)) != Some(0) {
             continue;
         }
-        let min_sep2 = LIVE_WORLD_MIN_SEPARATION * LIVE_WORLD_MIN_SEPARATION;
         if !occupied.is_clear(start, LIVE_WORLD_MIN_SEPARATION, None) {
             continue;
         }
@@ -4512,6 +4512,26 @@ mod tests {
         fn water_height(&self, _: f32, _: f32) -> Option<f32> {
             self.0
         }
+    }
+
+    #[test]
+    fn occupancy_grid_queries_local_cells_and_tracks_incremental_moves() {
+        let mut grid = OccupancyGrid::default();
+        grid.rebuild(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(40.0, 0.0, 40.0),
+        ]);
+        assert!(!grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
+        assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, Some(0)));
+        assert!(grid.is_clear(Vec3::new(20.0, 0.0, 20.0), 1.0, None));
+
+        grid.update(0, Vec3::new(24.0, 0.0, 24.0));
+        assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
+        assert!(!grid.is_clear(Vec3::new(24.5, 0.0, 24.0), 1.0, None));
+
+        let inserted = grid.push(Vec3::new(-16.0, 0.0, -16.0));
+        assert_eq!(inserted, 2);
+        assert!(!grid.is_clear(Vec3::new(-15.5, 0.0, -16.0), 1.0, None));
     }
 
     #[test]
