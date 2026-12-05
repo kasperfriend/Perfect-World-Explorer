@@ -1004,6 +1004,7 @@ impl Draw {
         let scratch = self.scratch_vertices.get_mut();
         let uploaded_palettes = &mut self.palette_upload_scratch;
         uploaded_palettes.clear();
+        let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
@@ -1016,12 +1017,13 @@ impl Draw {
                         .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
                 }
-                self.receiver.update_skin_staged_without_palette(
+                self.receiver.write_skin_params_staged(
                     upload,
                     &gpu.mesh,
                     gpu_skin,
                     frame.vertex_fog,
                 )?;
+                has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
@@ -1037,6 +1039,20 @@ impl Draw {
             }
         }
         self.write_uniforms_staged(upload, slot, &constants)?;
+        if has_gpu_skin {
+            let mut pass = self
+                .receiver
+                .begin_skin_compute_pass(upload.encoder_mut());
+            for (index, gpu) in self.meshes.iter().enumerate() {
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if pose.gpu_skin.is_some() {
+                    self.receiver.dispatch_skin(&mut pass, &gpu.mesh)?;
+                }
+            }
+        }
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -1104,6 +1120,7 @@ impl Draw {
         let scratch = self.scratch_vertices.get_mut();
         let uploaded_palettes = &mut self.palette_upload_scratch;
         uploaded_palettes.clear();
+        let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
@@ -1116,13 +1133,13 @@ impl Draw {
                         .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
                 }
-                self.receiver.update_skin_without_palette(
+                self.receiver.write_skin_params(
                     queue,
-                    encoder,
                     &gpu.mesh,
                     gpu_skin,
                     frame.vertex_fog,
                 )?;
+                has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
@@ -1138,6 +1155,18 @@ impl Draw {
             }
         }
         self.write_uniforms(queue, slot, &constants)?;
+        if has_gpu_skin {
+            let mut pass = self.receiver.begin_skin_compute_pass(encoder);
+            for (index, gpu) in self.meshes.iter().enumerate() {
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if pose.gpu_skin.is_some() {
+                    self.receiver.dispatch_skin(&mut pass, &gpu.mesh)?;
+                }
+            }
+        }
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }

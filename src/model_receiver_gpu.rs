@@ -110,6 +110,10 @@ impl<'a> UploadContext<'a> {
     pub fn write(&mut self, target: &wgpu::Buffer, bytes: &[u8]) -> Result<(), String> {
         self.write_at(target, 0, bytes)
     }
+    pub fn encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
+        self.encoder
+    }
+
     pub fn write_at(
         &mut self,
         target: &wgpu::Buffer,
@@ -204,6 +208,34 @@ pub struct SkinPaletteBuffer {
     rigid: bool,
     /// Reused matrix conversion storage; uploaded once for the whole SKI.
     scratch: Mutex<Vec<[[f32; 4]; 4]>>,
+}
+
+fn skin_dispatch_params(
+    mesh: &Mesh,
+    pose: &crate::model_asset::GpuSkinPose,
+    fog: f32,
+) -> Result<SkinParams, String> {
+    let skin = mesh
+        .skin
+        .as_ref()
+        .ok_or("GPU skin update used with a CPU mesh")?;
+    if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
+        return Err("GPU model skin pose changed type or has nonfinite fog".into());
+    }
+    let palette_count = if skin.rigid { 1 } else { pose.palette.len() };
+    if palette_count != skin.palette.palette_count {
+        return Err("GPU model skin palette changed size".into());
+    }
+    Ok(SkinParams {
+        vertex_count: mesh.vertices as u32,
+        palette_count: palette_count as u32,
+        rigid: u32::from(skin.rigid),
+        fog,
+        rigid_matrix: pose
+            .rigid
+            .unwrap_or(glam::Mat4::IDENTITY)
+            .to_cols_array_2d(),
+    })
 }
 
 struct SkinBuffers {
@@ -1083,6 +1115,58 @@ impl Receiver {
         Ok(())
     }
 
+    pub fn write_skin_params_staged(
+        &self,
+        upload: &mut UploadContext<'_>,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        let params = skin_dispatch_params(mesh, pose, fog)?;
+        let skin = mesh.skin.as_ref().ok_or("GPU skin update used with a CPU mesh")?;
+        upload.write(&skin.params, bytemuck::bytes_of(&params))
+    }
+
+    pub fn write_skin_params(
+        &self,
+        queue: &wgpu::Queue,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+        fog: f32,
+    ) -> Result<(), String> {
+        let params = skin_dispatch_params(mesh, pose, fog)?;
+        let skin = mesh.skin.as_ref().ok_or("GPU skin update used with a CPU mesh")?;
+        queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
+        Ok(())
+    }
+
+    /// Start one compute pass for every GPU-skinned submesh in this Draw.
+    pub fn begin_skin_compute_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("batched production model skinning"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.skin_pipeline);
+        pass
+    }
+
+    pub fn dispatch_skin<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        mesh: &'a Mesh,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU skin dispatch used with a CPU mesh")?;
+        pass.set_bind_group(0, &skin.bind, &[]);
+        pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
+        Ok(())
+    }
+
     pub fn update_skin_staged_without_palette(
         &self,
         upload: &mut UploadContext<'_>,
@@ -1090,38 +1174,9 @@ impl Receiver {
         pose: &crate::model_asset::GpuSkinPose,
         fog: f32,
     ) -> Result<(), String> {
-        let skin = mesh
-            .skin
-            .as_ref()
-            .ok_or("GPU skin update used with a CPU mesh")?;
-        if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
-            return Err("GPU model skin pose changed type or has nonfinite fog".into());
-        }
-        let palette_count = if skin.rigid { 1 } else { pose.palette.len() };
-        if palette_count != skin.palette.palette_count {
-            return Err("GPU model skin palette changed size".into());
-        }
-        let params = SkinParams {
-            vertex_count: mesh.vertices as u32,
-            palette_count: palette_count as u32,
-            rigid: u32::from(skin.rigid),
-            fog,
-            rigid_matrix: pose
-                .rigid
-                .unwrap_or(glam::Mat4::IDENTITY)
-                .to_cols_array_2d(),
-        };
-        upload.write(&skin.params, bytemuck::bytes_of(&params))?;
-        let mut pass = upload
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("production model skinning dispatch"),
-                timestamp_writes: None,
-            });
-        pass.set_pipeline(&self.skin_pipeline);
-        pass.set_bind_group(0, &skin.bind, &[]);
-        pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
-        Ok(())
+        self.write_skin_params_staged(upload, mesh, pose, fog)?;
+        let mut pass = self.begin_skin_compute_pass(upload.encoder_mut());
+        self.dispatch_skin(&mut pass, mesh)
     }
 
     pub fn update_skin_staged(
@@ -1143,36 +1198,9 @@ impl Receiver {
         pose: &crate::model_asset::GpuSkinPose,
         fog: f32,
     ) -> Result<(), String> {
-        let skin = mesh
-            .skin
-            .as_ref()
-            .ok_or("GPU skin update used with a CPU mesh")?;
-        if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
-            return Err("GPU model skin pose changed type or has nonfinite fog".into());
-        }
-        let palette_count = if skin.rigid { 1 } else { pose.palette.len() };
-        if palette_count != skin.palette.palette_count {
-            return Err("GPU model skin palette changed size".into());
-        }
-        let params = SkinParams {
-            vertex_count: mesh.vertices as u32,
-            palette_count: palette_count as u32,
-            rigid: u32::from(skin.rigid),
-            fog,
-            rigid_matrix: pose
-                .rigid
-                .unwrap_or(glam::Mat4::IDENTITY)
-                .to_cols_array_2d(),
-        };
-        queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("production model skinning dispatch"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.skin_pipeline);
-        pass.set_bind_group(0, &skin.bind, &[]);
-        pass.dispatch_workgroups((mesh.vertices as u32).div_ceil(64), 1, 1);
-        Ok(())
+        self.write_skin_params(queue, mesh, pose, fog)?;
+        let mut pass = self.begin_skin_compute_pass(encoder);
+        self.dispatch_skin(&mut pass, mesh)
     }
 
     pub fn update_skin(
