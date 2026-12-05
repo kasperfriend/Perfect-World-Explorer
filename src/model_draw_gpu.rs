@@ -1219,6 +1219,7 @@ impl Draw {
         let scratch = self.scratch_vertices.get_mut();
         let uploaded_palettes = &mut self.palette_upload_scratch;
         uploaded_palettes.clear();
+        let mut hierarchy_mesh_indices = Vec::new();
         let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
