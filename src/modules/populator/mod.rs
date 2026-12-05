@@ -3595,9 +3595,12 @@ impl Populator {
                 let mut valid = true;
                 for &(_, _, index) in batch {
                     let transform = self.live[index].pose_scratch.model;
-                    match crate::model_receiver_gpu::InstanceData::from_model(
-                        transform * base_inverse,
-                    ) {
+                    let relative = if index == representative {
+                        Mat4::IDENTITY
+                    } else {
+                        transform * base_inverse
+                    };
+                    match crate::model_receiver_gpu::InstanceData::from_model(relative) {
                         Ok(instance) => self.instance_transforms.push(instance),
                         Err(_) => {
                             valid = false;
