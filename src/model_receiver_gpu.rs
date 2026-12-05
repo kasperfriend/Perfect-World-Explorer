@@ -440,6 +440,25 @@ impl Binding {
         previous[slot] = Some(*params);
         Ok(())
     }
+    pub fn update_instances(
+        &self,
+        queue: &wgpu::Queue,
+        instances: &[InstanceData],
+    ) -> Result<(), String> {
+        if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
+            return Err("model instance batch exceeds the retained GPU buffer capacity".into());
+        }
+        if instances
+            .iter()
+            .flat_map(|instance| instance.model.iter().chain(instance.normal.iter()))
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err("non-finite model instance transform".into());
+        }
+        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
+        Ok(())
+    }
     pub fn update_instances_staged(
         &self,
         upload: &mut UploadContext<'_>,
