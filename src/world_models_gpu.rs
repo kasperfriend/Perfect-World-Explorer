@@ -836,6 +836,12 @@ pub struct World {
     /// Per-revision opaque slot indices avoid scanning hidden models in every
     /// main/reflection/refraction render pass.
     opaque_visibility: std::cell::RefCell<OpaqueVisibilityCache>,
+    /// Reused candidate/order/transform storage for opaque static-model batches.
+    instance_candidates: Vec<(usize, usize)>,
+    instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
+    /// Non-representative slots are skipped while their representative issues
+    /// one instanced draw for the complete same-asset batch.
+    instanced_members: Vec<bool>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
     alpha_cached_missing_bounds: usize,
@@ -1013,6 +1019,9 @@ impl World {
             frustum_revision: 0,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             opaque_visibility: std::cell::RefCell::new(OpaqueVisibilityCache::default()),
+            instance_candidates: Vec::new(),
+            instance_transforms: Vec::with_capacity(crate::model_receiver_gpu::InstanceData::CAPACITY),
+            instanced_members: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
             alpha_cached_missing_bounds: 0,
@@ -2334,6 +2343,9 @@ impl World {
             reported,
             counters,
             draw_visibility,
+            instance_candidates,
+            instance_transforms,
+            instanced_members,
             alpha_revision,
             ..
         } = self;
@@ -2479,6 +2491,86 @@ impl World {
                     set_slot_visible(slot, false, &mut alpha_changed);
                 }
             }
+        }
+        // Group static, opaque, unlit-by-point-light placements that share the
+        // exact same retained asset. Their skinned/base vertices already contain
+        // the representative's world transform; each instance uses the relative
+        // transform from that representative to recover its own world placement.
+        // This converts up to 16 per-placement mesh submissions into one instanced
+        // submission per mesh without changing animated or alpha-blended models.
+        instanced_members.resize(slots.len(), false);
+        instanced_members.fill(false);
+        instance_candidates.clear();
+        for (index, (instance, slot)) in assets.instances.iter().zip(slots.iter()).enumerate() {
+            if let Some(draw) = &slot.draw {
+                draw.reset_instance_count();
+            }
+            let static_pose = slot
+                .posed
+                .as_ref()
+                .is_some_and(|posed| matches!(posed, Ok(pose) if pose.sample.is_none()));
+            if slot.visible
+                && !slot.failed
+                && static_pose
+                && slot.light_cache_valid
+                && slot.light_cache.is_none()
+                && slot.transform.is_ok()
+                && slot.draw.as_ref().is_some_and(|draw| draw.supports_instancing())
+            {
+                instance_candidates.push((instance.asset, index));
+            }
+        }
+        instance_candidates.sort_unstable();
+        let mut start = 0;
+        while start < instance_candidates.len() {
+            let asset = instance_candidates[start].0;
+            let mut end = start + 1;
+            while end < instance_candidates.len() && instance_candidates[end].0 == asset {
+                end += 1;
+            }
+            for batch in instance_candidates[start..end].chunks(crate::model_receiver_gpu::InstanceData::CAPACITY) {
+                if batch.len() < 2 {
+                    continue;
+                }
+                let representative = batch[0].1;
+                let Some(base_transform) = slots[representative].transform.as_ref().ok().copied()
+                else {
+                    continue;
+                };
+                let base_inverse = base_transform.inverse();
+                if !base_inverse.is_finite() {
+                    continue;
+                }
+                instance_transforms.clear();
+                let mut valid = true;
+                for &(_, index) in batch {
+                    let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
+                        valid = false;
+                        break;
+                    };
+                    match crate::model_receiver_gpu::InstanceData::from_model(
+                        transform * base_inverse,
+                    ) {
+                        Ok(instance) => instance_transforms.push(instance),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid || instance_transforms.len() != batch.len() {
+                    continue;
+                }
+                let Some(draw) = slots[representative].draw.as_ref() else {
+                    continue;
+                };
+                if draw.set_instances(queue, instance_transforms).is_ok() {
+                    for &(_, index) in &batch[1..] {
+                        instanced_members[index] = true;
+                    }
+                }
+            }
+            start = end;
         }
         if alpha_changed {
             *alpha_revision = alpha_revision.wrapping_add(1);
@@ -2706,8 +2798,15 @@ impl World {
             Ordering::Relaxed,
         );
         for &index in &opaque_visibility.indices {
+            if self.instanced_members.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             if let Some(draw) = &self.slots[index].draw {
-                draw.draw_opaque(pass);
+                if draw.instance_count() > 1 {
+                    draw.draw_opaque_instanced(pass);
+                } else {
+                    draw.draw_opaque(pass);
+                }
             }
         }
         for candidate in &self.alpha {
