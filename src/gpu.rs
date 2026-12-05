@@ -11078,7 +11078,7 @@ pub fn run(
                             let taa_active = settings.upscaling == crate::UpscaleMethod::Off
                                 && settings.antialiasing == crate::view_settings::Antialiasing::Taa;
                             if !taa_active {
-                                render_scale.reset_taa_history();
+                                render_scale.release_taa_history();
                             }
                             let unjittered_vp = camera.matrix(config.width, config.height, camera.far);
                             let world_matrix = match fsr_upscaler.as_ref() {
