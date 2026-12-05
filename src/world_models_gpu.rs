@@ -15,8 +15,14 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
+static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
+pub(crate) fn set_anisotropy(level: u8) {
+    let value = if [1, 2, 4, 8, 16].contains(&level) { level } else { 16 };
+    ANISOTROPY.store(u32::from(value), Ordering::Relaxed);
+}
+
 #[path = "terrain_cutoff.rs"]
 mod cutoff_residency;
 
@@ -631,7 +637,7 @@ impl World {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: crate::terrain_upload::anisotropy(),
+            anisotropy_clamp: ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16,
             ..Default::default()
         });
         Ok(Self {
