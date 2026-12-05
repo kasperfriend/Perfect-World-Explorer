@@ -883,6 +883,7 @@ struct Live {
     render_position: Vec3,
     yaw: f32,
     previous_yaw: f32,
+    render_yaw: f32,
     asset: Rc<ModelAsset>,
     /// Retained bone matrices and hierarchy scratch for this resident's poses.
     pose_scratch: crate::skeleton_pose::Pose,
@@ -953,19 +954,8 @@ struct Live {
 }
 
 impl Live {
-    fn render_yaw(&self) -> f32 {
-        let alpha = if self.time_advanced {
-            self.render_alpha
-        } else {
-            1.
-        };
-        let delta = (self.yaw - self.previous_yaw + std::f32::consts::PI)
-            .rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
-        self.previous_yaw + delta * alpha
-    }
     fn world(&self) -> Mat4 {
-        transform(self.render_position, self.render_yaw())
+        transform(self.render_position, self.render_yaw)
     }
 
     /// Posed meshes for this frame. `Playback` supplies the native scene clock
@@ -2066,6 +2056,13 @@ impl MotionProbe {
 
 /// Cheap fingerprint of a posed rig: a spread of vertices, quantised so float
 /// noise does not read as movement. A frozen animation repeats it exactly.
+fn interpolate_angle(from: f32, to: f32, alpha: f32) -> f32 {
+    let delta = (to - from + std::f32::consts::PI)
+        .rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    from + delta * alpha
+}
+
 fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for matrix in &pose.skin {
@@ -3020,6 +3017,7 @@ impl Populator {
             render_position: position,
             yaw,
             previous_yaw: yaw,
+            render_yaw: yaw,
             asset,
             pose_scratch: crate::skeleton_pose::Pose::default(),
             local_pose_stamp: None,
@@ -3380,6 +3378,7 @@ impl Populator {
         for index in 0..self.live.len() {
             let live = &mut self.live[index];
             live.render_position = live.previous_position.lerp(live.position, interpolation);
+            live.render_yaw = interpolate_angle(live.previous_yaw, live.yaw, interpolation);
             if live.failure.is_some() || live.wedged {
                 live.visible = false;
                 continue;
@@ -4597,6 +4596,7 @@ mod tests {
             render_position: Vec3::new(4., 0., 7.),
             yaw: 0.,
             previous_yaw: 0.,
+            render_yaw: 0.,
             asset: std::sync::Arc::new(asset),
             pose_scratch: crate::skeleton_pose::Pose::default(),
             local_pose_stamp: None,
