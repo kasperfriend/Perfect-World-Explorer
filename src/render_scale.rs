@@ -410,6 +410,19 @@ fn target_texture(
     )
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TaaParams {
+    inv_vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    render_size: [f32; 2],
+    history_valid: u32,
+    pad: u32,
+    jitter_delta: [f32; 2],
+    history_weight: f32,
+    pad2: f32,
+}
+
 /// Offscreen world target plus the fullscreen bilinear upscale pipeline.
 pub struct RenderScale {
     format: wgpu::TextureFormat,
@@ -423,6 +436,18 @@ pub struct RenderScale {
     mlaa_frame: Option<crate::mem_stats::TrackedGpuTexture>,
     mlaa_edges: Option<crate::mem_stats::TrackedGpuTexture>,
     mlaa_extent: (u32, u32),
+    taa_layout: wgpu::BindGroupLayout,
+    taa_pipeline: wgpu::RenderPipeline,
+    taa_params: crate::mem_stats::TrackedGpuBuffer,
+    taa_history_color: [Option<crate::mem_stats::TrackedGpuTexture>; 2],
+    taa_history_depth: [Option<crate::mem_stats::TrackedGpuTexture>; 2],
+    taa_extent: (u32, u32),
+    taa_history_index: usize,
+    taa_history_valid: bool,
+    taa_previous_vp: Option<glam::Mat4>,
+    taa_previous_jitter: (f32, f32),
+    taa_current_jitter: (f32, f32),
+    taa_frame_index: u64,
     layout: wgpu::BindGroupLayout,
     /// Lazily built FSR 1 spatial upscaler; only used while
     /// `upscaling == Fsr1` and both axes are inside EASU's supported range.
@@ -601,6 +626,134 @@ impl RenderScale {
             multisample: Default::default(),
             multiview: None,
         });
+        let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("TAA temporal resolve layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let taa_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("TAA temporal resolve pipeline layout"),
+            bind_group_layouts: &[&taa_layout],
+            push_constant_ranges: &[],
+        });
+        let taa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TAA temporal resolve WGSL"),
+            source: wgpu::ShaderSource::Wgsl(TAA_SHADER.into()),
+        });
+        let taa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("TAA temporal resolve"),
+            layout: Some(&taa_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &taa_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &taa_shader,
+                entry_point: "fs",
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let taa_params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("TAA temporal resolve parameters"),
+                size: std::mem::size_of::<TaaParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("resolution scale sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -621,6 +774,18 @@ impl RenderScale {
             mlaa_frame: None,
             mlaa_edges: None,
             mlaa_extent: (0, 0),
+            taa_layout,
+            taa_pipeline,
+            taa_params,
+            taa_history_color: [None, None],
+            taa_history_depth: [None, None],
+            taa_extent: (0, 0),
+            taa_history_index: 0,
+            taa_history_valid: false,
+            taa_previous_vp: None,
+            taa_previous_jitter: (0.0, 0.0),
+            taa_current_jitter: (0.0, 0.0),
+            taa_frame_index: 0,
             layout,
             fsr1: None,
             input_extent: (w, h),
