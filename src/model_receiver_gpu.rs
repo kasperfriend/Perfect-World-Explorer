@@ -1119,7 +1119,7 @@ impl Receiver {
             Ok(bundles)
         })
     }
-    pub fn opaque_instanced_bundles_parallel(
+    pub fn opaque_instanced_bundles(
         &self,
         device: &wgpu::Device,
         meshes: &[(&Mesh, &Binding)],
@@ -1128,27 +1128,12 @@ impl Receiver {
         if instances < 2 {
             return Err("instanced render bundle requires at least two instances".into());
         }
-        if meshes.len() < 4 {
-            return Ok((0..VIEW_UNIFORM_SLOTS)
-                .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot, instances))
-                .collect());
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..VIEW_UNIFORM_SLOTS)
-                .map(|slot| {
-                    scope.spawn(move || self.opaque_bundle_for_slot(device, meshes, slot, instances))
-                })
-                .collect();
-            let mut bundles = Vec::with_capacity(VIEW_UNIFORM_SLOTS);
-            for handle in handles {
-                bundles.push(
-                    handle
-                        .join()
-                        .map_err(|_| "parallel instanced model render-bundle recording panicked")?,
-                );
-            }
-            Ok(bundles)
-        })
+        // These bundles are created only when a retained batch changes size.
+        // Recording four small view variants serially avoids spawning another
+        // worker set for every model batch during initial scene population.
+        Ok((0..VIEW_UNIFORM_SLOTS)
+            .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot, instances))
+            .collect())
     }
 
     pub fn draw<'a>(
