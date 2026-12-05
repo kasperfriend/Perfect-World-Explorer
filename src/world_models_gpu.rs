@@ -661,7 +661,10 @@ mod cached_point_light_batch_tests {
     fn equal_light_uniforms_share_a_batch_key() {
         let a = Some(light(0.5));
         let b = Some(light(0.5));
-        assert_eq!(cached_point_light_batch_hash(a), cached_point_light_batch_hash(b));
+        assert_eq!(
+            cached_point_light_batch_hash(a),
+            cached_point_light_batch_hash(b)
+        );
         assert!(same_cached_point_light(a, b));
     }
 
@@ -671,7 +674,10 @@ mod cached_point_light_batch_tests {
         let mut changed = light(0.5);
         changed.position[0] = 10.0;
         let b = Some(changed);
-        assert_ne!(cached_point_light_batch_hash(a), cached_point_light_batch_hash(b));
+        assert_ne!(
+            cached_point_light_batch_hash(a),
+            cached_point_light_batch_hash(b)
+        );
         assert!(!same_cached_point_light(a, b));
         assert!(!same_cached_point_light(None, a));
         assert!(same_cached_point_light(None, None));
@@ -3507,7 +3513,12 @@ fn model_local_sphere(asset: &crate::model_asset::ModelAsset) -> Option<([f32; 3
     let mut min = glam::Vec3::splat(f32::INFINITY);
     let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
     let mut found = false;
-    for vertex in asset.skins.iter().flat_map(|skin| &skin.data.meshes).flat_map(|mesh| &mesh.vertices) {
+    for vertex in asset
+        .skins
+        .iter()
+        .flat_map(|skin| &skin.data.meshes)
+        .flat_map(|mesh| &mesh.vertices)
+    {
         let point = glam::Vec3::from_array(vertex.position);
         if !point.is_finite() {
             continue;
@@ -3572,7 +3583,12 @@ mod model_bounds_tests {
             glam::Vec4::W,
         );
         let (_, radius) = transform_sphere(transform, [0.0; 3], 1.0).unwrap();
-        for direction in [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::ONE.normalize()] {
+        for direction in [
+            glam::Vec3::X,
+            glam::Vec3::Y,
+            glam::Vec3::Z,
+            glam::Vec3::ONE.normalize(),
+        ] {
             assert!(radius - 1.0 >= transform.transform_vector3(direction).length());
         }
     }
@@ -3603,7 +3619,9 @@ mod model_bounds_tests {
 
     #[test]
     fn invalid_transform_falls_back_to_the_conservative_visibility_path() {
-        assert!(transform_sphere(glam::Mat4::from_cols_array(&[f32::NAN; 16]), [0.0; 3], 1.0).is_none());
+        assert!(
+            transform_sphere(glam::Mat4::from_cols_array(&[f32::NAN; 16]), [0.0; 3], 1.0).is_none()
+        );
     }
 }
 
