@@ -28,6 +28,7 @@ pub enum Antialiasing {
     Off,
     Fxaa,
     Mlaa,
+    Smaa,
     Dlaa,
     Fsr3NativeAa,
     Fsr4NativeAa,
@@ -42,6 +43,7 @@ impl Antialiasing {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
+            Self::Smaa => "SMAA 1x",
             Self::Dlaa => "DLAA (NVIDIA)",
             Self::Fsr3NativeAa => "FSR 3.1 Native AA",
             Self::Fsr4NativeAa => "FSR 4.1 Native AA",
@@ -56,6 +58,7 @@ impl Antialiasing {
             "off" => Some(Self::Off),
             "fxaa" => Some(Self::Fxaa),
             "mlaa" => Some(Self::Mlaa),
+            "smaa" => Some(Self::Smaa),
             "dlaa" => Some(Self::Dlaa),
             "fsr3_native_aa" => Some(Self::Fsr3NativeAa),
             "fsr4_native_aa" => Some(Self::Fsr4NativeAa),
@@ -71,6 +74,7 @@ impl Antialiasing {
             Self::Off => "off",
             Self::Fxaa => "fxaa",
             Self::Mlaa => "mlaa",
+            Self::Smaa => "smaa",
             Self::Dlaa => "dlaa",
             Self::Fsr3NativeAa => "fsr3_native_aa",
             Self::Fsr4NativeAa => "fsr4_native_aa",
@@ -1699,6 +1703,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             Antialiasing::Taa
         );
         for (token, mode) in [
+            ("smaa", Antialiasing::Smaa),
             ("dlaa", Antialiasing::Dlaa),
             ("fsr3_native_aa", Antialiasing::Fsr3NativeAa),
             ("fsr4_native_aa", Antialiasing::Fsr4NativeAa),
