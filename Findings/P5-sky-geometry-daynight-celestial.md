@@ -8,11 +8,12 @@
 > pair the old extent was inferred from is not referenced by the celestial code
 > at all. See `Sun-moon-flare-cloud-weather-rotation-2026-11-04.md`.
 >
-> **Update 2026-11-04:** the viewer now reads `configs.pck` with the new
-> `angelica_pck` reader, loads the `sky.lst` day/night pair (clear / overcast)
-> and draws the client's flare chain. Section 2.3 and 3.2 below are corrected
-> in place; see `Sky-parity-checkup-2026-11-04.md` for the checkup and the
-> changed files.
+> **Current branch correction 2026-12-05:** the viewer reads `configs.pck`
+> and loads the `sky.lst` day/night pair, but the native screen-space flare
+> chain is **not rendered**. The earlier six-sample viewer approximation was
+> disabled because the exact projection, viewport metric, 54-point occlusion
+> and accumulation path are not recovered. See section 3.2 and the current
+> status note in `Sky-parity-checkup-2026-11-04.md`.
 
 Agent 5-A. Evidence: `elementclient.exe` (Drive id `19h1s6U7JR0uvVccqeL8ZTAVpVeal1X1X`,
 6,000,640 bytes, image base `0x400000`) plus the `textures.pck` asset names in the
@@ -433,7 +434,7 @@ calls it, so the discs inherit the enclosing pass's blend state. Additive versus
 alpha for `sun.bmp` therefore still rests on the asset formats, not on recovered
 state.
 
-### 3.2 The solar-flare pipeline (`CECSunMoon::Init`) — implemented in the viewer
+### 3.2 The native solar-flare pipeline (`CECSunMoon::Init`) — documented, not implemented
 
 The Sun/Moon object owns far more than two quads. Its init strings (`0x95a900`–
 `0x95ac94`) enumerate: a *sun shine* stream and texture (`sunshine.bmp`), a
@@ -450,14 +451,14 @@ element counts, the last through the index-buffer helper `0x784f10`), and create
 the accumulation target at `0x4b374b`–`0x4b3777` (`0x786960` on a `0x786840`
 object; the descriptor carries `1, 1, 1, 0x15, 0x4d`).
 
-**Implemented 2026-11-04.** The viewer now loads `sunflare.bmp` and `flares.bmp`
-as atlas layers 13/14 and draws six flare samples at weight `0.4` (three
-`sunflare` scales and three `flares` scales) in `sky_gpu::SHADER`, warm-tinted
-for the sun and cool-tinted for the moon, plus `moonflare.bmp` as the moon halo
-and `sunshine.bmp` as the sun streak. The sprite sizes are viewer
-approximations; the client's exact flare quad sizes and the off-screen
-accumulation target remain unrecovered. See
-`Sky-parity-checkup-2026-11-04.md`.
+**Not implemented in the current viewer.** An earlier build drew a
+six-sample approximation from `sunflare.bmp` and `flares.bmp`; that path is
+disabled on this correctness branch. `SkyGpu::flare_texture_present()` returns
+false, and `sky_gpu::SHADER` contains no flare projection or compositing path.
+The current Phase 5 GPU check verifies that the reserved sun-flare lane remains
+inert rather than asserting that these textures render. The native 15-sprite
+projection, viewport metric, 54-point occlusion, accumulation target and band
+pass remain open. See `Sky-parity-checkup-2026-11-04.md`.
 
 ---
 
