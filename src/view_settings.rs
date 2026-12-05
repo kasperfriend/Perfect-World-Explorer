@@ -28,6 +28,8 @@ pub enum Antialiasing {
     Off,
     Fxaa,
     Mlaa,
+    Ssaa2x,
+    Ssaa4x,
 }
 impl Antialiasing {
     pub fn label(self) -> &'static str {
@@ -35,6 +37,8 @@ impl Antialiasing {
             Self::Off => "Off",
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
+            Self::Ssaa2x => "SSAA 2x",
+            Self::Ssaa4x => "SSAA 4x",
         }
     }
     fn parse(v: &str) -> Option<Self> {
@@ -42,6 +46,8 @@ impl Antialiasing {
             "off" => Some(Self::Off),
             "fxaa" => Some(Self::Fxaa),
             "mlaa" => Some(Self::Mlaa),
+            "ssaa2x" => Some(Self::Ssaa2x),
+            "ssaa4x" => Some(Self::Ssaa4x),
             _ => None,
         }
     }
@@ -50,6 +56,23 @@ impl Antialiasing {
             Self::Off => "off",
             Self::Fxaa => "fxaa",
             Self::Mlaa => "mlaa",
+            Self::Ssaa2x => "ssaa2x",
+            Self::Ssaa4x => "ssaa4x",
+        }
+    }
+
+    /// Native render scale selected by this mode. Supersampling presets are
+    /// fixed pixel-count ratios; all other modes retain the user slider.
+    pub fn render_scale(self, slider: f32) -> f32 {
+        match self {
+            Self::Ssaa2x => 141.4,
+            Self::Ssaa4x => 200.0,
+            _ => slider,
+        }
+    }
+
+    pub fn is_supersampling(self) -> bool {
+        matches!(self, Self::Ssaa2x | Self::Ssaa4x)
         }
     }
 }
