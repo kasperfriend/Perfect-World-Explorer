@@ -20,6 +20,11 @@
 //!   +0x38 / +0x74 (`0x656bf5..0x656c01`, `0x656d3e..0x656d4a`); PWTREE08
 //!   carries those references per LOD. The client sets leaf reference 84 at
 //!   `0x650513`. Alpha compare parity for tree passes is not separately verified.
+//! - the generic material apply can write MAXANISOTROPY (`0x796953..0x796966`,
+//!   helper `0x77a1d0`, sampler state 0x17), but no vegetation-specific write
+//!   was recovered. The opt-in experiment retains the viewer's existing 16x
+//!   clamp; that is not asserted to be the native value.
+
 use std::sync::atomic::{AtomicU32, Ordering};
 static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
 pub fn set_anisotropy(level: u8) {
@@ -27,11 +32,6 @@ pub fn set_anisotropy(level: u8) {
     ANISOTROPY.store(u32::from(value), Ordering::Relaxed);
 }
 pub fn anisotropy() -> u16 { ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16 }
-
-//! - the generic material apply can write MAXANISOTROPY (`0x796953..0x796966`,
-//!   helper `0x77a1d0`, sampler state 0x17), but no vegetation-specific write
-//!   was recovered. The opt-in experiment retains the viewer's existing 16x
-//!   clamp; that is not asserted to be the native value.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
