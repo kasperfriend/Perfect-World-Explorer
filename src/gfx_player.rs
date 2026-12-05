@@ -9815,8 +9815,14 @@ mod tests {
         state.direction = Vec3::X;
 
         let (right, up) = facing_particle_basis(&state, &context);
-        assert!((right + Vec3::Y).length() < 1e-5, "width follows old - current: {right:?}");
-        assert!((up - Vec3::X).length() < 1e-5, "height is view cross movement: {up:?}");
+        assert!(
+            (right + Vec3::Y).length() < 1e-5,
+            "width follows old - current: {right:?}"
+        );
+        assert!(
+            (up - Vec3::X).length() < 1e-5,
+            "height is view cross movement: {up:?}"
+        );
         assert!(right.dot(up).abs() < 1e-5, "facing axes must be orthogonal");
 
         // A stationary particle or a particle moving exactly along the view ray
