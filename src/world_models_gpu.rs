@@ -2980,6 +2980,7 @@ impl World {
                         static_world_bounds,
                         static_bvh,
                     );
+                    draw_visibility.clear();
                     preupdated_slots[representative] = true;
                     if slots[representative].draw.take().is_some() {
                         alpha_changed = true;
@@ -3062,6 +3063,7 @@ impl World {
                 ));
                 slot.failed = true;
                 promote_failed_model_to_visibility_fallback(index, static_world_bounds, static_bvh);
+                draw_visibility.clear();
                 if slot.draw.take().is_some() {
                     alpha_changed = true;
                 }
@@ -3175,6 +3177,7 @@ impl World {
                 &mut self.static_world_bounds,
                 &mut self.static_bvh,
             );
+            self.draw_visibility.clear();
             self.alpha.retain(|candidate| candidate.slot != *slot);
         }
         self.alpha_cached_missing_bounds = missing_bounds;
