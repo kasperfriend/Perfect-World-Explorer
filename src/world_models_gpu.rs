@@ -1047,6 +1047,7 @@ pub struct World {
     /// This is sourced from the per-view culling cache, not main-view flags.
     current_draw_indices: Vec<usize>,
     current_visibility_revision: u64,
+    main_visibility_initialized: bool,
     /// Reused candidate/order/transform storage for opaque static-model batches.
     instance_candidates: Vec<(usize, Option<(usize, u32)>, Option<u64>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
@@ -1264,6 +1265,7 @@ impl World {
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             current_draw_indices: Vec::new(),
             current_visibility_revision: 0,
+            main_visibility_initialized: false,
             instance_candidates: Vec::new(),
             instance_transforms: Vec::with_capacity(
                 crate::model_receiver_gpu::InstanceData::CAPACITY,
@@ -2634,6 +2636,7 @@ impl World {
             counters,
             draw_visibility,
             current_draw_indices,
+            main_visibility_initialized,
             current_visibility_revision,
             instance_candidates,
             instance_transforms,
@@ -2676,9 +2679,16 @@ impl World {
                     candidates.extend(0..assets.instances.len());
                 }
                 if advance {
-                    for &index in current_draw_indices.iter() {
-                        if let Some(slot) = slots.get_mut(index) {
+                    if !*main_visibility_initialized {
+                        for slot in slots.iter_mut() {
                             set_slot_visible(slot, false, &mut alpha_changed);
+                        }
+                        *main_visibility_initialized = true;
+                    } else {
+                        for &index in current_draw_indices.iter() {
+                            if let Some(slot) = slots.get_mut(index) {
+                                set_slot_visible(slot, false, &mut alpha_changed);
+                            }
                         }
                     }
                     for &index in &candidates {
@@ -2753,8 +2763,17 @@ impl World {
         if advance && !cache.main_visibility_ready {
             // A cache can first be built by a secondary view. Restore the main
             // view's alpha-order flags once when it becomes the advancing view.
-            for slot in slots.iter_mut() {
-                set_slot_visible(slot, false, &mut alpha_changed);
+            if !*main_visibility_initialized {
+                for slot in slots.iter_mut() {
+                    set_slot_visible(slot, false, &mut alpha_changed);
+                }
+                *main_visibility_initialized = true;
+            } else {
+                for &index in current_draw_indices.iter() {
+                    if let Some(slot) = slots.get_mut(index) {
+                        set_slot_visible(slot, false, &mut alpha_changed);
+                    }
+                }
             }
             for &index in &cache.candidates {
                 if !slots[index].failed {
