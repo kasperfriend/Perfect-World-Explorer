@@ -40,7 +40,6 @@ fn smaaSampleColor(tex: texture_2d<f32>, texSampler: sampler, texCoord: vec2f) -
 }
 
 // Gathers current pixel, and the top-left neighbors.// Lowers the threshold where the predication texture has an edge, so the
-// global threshold can be higher.// Threshold is vec2f(SMAA_THRESHOLD), or smaaCalculatePredicatedThreshold().
 fn smaaLumaEdgeDetection(
   colorTex: texture_2d<f32>,
   colorSampler: sampler,
@@ -88,7 +87,6 @@ fn smaaColorDelta(a: vec3f, b: vec3f) -> f32 {
   return max(max(t.r, t.g), t.b);
 }
 
-// Threshold is vec2f(SMAA_THRESHOLD), or smaaCalculatePredicatedThreshold().
 fn smaaColorEdgeDetection(
   colorTex: texture_2d<f32>,
   colorSampler: sampler,
@@ -128,22 +126,7 @@ fn smaaColorEdgeDetection(
   return edges;
 }
 
-fn smaaDepthEdgeDetection(
-  depthTex: texture_depth_2d,
-  depthSampler: sampler,
-  texCoord: vec2f,
-  offset0: vec4f
-) -> vec2f {
-  let neighbours = smaaGatherNeighbours(depthTex, depthSampler, texCoord, offset0);
-  let delta = abs(neighbours.xx - neighbours.yz);
-  let edges = step(vec2f(SMAA_DEPTH_THRESHOLD), delta);
 
-  if (dot(edges, vec2f(1.0)) == 0.0) {
-    discard;
-  }
-
-  return edges;
-}
 
 
 struct VertexOutput {
