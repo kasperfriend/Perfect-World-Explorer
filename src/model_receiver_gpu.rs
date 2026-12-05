@@ -26,7 +26,7 @@ pub struct Vertex {
 /// Per-instance transform pair. Model-space positions are transformed into
 /// world space before lighting, clipping, fog absorption and projection.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct InstanceData {
     pub model: [[f32; 4]; 4],
     pub normal: [[f32; 4]; 4],
