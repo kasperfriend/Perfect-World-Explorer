@@ -401,6 +401,69 @@ struct CachedPointLight {
     attenuation: [f32; 3],
 }
 
+fn cached_point_light_batch_hash(point: Option<CachedPointLight>) -> Option<u64> {
+    point.map(|point| {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for value in point
+            .ambient
+            .into_iter()
+            .chain(point.diffuse)
+            .chain(point.position)
+            .chain(point.attenuation)
+        {
+            hash = (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3);
+        }
+        hash
+    })
+}
+
+fn same_cached_point_light(a: Option<CachedPointLight>, b: Option<CachedPointLight>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.ambient.map(f32::to_bits) == b.ambient.map(f32::to_bits)
+                && a.diffuse.map(f32::to_bits) == b.diffuse.map(f32::to_bits)
+                && a.position.map(f32::to_bits) == b.position.map(f32::to_bits)
+                && a.attenuation.map(f32::to_bits) == b.attenuation.map(f32::to_bits)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod cached_point_light_batch_tests {
+    use super::{cached_point_light_batch_hash, same_cached_point_light, CachedPointLight};
+
+    fn light(ambient_red: f32) -> CachedPointLight {
+        CachedPointLight {
+            ambient: [ambient_red, 0.2, 0.3, 1.0],
+            diffuse: [0.4, 0.5, 0.6, 1.0],
+            position: [7.0, 8.0, 9.0],
+            attenuation: [0.0, 0.4, 0.0],
+        }
+    }
+
+    #[test]
+    fn equal_light_uniforms_share_a_batch_key() {
+        let a = Some(light(0.5));
+        let b = Some(light(0.5));
+        assert_eq!(cached_point_light_batch_hash(a), cached_point_light_batch_hash(b));
+        assert!(same_cached_point_light(a, b));
+    }
+
+    #[test]
+    fn any_different_light_uniform_prevents_instancing() {
+        let a = Some(light(0.5));
+        let mut changed = light(0.5);
+        changed.position[0] = 10.0;
+        let b = Some(changed);
+        assert_ne!(cached_point_light_batch_hash(a), cached_point_light_batch_hash(b));
+        assert!(!same_cached_point_light(a, b));
+        assert!(!same_cached_point_light(None, a));
+        assert!(same_cached_point_light(None, None));
+    }
+}
+
 struct Slot {
     draw: Option<Draw>,
     /// Previous fixed-step playhead state, retained for display interpolation.
@@ -862,7 +925,7 @@ pub struct World {
     current_draw_indices: Vec<usize>,
     current_visibility_revision: u64,
     /// Reused candidate/order/transform storage for opaque static-model batches.
-    instance_candidates: Vec<(usize, Option<(usize, u32)>, usize)>,
+    instance_candidates: Vec<(usize, Option<(usize, u32)>, Option<u64>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
     /// Non-representative slots are skipped while their representative issues
     /// one instanced draw for the complete same-asset batch.
@@ -2537,18 +2600,21 @@ impl World {
             if instance.playback.is_ok()
                 && (slot.pose_stale || !matches!(&slot.posed, Some(Err(_))))
                 && slot.light_cache_valid
-                && slot.light_cache.is_none()
                 && slot.transform.is_ok()
             {
-                instance_candidates.push((instance.asset, sample_key, index));
+                instance_candidates.push((
+                    instance.asset,
+                    sample_key,
+                    cached_point_light_batch_hash(slot.light_cache),
+                    index,
+                ));
             }
         }
-        // Group opaque, unlit-by-point-light placements that share the exact
-        // same asset and animation sample. Their skinned/base vertices contain
-        // the representative's world transform; each instance uses the relative
-        // transform from that representative to recover its own world placement.
-        // This converts up to 16 per-placement mesh submissions into one instanced
-        // submission per mesh while preserving independent animation samples.
+        // Group opaque placements that share the same asset, interpolated
+        // animation sample, and point-light uniforms. The hash narrows candidates;
+        // exact uniform equality below is required before a batch is submitted.
+        // Their base vertices contain the representative's world transform, and
+        // each instance applies the relative transform to recover its own placement.
         instanced_members.resize(slots.len(), false);
         instanced_members.fill(false);
         preupdated_slots.resize(slots.len(), false);
@@ -2556,10 +2622,23 @@ impl World {
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
-            let batch_key = (instance_candidates[start].0, instance_candidates[start].1);
+            let batch_key = (
+                instance_candidates[start].0,
+                instance_candidates[start].1,
+                instance_candidates[start].2,
+            );
+            let first_slot = instance_candidates[start].3;
             let mut end = start + 1;
             while end < instance_candidates.len()
-                && (instance_candidates[end].0, instance_candidates[end].1) == batch_key
+                && (
+                    instance_candidates[end].0,
+                    instance_candidates[end].1,
+                    instance_candidates[end].2,
+                ) == batch_key
+                && same_cached_point_light(
+                    slots[first_slot].light_cache,
+                    slots[instance_candidates[end].3].light_cache,
+                )
             {
                 end += 1;
             }
@@ -2569,7 +2648,7 @@ impl World {
                 if batch.len() < 2 {
                     continue;
                 }
-                let representative = batch[0].2;
+                let representative = batch[0].3;
                 let Some(base_transform) = slots[representative].transform.as_ref().ok().copied()
                 else {
                     continue;
@@ -2580,7 +2659,7 @@ impl World {
                 }
                 instance_transforms.clear();
                 let mut valid = true;
-                for &(_, _, index) in batch {
+                for &(_, _, _, index) in batch {
                     let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
                         valid = false;
                         break;
@@ -2657,7 +2736,7 @@ impl World {
                         .is_ok()
                 });
                 if batched {
-                    for &(_, _, index) in &batch[1..] {
+                    for &(_, _, _, index) in &batch[1..] {
                         instanced_members[index] = true;
                         slots[index].geometry_dirty = true;
                         // The representative owns the shared GPU-skinned mesh
