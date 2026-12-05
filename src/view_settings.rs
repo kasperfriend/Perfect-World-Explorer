@@ -1605,7 +1605,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
     }
     #[test]
     fn antialiasing_and_anisotropy_settings_round_trip_and_validate() {
-        let s = ViewSettings::decode("antialiasing=fxaa\\nanisotropy=8");
+        let s = ViewSettings::decode("antialiasing=fxaa\nanisotropy=8");
         assert_eq!(s.antialiasing, Antialiasing::Fxaa);
         assert_eq!(s.anisotropy, 8);
         assert_eq!(ViewSettings::decode(&s.encode()), s);
