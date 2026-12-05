@@ -55,7 +55,11 @@ UNREAD = {
         ('NoDownSample', True), ('DummyEle', None),
     ],
     'sprite': [('MaxExtent', None)],
-    'ribbon': [('EnableMat', True), ('EnableOrgPos1', True), ('EnableOrgPos2', True)],
+    # Parameter-enable flags are runtime host-driver hooks, not render gates.
+    # The viewer has no such external parameter driver, so these flags do not
+    # change the static endpoints/material and are not visual parity gaps. See
+    # Findings/agent-lists-review-2026-11-09.md §3.
+    'ribbon': [],
     # Average-generation keys are consumed by `gfx_player::average_sample`.
     'particle': [
         ('AlphaSeg', None), ('BetaSeg', None), ('ScaleNoOff', True),
@@ -65,12 +69,14 @@ UNREAD = {
         ('Attenuation1', None), ('Attenuation2', None), ('Phi', None),
         ('Theta', None),
     ],
-    'fractal': [('Pos1Enable', True), ('Pos2Enable', True)],
+    # The fractal position-enable flags are the same host-driver hooks.
+    'fractal': [],
     'lightning': [('StrokeAmp', None)],
     'trail': [('RenderSide', None)],
     'model': [('AlphaCmp', True), ('Use3DCam', True)],
     'sound': [('Force2D', True), ('IsLoop', True), ('MinDist', None), ('MaxDist', None)],
-    'wave': [('EnableMat', True), ('PosEnabled', None)],
+    # Wave parameter-enable flags also only expose host-driven parameters.
+    'wave': [],
 }
 # Group names are the viewer's, per the class table in
 # `Findings/World-effects-2026-11-09.md`: 140 is the ring that the player calls a
