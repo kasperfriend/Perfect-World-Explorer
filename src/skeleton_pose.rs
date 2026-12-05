@@ -309,11 +309,9 @@ mod tests {
     }
     #[test]
     fn rigid_indices_are_not_limited_to_weighted_vertex_bytes() {
-        let mut pose = Pose {
-            absolute: vec![],
-            skin: vec![Mat4::IDENTITY; 300],
-            model: Mat4::from_translation(Vec3::X * 23.),
-        };
+        let mut pose = Pose::default();
+        pose.skin = vec![Mat4::IDENTITY; 300];
+        pose.model = Mat4::from_translation(Vec3::X * 23.);
         pose.skin[299] = Mat4::from_translation(Vec3::X * 17.);
         assert_eq!(rigid_matrix(&pose, 299).unwrap(), pose.skin[299]);
         assert_eq!(rigid_matrix(&pose, 300).unwrap(), pose.model);
