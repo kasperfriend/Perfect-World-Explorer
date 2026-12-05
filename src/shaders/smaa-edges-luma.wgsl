@@ -15,7 +15,7 @@ const SMAA_PREDICATION_STRENGTH: f32 = 0.4;
 
 // Edge detection expects gamma-encoded color: sampling an `-srgb` texture
 // decodes it to linear, so it has to be re-encoded before thresholding.
-const SMAA_SRGB_INPUT: bool = false;
+const SMAA_SRGB_INPUT: bool = true;
 
 // Neighbor coordinates for the edge detection functions. Affine in texCoord,
 // so they can be computed in the vertex stage and interpolated.
