@@ -1679,6 +1679,12 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             Antialiasing::Fxaa
         );
         assert_eq!(
+            ViewSettings::decode("antialiasing=taa").antialiasing,
+            Antialiasing::Taa
+        );
+        assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
+        assert!(Antialiasing::Taa.is_fixed_scale());
+        assert_eq!(
             ViewSettings::decode("antialiasing=ssaa2x").antialiasing,
             Antialiasing::Ssaa2x
         );
