@@ -687,7 +687,7 @@ impl WaterGpu {
                 });
                 const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
                 let water_pipeline =
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("water shading"),
                     layout: Some(&pl),
                     vertex: wgpu::VertexState {
@@ -723,7 +723,7 @@ impl WaterGpu {
                     multiview: None,
                 });
                 let blit_pipeline =
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("water background"),
                     layout: Some(&pl),
                     vertex: wgpu::VertexState {
@@ -812,7 +812,7 @@ impl WaterGpu {
                     })
                 };
                 let edge_near =
-                make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
+                    make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
                 let edge_far = make_edge(16, "far_vs");
                 let edge_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("neutral water edge alpha clear"),
