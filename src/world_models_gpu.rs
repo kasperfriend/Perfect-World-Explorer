@@ -2576,7 +2576,7 @@ impl World {
                 if !valid || instance_transforms.len() != batch.len() {
                     continue;
                 }
-                let Some(draw) = slots[representative].draw.as_ref() else {
+                let Some(draw) = slots[representative].draw.as_mut() else {
                     continue;
                 };
                 if draw.set_instances(device, queue, instance_transforms).is_ok() {
