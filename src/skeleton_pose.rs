@@ -235,7 +235,12 @@ pub fn evaluate_into(
                 .eq(tracks.iter().map(|track| track.id))
     });
     if pose.plan_key != Some(key) || !action_matches {
-        pose.plan = Some(compile_pose_plan(s, tracks)?);
+        let compiled = compile_pose_plan(s, tracks)?;
+        // Bind transforms are the default for joints without an animation
+        // channel. Initialize them once per action change, not once per frame:
+        // every channel below writes a complete local transform each sample.
+        pose.local.clone_from(&compiled.bind_local);
+        pose.plan = Some(compiled);
         pose.plan_key = Some(key);
         pose.track_cursors.clear();
     }
@@ -244,7 +249,9 @@ pub fn evaluate_into(
         return Err("compiled pose plan no longer matches its source".into());
     }
 
-    pose.local.clone_from(&plan.bind_local);
+    // Animated joints are overwritten below. Unanimated joints retain
+    // their bind transforms from plan initialization, eliminating a full
+    // bone-matrix copy from every steady-state animation frame.
     pose.track_cursors.resize(tracks.len(), (0, 0));
     for ((track, &bone), cursors) in tracks
         .iter()
