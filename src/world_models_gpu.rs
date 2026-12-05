@@ -3591,6 +3591,19 @@ mod static_bvh_tests {
     }
 
     #[test]
+    fn failed_static_models_are_promoted_to_the_fallback_list() {
+        let mut bounds = vec![
+            Some(([100.0, 0.0, 0.0], 2.0)),
+            Some(([0.0, 0.0, 0.0], 2.0)),
+        ];
+        let mut bvh = StaticBvh::build(&bounds);
+        promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
+        assert!(bounds[0].is_none());
+        assert_eq!(bvh.fallback, vec![0]);
+        assert_eq!(bvh.indices, vec![1]);
+    }
+
+    #[test]
     fn bvh_leaf_and_internal_node_bounds_are_conservative() {
         let bounds: Vec<_> = (0..129)
             .map(|index| Some(([index as f32 * 3.0, 0.0, 0.0], 2.0)))
