@@ -1281,7 +1281,7 @@ impl World {
                 clock.tick(initial)?;
             }
         }
-        let slots: Vec<Slot> = assets
+        let mut slots: Vec<Slot> = assets
             .instances
             .iter()
             .map(|i| Slot {
