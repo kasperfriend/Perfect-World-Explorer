@@ -2255,8 +2255,7 @@ impl World {
                     continue;
                 }
             };
-            slot.interpolated_sample =
-                sample.map(|(action, time)| (action, time.to_bits()));
+            slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
             slot.interpolated_sample_valid = true;
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
@@ -2641,11 +2640,7 @@ impl World {
                         alpha_changed = true;
                     }
                     if advance {
-                        set_slot_visible(
-                            &mut slots[representative],
-                            false,
-                            &mut alpha_changed,
-                        );
+                        set_slot_visible(&mut slots[representative], false, &mut alpha_changed);
                     }
                     continue;
                 }
@@ -2657,10 +2652,10 @@ impl World {
                 {
                     continue;
                 }
-                let batched = slots[representative]
-                    .draw
-                    .as_mut()
-                    .is_some_and(|draw| draw.set_instances(device, queue, instance_transforms).is_ok());
+                let batched = slots[representative].draw.as_mut().is_some_and(|draw| {
+                    draw.set_instances(device, queue, instance_transforms)
+                        .is_ok()
+                });
                 if batched {
                     for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
@@ -2858,12 +2853,7 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
-                slot.draw.is_some()
-                    || self
-                        .instanced_members
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(false)
+                slot.draw.is_some() || self.instanced_members.get(*index).copied().unwrap_or(false)
             })
             .count();
         let failed = self.slots.iter().filter(|s| s.failed).count() + self.assets.unloaded.len();
@@ -2879,11 +2869,7 @@ impl World {
             .filter(|(index, slot)| {
                 slot.visible
                     && (slot.draw.is_some()
-                        || self
-                            .instanced_members
-                            .get(*index)
-                            .copied()
-                            .unwrap_or(false))
+                        || self.instanced_members.get(*index).copied().unwrap_or(false))
             })
             .count();
         WorldModelStatus {
@@ -3162,7 +3148,7 @@ fn draw_one(
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
-    if slot.pose_stale {
+    if slot.pose_stale || slot.posed.is_none() {
         let (mut pose, mut meshes) = match slot.posed.take() {
             Some(Ok(previous)) => (previous.pose, previous.meshes),
             _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
