@@ -7880,8 +7880,9 @@ fn emit_bolts(
 /// additional rings are rotated around local Y. The midpoint of each ring is
 /// omitted when copying so the opposite pole is not duplicated.
 fn bolt_directions(per_bolts: u32, circles: u32) -> Vec<Vec3> {
-    let per_bolts = per_bolts.max(1);
-    let circles = circles.max(1);
+    if per_bolts == 0 || circles == 0 {
+        return Vec::new();
+    }
     let ring_count = per_bolts.saturating_mul(2);
     let mut directions = Vec::with_capacity(
         circles as usize * (per_bolts.saturating_sub(1) as usize) * 2 + 2,
@@ -7907,20 +7908,34 @@ fn bolt_directions(per_bolts: u32, circles: u32) -> Vec<Vec3> {
 /// `A3DGFXLightning::InitBuf`. The integer wavelength halves to zero after
 /// the first octave, so the retail implementation actually evaluates one
 /// octave of a smoothed, wrapping 256-sample buffer.
-fn bolt_noise_buffer(rng: &mut Rng) -> [[f32; 256]; 2] {
+fn bolt_noise_buffer(rng: &mut Rng) -> ([[f32; 256]; 2], f32) {
+    // Angelica's RandInteger is the Park-Miller LCG, not the viewer's xorshift.
+    let mut seed = rng.next_u32().max(1);
+    let mut next_random = || {
+        seed = ((16_807u64 * u64::from(seed)) % 2_147_483_647) as u32;
+        seed
+    };
     let mut result = [[0.; 256]; 2];
-    for channel in 0..2 {
+    // APerlinNoise1D stores three channels. Stroke rendering reads only the
+    // first two, but Init() consumes the third before seeding the octave offset.
+    for channel in 0..3 {
         let mut raw = [0.; 256];
         for value in &mut raw {
-            *value = rng.signed();
+            *value = ((next_random() % 2001) as f32 - 1000.) / 1000.;
         }
-        for index in 0..256 {
-            let previous = raw[(index + 255) & 255];
-            let next = raw[(index + 1) & 255];
-            result[channel][index] = previous * 0.25 + raw[index] * 0.5 + next * 0.25;
+        if channel < 2 {
+            for index in 0..256 {
+                let previous = raw[(index + 255) & 255];
+                let next = raw[(index + 1) & 255];
+                result[channel][index] =
+                    previous * 0.25 + raw[index] * 0.5 + next * 0.25;
+            }
         }
     }
-    result
+    // InitParams records one active octave at wavelength 1. Integer halving
+    // reaches zero immediately, then consumes one RandInteger for its offset.
+    let start_offset = (next_random() % 1023) as f32;
+    (result, start_offset)
 }
 
 fn bolt_noise_value(buffer: &[[f32; 256]; 2], channel: usize, x: f32) -> f32 {
@@ -7951,7 +7966,6 @@ fn build_bolt_stroke(
     width_end: f32,
     alpha_start: f32,
     alpha_end: f32,
-    scale: f32,
 ) {
     if bolts.segments.len() >= MAX_SEGMENTS {
         return;
@@ -7978,8 +7992,8 @@ fn build_bolt_stroke(
     }
     let deviated_end = start + deviated_direction * distance;
 
-    let noise = bolt_noise_buffer(&mut bolts.rng);
-    let noise_start = bolts.rng.range(0., 1022.);
+    let (noise, start_offset) = bolt_noise_buffer(&mut bolts.rng);
+    let noise_start = bolts.rng.range(0., 1022.).floor() + start_offset;
     let noise_step = if wave_length.is_finite() && wave_length.abs() > 1e-8 {
         distance / wave_length.abs() / 8.
     } else {
@@ -8050,7 +8064,6 @@ fn grow_bolt(
         bolt.width_end,
         bolt.alpha_start,
         bolt.alpha_end,
-        scale,
     );
 
     let mut next_branch_count = branch_count;
@@ -14730,8 +14743,10 @@ mod tests {
         let flat = bolt_directions(3, 1);
         assert_eq!(flat.len(), 6);
         assert!(flat.iter().all(|direction| direction.z.abs() < 1e-6));
+        assert!(bolt_directions(0, 3).is_empty());
+        assert!(bolt_directions(3, 0).is_empty());
         let pole = bolt_directions(1, 1);
-        assert_eq!(pole, vec![Vec3::Y]);
+        assert_eq!(pole, vec![Vec3::Y, -Vec3::Y]);
     }
 
     #[test]
