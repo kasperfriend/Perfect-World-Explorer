@@ -1296,14 +1296,29 @@ impl World {
             }
         }
         let hooked_pose_slots = vec![false; slots.len()];
-        let asset_bounds: Vec<_> = assets.assets.iter().map(model_local_sphere).collect();
-        let static_world_bounds = assets.instances.iter().zip(&slots).map(|(instance, slot)| {
-            if instance.playback.is_ok() { return None; }
-            let (center, radius) = asset_bounds.get(instance.asset).copied().flatten()?;
-            let transform = *slot.transform.as_ref().ok()?;
-            transform_sphere(transform, center, radius)
-        }).collect();
-        let placement_positions: Vec<_> = assets.instances.iter().map(|instance| instance.placement.position).collect();
+        let asset_bounds: Vec<_> = assets
+            .assets
+            .iter()
+            .map(|asset| model_local_sphere(asset.as_ref()))
+            .collect();
+        let static_world_bounds: Vec<Option<([f32; 3], f32)>> = assets
+            .instances
+            .iter()
+            .zip(&slots)
+            .map(|(instance, slot)| {
+                if instance.playback.is_ok() {
+                    return None;
+                }
+                let (center, radius) = asset_bounds.get(instance.asset).copied().flatten()?;
+                let transform = *slot.transform.as_ref().ok()?;
+                transform_sphere(transform, center, radius)
+            })
+            .collect();
+        let placement_positions: Vec<_> = assets
+            .instances
+            .iter()
+            .map(|instance| instance.placement.position)
+            .collect();
         let static_bvh = StaticBvh::build(&static_world_bounds, &placement_positions);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
