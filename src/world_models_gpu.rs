@@ -203,6 +203,8 @@ const STATIC_BVH_LEAF_SIZE: usize = 8;
 struct StaticBvhNode {
     min: [f32; 3],
     max: [f32; 3],
+    placement_min: [f32; 2],
+    placement_max: [f32; 2],
     left: Option<usize>,
     right: Option<usize>,
     start: usize,
@@ -215,10 +217,11 @@ struct StaticBvh {
     nodes: Vec<StaticBvhNode>,
     indices: Vec<usize>,
     fallback: Vec<usize>,
+    placement_positions: Vec<[f32; 3]>,
 }
 
 impl StaticBvh {
-    fn build(bounds: &[Option<([f32; 3], f32)>]) -> Self {
+    fn build(bounds: &[Option<([f32; 3], f32)>], placement_positions: &[[f32; 3]]) -> Self {
         let mut indices = Vec::new();
         let mut fallback = Vec::new();
         for (index, bound) in bounds.iter().enumerate() {
@@ -232,6 +235,7 @@ impl StaticBvh {
             nodes: Vec::with_capacity(indices.len().saturating_mul(2) / STATIC_BVH_LEAF_SIZE.max(1) + 1),
             indices,
             fallback,
+            placement_positions: placement_positions.to_vec(),
         };
         if !result.indices.is_empty() {
             let len = result.indices.len();
@@ -245,6 +249,8 @@ impl StaticBvh {
         let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
         let mut centroid_min = glam::Vec3::splat(f32::INFINITY);
         let mut centroid_max = glam::Vec3::splat(f32::NEG_INFINITY);
+        let mut placement_min = glam::Vec2::splat(f32::INFINITY);
+        let mut placement_max = glam::Vec2::splat(f32::NEG_INFINITY);
         for &index in &self.indices[start..end] {
             let (center, radius) = bounds[index].expect("BVH index has a finite bound");
             let center = glam::Vec3::from_array(center);
@@ -253,11 +259,16 @@ impl StaticBvh {
             max = max.max(center + extent);
             centroid_min = centroid_min.min(center);
             centroid_max = centroid_max.max(center);
+            let placement = glam::Vec2::new(self.placement_positions[index][0], self.placement_positions[index][2]);
+            placement_min = placement_min.min(placement);
+            placement_max = placement_max.max(placement);
         }
         let node_index = self.nodes.len();
         self.nodes.push(StaticBvhNode {
             min: min.to_array(),
             max: max.to_array(),
+            placement_min: placement_min.to_array(),
+            placement_max: placement_max.to_array(),
             ..Default::default()
         });
         if end - start <= STATIC_BVH_LEAF_SIZE {
@@ -284,6 +295,51 @@ impl StaticBvh {
         self.nodes[node_index].left = Some(left);
         self.nodes[node_index].right = Some(right);
         node_index
+    }
+
+    fn query_resident(&self, bounds: Option<[f32; 4]>, output: &mut Vec<usize>) {
+        let Some([x0, x1, z0, z1]) = bounds else {
+            output.extend(0..self.placement_positions.len());
+            return;
+        };
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0usize; usize::BITS as usize];
+        let mut stack_len = 1usize;
+        while stack_len != 0 {
+            stack_len -= 1;
+            let node = &self.nodes[stack[stack_len]];
+            if node.placement_max[0] < x0
+                || node.placement_min[0] >= x1
+                || node.placement_max[1] < z0
+                || node.placement_min[1] >= z1
+            {
+                continue;
+            }
+            if node.count != 0 {
+                for &index in &self.indices[node.start..node.start + node.count] {
+                    if cutoff_residency::contains(bounds, self.placement_positions[index]) {
+                        output.push(index);
+                    }
+                }
+            } else {
+                if let Some(left) = node.left {
+                    stack[stack_len] = left;
+                    stack_len += 1;
+                }
+                if let Some(right) = node.right {
+                    stack[stack_len] = right;
+                    stack_len += 1;
+                }
+            }
+        }
+        for &index in &self.fallback {
+            if cutoff_residency::contains(bounds, self.placement_positions[index]) {
+                output.push(index);
+            }
+        }
+        output.sort_unstable();
     }
 
     fn query(&self, planes: &[[f32; 4]; 6], output: &mut Vec<usize>) {
@@ -330,7 +386,8 @@ fn promote_failed_model_to_visibility_fallback(
         // Failures are rare and permanent for this slot. Rebuild once so
         // later camera changes keep the old "failed models are candidates"
         // behavior without scanning the complete static placement set.
-        *bvh = StaticBvh::build(bounds);
+        let positions = bvh.placement_positions.clone();
+        *bvh = StaticBvh::build(bounds, &positions);
     }
 }
 
@@ -989,6 +1046,8 @@ pub struct World {
     /// do not cover motion.
     static_world_bounds: Vec<Option<([f32; 3], f32)>>,
     static_bvh: StaticBvh,
+    /// Placements resident in the last queried XZ window, independent of frustum.
+    resident_indices: Vec<usize>,
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -1245,7 +1304,8 @@ impl World {
             let transform = *slot.transform.as_ref().ok()?;
             transform_sphere(transform, center, radius)
         }).collect();
-        let static_bvh = StaticBvh::build(&static_world_bounds);
+        let placement_positions: Vec<_> = assets.instances.iter().map(|instance| instance.placement.position).collect();
+        let static_bvh = StaticBvh::build(&static_world_bounds, &placement_positions);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1259,6 +1319,7 @@ impl World {
             assets,
             static_world_bounds,
             static_bvh,
+            resident_indices: Vec::new(),
             keep_unbounded: false,
             slots,
             read: Box::new(read),
@@ -2654,6 +2715,7 @@ impl World {
             assets,
             static_world_bounds,
             static_bvh,
+            resident_indices,
             slots,
             read,
             textures,
@@ -2691,89 +2753,66 @@ impl World {
             }
         } else {
             let mut candidates = Vec::with_capacity(assets.instances.len().min(4096));
-            let mut outside_bounds = 0usize;
-            let mut frustum_culled = 0usize;
-            if visibility_key.bounds.is_none() {
-                // Common world view: query the immutable BVH instead of walking
-                // every placement whenever the camera frustum changes.
-                if let Some(planes) = visibility_key.frustum {
-                    static_bvh.query(&planes, &mut candidates);
-                    for &index in &static_bvh.fallback {
-                        let instance = &assets.instances[index];
-                        if sphere_in_frustum(&planes, instance.placement.position, 128.0) {
-                            candidates.push(index);
-                        }
-                    }
-                    candidates.sort_unstable();
-                    frustum_culled = assets.instances.len().saturating_sub(candidates.len());
-                } else {
-                    candidates.extend(0..assets.instances.len());
-                }
-                if advance {
-                    if !*main_visibility_initialized {
-                        for slot in slots.iter_mut() {
-                            set_slot_visible(slot, false, &mut alpha_changed);
-                        }
-                        *main_visibility_initialized = true;
-                    } else {
-                        for &index in main_visibility_indices.iter() {
-                            if let Some(slot) = slots.get_mut(index) {
-                                set_slot_visible(slot, false, &mut alpha_changed);
-                            }
-                        }
-                    }
-                    for &index in &candidates {
-                        if let Some(slot) = slots.get_mut(index) {
-                            set_slot_visible(slot, !slot.failed, &mut alpha_changed);
-                        }
-                    }
-                }
-            } else {
-                // A changing residency window must also release draws which
-                // leave the window, so retain the complete correctness path there.
-                for (index, (instance, slot)) in
-                    assets.instances.iter().zip(slots.iter_mut()).enumerate()
-                {
-                    let in_resident_bounds =
-                        cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
-                    if !in_resident_bounds {
-                        if advance {
-                            set_slot_visible(slot, false, &mut alpha_changed);
-                        }
-                        if !visibility_key.keep_unbounded {
-                            if slot.draw.take().is_some() {
-                                alpha_changed = true;
-                            }
-                            slot.posed = None;
-                        }
-                        outside_bounds += 1;
+            let mut resident = Vec::with_capacity(assets.instances.len().min(4096));
+            static_bvh.query_resident(visibility_key.bounds, &mut resident);
+            let outside_bounds = assets.instances.len().saturating_sub(resident.len());
+            if let Some(planes) = visibility_key.frustum {
+                static_bvh.query(&planes, &mut candidates);
+                for &index in &static_bvh.fallback {
+                    if !resident.binary_search(&index).is_ok() {
                         continue;
                     }
-                    if slot.failed {
-                        if advance {
-                            set_slot_visible(slot, false, &mut alpha_changed);
-                        }
+                    let slot = &slots[index];
+                    let instance = &assets.instances[index];
+                    if slot.failed || sphere_in_frustum(&planes, instance.placement.position, 128.0) {
                         candidates.push(index);
-                        continue;
                     }
-                    let in_frustum = visibility_key.frustum.map_or(true, |planes| {
-                        let precise = static_world_bounds.get(index).copied().flatten();
-                        precise.map_or_else(
-                            || sphere_in_frustum(&planes, instance.placement.position, 128.0),
-                            |(center, radius)| sphere_in_frustum(&planes, center, radius),
-                        )
-                    });
-                    if !in_frustum {
-                        if advance {
+                }
+                candidates.sort_unstable();
+                candidates.retain(|index| resident.binary_search(index).is_ok());
+            } else {
+                candidates.extend_from_slice(&resident);
+            }
+            let frustum_culled = resident.len().saturating_sub(candidates.len());
+
+            // A residency-window move releases only the previous resident set,
+            // rather than walking every placement. keep_unbounded deliberately
+            // retains all prior residents; its index is therefore widened to
+            // the complete placement set for a later transition back to bounded.
+            if !visibility_key.keep_unbounded {
+                for &index in resident_indices.iter() {
+                    if !cutoff_residency::contains(visibility_key.bounds, assets.instances[index].placement.position) {
+                        let slot = &mut slots[index];
+                        if slot.draw.take().is_some() {
+                            alpha_changed = true;
+                        }
+                        slot.posed = None;
+                    }
+                }
+            }
+            if visibility_key.keep_unbounded {
+                resident_indices.clear();
+                resident_indices.extend(0..assets.instances.len());
+            } else {
+                resident_indices.clone_from(&resident);
+            }
+            if advance {
+                if !*main_visibility_initialized {
+                    for slot in slots.iter_mut() {
+                        set_slot_visible(slot, false, &mut alpha_changed);
+                    }
+                    *main_visibility_initialized = true;
+                } else {
+                    for &index in main_visibility_indices.iter() {
+                        if let Some(slot) = slots.get_mut(index) {
                             set_slot_visible(slot, false, &mut alpha_changed);
                         }
-                        frustum_culled += 1;
-                        continue;
                     }
-                    if advance {
-                        set_slot_visible(slot, true, &mut alpha_changed);
+                }
+                for &index in &candidates {
+                    if let Some(slot) = slots.get_mut(index) {
+                        set_slot_visible(slot, !slot.failed, &mut alpha_changed);
                     }
-                    candidates.push(index);
                 }
             }
             if advance {
@@ -3565,7 +3604,8 @@ mod static_bvh_tests {
                 Some(([x, y, z], 0.5 + (index % 9) as f32))
             })
             .collect();
-        let bvh = StaticBvh::build(&bounds);
+        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let bvh = StaticBvh::build(&bounds, &positions);
         let planes = box_frustum();
         let mut candidates = Vec::new();
         bvh.query(&planes, &mut candidates);
@@ -3585,7 +3625,8 @@ mod static_bvh_tests {
             Some(([50.0, 0.0, 0.0], 1.0)),
             None,
         ];
-        let bvh = StaticBvh::build(&bounds);
+        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let bvh = StaticBvh::build(&bounds, &positions);
         assert_eq!(bvh.fallback, vec![1, 3]);
         assert_eq!(bvh.indices.len(), 2);
     }
@@ -3608,7 +3649,8 @@ mod static_bvh_tests {
         let bounds: Vec<_> = (0..129)
             .map(|index| Some(([index as f32 * 3.0, 0.0, 0.0], 2.0)))
             .collect();
-        let bvh = StaticBvh::build(&bounds);
+        let positions: Vec<_> = (0..bounds.len()).map(|index| [index as f32, 0.0, 0.0]).collect();
+        let bvh = StaticBvh::build(&bounds, &positions);
         assert!(bvh.nodes.len() > 1);
         for node in &bvh.nodes {
             assert!(node.min[0] <= node.max[0]);
