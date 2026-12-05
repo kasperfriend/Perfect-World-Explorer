@@ -348,7 +348,10 @@ pub fn gpu_hierarchy_for_skin(
     skeleton: &Skeleton,
     skin_index: usize,
 ) -> Result<(GpuPoseHierarchy, Arc<Vec<u32>>), String> {
-    let plan = pose.plan.as_ref().ok_or("GPU pose has no compiled hierarchy")?;
+    let plan = pose
+        .plan
+        .as_ref()
+        .ok_or("GPU pose has no compiled hierarchy")?;
     if plan.parents.len() != skeleton.bones.len()
         || plan.initial.len() != skeleton.bones.len()
         || pose.local.len() != skeleton.bones.len()
@@ -618,8 +621,7 @@ mod tests {
             materials: Vec::new(),
             meshes: Vec::new(),
         };
-        let (hierarchy, remap) =
-            gpu_hierarchy_for_skin(&gpu, &skin, &skeleton, 0).unwrap();
+        let (hierarchy, remap) = gpu_hierarchy_for_skin(&gpu, &skin, &skeleton, 0).unwrap();
         assert_eq!(hierarchy.parents.as_slice(), &[1, -1]);
         assert_eq!(remap.as_slice(), &[1, 0, 2]);
         assert_eq!(hierarchy.model, model);
