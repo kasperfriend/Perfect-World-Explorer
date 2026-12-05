@@ -1048,6 +1048,8 @@ pub struct World {
     current_draw_indices: Vec<usize>,
     current_visibility_revision: u64,
     main_visibility_initialized: bool,
+    /// Candidate set whose Slot::visible flags currently represent the advancing main view.
+    main_visibility_indices: Vec<usize>,
     /// Reused candidate/order/transform storage for opaque static-model batches.
     instance_candidates: Vec<(usize, Option<(usize, u32)>, Option<u64>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
@@ -1266,6 +1268,7 @@ impl World {
             current_draw_indices: Vec::new(),
             current_visibility_revision: 0,
             main_visibility_initialized: false,
+            main_visibility_indices: Vec::new(),
             instance_candidates: Vec::new(),
             instance_transforms: Vec::with_capacity(
                 crate::model_receiver_gpu::InstanceData::CAPACITY,
@@ -2637,6 +2640,7 @@ impl World {
             draw_visibility,
             current_draw_indices,
             main_visibility_initialized,
+            main_visibility_indices,
             current_visibility_revision,
             instance_candidates,
             instance_transforms,
@@ -2685,7 +2689,7 @@ impl World {
                         }
                         *main_visibility_initialized = true;
                     } else {
-                        for &index in current_draw_indices.iter() {
+                        for &index in main_visibility_indices.iter() {
                             if let Some(slot) = slots.get_mut(index) {
                                 set_slot_visible(slot, false, &mut alpha_changed);
                             }
@@ -2696,6 +2700,8 @@ impl World {
                             set_slot_visible(slot, !slot.failed, &mut alpha_changed);
                         }
                     }
+                    main_visibility_indices.clear();
+                    main_visibility_indices.extend_from_slice(&candidates);
                 }
             } else {
                 // A changing residency window must also release draws which
@@ -2769,7 +2775,7 @@ impl World {
                 }
                 *main_visibility_initialized = true;
             } else {
-                for &index in current_draw_indices.iter() {
+                for &index in main_visibility_indices.iter() {
                     if let Some(slot) = slots.get_mut(index) {
                         set_slot_visible(slot, false, &mut alpha_changed);
                     }
@@ -2780,6 +2786,8 @@ impl World {
                     set_slot_visible(&mut slots[index], true, &mut alpha_changed);
                 }
             }
+            main_visibility_indices.clear();
+            main_visibility_indices.extend_from_slice(&cache.candidates);
             cache.main_visibility_ready = true;
         }
         counters
