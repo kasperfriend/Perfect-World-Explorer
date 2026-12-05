@@ -73,7 +73,6 @@ impl Antialiasing {
 
     pub fn is_supersampling(self) -> bool {
         matches!(self, Self::Ssaa2x | Self::Ssaa4x)
-        }
     }
 }
 
