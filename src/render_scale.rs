@@ -980,7 +980,7 @@ impl RenderScale {
     }
 
     /// Invalidate accumulated frames after a camera cut, world switch, or
-    /// disabling standalone TAA. The next TAA frame starts without history.
+    /// disabling standalone TAA/TAAU. The next temporal frame starts without history.
     pub fn reset_taa_history(&mut self) {
         self.taa_history_valid = false;
         self.taa_previous_vp = None;
@@ -988,7 +988,7 @@ impl RenderScale {
         self.taa_frame_index = 0;
     }
 
-    /// Release the ping-pong images when TAA is not selected. This avoids
+    /// Release the ping-pong images when neither TAA nor TAAU is selected. This avoids
     /// retaining two full-resolution color and depth histories after a toggle.
     pub fn release_taa_history(&mut self) {
         self.reset_taa_history();
@@ -1016,7 +1016,7 @@ impl RenderScale {
         }
     }
 
-    /// Apply an 8-phase Halton jitter to the main world view for standalone TAA.
+    /// Apply an 8-phase display-pixel Halton jitter for standalone TAA/TAAU.
     /// The sequence advances only after the matching history resolve is submitted.
     pub fn taa_jittered_matrix(&mut self, matrix: glam::Mat4, reset: bool) -> glam::Mat4 {
         if reset || self.taa_extent != self.output_extent {
