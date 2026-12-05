@@ -259,6 +259,10 @@ pub struct Draw {
     scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
     /// Palette identities already uploaded during the current pose update.
     palette_upload_scratch: Vec<usize>,
+    /// Per-mesh compute constants share one aligned allocation and one upload.
+    skin_params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    skin_params_stride: u64,
+    skin_params_upload_scratch: std::cell::RefCell<Vec<u8>>,
     // Keep authored textures alive and share repeated per-skin texture slots.
     textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
 }
@@ -538,6 +542,27 @@ impl Draw {
             }),
             crate::mem_stats::Category::Other,
         ));
+        let skin_params_stride = raster::aligned_uniform_stride(
+            std::mem::size_of::<raster::SkinParams>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
+        let skin_params_bytes = skin_params_stride
+            .checked_mul(prepared.len().max(1) as u64)
+            .ok_or("model skin parameter arena size overflow")?;
+        if skin_params_bytes > device.limits().max_buffer_size
+            || skin_params_bytes > usize::MAX as u64
+        {
+            return Err("model skin parameter arena exceeds device limits".into());
+        }
+        let skin_params_initial = vec![0u8; skin_params_bytes as usize];
+        let skin_params_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("draw-level GPU skin dispatch parameters"),
+                contents: &skin_params_initial,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
         let mut alpha_meshes = Vec::new();
         let mut shared_skin_palettes =
             std::collections::HashMap::<usize, std::sync::Arc<raster::SkinPaletteBuffer>>::new();
@@ -570,12 +595,14 @@ impl Draw {
                     shared_skin_palettes.insert(palette_key, std::sync::Arc::clone(&palette));
                     palette
                 };
-                receiver.new_skinned_mesh_with_palette(
+                receiver.new_skinned_mesh_with_shared_params(
                     device,
                     source,
                     m.indices.as_ref(),
                     gpu_skin,
                     palette,
+                    std::sync::Arc::clone(&skin_params_buffer),
+                    index as u64 * skin_params_stride,
                 )?
             } else {
                 let vertices = vertices(m, frame.vertex_fog);
@@ -669,9 +696,74 @@ impl Draw {
                     .unwrap_or(0),
             )),
             palette_upload_scratch: Vec::with_capacity(shared_skin_palettes.len()),
+            skin_params_buffer,
+            skin_params_stride,
+            skin_params_upload_scratch: std::cell::RefCell::new(vec![
+                0;
+                skin_params_stride as usize * prepared.len().max(1)
+            ]),
             textures,
         })
     }
+    fn write_skin_params_batch_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        poses: &[PosedMesh],
+        fog: f32,
+    ) -> Result<(), String> {
+        let mut scratch = self.skin_params_upload_scratch.borrow_mut();
+        if scratch.len() != self.skin_params_stride as usize * self.meshes.len() {
+            return Err("model skin params do not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::SkinParams>();
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            let Some(gpu_skin) = &pose.gpu_skin else {
+                continue;
+            };
+            let params = raster::skin_dispatch_params(&mesh.mesh, gpu_skin, fog)?;
+            let start = index * self.skin_params_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        upload.write(&self.skin_params_buffer, &scratch)
+    }
+
+    fn write_skin_params_batch(
+        &self,
+        queue: &wgpu::Queue,
+        poses: &[PosedMesh],
+        fog: f32,
+    ) -> Result<(), String> {
+        let mut scratch = self.skin_params_upload_scratch.borrow_mut();
+        if scratch.len() != self.skin_params_stride as usize * self.meshes.len() {
+            return Err("model skin params do not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::SkinParams>();
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            let Some(gpu_skin) = &pose.gpu_skin else {
+                continue;
+            };
+            let params = raster::skin_dispatch_params(&mesh.mesh, gpu_skin, fog)?;
+            let start = index * self.skin_params_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        queue.write_buffer(&self.skin_params_buffer, 0, &scratch);
+        Ok(())
+    }
+
     fn fill_uniform_scratch(
         &self,
         scratch: &mut [u8],
@@ -1017,12 +1109,6 @@ impl Draw {
                         .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
                 }
-                self.receiver.write_skin_params_staged(
-                    upload,
-                    &gpu.mesh,
-                    gpu_skin,
-                    frame.vertex_fog,
-                )?;
                 has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
@@ -1039,6 +1125,9 @@ impl Draw {
             }
         }
         self.write_uniforms_staged(upload, slot, &constants)?;
+        if has_gpu_skin {
+            self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
+        }
         if has_gpu_skin {
             let mut pass = self.receiver.begin_skin_compute_pass(upload.encoder_mut());
             for (index, gpu) in self.meshes.iter().enumerate() {
@@ -1131,8 +1220,6 @@ impl Draw {
                         .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
                 }
-                self.receiver
-                    .write_skin_params(queue, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
                 has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
@@ -1149,6 +1236,9 @@ impl Draw {
             }
         }
         self.write_uniforms(queue, slot, &constants)?;
+        if has_gpu_skin {
+            self.write_skin_params_batch(queue, poses, frame.vertex_fog)?;
+        }
         if has_gpu_skin {
             let mut pass = self.receiver.begin_skin_compute_pass(encoder);
             for (index, gpu) in self.meshes.iter().enumerate() {
