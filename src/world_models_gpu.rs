@@ -2121,14 +2121,18 @@ impl World {
                                     }
                                 }
                             }
+                            let mut pose = match slot.posed.take() {
+                                Some(Ok(previous)) => previous.pose,
+                                _ => crate::skeleton_pose::Pose::default(),
+                            };
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                                let pose = match sample {
+                                match sample {
                                     Some((action, time)) => {
-                                        asset.action_pose(action, time, transform)?
+                                        asset.action_pose_into(action, time, transform, &mut pose)?
                                     }
-                                    None => asset.bind_pose(transform)?,
-                                };
+                                    None => asset.bind_pose_into(transform, &mut pose)?,
+                                }
                                 let meshes = if gpu_skinning {
                                     asset.gpu_meshes_from_pose(&pose)?
                                 } else {
@@ -2213,12 +2217,18 @@ impl World {
                 unchanged_skips += 1;
                 continue;
             }
+            let mut pose = match slot.posed.take() {
+                Some(Ok(previous)) => previous.pose,
+                _ => crate::skeleton_pose::Pose::default(),
+            };
             let result = (|| -> Result<SlotPose, String> {
                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                let pose = match sample {
-                    Some((action, time)) => asset.action_pose(action, time, transform)?,
-                    None => asset.bind_pose(transform)?,
-                };
+                match sample {
+                    Some((action, time)) => {
+                        asset.action_pose_into(action, time, transform, &mut pose)?
+                    }
+                    None => asset.bind_pose_into(transform, &mut pose)?,
+                }
                 let meshes = if gpu_skinning {
                     asset.gpu_meshes_from_pose(&pose)?
                 } else {
