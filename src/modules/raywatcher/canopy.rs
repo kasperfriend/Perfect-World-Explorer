@@ -412,7 +412,10 @@ mod gpu {
                 false,
             );
             assert!(outside.1);
-            assert_eq!(outside.0.center, Vec3::new(SHAFT_MAP_COVERAGE * 0.31, 0.0, 0.0));
+            assert_eq!(
+                outside.0.center,
+                Vec3::new(SHAFT_MAP_COVERAGE * 0.31, 0.0, 0.0)
+            );
         }
 
         #[test]
