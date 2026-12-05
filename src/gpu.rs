@@ -11109,7 +11109,11 @@ pub fn run(
                                 dlss.next_jitter();
                             }
                             let taa_active = settings.upscaling == crate::UpscaleMethod::Off
-                                && matches!(settings.antialiasing, crate::view_settings::Antialiasing::Taa | crate::view_settings::Antialiasing::TaaU);
+                                && matches!(
+                                    settings.antialiasing,
+                                    crate::view_settings::Antialiasing::Taa
+                                        | crate::view_settings::Antialiasing::TaaU
+                                );
                             if !taa_active {
                                 render_scale.release_taa_history();
                             }
