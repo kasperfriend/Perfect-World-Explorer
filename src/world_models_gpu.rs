@@ -3676,7 +3676,10 @@ mod static_bvh_tests {
         let mut candidates = Vec::new();
         bvh.query(&planes, &mut candidates);
         let candidates: std::collections::HashSet<_> = candidates.into_iter().collect();
-        for (index, (center, radius)) in bounds.iter().enumerate() {
+        for (index, bound) in bounds.iter().enumerate() {
+            let Some((center, radius)) = bound else {
+                continue;
+            };
             if sphere_in_frustum(&planes, *center, *radius) {
                 assert!(candidates.contains(&index), "BVH omitted intersecting sphere {index}");
             }
