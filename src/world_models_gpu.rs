@@ -2700,8 +2700,6 @@ impl World {
                             set_slot_visible(slot, !slot.failed, &mut alpha_changed);
                         }
                     }
-                    main_visibility_indices.clear();
-                    main_visibility_indices.extend_from_slice(&candidates);
                 }
             } else {
                 // A changing residency window must also release draws which
@@ -2750,6 +2748,10 @@ impl World {
                     }
                     candidates.push(index);
                 }
+            }
+            if advance {
+                main_visibility_indices.clear();
+                main_visibility_indices.extend_from_slice(&candidates);
             }
             if draw_visibility.len() == DRAW_VISIBILITY_CACHE_LIMIT {
                 draw_visibility.remove(0);
