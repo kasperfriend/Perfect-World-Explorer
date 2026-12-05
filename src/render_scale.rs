@@ -764,7 +764,7 @@ impl RenderScale {
 
 #[cfg(test)]
 mod tests {
-    use super::{mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias};
+    use super::{mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER};
 
     #[test]
     fn mlaa_shaders_parse_and_validate() {
