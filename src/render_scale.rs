@@ -1291,6 +1291,7 @@ impl RenderScale {
     /// The pipeline, layout and sampler are size-independent and are reused.
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32, output_w: u32, output_h: u32) {
         if self.input_extent != (w, h) {
+            self.reset_taa_history();
             self.input_extent = (w, h);
             if self.frame.is_some() {
                 self.frame = Some(target_texture(device, self.format, w, h));
