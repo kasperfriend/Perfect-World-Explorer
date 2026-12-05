@@ -668,7 +668,6 @@ impl ViewSettings {
             .and_then(|b| String::from_utf8(b).ok())
             .map(|text| Self::decode_with_fog_default(&text, fog_enabled))
             .unwrap_or(defaults);
-        crate::terrain_upload::set_anisotropy(settings.anisotropy);
         settings
     }
     pub fn save(&self) -> Result<(), String> {
