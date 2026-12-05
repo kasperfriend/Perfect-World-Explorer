@@ -676,3 +676,15 @@ Tideborn by eye would be a guess dressed up as a recovery, so the viewer does
 not do it yet; what is now known is the exact set inventory, which of them are
 dark night art, and that the config-side ladder only ever produces clear,
 overcast or sunset.
+
+
+## Current viewer status — 2026-12-05
+
+The implementation notes in sections 6.2 and 8.2 describe an earlier viewer
+approximation and a candidate placement model; they are not current rendered
+behaviour. On `audit/original-effects-correctness`, the lens-flare path is
+intentionally disabled: `SkyGpu::flare_texture_present()` returns false and
+the sky shader contains no flare projection/compositing code. The Phase 5 GPU
+check now asserts that the reserved sun-flare lane is inert. The native
+15-sprite projection, exact viewport metric, 54-point occlusion mask,
+off-screen accumulation target and band-object pass remain unimplemented.
