@@ -380,7 +380,9 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     // Convert it to the actual jittered history coordinates.
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
-        previous_uv = render_uv + (object_motion + params.jitter_delta) / render_size;
+        previous_uv = render_uv
+            + object_motion / render_size
+            + params.jitter_delta / output_extent;
         reprojection_valid = true;
     }
 
@@ -1024,8 +1026,8 @@ impl RenderScale {
         self.taa_current_jitter = jitter;
         let mut shear = glam::Mat4::IDENTITY;
         shear.w_axis = glam::Vec4::new(
-            2.0 * jitter.0 / self.input_extent.0.max(1) as f32,
-            -2.0 * jitter.1 / self.input_extent.1.max(1) as f32,
+            2.0 * jitter.0 / self.output_extent.0.max(1) as f32,
+            -2.0 * jitter.1 / self.output_extent.1.max(1) as f32,
             0.0,
             1.0,
         );
