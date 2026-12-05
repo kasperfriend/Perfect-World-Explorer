@@ -257,6 +257,8 @@ pub struct Draw {
     last_frames: std::cell::RefCell<[Option<Frame>; raster::VIEW_UNIFORM_SLOTS]>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
     scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
+    /// Palette identities already uploaded during the current pose update.
+    palette_upload_scratch: Vec<usize>,
     // Keep authored textures alive and share repeated per-skin texture slots.
     textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
 }
@@ -537,6 +539,8 @@ impl Draw {
             crate::mem_stats::Category::Other,
         ));
         let mut alpha_meshes = Vec::new();
+        let mut shared_skin_palettes =
+            std::collections::HashMap::<usize, std::sync::Arc<raster::SkinPaletteBuffer>>::new();
         for index in 0..prepared.len() {
             let m = &prepared[index];
             let state = states[index];
@@ -558,7 +562,21 @@ impl Draw {
                     .get(m.skin)
                     .and_then(|skin| skin.data.meshes.get(m.mesh))
                     .ok_or("GPU-skinned draw lost its source SKI mesh")?;
-                receiver.new_skinned_mesh(device, source, m.indices.as_ref(), gpu_skin)?
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                let palette = if let Some(palette) = shared_skin_palettes.get(&palette_key) {
+                    std::sync::Arc::clone(palette)
+                } else {
+                    let palette = receiver.create_skin_palette(device, gpu_skin)?;
+                    shared_skin_palettes.insert(palette_key, std::sync::Arc::clone(&palette));
+                    palette
+                };
+                receiver.new_skinned_mesh_with_palette(
+                    device,
+                    source,
+                    m.indices.as_ref(),
+                    gpu_skin,
+                    palette,
+                )?
             } else {
                 let vertices = vertices(m, frame.vertex_fog);
                 raster::Mesh::new(device, &vertices, m.indices.as_ref())?
@@ -650,6 +668,7 @@ impl Draw {
                     .max()
                     .unwrap_or(0),
             )),
+            palette_upload_scratch: Vec::with_capacity(shared_skin_palettes.len()),
             textures,
         })
     }
@@ -983,14 +1002,26 @@ impl Draw {
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
         let scratch = self.scratch_vertices.get_mut();
+        let uploaded_palettes = &mut self.palette_upload_scratch;
+        uploaded_palettes.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                self.receiver
-                    .update_skin_staged(upload, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                if !uploaded_palettes.contains(&palette_key) {
+                    self.receiver
+                        .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
+                    uploaded_palettes.push(palette_key);
+                }
+                self.receiver.update_skin_staged_without_palette(
+                    upload,
+                    &gpu.mesh,
+                    gpu_skin,
+                    frame.vertex_fog,
+                )?;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
@@ -1071,14 +1102,27 @@ impl Draw {
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
         let scratch = self.scratch_vertices.get_mut();
+        let uploaded_palettes = &mut self.palette_upload_scratch;
+        uploaded_palettes.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                self.receiver
-                    .update_skin(queue, encoder, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                if !uploaded_palettes.contains(&palette_key) {
+                    self.receiver
+                        .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
+                    uploaded_palettes.push(palette_key);
+                }
+                self.receiver.update_skin_without_palette(
+                    queue,
+                    encoder,
+                    &gpu.mesh,
+                    gpu_skin,
+                    frame.vertex_fog,
+                )?;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
