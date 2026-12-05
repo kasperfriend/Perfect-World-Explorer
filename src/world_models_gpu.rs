@@ -56,6 +56,35 @@ fn pose_worker_count_for(models: usize, available: usize) -> usize {
         .min((models / POSE_MODELS_PER_WORKER).max(1))
 }
 
+fn mark_hooked_pose_slots(
+    slots: &mut Vec<bool>,
+    slot_count: usize,
+    hooked_slots: impl Iterator<Item = usize>,
+) {
+    slots.resize(slot_count, false);
+    slots.fill(false);
+    for index in hooked_slots {
+        if let Some(required) = slots.get_mut(index) {
+            *required = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_pose_culling_tests {
+    use super::mark_hooked_pose_slots;
+
+    #[test]
+    fn only_hook_parents_are_kept_outside_the_visible_views() {
+        let mut required = vec![true; 6];
+        mark_hooked_pose_slots(&mut required, 6, [1, 4, 9].into_iter());
+        assert_eq!(required, vec![false, true, false, false, true, false]);
+
+        mark_hooked_pose_slots(&mut required, 4, [3].into_iter());
+        assert_eq!(required, vec![false, false, false, true]);
+    }
+}
+
 fn pose_worker_count(models: usize) -> usize {
     static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let available = *AVAILABLE.get_or_init(|| {
@@ -776,6 +805,8 @@ pub struct World {
     /// Hook-free scene placements keep their activation result until the view,
     /// resident window, day/night state or producer set changes.
     has_hooked_producers: bool,
+    /// Only these parent models need off-screen poses for hook-attached effects.
+    hooked_pose_slots: Vec<bool>,
     producer_activation_key: Option<ProducerActivationKey>,
     /// Only scene effects currently carry attenuation; model-event producers
     /// keep authored alpha. Indices avoid scanning every non-attenuating event.
@@ -967,6 +998,7 @@ impl World {
                 light_cache: None,
             })
             .collect();
+        let hooked_pose_slots = vec![false; slots.len()];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ordinary model wrap sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -992,6 +1024,7 @@ impl World {
             terrain: None,
             producers: Vec::new(),
             has_hooked_producers: false,
+            hooked_pose_slots,
             producer_activation_key: None,
             attenuating_producers: Vec::new(),
             attenuation_key: None,
@@ -1724,7 +1757,7 @@ impl World {
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, has_hooked_producers, encoder.is_some());
+            self.advance_poses(delta_ms, encoder.is_some());
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -2044,29 +2077,39 @@ impl World {
 
     /// Advance fixed-rate playback clocks and evaluate poses visible to any
     /// active view. Hook parents remain evaluated even when no view sees them.
-    fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
+    fn advance_poses(&mut self, delta_ms: u32, gpu_skinning: bool) {
         let fixed_steps = self.simulation_clock.advance(delta_ms);
         let interpolation = self.simulation_clock.alpha();
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
         let pose_frusta = &self.pose_visibility_frusta;
-        // Hook-attached effects need their parent bone matrices even when the
-        // parent is outside the camera view. In worlds without such attachments,
-        // defer expensive skinning/mesh generation for off-frustum models while
-        // still advancing their playback clocks.
-        let defer_offscreen_poses = self.pose_culling && !has_hooked_producers;
+        // Only models that actually own a hook-attached producer need their
+        // off-screen bone matrices. Other off-screen actors still advance their
+        // playback clocks but defer pose and mesh generation.
         let len = self.slots.len();
+        if self.has_hooked_producers {
+            mark_hooked_pose_slots(
+                &mut self.hooked_pose_slots,
+                len,
+                self.producers
+                    .iter()
+                    .filter_map(|producer| producer.hook.as_ref().map(|hook| hook.instance)),
+            );
+        }
+        let hooked_pose_slots = self.hooked_pose_slots.as_slice();
+        let defer_offscreen_poses = self.pose_culling;
         let threads = pose_worker_count(len);
         if threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
             let chunk_size = (len + threads - 1) / threads;
             std::thread::scope(|s| {
-                for (inst_chunk, slot_chunk) in self
+                for ((inst_chunk, slot_chunk), hooked_chunk) in self
                     .assets
                     .instances
                     .chunks_mut(chunk_size)
                     .zip(self.slots.chunks_mut(chunk_size))
+                    .zip(hooked_pose_slots.chunks(chunk_size))
                 {
                     s.spawn(move || {
                         // Counters are observational only. Accumulate them locally
@@ -2076,7 +2119,11 @@ impl World {
                         let mut failed_skips = 0usize;
                         let mut playback_errors = 0usize;
                         let mut unchanged_skips = 0usize;
-                        for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
+                        for ((instance, slot), &hooked_parent) in inst_chunk
+                            .iter_mut()
+                            .zip(slot_chunk.iter_mut())
+                            .zip(hooked_chunk.iter())
+                        {
                             if !cutoff_residency::contains(bounds, instance.placement.position) {
                                 outside_bounds_skips += 1;
                                 continue;
@@ -2108,6 +2155,7 @@ impl World {
                                 }
                             };
                             if defer_offscreen_poses
+                                && !hooked_parent
                                 && !sphere_visible_in_any_frustum(
                                     pose_frusta,
                                     frustum,
@@ -2174,7 +2222,13 @@ impl World {
         let mut failed_skips = 0usize;
         let mut playback_errors = 0usize;
         let mut unchanged_skips = 0usize;
-        for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
+        for ((instance, slot), &hooked_parent) in self
+            .assets
+            .instances
+            .iter_mut()
+            .zip(&mut self.slots)
+            .zip(hooked_pose_slots.iter())
+        {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
                 outside_bounds_skips += 1;
                 continue;
@@ -2206,6 +2260,7 @@ impl World {
                 }
             };
             if defer_offscreen_poses
+                && !hooked_parent
                 && !sphere_visible_in_any_frustum(
                     pose_frusta,
                     frustum,
