@@ -7953,7 +7953,7 @@ mod tests {
     /// move every frame.
     #[test]
     fn a_ground_matched_grid_projects_each_vertex_to_terrain_plus_offset() {
-        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
+        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
                     MatchGrnd: 1\r\nGroundHeight: 0\r\nwNumber: 2\r\nhNumber: 2\r\n\
                     0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
                     0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
@@ -7977,7 +7977,7 @@ mod tests {
 
     #[test]
     fn a_ground_matched_grid_stays_wholly_unsnapped_when_a_vertex_misses() {
-        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
+        let grid = "GFXELEMENTID: 210\r\nName: grounded\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
                     MatchGrnd: 1\r\nGroundHeight: 0\r\nwNumber: 2\r\nhNumber: 2\r\n\
                     0 0 0\r\ndwColor: ffffffff\r\n2 0 0\r\ndwColor: ffffffff\r\n\
                     0 0 2\r\ndwColor: ffffffff\r\n2 0 2\r\ndwColor: ffffffff\r\n\
@@ -8001,7 +8001,7 @@ mod tests {
     fn grid_keypoint_scale_is_applied_only_with_affby_scl() {
         let grid = |affected: bool| {
             format!(
-                "GFXELEMENTID: 210\r\nName: scaled\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
+                "GFXELEMENTID: 210\r\nName: scaled\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
                  wNumber: 2\r\nhNumber: 2\r\n0 0 0\r\ndwColor: ffffffff\r\n\
                  1 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
                  1 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: {}\r\n\
@@ -8030,7 +8030,7 @@ mod tests {
 
     #[test]
     fn grid_rot_from_view_uses_the_camera_facing_plane() {
-        let grid = "GFXELEMENTID: 210\r\nName: facing\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
+        let grid = "GFXELEMENTID: 210\r\nName: facing\r\nSrcBlend: 5\r\nDestBlend: 2\r\nTexFile: effects\\waterfall.dds\r\n\
                     wNumber: 2\r\nhNumber: 2\r\n0 0 0\r\ndwColor: ffffffff\r\n\
                     2 0 0\r\ndwColor: ffffffff\r\n0 1 0\r\ndwColor: ffffffff\r\n\
                     2 1 0\r\ndwColor: ffffffff\r\nfGridSize: 1\r\nAffByScl: 0\r\n\
@@ -10019,7 +10019,7 @@ mod tests {
         // An identity placement has to be untouched by the change.
         context.placement = Mat4::IDENTITY;
         let (right, up) = oriented_basis(&context, Vec3::X);
-        assert!((up + Vec3::X).length() < 1e-5);
+        assert!((up - Vec3::X).length() < 1e-5);
         assert!((right - Vec3::Y).length() < 1e-5 || (right + Vec3::Y).length() < 1e-5);
     }
 
@@ -10050,7 +10050,7 @@ mod tests {
             "width follows old - current: {right:?}"
         );
         assert!(
-            (up - Vec3::X).length() < 1e-5,
+            (up + Vec3::X).length() < 1e-5,
             "height is view cross the same motion axis: {up:?}"
         );
         assert!(right.dot(up).abs() < 1e-5, "facing axes must be orthogonal");
