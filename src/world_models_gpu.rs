@@ -3242,7 +3242,7 @@ mod model_bounds_tests {
 
     #[test]
     fn invalid_transform_falls_back_to_the_conservative_visibility_path() {
-        assert!(transform_sphere(glam::Mat4::NAN, [0.0; 3], 1.0).is_none());
+        assert!(transform_sphere(glam::Mat4::from_cols_array(&[f32::NAN; 16]), [0.0; 3], 1.0).is_none());
     }
 }
 
