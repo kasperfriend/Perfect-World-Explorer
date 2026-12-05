@@ -2080,9 +2080,9 @@ impl World {
                                     }
                                 }
                             }
-                            let mut pose = match slot.posed.take() {
-                                Some(Ok(previous)) => previous.pose,
-                                _ => crate::skeleton_pose::Pose::default(),
+                            let (mut pose, mut meshes) = match slot.posed.take() {
+                                Some(Ok(previous)) => (previous.pose, previous.meshes),
+                                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
                             };
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
@@ -2092,11 +2092,11 @@ impl World {
                                     }
                                     None => asset.bind_pose_into(transform, &mut pose)?,
                                 }
-                                let meshes = if gpu_skinning {
-                                    asset.gpu_meshes_from_pose(&pose)?
+                                if gpu_skinning {
+                                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
                                 } else {
-                                    asset.meshes_from_pose(&pose)?
-                                };
+                                    meshes = asset.meshes_from_pose(&pose)?;
+                                }
                                 Ok(SlotPose {
                                     sample,
                                     pose,
@@ -2178,9 +2178,9 @@ impl World {
                 unchanged_skips += 1;
                 continue;
             }
-            let mut pose = match slot.posed.take() {
-                Some(Ok(previous)) => previous.pose,
-                _ => crate::skeleton_pose::Pose::default(),
+            let (mut pose, mut meshes) = match slot.posed.take() {
+                Some(Ok(previous)) => (previous.pose, previous.meshes),
+                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
             };
             let result = (|| -> Result<SlotPose, String> {
                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
@@ -2190,11 +2190,11 @@ impl World {
                     }
                     None => asset.bind_pose_into(transform, &mut pose)?,
                 }
-                let meshes = if gpu_skinning {
-                    asset.gpu_meshes_from_pose(&pose)?
+                if gpu_skinning {
+                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
                 } else {
-                    asset.meshes_from_pose(&pose)?
-                };
+                    meshes = asset.meshes_from_pose(&pose)?;
+                }
                 Ok(SlotPose {
                     sample,
                     pose,
@@ -2440,9 +2440,9 @@ impl World {
                 // view can still see. Its playback clock has already advanced;
                 // evaluate the current sample only when this view submits it.
                 let sample = instance.playback.as_ref().ok().and_then(Playback::sample);
-                let mut pose = match slot.posed.take() {
-                    Some(Ok(previous)) => previous.pose,
-                    _ => crate::skeleton_pose::Pose::default(),
+                let (mut pose, mut meshes) = match slot.posed.take() {
+                    Some(Ok(previous)) => (previous.pose, previous.meshes),
+                    _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
                 };
                 let refreshed = (|| -> Result<SlotPose, String> {
                     let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
@@ -2452,11 +2452,11 @@ impl World {
                         }
                         None => asset.bind_pose_into(transform, &mut pose)?,
                     }
-                    let meshes = if encoder.is_some() {
-                        asset.gpu_meshes_from_pose(&pose)?
+                    if encoder.is_some() {
+                        asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
                     } else {
-                        asset.meshes_from_pose(&pose)?
-                    };
+                        meshes = asset.meshes_from_pose(&pose)?;
+                    }
                     Ok(SlotPose {
                         sample,
                         pose,
