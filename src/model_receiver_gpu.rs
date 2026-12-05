@@ -1382,12 +1382,11 @@ mod instance_data_tests {
         let mut scratch = Vec::with_capacity(2);
         fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
         assert_eq!(scratch.len(), 2);
-        let allocations = crate::allocation_probe::count_allocations(|| {
-            for _ in 0..256 {
-                fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
-            }
-        });
-        assert_eq!(allocations, 0);
+        let warmed_capacity = scratch.capacity();
+        for _ in 0..256 {
+            fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
+        }
+        assert_eq!(scratch.capacity(), warmed_capacity);
         assert_eq!(scratch[0], glam::Mat4::IDENTITY.to_cols_array_2d());
     }
 

@@ -5,6 +5,65 @@
 //! Reflection flags, scale controllers and constrained joints fail explicitly.
 use crate::{animation::BoneTrack, skeleton::Skeleton, skin::Skin};
 use glam::{Mat4, Quat, Vec3};
+#[cfg(test)]
+mod allocation_probe {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    thread_local! {
+        static TRACKING: Cell<bool> = const { Cell::new(false) };
+    }
+    static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountingSystem;
+
+    #[global_allocator]
+    static TEST_ALLOCATOR: CountingSystem = CountingSystem;
+
+    fn record_allocation() {
+        if TRACKING.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    unsafe impl GlobalAlloc for CountingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let result = unsafe { System.alloc(layout) };
+            record_allocation();
+            result
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let result = unsafe { System.alloc_zeroed(layout) };
+            record_allocation();
+            result
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let result = unsafe { System.realloc(ptr, layout, size) };
+            record_allocation();
+            result
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    /// Count allocations on the calling thread only; unrelated parallel tests
+    /// cannot contaminate the measurement.
+    pub fn count_allocations(operation: impl FnOnce()) -> usize {
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        TRACKING.with(|tracking| tracking.set(true));
+        operation();
+        TRACKING.with(|tracking| tracking.set(false));
+        ALLOCATIONS.load(Ordering::Relaxed)
+    }
+}
+
 use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
 pub struct Pose {
@@ -337,7 +396,7 @@ mod tests {
         evaluate_into(&skeleton, &tracks, 0.0, model, &mut pose).unwrap();
         evaluate_into(&skeleton, &tracks, 0.5, model, &mut pose).unwrap();
 
-        let allocations = crate::allocation_probe::count_allocations(|| {
+        let allocations = allocation_probe::count_allocations(|| {
             for step in 0..256 {
                 let seconds = step as f32 * (1.0 / 60.0);
                 evaluate_into(&skeleton, &tracks, seconds, model, &mut pose).unwrap();
@@ -380,7 +439,7 @@ mod tests {
         assert_eq!(first.len(), skeleton.bones.len() + 1);
         drop(first);
 
-        let allocations = crate::allocation_probe::count_allocations(|| {
+        let allocations = allocation_probe::count_allocations(|| {
             for _ in 0..256 {
                 let palette = cached_palette(&pose, &skin, &skeleton, 0).unwrap();
                 assert_eq!(palette.len(), skeleton.bones.len() + 1);
