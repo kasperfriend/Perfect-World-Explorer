@@ -734,8 +734,22 @@ impl ModelAsset {
         &self,
         pose: &skeleton_pose::Pose,
     ) -> Result<Vec<PosedMesh>, String> {
+        let mut meshes = Vec::new();
+        self.gpu_meshes_from_pose_into(pose, &mut meshes)?;
+        Ok(meshes)
+    }
+
+    /// Fill a retained mesh list with GPU-skinning descriptors. The vector
+    /// capacity survives pose updates, avoiding a fresh allocation per model
+    /// on every animated frame.
+    pub fn gpu_meshes_from_pose_into(
+        &self,
+        pose: &skeleton_pose::Pose,
+        meshes: &mut Vec<PosedMesh>,
+    ) -> Result<(), String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
-        let mut meshes = Vec::with_capacity(total);
+        meshes.clear();
+        meshes.reserve(total);
         for (skin_index, asset) in self.skins.iter().enumerate() {
             // This also validates every v9 skin-bone name, including on skins
             // that happen to contain rigid meshes only.
@@ -775,7 +789,7 @@ impl ModelAsset {
                 });
             }
         }
-        Ok(meshes)
+        Ok(())
     }
 
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
