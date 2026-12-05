@@ -2588,11 +2588,13 @@ impl Populator {
         // Build the occupied-position snapshot once per batch, then extend it
         // as each resident is admitted. Rebuilding this vector inside the loop
         // copied the entire authored/generated population for every resident.
-        let mut occupied = population
-            .spawns
-            .iter()
-            .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
-            .collect::<Vec<_>>();
+        self.occupied_scratch.clear();
+        self.occupied_scratch.extend(
+            population
+                .spawns
+                .iter()
+                .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1])),
+        );
         let started = std::time::Instant::now();
         while self.live_world_cursor < end {
             let generation = self.live_world_cursor;
@@ -2612,10 +2614,11 @@ impl Populator {
                     &self.live_world_name_tokens,
                     map,
                     floor_source,
-                    &occupied,
+                    &self.occupied_scratch,
                     zone,
                 ) {
-                    occupied.push(Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]));
+                    self.occupied_scratch
+                        .push(Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]));
                     spawn.route = Some(population.routes.len());
                     population.spawns.push(spawn);
                     population.routes.push(route);
