@@ -33,6 +33,14 @@ impl Default for Pose {
     }
 }
 
+impl Pose {
+    /// Local sampled bone transforms, excluding the actor's world placement.
+    /// Equal local palettes can share one instanced draw across placements.
+    pub fn local_matrices(&self) -> &[Mat4] {
+        &self.local
+    }
+}
+
 pub fn evaluate(
     s: &Skeleton,
     tracks: &[BoneTrack],
