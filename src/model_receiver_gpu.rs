@@ -1424,6 +1424,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.write_skin_params_staged(upload, mesh, pose, fog)?;
+        {
+            let mut pose_pass = self.begin_pose_compute_pass(upload.encoder_mut());
+            self.dispatch_pose_hierarchy(&mut pose_pass, mesh)?;
+        }
         let mut pass = self.begin_skin_compute_pass(upload.encoder_mut());
         self.dispatch_skin(&mut pass, mesh)
     }
@@ -1436,10 +1440,6 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.update_skin_palette_staged(upload, mesh, pose)?;
-        {
-            let mut pass = self.begin_pose_compute_pass(upload.encoder_mut());
-            self.dispatch_pose_hierarchy(&mut pass, mesh)?;
-        }
         self.update_skin_staged_without_palette(upload, mesh, pose, fog)
     }
 
@@ -1452,6 +1452,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.write_skin_params(queue, mesh, pose, fog)?;
+        {
+            let mut pose_pass = self.begin_pose_compute_pass(encoder);
+            self.dispatch_pose_hierarchy(&mut pose_pass, mesh)?;
+        }
         let mut pass = self.begin_skin_compute_pass(encoder);
         self.dispatch_skin(&mut pass, mesh)
     }
@@ -1465,10 +1469,6 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.update_skin_palette(queue, mesh, pose)?;
-        {
-            let mut pass = self.begin_pose_compute_pass(encoder);
-            self.dispatch_pose_hierarchy(&mut pass, mesh)?;
-        }
         self.update_skin_without_palette(queue, encoder, mesh, pose, fog)
     }
 
