@@ -48,8 +48,8 @@ impl Buffers {
         let edge_bytes = quads * 4;
         if edge_bytes > max_binding {
             return Err(format!(
-                "CMAA2 needs {edge_bytes} bytes for edge and quad-head buffers, above this device's \
-                 {max_binding}-byte storage-binding limit"
+                "CMAA2 needs {edge_bytes} bytes for edge and quad-head buffers, \
+                 above this device's {max_binding}-byte storage-binding limit"
             ));
         }
         let candidate_bytes = (pixels.div_ceil(4).max(16) * 4).min(max_binding);
