@@ -2525,11 +2525,15 @@ impl World {
         // Resolve the pose and exact point-light key before batching. Every
         // actor retains its own CPU pose for hook attachments, but shared opaque
         // batches need only the representative's GPU skinning and vertex uploads.
+        instance_candidates.clear();
         for &index in current_draw_indices.iter() {
             let instance = &assets.instances[index];
             let slot = &mut slots[index];
             if slot.failed {
                 continue;
+            }
+            if let Some(draw) = &slot.draw {
+                draw.reset_instance_count();
             }
             refresh_cached_point_light(slot, instance.placement.position, grid, night);
             let asset = &assets.assets[instance.asset];
@@ -2569,6 +2573,18 @@ impl World {
                 slot.pose_stale = false;
                 slot.geometry_dirty = true;
             }
+            let sample = slot
+                .posed
+                .as_ref()
+                .and_then(|posed| posed.as_ref().ok())
+                .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
+            if slot.posed.as_ref().is_some_and(|posed| posed.is_ok())
+                && slot.light_cache_valid
+                && slot.light_cache.is_none()
+                && slot.transform.is_ok()
+            {
+                instance_candidates.push((instance.asset, sample, index));
+            }
         }
         // Group opaque, unlit-by-point-light placements that share the exact
         // same asset and animation sample. Their skinned/base vertices contain
@@ -2578,28 +2594,6 @@ impl World {
         // submission per mesh while preserving independent animation samples.
         instanced_members.resize(slots.len(), false);
         instanced_members.fill(false);
-        instance_candidates.clear();
-        for &index in current_draw_indices.iter() {
-            let instance = &assets.instances[index];
-            let slot = &slots[index];
-            if let Some(draw) = &slot.draw {
-                draw.reset_instance_count();
-            }
-            let sample = slot
-                .posed
-                .as_ref()
-                .and_then(|posed| posed.as_ref().ok())
-                .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
-            let pose_ready = slot.posed.as_ref().is_some_and(|posed| posed.is_ok());
-            if !slot.failed
-                && pose_ready
-                && slot.light_cache_valid
-                && slot.light_cache.is_none()
-                && slot.transform.is_ok()
-            {
-                instance_candidates.push((instance.asset, sample, index));
-            }
-        }
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
