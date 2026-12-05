@@ -2614,13 +2614,12 @@ impl World {
         }
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
-        let mut invisible = 0usize;
-        let mut unready = 0usize;
-        let mut missing_bounds = 0usize;
-        invisible = self
+        let invisible = self
             .slots
             .len()
             .saturating_sub(self.current_draw_indices.len());
+        let mut unready = 0usize;
+        let mut missing_bounds = 0usize;
         for &slot in &self.current_draw_indices {
             let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
