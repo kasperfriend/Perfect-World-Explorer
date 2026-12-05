@@ -2051,7 +2051,7 @@ impl World {
                                         if let Err(e) = clock.tick(delta_ms) {
                                             playback_errors += 1;
                                             slot.pose_stale = false;
-                            slot.posed = Some(Err(e));
+                                            slot.posed = Some(Err(e));
                                             continue;
                                         }
                                     }
@@ -2153,7 +2153,7 @@ impl World {
                         if let Err(e) = clock.tick(delta_ms) {
                             playback_errors += 1;
                             slot.pose_stale = false;
-                                            slot.posed = Some(Err(e));
+                            slot.posed = Some(Err(e));
                             continue;
                         }
                     }
@@ -2162,7 +2162,7 @@ impl World {
                 Err(e) => {
                     playback_errors += 1;
                     slot.pose_stale = false;
-                                            slot.posed = Some(Err(e.clone()));
+                    slot.posed = Some(Err(e.clone()));
                     continue;
                 }
             };
