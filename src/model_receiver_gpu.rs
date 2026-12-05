@@ -212,8 +212,8 @@ fn pose_params(pose: &crate::model_asset::GpuSkinPose) -> Result<PoseParams, Str
 pub struct SkinPaletteBuffer {
     buffer: crate::mem_stats::TrackedGpuBuffer,
     local: crate::mem_stats::TrackedGpuBuffer,
-    parents: crate::mem_stats::TrackedGpuBuffer,
-    inverse_bind: crate::mem_stats::TrackedGpuBuffer,
+    _parents: crate::mem_stats::TrackedGpuBuffer,
+    _inverse_bind: crate::mem_stats::TrackedGpuBuffer,
     pose_params: crate::mem_stats::TrackedGpuBuffer,
     pose_bind: wgpu::BindGroup,
     remap: crate::mem_stats::TrackedGpuBuffer,
@@ -231,7 +231,7 @@ pub(crate) fn skin_dispatch_params(
         .skin
         .as_ref()
         .ok_or("GPU skin update used with a CPU mesh")?;
-    if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
+    if !fog.is_finite() || pose.rigid_bone.is_some() != skin.rigid {
         return Err("GPU model skin pose changed type or has nonfinite fog".into());
     }
     let palette_count = pose.remap.len();
@@ -343,8 +343,8 @@ fn create_skin_palette_buffer(
     Ok(std::sync::Arc::new(SkinPaletteBuffer {
         buffer,
         local,
-        parents,
-        inverse_bind,
+        _parents: parents,
+        _inverse_bind: inverse_bind,
         pose_params,
         pose_bind,
         remap,
@@ -1817,23 +1817,26 @@ mod instance_data_tests {
     use super::*;
 
     #[test]
-    fn skin_palette_conversion_reuses_warmed_storage() {
+    fn gpu_pose_params_validate_the_full_hierarchy_and_model_slot() {
         let pose = crate::model_asset::GpuSkinPose {
-            palette: std::sync::Arc::new(vec![
-                glam::Mat4::IDENTITY,
-                glam::Mat4::from_translation(glam::Vec3::new(2.0, 3.0, 4.0)),
-            ]),
-            rigid: None,
+            hierarchy: crate::skeleton_pose::GpuPoseHierarchy {
+                local: std::sync::Arc::new(vec![glam::Mat4::IDENTITY]),
+                parents: std::sync::Arc::new(vec![-1]),
+                inverse_bind: std::sync::Arc::new(vec![glam::Mat4::IDENTITY]),
+                model: glam::Mat4::from_translation(glam::Vec3::new(2.0, 3.0, 4.0)),
+            },
+            remap: std::sync::Arc::new(vec![0, 1]),
+            rigid_bone: None,
         };
-        let mut scratch = Vec::with_capacity(2);
-        fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
-        assert_eq!(scratch.len(), 2);
-        let warmed_capacity = scratch.capacity();
-        for _ in 0..256 {
-            fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
-        }
-        assert_eq!(scratch.capacity(), warmed_capacity);
-        assert_eq!(scratch[0], glam::Mat4::IDENTITY.to_cols_array_2d());
+        let params = pose_params(&pose).unwrap();
+        assert_eq!(params.bone_count, 1);
+        assert_eq!(params.model, pose.hierarchy.model.to_cols_array_2d());
+        let mut invalid = pose.clone();
+        invalid.hierarchy = crate::skeleton_pose::GpuPoseHierarchy {
+            parents: std::sync::Arc::new(vec![1]),
+            ..pose.hierarchy.clone()
+        };
+        assert!(pose_params(&invalid).is_err());
     }
 
     #[test]
