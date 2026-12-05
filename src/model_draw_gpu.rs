@@ -587,7 +587,7 @@ impl Draw {
                     .get(m.skin)
                     .and_then(|skin| skin.data.meshes.get(m.mesh))
                     .ok_or("GPU-skinned draw lost its source SKI mesh")?;
-                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.palette) as usize;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
                 let palette = if let Some(palette) = shared_skin_palettes.get(&palette_key) {
                     std::sync::Arc::clone(palette)
                 } else {
@@ -1097,6 +1097,7 @@ impl Draw {
         let scratch = self.scratch_vertices.get_mut();
         let uploaded_palettes = &mut self.palette_upload_scratch;
         uploaded_palettes.clear();
+        let mut hierarchy_mesh_indices = Vec::new();
         let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -1220,6 +1221,7 @@ impl Draw {
                     self.receiver
                         .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
                     uploaded_palettes.push(palette_key);
+                    hierarchy_mesh_indices.push(index);
                 }
                 has_gpu_skin = true;
             } else {
@@ -1239,6 +1241,15 @@ impl Draw {
         self.write_uniforms(queue, slot, &constants)?;
         if has_gpu_skin {
             self.write_skin_params_batch(queue, poses, frame.vertex_fog)?;
+        }
+        if has_gpu_skin {
+            let mut pose_pass = self.receiver.begin_pose_compute_pass(encoder);
+            for &index in &hierarchy_mesh_indices {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU hierarchy batch lost its retained mesh")?;
+                self.receiver.dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+            }
         }
         if has_gpu_skin {
             let mut pass = self.receiver.begin_skin_compute_pass(encoder);
