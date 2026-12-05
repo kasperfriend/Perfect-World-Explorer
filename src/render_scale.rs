@@ -284,6 +284,16 @@ struct TaaOut {
 fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
 }
+fn catmull_rom_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
+    );
+}
 @fragment fn fs(i: VOut) -> TaaOut {
     let size = vec2<i32>(textureDimensions(frame));
     let output_extent = params.output_size;
