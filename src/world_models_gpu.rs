@@ -305,7 +305,14 @@ mod draw_visibility_cache_tests {
         let cached_eye = Some(eye.map(f32::to_bits));
         assert!(alpha_cache_is_current(cached_eye, 7, 3, eye, 7, 3));
         assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
-        assert!(!alpha_cache_is_current(cached_eye, 7, 3, [1.0, 2.0, 4.0], 7, 3));
+        assert!(!alpha_cache_is_current(
+            cached_eye,
+            7,
+            3,
+            [1.0, 2.0, 4.0],
+            7,
+            3
+        ));
         assert!(!alpha_cache_is_current(cached_eye, 7, 2, eye, 7, 3));
         assert!(!alpha_cache_is_current(None, 7, 3, eye, 7, 3));
     }
@@ -976,7 +983,9 @@ impl World {
             current_draw_indices: Vec::new(),
             current_visibility_revision: 0,
             instance_candidates: Vec::new(),
-            instance_transforms: Vec::with_capacity(crate::model_receiver_gpu::InstanceData::CAPACITY),
+            instance_transforms: Vec::with_capacity(
+                crate::model_receiver_gpu::InstanceData::CAPACITY,
+            ),
             instanced_members: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
@@ -2042,7 +2051,7 @@ impl World {
                                         if let Err(e) = clock.tick(delta_ms) {
                                             playback_errors += 1;
                                             slot.pose_stale = false;
-                                            slot.posed = Some(Err(e));
+                            slot.posed = Some(Err(e));
                                             continue;
                                         }
                                     }
@@ -2051,7 +2060,7 @@ impl World {
                                 Err(e) => {
                                     playback_errors += 1;
                                     slot.pose_stale = false;
-                                            slot.posed = Some(Err(e.clone()));
+                                    slot.posed = Some(Err(e.clone()));
                                     continue;
                                 }
                             };
@@ -2087,9 +2096,8 @@ impl World {
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
                                 match sample {
-                                    Some((action, time)) => {
-                                        asset.action_pose_into(action, time, transform, &mut pose)?
-                                    }
+                                    Some((action, time)) => asset
+                                        .action_pose_into(action, time, transform, &mut pose)?,
                                     None => asset.bind_pose_into(transform, &mut pose)?,
                                 }
                                 if gpu_skinning {
@@ -2439,7 +2447,11 @@ impl World {
                 // Main-view culling may defer a model that a mirror/refraction
                 // view can still see. Its playback clock has already advanced;
                 // evaluate the current sample only when this view submits it.
-                let sample = instance.playback.as_ref().ok().and_then(crate::model_playback::Playback::sample);
+                let sample = instance
+                    .playback
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::model_playback::Playback::sample);
                 let (mut pose, mut meshes) = match slot.posed.take() {
                     Some(Ok(previous)) => (previous.pose, previous.meshes),
                     _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
@@ -2528,7 +2540,10 @@ impl World {
                 && slot.light_cache_valid
                 && slot.light_cache.is_none()
                 && slot.transform.is_ok()
-                && slot.draw.as_ref().is_some_and(|draw| draw.supports_instancing())
+                && slot
+                    .draw
+                    .as_ref()
+                    .is_some_and(|draw| draw.supports_instancing())
             {
                 instance_candidates.push((instance.asset, sample, index));
             }
@@ -2543,7 +2558,9 @@ impl World {
             {
                 end += 1;
             }
-            for batch in instance_candidates[start..end].chunks(crate::model_receiver_gpu::InstanceData::CAPACITY) {
+            for batch in instance_candidates[start..end]
+                .chunks(crate::model_receiver_gpu::InstanceData::CAPACITY)
+            {
                 if batch.len() < 2 {
                     continue;
                 }
@@ -2582,7 +2599,10 @@ impl World {
                 let Some(draw) = slots[representative].draw.as_mut() else {
                     continue;
                 };
-                if draw.set_instances(device, queue, instance_transforms).is_ok() {
+                if draw
+                    .set_instances(device, queue, instance_transforms)
+                    .is_ok()
+                {
                     for &(_, _, index) in &batch[1..] {
                         instanced_members[index] = true;
                     }
