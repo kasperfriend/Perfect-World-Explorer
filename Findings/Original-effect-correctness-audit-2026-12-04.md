@@ -69,7 +69,7 @@ This closes the host-integration gap for both Walker-owned and world-owned GFX r
 
 ## Parameter-channel flags: closed as non-visual
 
-The earlier census treated ribbon/wave/fractal parameter-enable fields as renderer gaps because the player did not branch on them. That was too broad. The Angelica source review in `Findings/agent-lists-review-2026-11-09.md` traces these flags to the `ID_PARAM_*` interface: a host may enable and update endpoints/material at runtime, and `m_bOutParamChanged` triggers path rebuilding. The viewer currently has no corresponding external parameter driver. In that state, the flags do not create autonomous movement, geometry, or material changes; the parsed authored values remain the inputs. They are therefore not missing visual effects and have been removed from the unread visual-key census. This does not claim that a future parameter-driver feature is implemented.
+The earlier census treated ribbon/wave/fractal parameter-enable fields as renderer gaps because the player did not branch on them. That was too broad. The Angelica source review in `Findings/agent-lists-review-2026-11-09.md` traces these flags to the `ID_PARAM_*` interface: a host may enable and update endpoints/material at runtime, and `m_bOutParamChanged` triggers path rebuilding. The viewer currently has no corresponding external parameter driver. In that state, the flags do not create autonomous movement, geometry, or material changes; the parsed authored values remain the inputs. They are therefore not missing visual effects. The census retains them as unread fields for completeness but excludes them from the visual-blocker set. This does not claim that a future parameter-driver feature is implemented.
 
 ## Composition and asset-resolution findings
 
