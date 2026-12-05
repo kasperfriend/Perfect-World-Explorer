@@ -3,7 +3,7 @@
 //! fog, clipping and sampler inputs; this does not schedule ECM actions/effects.
 //! Uses an encoded UNORM attachment so SRCALPHA blending happens in the client's
 //! encoded space. An sRGB scene must expose a compatible non-sRGB attachment view.
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 use wgpu::util::DeviceExt;
 
 /// Main, reflection and refraction can each retain their own material constants.
@@ -168,6 +168,35 @@ struct SkinParams {
     fog: f32,
     rigid_matrix: [[f32; 4]; 4],
 }
+
+fn fill_skin_palette_scratch(
+    pose: &crate::model_asset::GpuSkinPose,
+    expected_count: usize,
+    scratch: &mut Vec<[[f32; 4]; 4]>,
+) -> Result<(), String> {
+    let count = if pose.rigid.is_some() {
+        1
+    } else {
+        pose.palette.len()
+    };
+    if count != expected_count {
+        return Err("GPU model skin palette changed size".into());
+    }
+    scratch.clear();
+    if let Some(rigid) = pose.rigid {
+        if !rigid.is_finite() {
+            return Err("GPU model skin palette contains a nonfinite matrix".into());
+        }
+        scratch.push(rigid.to_cols_array_2d());
+    } else {
+        if pose.palette.iter().any(|matrix| !matrix.is_finite()) {
+            return Err("GPU model skin palette contains a nonfinite matrix".into());
+        }
+        scratch.extend(pose.palette.iter().map(|matrix| matrix.to_cols_array_2d()));
+    }
+    Ok(())
+}
+
 struct SkinBuffers {
     source: crate::mem_stats::TrackedGpuBuffer,
     palette: crate::mem_stats::TrackedGpuBuffer,
@@ -175,6 +204,9 @@ struct SkinBuffers {
     bind: wgpu::BindGroup,
     palette_count: usize,
     rigid: bool,
+    /// Reused matrix-layout conversion storage; skinning no longer allocates
+    /// two temporary palette Vecs every time a model is posed.
+    palette_scratch: RefCell<Vec<[[f32; 4]; 4]>>,
 }
 fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
     vertices
@@ -364,6 +396,7 @@ impl Mesh {
                 bind,
                 palette_count: palette.len(),
                 rigid,
+                palette_scratch: RefCell::new(palette_arrays),
             }),
         })
     }
@@ -943,19 +976,11 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let matrices: Vec<glam::Mat4> = if let Some(rigid) = pose.rigid {
-            vec![rigid]
-        } else {
-            pose.palette.as_ref().clone()
-        };
-        if matrices.len() != skin.palette_count || matrices.iter().any(|m| !m.is_finite()) {
-            return Err(
-                "GPU model skin palette changed size or contains a nonfinite matrix".into(),
-            );
-        }
+        let mut matrix_arrays = skin.palette_scratch.borrow_mut();
+        fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
-            palette_count: matrices.len() as u32,
+            palette_count: matrix_arrays.len() as u32,
             rigid: u32::from(skin.rigid),
             fog,
             rigid_matrix: pose
@@ -963,10 +988,6 @@ impl Receiver {
                 .unwrap_or(glam::Mat4::IDENTITY)
                 .to_cols_array_2d(),
         };
-        let matrix_arrays: Vec<[[f32; 4]; 4]> = matrices
-            .iter()
-            .map(|matrix| matrix.to_cols_array_2d())
-            .collect();
         upload.write(&skin.palette, bytemuck::cast_slice(&matrix_arrays))?;
         upload.write(&skin.params, bytemuck::bytes_of(&params))?;
         let mut pass = upload
@@ -998,20 +1019,11 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let matrices: Vec<glam::Mat4> = if let Some(rigid) = pose.rigid {
-            vec![rigid]
-        } else {
-            pose.palette.as_ref().clone()
-        };
-        if matrices.len() != skin.palette_count || matrices.iter().any(|matrix| !matrix.is_finite())
-        {
-            return Err(
-                "GPU model skin palette changed size or contains a nonfinite matrix".into(),
-            );
-        }
+        let mut matrix_arrays = skin.palette_scratch.borrow_mut();
+        fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
-            palette_count: matrices.len() as u32,
+            palette_count: matrix_arrays.len() as u32,
             rigid: u32::from(skin.rigid),
             fog,
             rigid_matrix: pose
@@ -1019,10 +1031,6 @@ impl Receiver {
                 .unwrap_or(glam::Mat4::IDENTITY)
                 .to_cols_array_2d(),
         };
-        let matrix_arrays: Vec<[[f32; 4]; 4]> = matrices
-            .iter()
-            .map(|matrix| matrix.to_cols_array_2d())
-            .collect();
         queue.write_buffer(&skin.palette, 0, bytemuck::cast_slice(&matrix_arrays));
         queue.write_buffer(&skin.params, 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1355,6 +1363,27 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
 #[cfg(test)]
 mod instance_data_tests {
     use super::*;
+
+    #[test]
+    fn skin_palette_conversion_reuses_warmed_storage() {
+        let pose = crate::model_asset::GpuSkinPose {
+            palette: std::sync::Arc::new(vec![
+                glam::Mat4::IDENTITY,
+                glam::Mat4::from_translation(glam::Vec3::new(2.0, 3.0, 4.0)),
+            ]),
+            rigid: None,
+        };
+        let mut scratch = Vec::with_capacity(2);
+        fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
+        assert_eq!(scratch.len(), 2);
+        let allocations = crate::allocation_probe::count_allocations(|| {
+            for _ in 0..256 {
+                fill_skin_palette_scratch(&pose, 2, &mut scratch).unwrap();
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(scratch[0], glam::Mat4::IDENTITY.to_cols_array_2d());
+    }
 
     #[test]
     fn instance_data_preserves_world_transform_and_inverse_transpose_normals() {
