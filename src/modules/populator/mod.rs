@@ -2021,6 +2021,8 @@ pub struct Populator {
     library_error: Option<String>,
     renderer: Option<Renderer>,
     live: Vec<Live>,
+    /// Reused nearest-actor ordering for dynamic ray-tracing geometry.
+    rt_nearby_scratch: Vec<(f32, usize)>,
     /// Reused per-frame occupancy snapshot for ambient route validation.
     occupied_scratch: Vec<Vec3>,
     /// Reused two-phase placement results while streamed building floors change.
@@ -2095,6 +2097,7 @@ impl Default for Populator {
             library_error: None,
             renderer: None,
             live: Vec::new(),
+            rt_nearby_scratch: Vec::new(),
             occupied_scratch: Vec::new(),
             floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
@@ -2142,30 +2145,28 @@ impl Populator {
     /// Collect cached posed world-space triangle vertices (`[a, b, c]` per triangle)
     /// for nearby active NPCs, guards, mounts, and monsters within `POPULATOR_RT_RADIUS`,
     /// sorted nearest-first and capped at `max_tris` for fast dynamic RT BLAS builds.
-    pub fn rt_triangles(&self, eye: Vec3, out: &mut Vec<[f32; 3]>, max_tris: usize) {
+    pub fn rt_triangles(&mut self, eye: Vec3, out: &mut Vec<[f32; 3]>, max_tris: usize) {
         if !self.active || max_tris == 0 || self.live.is_empty() {
             return;
         }
         let r2 = POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS;
-        let mut nearby: Vec<(f32, usize)> = self
-            .live
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, live)| {
-                if live.failure.is_some() || live.rt_verts.is_empty() {
-                    return None;
-                }
-                let d2 = (live.position - eye).length_squared();
-                if d2 <= r2 {
-                    Some((d2, idx))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.rt_nearby_scratch.clear();
+        self.rt_nearby_scratch.extend(
+            self.live
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, live)| {
+                    if live.failure.is_some() || live.rt_verts.is_empty() {
+                        return None;
+                    }
+                    let d2 = (live.position - eye).length_squared();
+                    (d2 <= r2).then_some((d2, idx))
+                }),
+        );
+        self.rt_nearby_scratch
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut remaining_verts = max_tris.saturating_mul(3);
-        for (_, idx) in nearby {
+        for (_, idx) in self.rt_nearby_scratch.iter().copied() {
             let verts = &self.live[idx].rt_verts;
             if verts.len() > remaining_verts {
                 let take = (remaining_verts / 3) * 3;
