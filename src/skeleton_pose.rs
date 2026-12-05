@@ -195,6 +195,10 @@ impl Pose {
     pub fn local_matrices(&self) -> &[Mat4] {
         &self.local
     }
+
+    pub fn has_cpu_composed_matrices(&self) -> bool {
+        self.skin.len() == self.local.len() && self.absolute.len() == self.local.len()
+    }
 }
 
 pub fn evaluate(
