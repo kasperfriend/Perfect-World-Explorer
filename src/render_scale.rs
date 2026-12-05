@@ -236,10 +236,24 @@ impl RenderScale {
         let fxaa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("FXAA spatial antialiasing"),
             layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &fxaa_shader, entry_point: "vs", buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &fxaa_shader, entry_point: "fs",
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview: None,
+            vertex: wgpu::VertexState {
+                module: &fxaa_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fxaa_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("resolution scale sampler"),
@@ -388,7 +402,11 @@ impl RenderScale {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(if fxaa { &self.fxaa_pipeline } else { &self.pipeline });
+            pass.set_pipeline(if fxaa {
+                &self.fxaa_pipeline
+            } else {
+                &self.pipeline
+            });
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
