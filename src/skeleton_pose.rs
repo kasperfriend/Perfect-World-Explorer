@@ -11,6 +11,26 @@ pub struct Pose {
     pub absolute: Vec<Mat4>,
     pub skin: Vec<Mat4>,
     pub model: Mat4,
+    // Retained evaluator storage: every pose of a resident rig reuses these
+    // arrays instead of allocating several bone-sized vectors each frame.
+    local: Vec<Mat4>,
+    assigned: Vec<bool>,
+    children: Vec<Vec<usize>>,
+    queue: VecDeque<usize>,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self {
+            absolute: Vec::new(),
+            skin: Vec::new(),
+            model: Mat4::IDENTITY,
+            local: Vec::new(),
+            assigned: Vec::new(),
+            children: Vec::new(),
+            queue: VecDeque::new(),
+        }
+    }
 }
 
 pub fn evaluate(
@@ -19,14 +39,28 @@ pub fn evaluate(
     seconds: f32,
     model: Mat4,
 ) -> Result<Pose, String> {
+    let mut pose = Pose::default();
+    evaluate_into(s, tracks, seconds, model, &mut pose)?;
+    Ok(pose)
+}
+
+/// Evaluate into retained storage. Callers that own a rig for many frames can
+/// keep one Pose and reuse its bone arrays, hierarchy queue and track map.
+pub fn evaluate_into(
+    s: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+) -> Result<(), String> {
     if !seconds.is_finite() || !model.is_finite() {
         return Err("nonfinite pose input".into());
     }
     // Bone flags: 0 is an ordinary deforming bone. Flag 1 is the helper-joint
     // bit — 533 bones across the shipped skeletons carry it, and they are the
-    // 3ds Max helper objects a rig leaves behind (`Box01`, `Cylinder01`,
-    // `Line01`, `02_Bip02 Footsteps`), 515 of them unparented roots. They still
-    // carry a valid local transform, so they pose exactly like any other bone.
+    // 3ds Max helper objects a rig leaves behind (Box01, Cylinder01, Line01,
+    // 02_Bip02 Footsteps), 515 of them unparented roots. They still carry a
+    // valid local transform, so they pose exactly like any other bone.
     //
     // This is measured, not assumed: not one flag-1 bone in the archive has a
     // negative-determinant local matrix (533 positive, 0 negative), and neither
@@ -42,12 +76,10 @@ pub fn evaluate(
         );
     }
     let count = s.bones.len();
-    let mut local: Vec<_> = s
-        .bones
-        .iter()
-        .map(|b| Mat4::from_cols_array(&b.relative))
-        .collect();
-    let mut assigned = vec![false; count];
+    pose.local.clear();
+    pose.local.extend(s.bones.iter().map(|bone| Mat4::from_cols_array(&bone.relative)));
+    pose.assigned.resize(count, false);
+    pose.assigned.fill(false);
     for track in tracks {
         let joint = usize::try_from(track.id)
             .ok()
@@ -57,10 +89,10 @@ pub fn evaluate(
             .ok()
             .filter(|&i| i < count)
             .ok_or("joint references an invalid child bone")?;
-        if assigned[bone] {
+        if pose.assigned[bone] {
             return Err("multiple sampled joints target one bone".into());
         }
-        assigned[bone] = true;
+        pose.assigned[bone] = true;
         let position = track
             .position
             .sample(seconds)
@@ -70,7 +102,7 @@ pub fn evaluate(
             .sample(seconds)
             .ok_or("missing/nonfinite rotation track")?;
         // Data is a complete local transform, not a delta multiplied by bind pose.
-        local[bone] =
+        pose.local[bone] =
             Mat4::from_rotation_translation(Quat::from_array(rotation), Vec3::from_array(position));
     }
     let topo = s
@@ -78,73 +110,72 @@ pub fn evaluate(
         .iter()
         .enumerate()
         .all(|(i, b)| b.parent == -1 || (b.parent >= 0 && (b.parent as usize) < i));
+    pose.model = model;
     if topo {
-        let mut absolute = local;
-        let mut skin = Vec::with_capacity(count);
+        pose.absolute.clone_from(&pose.local);
+        pose.skin.clear();
+        pose.skin.reserve(count);
         for (index, bone) in s.bones.iter().enumerate() {
             let initial = Mat4::from_cols_array(&bone.initial);
-            if !absolute[index].is_finite() || !initial.is_finite() {
+            if !pose.absolute[index].is_finite() || !initial.is_finite() {
                 return Err("nonfinite bone matrix".into());
             }
-            absolute[index] = if bone.parent < 0 {
-                model * absolute[index]
+            pose.absolute[index] = if bone.parent < 0 {
+                model * pose.absolute[index]
             } else {
-                absolute[bone.parent as usize] * absolute[index]
+                pose.absolute[bone.parent as usize] * pose.absolute[index]
             };
-            skin.push(absolute[index] * initial);
-            if !absolute[index].is_finite() || !skin[index].is_finite() {
+            pose.skin.push(pose.absolute[index] * initial);
+            if !pose.absolute[index].is_finite() || !pose.skin[index].is_finite() {
                 return Err("nonfinite composed pose".into());
             }
         }
-        return Ok(Pose {
-            absolute,
-            skin,
-            model,
-        });
+        return Ok(());
     }
-    let mut absolute = vec![Mat4::IDENTITY; count];
-    let mut skin = vec![Mat4::IDENTITY; count];
-    let mut children = vec![Vec::new(); count];
-    let mut queue = VecDeque::with_capacity(count);
+    pose.absolute.resize(count, Mat4::IDENTITY);
+    pose.absolute.fill(Mat4::IDENTITY);
+    pose.skin.resize(count, Mat4::IDENTITY);
+    pose.skin.fill(Mat4::IDENTITY);
+    pose.children.resize_with(count, Vec::new);
+    for children in &mut pose.children {
+        children.clear();
+    }
+    pose.queue.clear();
+    pose.queue.reserve(count);
     for (index, bone) in s.bones.iter().enumerate() {
         if bone.parent == -1 {
-            queue.push_back(index);
+            pose.queue.push_back(index);
         } else {
             let parent = usize::try_from(bone.parent)
                 .ok()
                 .filter(|&i| i < count && i != index)
                 .ok_or("invalid pose hierarchy")?;
-            children[parent].push(index);
+            pose.children[parent].push(index);
         }
-        if !local[index].is_finite() || !Mat4::from_cols_array(&bone.initial).is_finite() {
+        if !pose.local[index].is_finite() || !Mat4::from_cols_array(&bone.initial).is_finite() {
             return Err("nonfinite bone matrix".into());
         }
     }
     let mut visited = 0;
-    while let Some(i) = queue.pop_front() {
+    while let Some(i) = pose.queue.pop_front() {
         let parent = s.bones[i].parent;
-        absolute[i] = if parent < 0 {
-            model * local[i]
+        pose.absolute[i] = if parent < 0 {
+            model * pose.local[i]
         } else {
-            absolute[parent as usize] * local[i]
+            pose.absolute[parent as usize] * pose.local[i]
         };
-        skin[i] = absolute[i] * Mat4::from_cols_array(&s.bones[i].initial);
-        if !absolute[i].is_finite() || !skin[i].is_finite() {
+        pose.skin[i] = pose.absolute[i] * Mat4::from_cols_array(&s.bones[i].initial);
+        if !pose.absolute[i].is_finite() || !pose.skin[i].is_finite() {
             return Err("nonfinite composed pose".into());
         }
-        queue.extend(children[i].iter().copied());
+        pose.queue.extend(pose.children[i].iter().copied());
         visited += 1;
     }
     if visited != count {
         return Err("cyclic pose hierarchy".into());
     }
-    Ok(Pose {
-        absolute,
-        skin,
-        model,
-    })
+    Ok(())
 }
-
 /// Rigid mesh bone IDs address the skeleton blend array directly, including
 /// its final virtual/model slot. Unlike weighted v9 vertices they are NOT
 /// remapped through SKI bone names (retail 0x7a7158 -> 0x792969).
