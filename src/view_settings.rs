@@ -51,7 +51,7 @@ impl Antialiasing {
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
             Self::Smaa => "SMAA 1x",
-            Self::Cmaa2 => "CMAA2 (conservative) ",
+            Self::Cmaa2 => "CMAA2 (conservative)",
             Self::Dlaa => "DLAA (NVIDIA)",
             Self::Fsr3NativeAa => "FSR 3.1 Native AA",
             Self::Fsr4NativeAa => "FSR 4.1 Native AA",
