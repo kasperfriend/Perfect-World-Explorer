@@ -7860,7 +7860,7 @@ fn emit_bolts(
         let a1 = segment.start + side_start * (segment.width_start * context.scale);
         let b0 = segment.end - side_end * (segment.width_end * context.scale);
         let b1 = segment.end + side_end * (segment.width_end * context.scale);
-        let positions = [a0, a1, b1, b0].map(Vec3::to_array);
+        let positions = [a0, a1, b1, b0].map(|point| point.to_array());
         let alpha = color[3] * (segment.alpha_start + segment.alpha_end) * 0.5;
         if alpha < ALPHA_CUTOFF {
             continue;
