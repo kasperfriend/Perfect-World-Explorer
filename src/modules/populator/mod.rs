@@ -4646,8 +4646,10 @@ mod tests {
         let bind = live.asset.pose_bind(world).unwrap();
         let animated = live.asset.pose_action_at_time(0, 0.5, world).unwrap();
         assert_ne!(walk_pose_signature(&bind), walk_pose_signature(&animated));
+        let _gpu_meshes = live.pose().unwrap();
+        let cpu_pose = live.asset.meshes_from_pose(&live.pose_scratch).unwrap();
         assert_eq!(
-            walk_pose_signature(&live.pose().unwrap()),
+            walk_pose_signature(&cpu_pose),
             walk_pose_signature(&bind),
             "a generated resident follows routes without evaluating a walk pose"
         );
