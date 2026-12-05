@@ -1474,75 +1474,84 @@ impl RenderScale {
             return;
         }
         if antialiasing == crate::view_settings::Antialiasing::Cmaa2 {
-            self.ensure_aa_frame(device);
-            let scaled_view = self
-                .aa_frame
-                .as_ref()
-                .unwrap()
-                .create_view(&Default::default());
-            if upscaling == crate::UpscaleMethod::Fsr1
-                && crate::fsr1_eligible(self.input_extent, self.output_extent)
-            {
-                let size = self.output_extent;
-                let format = self.format;
-                let fsr1 = self
-                    .fsr1
-                    .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
-                fsr1.present(
-                    device,
-                    queue,
-                    &source,
-                    &scaled_view,
-                    self.input_extent,
-                    sharpness_stops,
-                );
+            let use_fsr1 = upscaling == crate::UpscaleMethod::Fsr1
+                && crate::fsr1_eligible(self.input_extent, self.output_extent);
+            let needs_scaled_input = use_fsr1 || self.input_extent != self.output_extent;
+            let scaled_view = if needs_scaled_input {
+                self.ensure_aa_frame(device);
+                let view = self
+                    .aa_frame
+                    .as_ref()
+                    .unwrap()
+                    .create_view(&Default::default());
+                if use_fsr1 {
+                    let size = self.output_extent;
+                    let format = self.format;
+                    let fsr1 = self
+                        .fsr1
+                        .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
+                    fsr1.present(
+                        device,
+                        queue,
+                        &source,
+                        &view,
+                        self.input_extent,
+                        sharpness_stops,
+                    );
+                } else {
+                    self.fsr1 = None;
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("CMAA2 scaled source"),
+                        layout: &self.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&source),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                        ],
+                    });
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("CMAA2 input scaling"),
+                        });
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("CMAA2 input scaling"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        let scaling_pipeline = if self.input_extent.0 > self.output_extent.0
+                            || self.input_extent.1 > self.output_extent.1
+                        {
+                            &self.lanczos_pipeline
+                        } else {
+                            &self.pipeline
+                        };
+                        pass.set_pipeline(scaling_pipeline);
+                        pass.set_bind_group(0, &group, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    queue.submit(Some(encoder.finish()));
+                }
+                Some(view)
             } else {
                 self.fsr1 = None;
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("CMAA2 scaled source"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&source),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                    ],
-                });
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("CMAA2 input scaling"),
-                });
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMAA2 input scaling"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &scaled_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    let scaling_pipeline = if self.input_extent.0 > self.output_extent.0
-                        || self.input_extent.1 > self.output_extent.1
-                    {
-                        &self.lanczos_pipeline
-                    } else {
-                        &self.pipeline
-                    };
-                    pass.set_pipeline(scaling_pipeline);
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                queue.submit(Some(encoder.finish()));
-            }
+                None
+            };
+            let cmaa_source = scaled_view.as_ref().unwrap_or(&source);
             if self.cmaa2.is_none() && !self.cmaa2_failed {
                 match crate::cmaa2_gpu::Cmaa2Gpu::new(device, self.format, self.output_extent) {
                     Ok(cmaa2) => self.cmaa2 = Some(cmaa2),
@@ -1555,7 +1564,7 @@ impl RenderScale {
                 }
             }
             if let Some(cmaa2) = &self.cmaa2 {
-                cmaa2.present(device, queue, &scaled_view, target);
+                cmaa2.present(device, queue, cmaa_source, target);
             } else {
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("CMAA2 initialization fallback"),
@@ -1563,7 +1572,7 @@ impl RenderScale {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&scaled_view),
+                            resource: wgpu::BindingResource::TextureView(cmaa_source),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
