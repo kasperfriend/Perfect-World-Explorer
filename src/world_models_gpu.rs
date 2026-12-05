@@ -977,7 +977,7 @@ impl World {
                 clock.tick(initial)?;
             }
         }
-        let slots = assets
+        let slots: Vec<Slot> = assets
             .instances
             .iter()
             .map(|i| Slot {
