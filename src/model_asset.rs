@@ -739,9 +739,9 @@ impl ModelAsset {
         Ok(meshes)
     }
 
-    /// Fill a retained mesh list with GPU-skinning descriptors. The vector
-    /// capacity survives pose updates, avoiding a fresh allocation per model
-    /// on every animated frame.
+    /// Fill a retained mesh list with GPU-skinning descriptors. The caller's
+    /// reused output vector is cleared first, releasing its prior palette Arcs;
+    /// the per-rig SKI palette cache can then update in place without allocation.
     pub fn gpu_meshes_from_pose_into(
         &self,
         pose: &skeleton_pose::Pose,
@@ -754,7 +754,7 @@ impl ModelAsset {
             // This also validates every v9 skin-bone name, including on skins
             // that happen to contain rigid meshes only.
             let palette =
-                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
+                skeleton_pose::cached_palette(pose, &asset.data, &self.skeleton, skin_index)?;
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
                 let rigid = data
                     .rigid_bone

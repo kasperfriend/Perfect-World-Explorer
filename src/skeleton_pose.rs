@@ -5,7 +5,7 @@
 //! Reflection flags, scale controllers and constrained joints fail explicitly.
 use crate::{animation::BoneTrack, skeleton::Skeleton, skin::Skin};
 use glam::{Mat4, Quat, Vec3};
-use std::collections::VecDeque;
+use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
 pub struct Pose {
     pub absolute: Vec<Mat4>,
@@ -17,6 +17,9 @@ pub struct Pose {
     assigned: Vec<bool>,
     children: Vec<Vec<usize>>,
     queue: VecDeque<usize>,
+    /// Per-rig SKI palettes. The World clears the previous frame's posed-mesh
+    /// descriptors before rebuilding, letting Arc::make_mut reuse each vector.
+    palette_cache: RefCell<Vec<Arc<Vec<Mat4>>>>,
 }
 
 impl Default for Pose {
@@ -29,6 +32,7 @@ impl Default for Pose {
             assigned: Vec::new(),
             children: Vec::new(),
             queue: VecDeque::new(),
+            palette_cache: RefCell::new(Vec::new()),
         }
     }
 }
@@ -204,35 +208,62 @@ pub fn rigid_matrix(pose: &Pose, bone: i32) -> Result<Mat4, String> {
     Ok(matrix)
 }
 
-/// v9 uses skin-local bone names. Earlier skins use skeleton indices.
-/// The extra model/root slot follows the palette allocation at 0x7927e9.
-pub fn palette(skin: &Skin, skeleton: &Skeleton, pose: &Pose) -> Result<Vec<Mat4>, String> {
+/// Fill a skin-specific palette from the sampled skeleton pose. The output
+/// vector is caller-owned so a resident rig can reuse its allocation per frame.
+pub fn palette_into(
+    skin: &Skin,
+    skeleton: &Skeleton,
+    pose: &Pose,
+    matrices: &mut Vec<Mat4>,
+) -> Result<(), String> {
     if pose.skin.len() != skeleton.bones.len() {
         return Err("pose/skeleton mismatch".into());
     }
-    let mut matrices = if skin.version >= 9 {
-        let mut out = Vec::with_capacity(skin.bones.len() + 1);
+    matrices.clear();
+    if skin.version >= 9 {
+        matrices.reserve(skin.bones.len() + 1);
         for (slot, name) in skin.bones.iter().enumerate() {
-            let index = if skeleton.bones.get(slot).is_some_and(|b| b.name == *name) {
+            let index = if skeleton.bones.get(slot).is_some_and(|bone| bone.name == *name) {
                 slot
             } else {
                 skeleton
                     .bones
                     .iter()
-                    .position(|b| b.name == *name)
+                    .position(|bone| bone.name == *name)
                     .ok_or_else(|| format!("skin bone not found in skeleton: {name}"))?
             };
-            out.push(pose.skin[index]);
+            matrices.push(pose.skin[index]);
         }
-        out
     } else {
-        let mut out = Vec::with_capacity(pose.skin.len() + 1);
-        out.extend_from_slice(&pose.skin);
-        out
-    };
+        matrices.reserve(pose.skin.len() + 1);
+        matrices.extend_from_slice(&pose.skin);
+    }
     matrices.push(pose.model);
+    Ok(())
+}
+
+/// Return a shared, cached palette for one SKI. In the normal world update the
+/// prior frame's PosedMesh references are dropped before this is called, so
+/// Arc::make_mut updates the retained storage without cloning or reallocating.
+pub fn cached_palette(
+    pose: &Pose,
+    skin: &Skin,
+    skeleton: &Skeleton,
+    skin_index: usize,
+) -> Result<Arc<Vec<Mat4>>, String> {
+    let mut cache = pose.palette_cache.borrow_mut();
+    cache.resize_with(skin_index + 1, || Arc::new(Vec::new()));
+    palette_into(skin, skeleton, pose, Arc::make_mut(&mut cache[skin_index]))?;
+    Ok(cache[skin_index].clone())
+}
+
+/// Allocate a standalone palette for one-shot consumers.
+pub fn palette(skin: &Skin, skeleton: &Skeleton, pose: &Pose) -> Result<Vec<Mat4>, String> {
+    let mut matrices = Vec::new();
+    palette_into(skin, skeleton, pose, &mut matrices)?;
     Ok(matrices)
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -333,6 +364,35 @@ mod tests {
         let rest = evaluate(&s, &[], 0., Mat4::from_translation(Vec3::X * 10.)).unwrap();
         assert_eq!(rest.skin[0].transform_point3(Vec3::X), Vec3::X * 11.);
     }
+    #[test]
+    fn cached_skin_palette_reuses_storage_after_warmup() {
+        let skeleton = skeleton();
+        let mut pose = Pose::default();
+        evaluate_into(&skeleton, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        let skin = Skin {
+            version: 6,
+            bones: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+        };
+        let first = cached_palette(&pose, &skin, &skeleton, 0).unwrap();
+        assert_eq!(first.len(), skeleton.bones.len() + 1);
+        drop(first);
+
+        let allocations = crate::allocation_probe::count_allocations(|| {
+            for _ in 0..256 {
+                let palette = cached_palette(&pose, &skin, &skeleton, 0).unwrap();
+                assert_eq!(palette.len(), skeleton.bones.len() + 1);
+                drop(palette);
+            }
+        });
+        assert_eq!(
+            allocations, 0,
+            "warmed cached SKI palettes must reuse storage when prior descriptors are released"
+        );
+    }
+
     #[test]
     fn rigid_indices_are_not_limited_to_weighted_vertex_bytes() {
         let mut pose = Pose::default();
