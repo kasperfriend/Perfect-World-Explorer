@@ -236,8 +236,8 @@ pub struct Draw {
     opaque_bundles: Vec<wgpu::RenderBundle>,
     /// Per-view bundles for the current opaque instance count; rebuilt only
     /// when batch membership changes, never when instance transforms move.
-    opaque_instanced_bundles: std::cell::RefCell<Option<Vec<wgpu::RenderBundle>>>,
-    opaque_instanced_count: std::cell::Cell<u32>,
+    opaque_instanced_bundles: Option<Vec<wgpu::RenderBundle>>,
+    opaque_instanced_count: u32,
     active_uniform_slot: AtomicU32,
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
@@ -582,8 +582,8 @@ impl Draw {
             pose_of,
             alpha_meshes,
             opaque_bundles,
-            opaque_instanced_bundles: std::cell::RefCell::new(None),
-            opaque_instanced_count: std::cell::Cell::new(1),
+            opaque_instanced_bundles: None,
+            opaque_instanced_count: 1,
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
             instance_count: std::cell::Cell::new(1),
             instance_cache: std::cell::RefCell::new(Vec::new()),
@@ -1056,9 +1056,12 @@ impl Draw {
         mut visible: impl FnMut((usize, usize)) -> bool,
     ) {
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
-        if self.opaque_instanced_count.get() == count {
-            let bundles = self.opaque_instanced_bundles.borrow();
-            if let Some(bundle) = bundles.as_ref().and_then(|bundles| bundles.get(slot)) {
+        if self.opaque_instanced_count == count {
+            if let Some(bundle) = self
+                .opaque_instanced_bundles
+                .as_ref()
+                .and_then(|bundles| bundles.get(slot))
+            {
                 pass.execute_bundles(std::iter::once(bundle));
                 return;
             }
@@ -1099,7 +1102,7 @@ impl Draw {
             && self.meshes.iter().any(Option::is_some)
     }
     pub fn set_instances(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         instances: &[raster::InstanceData],
@@ -1123,7 +1126,7 @@ impl Draw {
             cached.extend_from_slice(instances);
         }
         let count = instances.len() as u32;
-        if self.opaque_instanced_count.get() != count {
+        if self.opaque_instanced_count != count {
             let opaque_meshes: Vec<_> = self
                 .meshes
                 .iter()
@@ -1138,8 +1141,8 @@ impl Draw {
             let bundles = self
                 .receiver
                 .opaque_instanced_bundles(device, &opaque_meshes, count)?;
-            *self.opaque_instanced_bundles.borrow_mut() = Some(bundles);
-            self.opaque_instanced_count.set(count);
+            self.opaque_instanced_bundles = Some(bundles);
+            self.opaque_instanced_count = count;
         }
         self.instance_count.set(count);
         Ok(())
