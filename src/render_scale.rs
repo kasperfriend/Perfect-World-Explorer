@@ -1373,12 +1373,14 @@ impl RenderScale {
             if let Some(smaa) = &mut self.smaa {
                 smaa.resize(device, self.output_extent);
             }
-            if let Some(cmaa2) = &mut self.cmaa2 {
-                if let Err(error) = cmaa2.resize(device, self.output_extent) {
-                    eprintln!("CMAA2 could not resize; using the normal presentation filter: {error}");
-                    self.cmaa2 = None;
-                    self.cmaa2_failed = true;
-                }
+            let cmaa2_resize_error = self
+                .cmaa2
+                .as_mut()
+                .and_then(|cmaa2| cmaa2.resize(device, self.output_extent).err());
+            if let Some(error) = cmaa2_resize_error {
+                eprintln!("CMAA2 could not resize; using the normal presentation filter: {error}");
+                self.cmaa2 = None;
+                self.cmaa2_failed = true;
             }
         }
     }
