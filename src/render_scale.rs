@@ -507,6 +507,9 @@ pub struct RenderScale {
     /// Lazily built FSR 1 spatial upscaler; only used while
     /// `upscaling == Fsr1` and both axes are inside EASU's supported range.
     fsr1: Option<crate::fsr1_gpu::Fsr1Gpu>,
+    /// Lazily allocated reference SMAA pass chain and lookup textures.
+    smaa: Option<crate::smaa_gpu::SmaaGpu>,
+    smaa_failed: bool,
     input_extent: (u32, u32),
     output_extent: (u32, u32),
 }
@@ -870,6 +873,8 @@ impl RenderScale {
             taa_frame_index: 0,
             layout,
             fsr1: None,
+            smaa: None,
+            smaa_failed: false,
             input_extent: (w, h),
             output_extent: (output_w, output_h),
         }
@@ -888,6 +893,8 @@ impl RenderScale {
     pub fn release_frame(&mut self) {
         self.frame = None;
         self.fsr1 = None;
+        self.smaa = None;
+        self.smaa_failed = false;
         self.aa_frame = None;
         self.mlaa_edges = None;
         self.aa_extent = (0, 0);
@@ -1287,6 +1294,9 @@ impl RenderScale {
             if let Some(fsr1) = &mut self.fsr1 {
                 fsr1.resize(device, self.output_extent);
             }
+            if let Some(smaa) = &mut self.smaa {
+                smaa.resize(device, self.output_extent);
+            }
         }
     }
 
@@ -1373,6 +1383,126 @@ impl RenderScale {
                 pass.draw(0..3, 0..1);
             }
             queue.submit(Some(encoder.finish()));
+            return;
+        }
+        if antialiasing == crate::view_settings::Antialiasing::Smaa {
+            self.ensure_aa_frame(device);
+            let scaled_view = self
+                .aa_frame
+                .as_ref()
+                .unwrap()
+                .create_view(&Default::default());
+            if upscaling == crate::UpscaleMethod::Fsr1
+                && crate::fsr1_eligible(self.input_extent, self.output_extent)
+            {
+                let size = self.output_extent;
+                let format = self.format;
+                let fsr1 = self
+                    .fsr1
+                    .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
+                fsr1.present(
+                    device,
+                    queue,
+                    &source,
+                    &scaled_view,
+                    self.input_extent,
+                    sharpness_stops,
+                );
+            } else {
+                self.fsr1 = None;
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("SMAA scaled source"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&source),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("SMAA input scaling"),
+                });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("SMAA input scaling"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &scaled_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+            if self.smaa.is_none() && !self.smaa_failed {
+                match crate::smaa_gpu::SmaaGpu::new(
+                    device,
+                    queue,
+                    self.format,
+                    self.output_extent,
+                ) {
+                    Ok(smaa) => self.smaa = Some(smaa),
+                    Err(error) => {
+                        eprintln!("SMAA could not initialize; using the normal presentation filter: {error}");
+                        self.smaa_failed = true;
+                    }
+                }
+            }
+            if let Some(smaa) = &self.smaa {
+                smaa.present(device, queue, &scaled_view, target);
+            } else {
+                let fallback = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("SMAA initialization fallback"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&scaled_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("SMAA fallback presentation"),
+                });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("SMAA fallback presentation"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &fallback, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
             return;
         }
         if antialiasing == crate::view_settings::Antialiasing::Mlaa {
