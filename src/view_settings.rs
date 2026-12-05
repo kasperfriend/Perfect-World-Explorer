@@ -112,11 +112,22 @@ impl Antialiasing {
     }
 
     pub fn is_supersampling(self) -> bool {
-        matches!(self, Self::Ssaa1_25x | Self::Ssaa1_5x | Self::Ssaa2x | Self::Ssaa3x | Self::Ssaa4x)
+        matches!(
+            self,
+            Self::Ssaa1_25x | Self::Ssaa1_5x | Self::Ssaa2x | Self::Ssaa3x | Self::Ssaa4x
+        )
     }
 
     pub fn is_fixed_scale(self) -> bool {
-        matches!(self, Self::Taa | Self::Ssaa1_25x | Self::Ssaa1_5x | Self::Ssaa2x | Self::Ssaa3x | Self::Ssaa4x)
+        matches!(
+            self,
+            Self::Taa
+                | Self::Ssaa1_25x
+                | Self::Ssaa1_5x
+                | Self::Ssaa2x
+                | Self::Ssaa3x
+                | Self::Ssaa4x
+        )
     }
 }
 
