@@ -3160,6 +3160,8 @@ struct Renderer {
     water_start: u32,
     water_batches: Vec<WaterBatch>,
     visible_water_batches: Vec<WaterBatch>,
+    /// Reused union of main and active reflected view frusta for model pose culling.
+    pose_visibility_frusta: Vec<[[f32; 4]; 6]>,
     started: Instant,
     wind_last: Instant,
     /// Snapshot computed once by `render()`; secondary views reuse it.
@@ -4189,6 +4191,7 @@ impl Renderer {
             water_start: m.water_start,
             water_batches: m.water_batches,
             visible_water_batches: Vec::new(),
+            pose_visibility_frusta: Vec::with_capacity(17),
             started: Instant::now(),
             frame: FrameSnapshot::default(),
             frame_budget: FrameBudget::default(),
@@ -5093,10 +5096,9 @@ impl Renderer {
             let delta = if advance { camera.logic_delta_ms } else { 0 };
             let frame = receiving_model_frame(uniform, camera, light);
             models.set_frustum(Some(*frustum));
-            // Only the main view consumes model geometry in this configuration.
-            // Water mirrors/refraction can see off-main-frustum objects, so keep
-            // full pose evaluation whenever either secondary view is active.
-            models.set_pose_culling(!camera.water_reflections && camera.underwater_depth <= 0.);
+            // The advancing main view has supplied the union of every active
+            // mirror/refraction frustum. Hook parents remain exempt in World.
+            models.set_pose_culling(true);
             models.set_keep_unbounded(crate::objects::unbounded_textures());
             models.update_pass_gpu(
                 &self.device,
@@ -7309,6 +7311,27 @@ impl Renderer {
                 .cloned(),
         );
         let has_visible_complex_water = visible.iter().any(|b| !b.simple);
+
+        // Build the complete pose-visibility set before the advancing model
+        // update. Reflection views use the same mirror transform as the actual
+        // passes below; refraction uses the main projection. This permits safe
+        // off-view pose deferral without posing the entire world on water frames.
+        self.pose_visibility_frusta.clear();
+        self.pose_visibility_frusta.push(frustum);
+        if camera.water_reflections && !rt_water_reflections {
+            for batch in visible.iter().filter(|batch| !batch.simple) {
+                let flip = Mat4::from_translation(Vec3::new(0., 2. * batch.height, 0.))
+                    * Mat4::from_scale(Vec3::new(1., -1., 1.));
+                self.pose_visibility_frusta.push(
+                    crate::world_objects::frustum_planes_from_matrix(
+                        (matrix * flip).to_cols_array(),
+                    ),
+                );
+            }
+        }
+        if let Some(models) = &mut self.models {
+            models.set_pose_visibility_frusta(&self.pose_visibility_frusta);
+        }
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
         // above the plane). No water plane on screen, no reader.

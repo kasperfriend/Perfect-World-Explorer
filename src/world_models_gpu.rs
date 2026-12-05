@@ -256,6 +256,18 @@ mod draw_visibility_cache_tests {
     }
 
     #[test]
+    fn pose_visibility_uses_the_union_of_active_views() {
+        let visible = [[0.0, 0.0, 0.0, 1.0]; 6];
+        let rejected = [[0.0, 0.0, 0.0, -1000.0]; 6];
+        let center = [12.0, 5.0, -8.0];
+
+        assert!(sphere_visible_in_any_frustum(&[rejected, visible], None, center, 128.0));
+        assert!(!sphere_visible_in_any_frustum(&[rejected], None, center, 128.0));
+        assert!(sphere_visible_in_any_frustum(&[], None, center, 128.0));
+        assert!(sphere_visible_in_any_frustum(&[], Some(visible), center, 128.0));
+    }
+
+    #[test]
     fn pose_workers_are_bounded_by_batch_size_and_cached_parallelism() {
         assert_eq!(pose_worker_count_for(0, 16), 1);
         assert_eq!(pose_worker_count_for(127, 16), 1);
@@ -346,6 +358,8 @@ struct CachedPointLight {
 
 struct Slot {
     draw: Option<Draw>,
+    /// Previous fixed-step playhead state, retained for display interpolation.
+    previous_playback_sample: Option<(usize, u64)>,
     /// Changes when an alpha-bound-bearing Draw is installed or replaced.
     draw_generation: u64,
     failed: bool,
@@ -366,9 +380,6 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
-    /// Last main-view frustum revision used for this slot's pose-culling result.
-    pose_frustum_revision: u64,
-    pose_in_frustum: bool,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -786,6 +797,9 @@ pub struct World {
     alpha: Vec<model_queue::AlphaCandidate>,
     reported: Vec<String>,
     frustum: Option<[[f32; 4]; 6]>,
+    /// Conservative union of views that consume this frame's pose: main plus
+    /// every visible reflected view. Refraction shares the main frustum.
+    pose_visibility_frusta: Vec<[[f32; 4]; 6]>,
     /// Incremented once when the normalized main-view frustum changes.
     frustum_revision: u64,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
@@ -814,9 +828,11 @@ pub struct World {
     alpha_cached_eye: Option<[u32; 3]>,
     alpha_cached_invisible: usize,
     alpha_cached_unready: usize,
-    /// Pose culling is safe only when the main view is the only model view this
-    /// frame; mirrors/refraction may see objects outside its frustum.
+    /// Defer pose work only when the conservative sphere misses every supplied
+    /// main/reflection/refraction view. Hook parents remain exempt.
     pose_culling: bool,
+    /// Fixed 125-Hz model simulation; poses are sampled at display rate.
+    simulation_clock: crate::model_playback::FixedStepClock,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -920,6 +936,7 @@ impl World {
             .iter()
             .map(|i| Slot {
                 draw: None,
+                previous_playback_sample: None,
                 draw_generation: 0,
                 failed: false,
                 transform: crate::world_models::transform(&i.placement),
@@ -933,8 +950,6 @@ impl World {
                 light_cache_night: 0,
                 light_cache_position: [0; 3],
                 light_cache: None,
-                pose_frustum_revision: 0,
-                pose_in_frustum: false,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -978,6 +993,7 @@ impl World {
             alpha: Vec::new(),
             reported: Vec::new(),
             frustum: None,
+            pose_visibility_frusta: Vec::with_capacity(17),
             frustum_revision: 0,
             draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
             current_draw_indices: Vec::new(),
@@ -997,6 +1013,7 @@ impl World {
             alpha_cached_invisible: 0,
             alpha_cached_unready: 0,
             pose_culling: true,
+            simulation_clock: crate::model_playback::FixedStepClock::default(),
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -1029,8 +1046,20 @@ impl World {
         }
     }
 
-    /// Defer off-frustum pose work. A secondary view evaluates a deferred pose
-    /// on demand when its own cached candidate list actually needs that model.
+    /// Supply the union of views that may consume this frame's pose. The caller
+    /// sends main + visible mirrors before the advancing main pass; refraction
+    /// shares the main projection. Retained capacity avoids steady-frame growth.
+    pub fn set_pose_visibility_frusta(&mut self, frusta: &[[[f32; 4]; 6]]) {
+        self.pose_visibility_frusta.clear();
+        self.pose_visibility_frusta.extend(
+            frusta
+                .iter()
+                .copied()
+                .map(normalize_frustum_planes),
+        );
+    }
+
+    /// Defer pose work only when a model is outside every active view.
     pub fn set_pose_culling(&mut self, enabled: bool) {
         self.pose_culling = enabled;
     }
@@ -2006,9 +2035,11 @@ impl World {
     /// the current view. Main-only frames can defer off-frustum skinning; hook
     /// parents and secondary-view frames retain full pose evaluation.
     fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
+        let fixed_steps = self.simulation_clock.advance(delta_ms);
+        let interpolation = self.simulation_clock.alpha();
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
-        let frustum_revision = self.frustum_revision;
+        let pose_frusta = &self.pose_visibility_frusta;
         // Hook-attached effects need their parent bone matrices even when the
         // parent is outside the camera view. In worlds without such attachments,
         // defer expensive skinning/mesh generation for off-frustum models while
@@ -2046,17 +2077,19 @@ impl World {
                             }
                             let asset = &assets[instance.asset];
                             let sample = match instance.playback.as_mut() {
-                                Ok(clock) => {
-                                    if delta_ms != 0 {
-                                        if let Err(e) = clock.tick(delta_ms) {
-                                            playback_errors += 1;
-                                            slot.pose_stale = false;
-                                            slot.posed = Some(Err(e));
-                                            continue;
-                                        }
+                                Ok(clock) => match clock.advance_fixed_interpolated(
+                                    &mut slot.previous_playback_sample,
+                                    fixed_steps,
+                                    interpolation,
+                                ) {
+                                    Ok(sample) => sample,
+                                    Err(e) => {
+                                        playback_errors += 1;
+                                        slot.pose_stale = false;
+                                        slot.posed = Some(Err(e));
+                                        continue;
                                     }
-                                    clock.sample()
-                                }
+                                },
                                 Err(e) => {
                                     playback_errors += 1;
                                     slot.pose_stale = false;
@@ -2064,22 +2097,16 @@ impl World {
                                     continue;
                                 }
                             };
-                            if defer_offscreen_poses {
-                                let outside_view = frustum.is_some_and(|planes| {
-                                    if slot.pose_frustum_revision != frustum_revision {
-                                        slot.pose_frustum_revision = frustum_revision;
-                                        slot.pose_in_frustum = sphere_in_frustum(
-                                            &planes,
-                                            instance.placement.position,
-                                            128.0,
-                                        );
-                                    }
-                                    !slot.pose_in_frustum
-                                });
-                                if outside_view {
-                                    slot.pose_stale = true;
-                                    continue;
-                                }
+                            if defer_offscreen_poses
+                                && !sphere_visible_in_any_frustum(
+                                    pose_frusta,
+                                    frustum,
+                                    instance.placement.position,
+                                    128.0,
+                                )
+                            {
+                                slot.pose_stale = true;
+                                continue;
                             }
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
@@ -2148,17 +2175,19 @@ impl World {
             }
             let asset = &self.assets.assets[instance.asset];
             let sample = match instance.playback.as_mut() {
-                Ok(clock) => {
-                    if delta_ms != 0 {
-                        if let Err(e) = clock.tick(delta_ms) {
-                            playback_errors += 1;
-                            slot.pose_stale = false;
-                            slot.posed = Some(Err(e));
-                            continue;
-                        }
+                Ok(clock) => match clock.advance_fixed_interpolated(
+                    &mut slot.previous_playback_sample,
+                    fixed_steps,
+                    interpolation,
+                ) {
+                    Ok(sample) => sample,
+                    Err(e) => {
+                        playback_errors += 1;
+                        slot.pose_stale = false;
+                        slot.posed = Some(Err(e));
+                        continue;
                     }
-                    clock.sample()
-                }
+                },
                 Err(e) => {
                     playback_errors += 1;
                     slot.pose_stale = false;
@@ -2166,19 +2195,16 @@ impl World {
                     continue;
                 }
             };
-            if defer_offscreen_poses {
-                let outside_view = frustum.is_some_and(|planes| {
-                    if slot.pose_frustum_revision != frustum_revision {
-                        slot.pose_frustum_revision = frustum_revision;
-                        slot.pose_in_frustum =
-                            sphere_in_frustum(&planes, instance.placement.position, 128.0);
-                    }
-                    !slot.pose_in_frustum
-                });
-                if outside_view {
-                    slot.pose_stale = true;
-                    continue;
-                }
+            if defer_offscreen_poses
+                && !sphere_visible_in_any_frustum(
+                    pose_frusta,
+                    frustum,
+                    instance.placement.position,
+                    128.0,
+                )
+            {
+                slot.pose_stale = true;
+                continue;
             }
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
@@ -2944,6 +2970,22 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
         }
     }
     true
+}
+
+/// A pose may be deferred only when every active view rejects its conservative
+/// sphere. An empty supplied union falls back to the current pass's frustum.
+fn sphere_visible_in_any_frustum(
+    frusta: &[[[f32; 4]; 6]],
+    fallback: Option<[[f32; 4]; 6]>,
+    center: [f32; 3],
+    radius: f32,
+) -> bool {
+    if frusta.is_empty() {
+        return fallback.map_or(true, |planes| sphere_in_frustum(&planes, center, radius));
+    }
+    frusta
+        .iter()
+        .any(|planes| sphere_in_frustum(planes, center, radius))
 }
 
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
