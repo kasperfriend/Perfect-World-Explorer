@@ -23,8 +23,8 @@ the selected one.
 | Anisotropic filtering: 1x–16x | **Implemented** | One persisted setting drives terrain colour, far-tree, ordinary world-model, Walker and Populator model samplers. The selected level is applied when samplers are created; restart after changing it. |
 
 Resolution scale above 100% is supersampling (SSAA): the fixed presets provide
-1.25x, 1.5x, 2x, 3x and 4x total samples per output pixel, with 112%, 123%,
-141%, 173% and 200% render scale per axis. It remains independent of
+1.1x, 1.2x, 1.25x, 1.5x, 2x, 3x and 4x total samples per output pixel, with
+105%, 110%, 112%, 123%, 141%, 173% and 200% render scale per axis. It remains independent of
 the FXAA/MLAA/TAA selector when no temporal provider is active. FXAA is the cheaper
 single-pass option; MLAA is a lightweight two-pass morphological filter; SMAA 1x
 uses the reference three-pass edge/weight/neighborhood algorithm and is the
