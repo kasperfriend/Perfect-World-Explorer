@@ -18,6 +18,7 @@ the selected one.
 | Antialiasing: FSR 4.1 Native AA | **Implemented** | FSR 4 temporal native-resolution antialiasing (1.0×); selects the FSR 4 provider's Native AA quality mode and requires its supported runtime/backend. |
 | Antialiasing: XeSS Native AA | **Implemented** | Intel XeSS native-resolution temporal antialiasing (1.0×); selects the XeSS AA quality mode and requires a supported XeSS runtime/device. |
 | Antialiasing: TAA | **Implemented** | Native-resolution 8-phase Halton jitter with reversed-Z depth reprojection, the renderer's object-motion/coverage attachments, history-depth rejection at disocclusions, and 3×3 neighborhood-clamped history. History resets on camera cuts/resizes and is not layered over vendor temporal reconstruction. |
+| Antialiasing: TAAU | **Implemented, runtime-unverified** | Temporal upscaling to the native output extent using the same 8-phase jitter, reversed-Z camera reprojection, object-motion/coverage attachments, disocclusion rejection and neighborhood-clamped history. Scene colour/depth/motion are sampled at the selected 10%–100% render scale; colour and depth history are accumulated at display resolution. History resets on camera cuts and either render/output extent changes. |
 | Antialiasing: SSAA 1.1x / 1.2x / 1.25x / 1.5x / 2x / 3x / 4x | **Implemented** | Renders the world at 104.9% / 109.5% / 111.8% / 122.5% / 141.4% / 173.2% / 200% per axis (1.1x–4x total samples), then resolves with a footprint-scaled Lanczos-2 low-pass filter. Presets are enabled only with Upscaling Off and override the Resolution scale slider, giving finer quality/performance steps. |
 | Anisotropic filtering: 1x–16x | **Implemented** | One persisted setting drives terrain colour, far-tree, ordinary world-model, Walker and Populator model samplers. The selected level is applied when samplers are created; restart after changing it. |
 
@@ -27,7 +28,10 @@ Resolution scale above 100% is supersampling (SSAA): the fixed presets provide
 the FXAA/MLAA/TAA selector when no temporal provider is active. FXAA is the cheaper
 single-pass option; MLAA is a lightweight two-pass morphological filter; SMAA 1x
 uses the reference three-pass edge/weight/neighborhood algorithm and is the
-higher-quality spatial choice. SMAA is not stacked on temporal DLSS, FSR 2/3/4,
+higher-quality spatial choice. TAAU is the temporal option when a lower scene
+render resolution is needed: it reconstructs directly into display-resolution
+history rather than applying a one-frame bilinear enlargement. It requires
+Upscaling Off and uses the Resolution scale control up to 100%. SMAA is not stacked on temporal DLSS, FSR 2/3/4,
 or XeSS reconstruction.
 
 ## Upscaling
