@@ -865,7 +865,7 @@ impl RenderScale {
     /// Apply an 8-phase Halton jitter to the main world view for standalone TAA.
     /// The sequence advances only after the matching history resolve is submitted.
     pub fn taa_jittered_matrix(&mut self, matrix: glam::Mat4, reset: bool) -> glam::Mat4 {
-        if reset {
+        if reset || self.taa_extent != self.input_extent {
             self.reset_taa_history();
         }
         let sample = self.taa_frame_index % 8 + 1;
