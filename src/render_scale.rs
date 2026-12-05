@@ -1130,6 +1130,7 @@ impl RenderScale {
         if self.aa_extent != self.output_extent || self.aa_frame.is_none() {
             let (w, h) = self.output_extent;
             self.aa_frame = Some(target_texture(device, self.format, w, h));
+            self.mlaa_edges = None;
             self.aa_extent = self.output_extent;
         }
     }
