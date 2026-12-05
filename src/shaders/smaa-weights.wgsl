@@ -355,7 +355,7 @@ fn smaaDetectVerticalCornerPattern(
   factor.y -= rounding.x * smaaSampleLevelZeroOffset(edgesTex, edgesSampler, texelSize, texCoord.xy, vec2f(-2.0, 0.0)).g;
   factor.y -= rounding.y * smaaSampleLevelZeroOffset(edgesTex, edgesSampler, texelSize, texCoord.zw, vec2f(-2.0, 1.0)).g;
 
-  return weights * saturate(factor);
+  return weights * clamp(factor, vec2f(0.0), vec2f(1.0));
 }
 
 // Subsample indices are zero for SMAA 1x, see @SUBSAMPLE_INDICES in SMAA.hlsl
