@@ -3,7 +3,7 @@
 //! fog, clipping and sampler inputs; this does not schedule ECM actions/effects.
 //! Uses an encoded UNORM attachment so SRCALPHA blending happens in the client's
 //! encoded space. An sRGB scene must expose a compatible non-sRGB attachment view.
-use std::{cell::RefCell, sync::Mutex};
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
 /// Main, reflection and refraction can each retain their own material constants.
@@ -206,7 +206,7 @@ struct SkinBuffers {
     rigid: bool,
     /// Reused matrix-layout conversion storage; skinning no longer allocates
     /// two temporary palette Vecs every time a model is posed.
-    palette_scratch: RefCell<Vec<[[f32; 4]; 4]>>,
+    palette_scratch: Mutex<Vec<[[f32; 4]; 4]>>,
 }
 fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
     vertices
@@ -396,7 +396,7 @@ impl Mesh {
                 bind,
                 palette_count: palette.len(),
                 rigid,
-                palette_scratch: RefCell::new(palette_arrays),
+                palette_scratch: Mutex::new(palette_arrays),
             }),
         })
     }
@@ -976,7 +976,10 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let mut matrix_arrays = skin.palette_scratch.borrow_mut();
+        let mut matrix_arrays = skin
+            .palette_scratch
+            .lock()
+            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
         fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
@@ -1019,7 +1022,10 @@ impl Receiver {
         if !fog.is_finite() || pose.rigid.is_some() != skin.rigid {
             return Err("GPU model skin pose changed type or has nonfinite fog".into());
         }
-        let mut matrix_arrays = skin.palette_scratch.borrow_mut();
+        let mut matrix_arrays = skin
+            .palette_scratch
+            .lock()
+            .map_err(|_| "GPU skin palette scratch lock poisoned".to_string())?;
         fill_skin_palette_scratch(pose, skin.palette_count, &mut matrix_arrays)?;
         let params = SkinParams {
             vertex_count: mesh.vertices as u32,
