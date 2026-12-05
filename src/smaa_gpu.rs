@@ -357,6 +357,7 @@ impl SmaaGpu {
     pub fn present(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
@@ -470,6 +471,7 @@ impl SmaaGpu {
 #[cfg(test)]
 mod tests {
     use super::{decode_base64, AREA_B64, BLEND_SHADER, EDGE_SHADER, SEARCH_B64, WEIGHT_SHADER};
+    use image::GenericImageView;
 
     #[test]
     fn reference_shaders_parse_and_validate() {
