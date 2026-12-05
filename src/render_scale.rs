@@ -978,7 +978,7 @@ impl RenderScale {
                 Some(taa_depth_texture(device, w, h)),
                 Some(taa_depth_texture(device, w, h)),
             ];
-            self.taa_extent = self.input_extent;
+            self.taa_extent = self.output_extent;
             self.taa_history_index = 0;
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
