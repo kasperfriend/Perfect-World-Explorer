@@ -172,6 +172,8 @@ struct HookBinding {
     instance: usize,
     /// `HookName` plus the authored hook-local transform.
     record: model_attachment::Attachment,
+    /// Resolved once at installation; avoids scanning hook names every frame.
+    hook_index: usize,
     /// Authored hook-local matrix, resolved once at install time.
     local: glam::Mat4,
 }
@@ -1437,6 +1439,27 @@ impl World {
                     },
                     None => glam::Mat4::IDENTITY,
                 };
+                let hook_index = match &record {
+                    Some(record) => match asset
+                        .skeleton
+                        .hooks
+                        .iter()
+                        .position(|hook| hook.name == record.hook)
+                    {
+                        Some(index) => Some(index),
+                        None => {
+                            self.counters
+                                .model_event_attachment_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.reported.push(format!(
+                                "{described}: model has no hook named {:?}",
+                                record.hook
+                            ));
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let start_ms = match event_milliseconds(event, "StartTime") {
                     Ok(value) => value.max(0.),
                     Err(error) => {
@@ -1492,11 +1515,15 @@ impl World {
                     attenuation: false,
                     active: false,
                     fade: 1.,
-                    hook: record.map(|record| HookBinding {
-                        instance: index,
-                        record,
-                        local,
-                    }),
+                    hook: match (record, hook_index) {
+                        (Some(record), Some(hook_index)) => Some(HookBinding {
+                            instance: index,
+                            record,
+                            hook_index,
+                            local,
+                        }),
+                        _ => None,
+                    },
                 });
                 self.producer_activation_key = None;
                 installed += 1;
@@ -2417,7 +2444,7 @@ impl World {
                     .assets
                     .get(parent.asset)
                     .ok_or_else(|| "parent asset is gone".to_string())?;
-                let hook = asset.hook_matrix(&posed.pose, &binding.record.hook)?;
+                let hook = asset.hook_matrix_at(&posed.pose, binding.hook_index)?;
                 let composed = model_attachment::world(hook, binding.local)?;
                 Ok(Some(composed.to_cols_array()))
             })();

@@ -152,6 +152,27 @@ pub fn hook_matrix(
         .iter()
         .find(|h| h.name == name)
         .ok_or_else(|| format!("model has no hook named {name:?}"))?;
+    hook_world_matrix(hook, pose)
+}
+
+/// World matrix of a hook whose stable skeleton index was resolved at install time.
+pub fn hook_matrix_at(
+    skeleton: &skeleton::Skeleton,
+    pose: &skeleton_pose::Pose,
+    index: usize,
+) -> Result<Mat4, String> {
+    let hook = skeleton
+        .hooks
+        .get(index)
+        .ok_or_else(|| format!("model hook index {index} is out of range"))?;
+    hook_world_matrix(hook, pose)
+}
+
+fn hook_world_matrix(
+    hook: &skeleton::Hook,
+    pose: &skeleton_pose::Pose,
+) -> Result<Mat4, String> {
+    let name = hook.name.as_str();
     let local = Mat4::from_cols_array(&hook.matrix);
     if !local.is_finite() {
         return Err(format!("hook {name:?} has a non-finite matrix"));
@@ -725,6 +746,14 @@ impl ModelAsset {
     pub fn hook_matrix(&self, pose: &skeleton_pose::Pose, name: &str) -> Result<Mat4, String> {
         hook_matrix(&self.skeleton, pose, name)
     }
+    /// World matrix of a hook using its previously resolved skeleton index.
+    pub fn hook_matrix_at(
+        &self,
+        pose: &skeleton_pose::Pose,
+        index: usize,
+    ) -> Result<Mat4, String> {
+        hook_matrix_at(&self.skeleton, pose, index)
+    }
     /// Build lightweight per-mesh pose records for the production renderer.
     /// Bone and hook evaluation remains CPU-side, but all weighted and rigid
     /// vertex deformation is dispatched on the GPU. The zeroed vertex records
@@ -942,6 +971,16 @@ mod tests {
         ];
         pose.model = Mat4::from_translation(glam::Vec3::new(5., 0., 0.));
         pose
+    }
+
+    #[test]
+    fn indexed_hook_lookup_matches_name_lookup_and_rejects_invalid_indices() {
+        let s = hook_file();
+        let pose = hook_pose();
+        assert_eq!(hook_matrix(&s, &pose, "weapon").unwrap(), hook_matrix_at(&s, &pose, 0).unwrap());
+        assert_eq!(hook_matrix(&s, &pose, "root").unwrap(), hook_matrix_at(&s, &pose, 1).unwrap());
+        let error = hook_matrix_at(&s, &pose, 8).unwrap_err();
+        assert!(error.contains("index 8"), "{error}");
     }
 
     #[test]
