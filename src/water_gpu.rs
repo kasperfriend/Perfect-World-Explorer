@@ -676,122 +676,36 @@ impl WaterGpu {
                     std::sync::Arc::clone(&shared.edge_clear),
                 )
             } else {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("experimental water"),
-                source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("water pipeline layout"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
-            });
-            const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
-            let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("water shading"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "water_vs",
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &ATTR,
-                    }],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "water_fs",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-            });
-            let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("water background"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: "blit_vs",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: "blit_fs",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview: None,
-            });
-            // The water edge alpha layout/pipelines are format-independent.
-            let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
-                &wgpu::BindGroupLayoutDescriptor {
-                    label: Some("water edge layout"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    }],
-                },
-            ));
-            let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("client water edge shader"),
-                source: wgpu::ShaderSource::Wgsl(EDGE_SHADER.into()),
-            });
-            let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("water edge pipeline layout"),
-                bind_group_layouts: &[&edge_layout],
-                push_constant_ranges: &[],
-            });
-            let make_edge = |stride, entry| {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("experimental water"),
+                    source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
+                });
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("water pipeline layout"),
+                    bind_group_layouts: &[&layout],
+                    push_constant_ranges: &[],
+                });
+                const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
+                let water_pipeline =
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("terrain water edge alpha"),
-                    layout: Some(&edge_pl),
+                    label: Some("water shading"),
+                    layout: Some(&pl),
                     vertex: wgpu::VertexState {
-                        module: &edge_shader,
-                        entry_point: entry,
+                        module: &shader,
+                        entry_point: "water_vs",
                         buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: stride,
+                            array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x3,
-                                offset: 0,
-                                shader_location: 0,
-                            }],
+                            attributes: &ATTR,
                         }],
                     },
                     fragment: Some(wgpu::FragmentState {
-                        module: &edge_shader,
-                        entry_point: "fs",
+                        module: &shader,
+                        entry_point: "water_fs",
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,
-                            write_mask: wgpu::ColorWrites::ALPHA,
+                            write_mask: wgpu::ColorWrites::ALL,
                         })],
                     }),
                     primitive: wgpu::PrimitiveState {
@@ -800,53 +714,142 @@ impl WaterGpu {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
+                        depth_write_enabled: true,
                         depth_compare: wgpu::CompareFunction::GreaterEqual,
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
                     multiview: None,
-                })
-            };
-            let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
-            let edge_far = make_edge(16, "far_vs");
-            let edge_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("neutral water edge alpha clear"),
-                layout: Some(&edge_pl),
-                vertex: wgpu::VertexState {
-                    module: &edge_shader,
-                    entry_point: "clear_vs",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &edge_shader,
-                    entry_point: "clear_fs",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALPHA,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::Always,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-            });
-            (
-                std::sync::Arc::new(water_pipeline),
-                std::sync::Arc::new(blit_pipeline),
-                edge_layout,
-                std::sync::Arc::new(edge_near),
-                std::sync::Arc::new(edge_far),
-                std::sync::Arc::new(edge_clear),
-            )
+                });
+                let blit_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("water background"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: "blit_vs",
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: "blit_fs",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview: None,
+                });
+                // The water edge alpha layout/pipelines are format-independent.
+                let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("water edge layout"),
+                        entries: &[wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        }],
+                    },
+                ));
+                let edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("client water edge shader"),
+                    source: wgpu::ShaderSource::Wgsl(EDGE_SHADER.into()),
+                });
+                let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("water edge pipeline layout"),
+                    bind_group_layouts: &[&edge_layout],
+                    push_constant_ranges: &[],
+                });
+                let make_edge = |stride, entry| {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("terrain water edge alpha"),
+                        layout: Some(&edge_pl),
+                        vertex: wgpu::VertexState {
+                            module: &edge_shader,
+                            entry_point: entry,
+                            buffers: &[wgpu::VertexBufferLayout {
+                                array_stride: stride,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes: &[wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 0,
+                                    shader_location: 0,
+                                }],
+                            }],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &edge_shader,
+                            entry_point: "fs",
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALPHA,
+                            })],
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            cull_mode: None,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: false,
+                            depth_compare: wgpu::CompareFunction::GreaterEqual,
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: Default::default(),
+                        multiview: None,
+                    })
+                };
+                let edge_near =
+                make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
+                let edge_far = make_edge(16, "far_vs");
+                let edge_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("neutral water edge alpha clear"),
+                    layout: Some(&edge_pl),
+                    vertex: wgpu::VertexState {
+                        module: &edge_shader,
+                        entry_point: "clear_vs",
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &edge_shader,
+                        entry_point: "clear_fs",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALPHA,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: false,
+                        depth_compare: wgpu::CompareFunction::Always,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview: None,
+                });
+                (
+                    std::sync::Arc::new(water_pipeline),
+                    std::sync::Arc::new(blit_pipeline),
+                    edge_layout,
+                    std::sync::Arc::new(edge_near),
+                    std::sync::Arc::new(edge_far),
+                    std::sync::Arc::new(edge_clear),
+                )
         };
         // Edge uniforms/bind groups are map-specific even though the binding
         // layout and pipelines are shared at device lifetime.
