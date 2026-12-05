@@ -388,11 +388,12 @@ impl Mesh {
     fn new_skinned(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
+        pose_layout: &wgpu::BindGroupLayout,
         source: &crate::skin::Mesh,
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Self, String> {
-        let palette = create_skin_palette_buffer(device, layout, pose)?;
+        let palette = create_skin_palette_buffer(device, pose_layout, pose)?;
         Self::new_skinned_with_palette(device, layout, source, indices, pose, palette)
     }
 
@@ -1006,6 +1007,16 @@ impl Receiver {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1023,11 +1034,63 @@ impl Receiver {
             module: &skin_shader,
             entry_point: "skin",
         });
+        let pose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GPU skeleton hierarchy evaluation layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let pose_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GPU skeleton hierarchy evaluator"),
+            source: wgpu::ShaderSource::Wgsl(POSE_WGSL.into()),
+        });
+        let pose_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("GPU skeleton hierarchy pipeline layout"),
+            bind_group_layouts: &[&pose_layout],
+            push_constant_ranges: &[],
+        });
+        let pose_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("GPU skeleton hierarchy compute pipeline"),
+            layout: Some(&pose_pipeline_layout),
+            module: &pose_shader,
+            entry_point: "pose",
+        });
         Ok(Self {
             pipeline,
             layout,
             skin_layout,
             skin_pipeline,
+            pose_layout,
+            pose_pipeline,
             format,
             depth_format: depth.map(|(format, _)| format),
         })
@@ -1155,7 +1218,7 @@ impl Receiver {
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Mesh, String> {
-        Mesh::new_skinned(device, &self.skin_layout, source, indices, pose)
+        Mesh::new_skinned(device, &self.skin_layout, &self.pose_layout, source, indices, pose)
     }
 
     pub fn create_skin_palette(
@@ -1163,7 +1226,7 @@ impl Receiver {
         device: &wgpu::Device,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
-        create_skin_palette_buffer(device, pose)
+        create_skin_palette_buffer(device, &self.pose_layout, pose)
     }
 
     pub fn new_skinned_mesh_with_palette(
@@ -1510,6 +1573,34 @@ impl Receiver {
         self.draw_bound(pass, mesh, binding);
     }
 }
+pub const POSE_WGSL: &str = r#"
+struct PoseParams { bone_count: u32, pad0: u32, pad1: u32, pad2: u32, model: mat4x4<f32> };
+@group(0) @binding(0) var<storage, read> local: array<mat4x4<f32>>;
+@group(0) @binding(1) var<storage, read> parents: array<i32>;
+@group(0) @binding(2) var<storage, read> inverse_bind: array<mat4x4<f32>>;
+@group(0) @binding(3) var<storage, read_write> palette: array<mat4x4<f32>>;
+@group(0) @binding(4) var<uniform> params: PoseParams;
+@compute @workgroup_size(64)
+fn pose(@builtin(global_invocation_id) id: vec3<u32>) {
+    let bone = id.x;
+    if (bone > params.bone_count) { return; }
+    if (bone == params.bone_count) {
+        palette[bone] = params.model;
+        return;
+    }
+    var accumulated = local[bone];
+    var parent = parents[bone];
+    var depth = 0u;
+    loop {
+        if (parent < 0 || depth >= params.bone_count) { break; }
+        accumulated = local[u32(parent)] * accumulated;
+        parent = parents[u32(parent)];
+        depth = depth + 1u;
+    }
+    palette[bone] = (params.model * accumulated) * inverse_bind[bone];
+}
+"#;
+
 pub const SKIN_WGSL: &str = r#"
 fn finite3(value: vec3<f32>) -> bool {
     let maximum = vec3<f32>(3.402823e+38);
@@ -1521,11 +1612,12 @@ fn finite4(value: vec4<f32>) -> bool {
 }
 struct SkinSource { position: vec4<f32>, normal: vec4<f32>, uv: vec4<f32>, joints: vec4<u32>, weights: vec4<f32> };
 struct SkinOutput { position: vec4<f32>, normal: vec4<f32>, uv_fog: vec4<f32> };
-struct SkinParams { vertex_count: u32, palette_count: u32, rigid: u32, fog: f32, rigid_matrix: mat4x4<f32> };
+struct SkinParams { vertex_count: u32, palette_count: u32, bone_count: u32, rigid: u32, fog: f32, rigid_bone: u32, pad0: u32, pad1: u32 };
 @group(0) @binding(0) var<storage, read> source: array<SkinSource>;
 @group(0) @binding(1) var<storage, read> palette: array<mat4x4<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<SkinOutput>;
 @group(0) @binding(3) var<uniform> params: SkinParams;
+@group(0) @binding(4) var<storage, read> remap: array<u32>;
 @compute @workgroup_size(64)
 fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
@@ -1535,11 +1627,14 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
     var normal = vec3<f32>(0.0);
     var valid = true;
     if (params.rigid != 0u) {
-        position = (params.rigid_matrix * vec4<f32>(input.position.xyz, 1.0)).xyz;
-        normal = (params.rigid_matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz;
+        if (params.rigid_bone > params.bone_count) {
+            valid = false;
+        } else {
+            let matrix = palette[params.rigid_bone];
+            position = (matrix * vec4<f32>(input.position.xyz, 1.0)).xyz;
+            normal = (matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz;
+        }
     } else if (!finite3(input.weights.xyz)) {
-        // Non-finite weights are only present on vertices whose triangles
-        // were removed from the retained index stream. Keep a finite tombstone.
         valid = false;
     } else {
         let weights = vec4<f32>(input.weights.xyz, 1.0 - input.weights.x - input.weights.y - input.weights.z);
@@ -1551,9 +1646,14 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
                 if (palette_index >= params.palette_count) {
                     valid = false;
                 } else {
-                    let matrix = palette[palette_index];
-                    position += (matrix * vec4<f32>(input.position.xyz, 1.0)).xyz * weights[joint];
-                    normal += (matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz * weights[joint];
+                    let bone_index = remap[palette_index];
+                    if (bone_index > params.bone_count) {
+                        valid = false;
+                    } else {
+                        let matrix = palette[bone_index];
+                        position += (matrix * vec4<f32>(input.position.xyz, 1.0)).xyz * weights[joint];
+                        normal += (matrix * vec4<f32>(input.normal.xyz, 0.0)).xyz * weights[joint];
+                    }
                 }
             }
         }
