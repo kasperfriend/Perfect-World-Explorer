@@ -9029,6 +9029,7 @@ pub fn run(
     let mut settings = ViewSettings::load_with_default_fog(t.environments.auto_fog_enabled());
     if settings.antialiasing == crate::view_settings::Antialiasing::TaaU {
         settings.upscaling = crate::UpscaleMethod::Off;
+        settings.resolution_scale = settings.resolution_scale.min(100.0);
     }
     if settings.upscaling != crate::UpscaleMethod::Off && settings.antialiasing.is_fixed_scale() {
         settings.antialiasing = crate::view_settings::Antialiasing::Off;
@@ -11805,7 +11806,8 @@ pub fn run(
                                                         Aa::Fsr3NativeAa=>{settings.upscaling=crate::UpscaleMethod::Fsr3;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
                                                         Aa::Fsr4NativeAa=>{settings.upscaling=crate::UpscaleMethod::Fsr4;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
                                                         Aa::XessNativeAa=>{settings.upscaling=crate::UpscaleMethod::Xess;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
-                                                        Aa::Taa|Aa::TaaU|Aa::Ssaa1_1x|Aa::Ssaa1_2x|Aa::Ssaa1_25x|Aa::Ssaa1_5x|Aa::Ssaa2x|Aa::Ssaa3x|Aa::Ssaa4x=>settings.upscaling=crate::UpscaleMethod::Off,
+                                                        Aa::Taa|Aa::Ssaa1_1x|Aa::Ssaa1_2x|Aa::Ssaa1_25x|Aa::Ssaa1_5x|Aa::Ssaa2x|Aa::Ssaa3x|Aa::Ssaa4x=>settings.upscaling=crate::UpscaleMethod::Off,
+                                                        Aa::TaaU=>{settings.upscaling=crate::UpscaleMethod::Off;settings.resolution_scale=settings.resolution_scale.min(100.0);},
                                                         Aa::Fxaa|Aa::Mlaa|Aa::Smaa if settings.upscaling!=crate::UpscaleMethod::Off && settings.upscaling!=crate::UpscaleMethod::Fsr1=>settings.upscaling=crate::UpscaleMethod::Off,
                                                         _=>{}
                                                     }
