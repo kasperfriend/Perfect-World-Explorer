@@ -1052,6 +1052,7 @@ impl RenderScale {
         object_coverage: &wgpu::TextureView,
         current_vp: glam::Mat4,
         camera_cut: bool,
+        apply_smaa: bool,
     ) {
         self.ensure_taa_targets(device);
         if camera_cut {
@@ -1078,7 +1079,31 @@ impl RenderScale {
         };
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
 
-        let current_view = self.view();
+        let source_view = self.view();
+        // SMAA + TAA is a native-resolution hybrid: SMAA performs its
+        // subpixel edge search first, then temporal reprojection stabilizes
+        // the spatial result over the camera's eight-phase jitter sequence.
+        // It deliberately stays at 1.0x so depth and motion remain aligned.
+        let smaa_resolved = if apply_smaa {
+            self.ensure_aa_frame(device);
+            if self.smaa.is_none() && !self.smaa_failed {
+                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent) {
+                    Ok(smaa) => self.smaa = Some(smaa),
+                    Err(error) => {
+                        eprintln!("SMAA+TAA could not initialize SMAA; using temporal AA alone: {error}");
+                        self.smaa_failed = true;
+                    }
+                }
+            }
+            self.smaa.as_ref().map(|smaa| {
+                let view = self.aa_frame.as_ref().unwrap().create_view(&Default::default());
+                smaa.present(device, queue, &source_view, &view);
+                view
+            })
+        } else {
+            None
+        };
+        let current_view = smaa_resolved.as_ref().unwrap_or(&source_view);
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
             ..Default::default()
