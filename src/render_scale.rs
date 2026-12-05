@@ -127,13 +127,13 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 fn sinc(x: f32) -> f32 {
-    if abs(x) < 0.0001 { return 1.0; }
+    if (abs(x) < 0.0001) { return 1.0; }
     let p = 3.141592653589793 * x;
     return sin(p) / p;
 }
 fn lanczos2(x: f32) -> f32 {
     let a = abs(x);
-    if a >= 2.0 { return 0.0; }
+    if (a >= 2.0) { return 0.0; }
     return sinc(a) * sinc(a * 0.5);
 }
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
