@@ -646,9 +646,41 @@ impl ModelAsset {
         let pose = skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)?;
         self.meshes_from_pose(&pose)
     }
-    /// The evaluated pose itself, for consumers that need bone/hook matrices
-    /// (an attached effect resolves its hook from this pose, not from the
-    /// deformed vertices).
+    /// Reuse a caller-owned pose's bone/hierarchy storage while sampling an
+    /// action. Long-lived actors should keep one Pose instead of allocating
+    /// multiple bone-sized vectors on every animation update.
+    pub fn action_pose_into(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        let set = self
+            .tracks
+            .get(action)
+            .ok_or("model action index out of range")?;
+        let tracks = match set {
+            Some(t) => &t.tracks,
+            None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
+            None => return Err("action has neither external nor embedded bone tracks".into()),
+        };
+        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+    }
+
+    /// Reuse caller-owned storage for a clip retargeted onto this skeleton.
+    pub fn pose_tracks_at_time_into(
+        &self,
+        tracks: &[animation::BoneTrack],
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+    }
+
+    /// Evaluate a pose for consumers that need bone/hook matrices (an attached
+    /// effect resolves its hook from this pose, not from the deformed vertices).
     pub fn action_pose(
         &self,
         action: usize,
@@ -671,6 +703,13 @@ impl ModelAsset {
     pub fn pose_bind(&self, world: Mat4) -> Result<Vec<PosedMesh>, String> {
         let pose = self.bind_pose(world)?;
         self.meshes_from_pose(&pose)
+    }
+    pub fn bind_pose_into(
+        &self,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, &[], 0., world, pose)
     }
     pub fn bind_pose(&self, world: Mat4) -> Result<skeleton_pose::Pose, String> {
         skeleton_pose::evaluate(&self.skeleton, &[], 0., world)
@@ -695,13 +734,27 @@ impl ModelAsset {
         &self,
         pose: &skeleton_pose::Pose,
     ) -> Result<Vec<PosedMesh>, String> {
+        let mut meshes = Vec::new();
+        self.gpu_meshes_from_pose_into(pose, &mut meshes)?;
+        Ok(meshes)
+    }
+
+    /// Fill a retained mesh list with GPU-skinning descriptors. The caller's
+    /// reused output vector is cleared first, releasing its prior palette Arcs;
+    /// the per-rig SKI palette cache can then update in place without allocation.
+    pub fn gpu_meshes_from_pose_into(
+        &self,
+        pose: &skeleton_pose::Pose,
+        meshes: &mut Vec<PosedMesh>,
+    ) -> Result<(), String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
-        let mut meshes = Vec::with_capacity(total);
+        meshes.clear();
+        meshes.reserve(total);
         for (skin_index, asset) in self.skins.iter().enumerate() {
             // This also validates every v9 skin-bone name, including on skins
             // that happen to contain rigid meshes only.
             let palette =
-                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
+                skeleton_pose::cached_palette(pose, &asset.data, &self.skeleton, skin_index)?;
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
                 let rigid = data
                     .rigid_bone
@@ -736,7 +789,7 @@ impl ModelAsset {
                 });
             }
         }
-        Ok(meshes)
+        Ok(())
     }
 
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
@@ -882,14 +935,13 @@ mod tests {
     }
 
     fn hook_pose() -> skeleton_pose::Pose {
-        skeleton_pose::Pose {
-            absolute: vec![
-                Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
-                Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
-            ],
-            skin: Vec::new(),
-            model: Mat4::from_translation(glam::Vec3::new(5., 0., 0.)),
-        }
+        let mut pose = skeleton_pose::Pose::default();
+        pose.absolute = vec![
+            Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
+            Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
+        ];
+        pose.model = Mat4::from_translation(glam::Vec3::new(5., 0., 0.));
+        pose
     }
 
     #[test]

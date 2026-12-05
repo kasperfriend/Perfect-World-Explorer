@@ -68,6 +68,10 @@ const LIVE_WORLD_MIN_SEPARATION: f32 = 4.5;
 const LIVE_WORLD_SAMPLE_SPACING: f32 = 0.35;
 const LIVE_WORLD_MAX_ROUTE_RADIUS: f32 = 14.0;
 const LIVE_WORLD_RUN_SPEED: f32 = 1.9;
+/// Fixed simulation cadence for crowd movement and playback. Rendering remains
+/// frame-rate independent through interpolation between simulation states.
+const POPULATOR_SIM_STEP: f32 = 1.0 / 20.0;
+const POPULATOR_MAX_FRAME_DELTA: f32 = 0.25;
 /// Refresh the cached nearest set only after a useful batch has accumulated;
 /// rescanning and sorting the whole world for every generated citizen would
 /// defeat the existing stream-cache optimization.
@@ -871,8 +875,22 @@ struct Live {
     /// Index into [`Population::spawns`].
     spawn: usize,
     position: Vec3,
+    /// Previous fixed-tick position, used to interpolate rendering without
+    /// feeding fractional frame time back into collision or route simulation.
+    previous_position: Vec3,
+    /// Interpolated render-only position; authoritative simulation stays in
+    /// `position` and `previous_position`.
+    render_position: Vec3,
     yaw: f32,
+    previous_yaw: f32,
+    render_yaw: f32,
     asset: Rc<ModelAsset>,
+    /// Retained bone matrices and hierarchy scratch for this resident's poses.
+    pose_scratch: crate::skeleton_pose::Pose,
+    /// Signature of the local sampled pose, excluding this actor's placement.
+    local_pose_stamp: Option<u64>,
+    /// Reused GPU-skinned mesh descriptor list; returned after each render pass.
+    mesh_scratch: Vec<PosedMesh>,
     /// Ordinary action index, used when `Playback` cannot schedule the
     /// template's combined action.
     action: Option<usize>,
@@ -937,7 +955,7 @@ struct Live {
 
 impl Live {
     fn world(&self) -> Mat4 {
-        transform(self.position, self.yaw)
+        transform(self.render_position, self.render_yaw)
     }
 
     /// Posed meshes for this frame. `Playback` supplies the native scene clock
@@ -962,12 +980,23 @@ impl Live {
                     }
                 });
                 if let Some(clip) = clip {
-                    match self.asset.pose_tracks_at_time(
+                    match self.asset.pose_tracks_at_time_into(
                         &clip.tracks,
                         clip.clip.seconds(self.gait_clock),
                         world,
+                        &mut self.pose_scratch,
                     ) {
-                        Ok(meshes) => return Ok(meshes),
+                        Ok(()) => match self
+                            .asset
+                            .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)
+                        {
+                            Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
+                            Err(error) => {
+                                if self.pose_error.is_none() {
+                                    self.pose_error = Some(error);
+                                }
+                            }
+                        },
                         Err(error) => {
                             if self.pose_error.is_none() {
                                 self.pose_error = Some(error);
@@ -976,7 +1005,10 @@ impl Live {
                     }
                 }
             }
-            return self.asset.pose_bind(world);
+            self.asset.bind_pose_into(world, &mut self.pose_scratch)?;
+            self.asset
+                .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+            return Ok(std::mem::take(&mut self.mesh_scratch));
         }
         let idle_sample = self.playback.as_ref().and_then(Playback::sample);
         let fallback = self.action.map(|action| {
@@ -988,19 +1020,35 @@ impl Live {
         });
         let samples = [idle_sample, fallback, None];
         for (action, seconds) in samples.into_iter().flatten() {
-            match self.asset.pose_action_at_time(action, seconds, world) {
-                Ok(meshes) => return Ok(meshes),
-                // A rig whose walk/idle tracks cannot be evaluated is drawn in
-                // its next supported pose, then its bind pose, rather than
-                // disappearing. Keep the first failure for session diagnostics.
+            match self
+                .asset
+                .action_pose_into(action, seconds, world, &mut self.pose_scratch)
+            {
+                Ok(()) => match self
+                    .asset
+                    .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)
+                {
+                    Ok(()) => return Ok(std::mem::take(&mut self.mesh_scratch)),
+                    Err(error) => {
+                        if self.pose_error.is_none() {
+                            self.pose_error = Some(error);
+                        }
+                    }
+                },
                 Err(error) => {
+                    // A rig whose walk/idle tracks cannot be evaluated is drawn
+                    // in its next supported pose, then its bind pose, rather
+                    // than disappearing. Keep the first failure for diagnostics.
                     if self.pose_error.is_none() {
                         self.pose_error = Some(error);
                     }
                 }
             }
         }
-        self.asset.pose_bind(world)
+        self.asset.bind_pose_into(world, &mut self.pose_scratch)?;
+        self.asset
+            .gpu_meshes_from_pose_into(&self.pose_scratch, &mut self.mesh_scratch)?;
+        Ok(std::mem::take(&mut self.mesh_scratch))
     }
 }
 
@@ -1674,16 +1722,109 @@ fn live_world_ground_point(
     Some(feet)
 }
 
+/// Persistent coarse spatial hash for crowd collision/placement checks. Buckets
+/// retain their allocations across ticks; route validation visits only nearby
+/// cells instead of scanning every resident for every sampled path point.
+#[derive(Default)]
+struct OccupancyGrid {
+    positions: Vec<Vec3>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl OccupancyGrid {
+    const CELL_SIZE: f32 = 8.0;
+
+    fn cell(position: Vec3) -> (i32, i32) {
+        (
+            (position.x / Self::CELL_SIZE).floor() as i32,
+            (position.z / Self::CELL_SIZE).floor() as i32,
+        )
+    }
+
+    fn insert_index(&mut self, index: usize, position: Vec3) {
+        self.cells
+            .entry(Self::cell(position))
+            .or_default()
+            .push(index);
+    }
+
+    fn rebuild(&mut self, positions: &[Vec3]) {
+        self.positions.clear();
+        self.positions.extend_from_slice(positions);
+        for bucket in self.cells.values_mut() {
+            bucket.clear();
+        }
+        for index in 0..self.positions.len() {
+            let position = self.positions[index];
+            self.insert_index(index, position);
+        }
+    }
+
+    fn push(&mut self, position: Vec3) -> usize {
+        let index = self.positions.len();
+        self.positions.push(position);
+        self.insert_index(index, position);
+        index
+    }
+
+    fn update(&mut self, index: usize, position: Vec3) {
+        let Some(previous) = self.positions.get(index).copied() else {
+            return;
+        };
+        let previous_cell = Self::cell(previous);
+        let next_cell = Self::cell(position);
+        if previous_cell != next_cell {
+            if let Some(bucket) = self.cells.get_mut(&previous_cell) {
+                if let Some(offset) = bucket.iter().position(|&entry| entry == index) {
+                    bucket.swap_remove(offset);
+                }
+            }
+            self.cells.entry(next_cell).or_default().push(index);
+        }
+        self.positions[index] = position;
+    }
+
+    fn is_clear(&self, position: Vec3, radius: f32, ignore: Option<usize>) -> bool {
+        if !position.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+        let min_x = ((position.x - radius) / Self::CELL_SIZE).floor() as i32;
+        let max_x = ((position.x + radius) / Self::CELL_SIZE).floor() as i32;
+        let min_z = ((position.z - radius) / Self::CELL_SIZE).floor() as i32;
+        let max_z = ((position.z + radius) / Self::CELL_SIZE).floor() as i32;
+        let radius_squared = radius * radius;
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
+                let Some(bucket) = self.cells.get(&(x, z)) else {
+                    continue;
+                };
+                for &index in bucket {
+                    if Some(index) == ignore {
+                        continue;
+                    }
+                    let other = self.positions[index];
+                    let dx = other.x - position.x;
+                    let dz = other.z - position.z;
+                    if dx * dx + dz * dz < radius_squared {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Project a complete candidate circuit before admitting it. Every waypoint
 /// and short segment is checked against terrain, water, building hulls, and
-/// currently occupied actors. A failed candidate is discarded and retried.
+/// nearby occupied actors. A failed candidate is discarded and retried.
 fn build_live_world_route(
     start: Vec3,
     seed: u64,
     zone: &CityZone,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     ignore_actor: Option<usize>,
 ) -> Option<Route> {
     let grounded = live_world_ground_point(start.x, start.z, map, floors)?;
@@ -1776,7 +1917,7 @@ fn ambient_path_safe(
     to: Vec3,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     ignore_actor: Option<usize>,
 ) -> bool {
     let dx = to.x - from.x;
@@ -1798,11 +1939,7 @@ fn ambient_path_safe(
         if (point.y - previous_y).abs() > 0.8 {
             return false;
         }
-        if occupied.iter().enumerate().any(|(index, other)| {
-            let dx = other.x - point.x;
-            let dz = other.z - point.z;
-            Some(index) != ignore_actor && dx * dx + dz * dz < 1.0
-        }) {
+        if !occupied.is_clear(point, 1.0, ignore_actor) {
             return false;
         }
         previous_y = point.y;
@@ -1821,7 +1958,7 @@ fn build_live_world_spawn(
     name_tokens: &LiveWorldNameTokens,
     map: &MapSpace,
     floors: &dyn FloorSource,
-    occupied: &[Vec3],
+    occupied: &OccupancyGrid,
     zone: &CityZone,
 ) -> Option<(Spawn, Route)> {
     if template_sources.is_empty() {
@@ -1857,12 +1994,7 @@ fn build_live_world_spawn(
         if city_zone_at(start.x, start.z, std::slice::from_ref(zone)) != Some(0) {
             continue;
         }
-        let min_sep2 = LIVE_WORLD_MIN_SEPARATION * LIVE_WORLD_MIN_SEPARATION;
-        if population.spawns.iter().any(|other| {
-            let dx = other.anchor[0] - x;
-            let dz = other.anchor[1] - z;
-            dx * dx + dz * dz < min_sep2
-        }) {
+        if !occupied.is_clear(start, LIVE_WORLD_MIN_SEPARATION, None) {
             continue;
         }
         let Some(route) =
@@ -1931,6 +2063,24 @@ impl MotionProbe {
 
 /// Cheap fingerprint of a posed rig: a spread of vertices, quantised so float
 /// noise does not read as movement. A frozen animation repeats it exactly.
+fn interpolate_angle(from: f32, to: f32, alpha: f32) -> f32 {
+    let delta =
+        (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    from + delta * alpha
+}
+
+fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for matrix in &pose.skin {
+        for value in matrix.to_cols_array() {
+            hash ^= (value * 100.0) as i64 as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
 fn pose_signature(meshes: &[PosedMesh]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut sampled = 0;
@@ -1948,6 +2098,20 @@ fn pose_signature(meshes: &[PosedMesh]) -> u64 {
         }
     }
     hash
+}
+
+fn pose_signature_local_from_pose(pose: &crate::skeleton_pose::Pose) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for matrix in pose.local_matrices() {
+        for value in matrix.to_cols_array() {
+            if !value.is_finite() {
+                return None;
+            }
+            hash ^= value.to_bits() as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(hash)
 }
 
 /// Fingerprint every skin mesh so a short clip affecting only a small body
@@ -1984,6 +2148,7 @@ struct StreamCache {
     distance: f32,
     limit: usize,
     nearest: Vec<(usize, f32)>,
+    reconciled: bool,
 }
 
 pub struct Populator {
@@ -2020,6 +2185,20 @@ pub struct Populator {
     library_error: Option<String>,
     renderer: Option<Renderer>,
     live: Vec<Live>,
+    /// Reused nearest-actor ordering for dynamic ray-tracing geometry.
+    rt_nearby_scratch: Vec<(f32, usize)>,
+    /// Persistent spatial hash used by ambient crowd placement and movement.
+    occupancy_grid: OccupancyGrid,
+    /// Rebuild only when streaming or generation changes actor membership/order.
+    occupancy_dirty: bool,
+    /// Reused per-frame occupancy snapshot for ambient route validation.
+    occupied_scratch: Vec<Vec3>,
+    /// Reused same-asset/same-local-pose ordering for crowd instancing.
+    instance_candidates: Vec<(usize, u64, usize)>,
+    instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
+    instanced_members: Vec<bool>,
+    /// Reused two-phase placement results while streamed building floors change.
+    floor_scratch: Vec<Option<(usize, Placement)>>,
     eye: Vec3,
     reload_pending: bool,
     /// One-shot camera move the settings window can ask the host for.
@@ -2044,6 +2223,9 @@ pub struct Populator {
     /// `render` once per pass (main, reflection, refraction), so a pass only
     /// re-poses an actor whose `pose_index` is not this frame.
     frame_index: u64,
+    /// Per-pass pose staging. Reused across renders so a crowd does not allocate
+    /// one fresh Option slot per actor for each main/reflection/refraction pass.
+    posed_scratch: Vec<Option<Vec<PosedMesh>>>,
     /// Seconds since the labels were last tested for occlusion. Testing them is
     /// a hull raycast per actor, and a label does not change visibility faster
     /// than a few times a second.
@@ -2051,6 +2233,11 @@ pub struct Populator {
     /// Whether the last update advanced the world clock. A paused viewer shows
     /// the pose already on the GPU instead of skinning the same frame again.
     time_advanced: bool,
+    /// Fractional time retained between fixed simulation ticks.
+    simulation_accumulator: f32,
+    /// Fractional milliseconds carried between playback ticks so the integer
+    /// playback API does not drift at a 30 Hz simulation cadence.
+    playback_millis_remainder: f32,
     /// The last placement search and the camera/settings it was run for.
     stream_cache: Option<StreamCache>,
     /// The client's own overhead-name font, read from `configs/fonts.txt` and
@@ -2087,6 +2274,16 @@ impl Default for Populator {
             library_error: None,
             renderer: None,
             live: Vec::new(),
+            rt_nearby_scratch: Vec::new(),
+            occupancy_grid: OccupancyGrid::default(),
+            occupancy_dirty: true,
+            occupied_scratch: Vec::new(),
+            instance_candidates: Vec::new(),
+            instance_transforms: Vec::with_capacity(
+                crate::model_receiver_gpu::InstanceData::CAPACITY,
+            ),
+            instanced_members: Vec::new(),
+            floor_scratch: Vec::new(),
             eye: Vec3::ZERO,
             reload_pending: false,
             camera_request: None,
@@ -2100,8 +2297,11 @@ impl Default for Populator {
             reported_pose_errors: 0,
             reported_walls: false,
             frame_index: 0,
+            posed_scratch: Vec::new(),
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
+            simulation_accumulator: 0.,
+            playback_millis_remainder: 0.,
             stream_cache: None,
             name_font: None,
         }
@@ -2131,30 +2331,24 @@ impl Populator {
     /// Collect cached posed world-space triangle vertices (`[a, b, c]` per triangle)
     /// for nearby active NPCs, guards, mounts, and monsters within `POPULATOR_RT_RADIUS`,
     /// sorted nearest-first and capped at `max_tris` for fast dynamic RT BLAS builds.
-    pub fn rt_triangles(&self, eye: Vec3, out: &mut Vec<[f32; 3]>, max_tris: usize) {
+    pub fn rt_triangles(&mut self, eye: Vec3, out: &mut Vec<[f32; 3]>, max_tris: usize) {
         if !self.active || max_tris == 0 || self.live.is_empty() {
             return;
         }
         let r2 = POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS;
-        let mut nearby: Vec<(f32, usize)> = self
-            .live
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, live)| {
+        self.rt_nearby_scratch.clear();
+        self.rt_nearby_scratch
+            .extend(self.live.iter().enumerate().filter_map(|(idx, live)| {
                 if live.failure.is_some() || live.rt_verts.is_empty() {
                     return None;
                 }
                 let d2 = (live.position - eye).length_squared();
-                if d2 <= r2 {
-                    Some((d2, idx))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        nearby.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                (d2 <= r2).then_some((d2, idx))
+            }));
+        self.rt_nearby_scratch
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut remaining_verts = max_tris.saturating_mul(3);
-        for (_, idx) in nearby {
+        for (_, idx) in self.rt_nearby_scratch.iter().copied() {
             let verts = &self.live[idx].rt_verts;
             if verts.len() > remaining_verts {
                 let take = (remaining_verts / 3) * 3;
@@ -2180,6 +2374,8 @@ impl Populator {
         // Disabling drops every rig, draw and actor; the archives and the
         // placement tables stay for an instant re-enable.
         self.live.clear();
+        self.occupancy_dirty = true;
+        self.stream_cache = None;
         // Test the labels on the first frame back instead of up to
         // `NAME_VISIBILITY_INTERVAL` later.
         self.name_clock = NAME_VISIBILITY_INTERVAL;
@@ -2298,6 +2494,7 @@ impl Populator {
             population.routes.truncate(self.authored_route_count);
         }
         self.live.clear();
+        self.occupancy_dirty = true;
         self.stream_cache = None;
     }
 
@@ -2422,9 +2619,12 @@ impl Populator {
             self.load_error = None;
             self.library_error = None;
             self.live.clear();
+            self.occupancy_dirty = true;
             self.idle_report = IdleReport::default();
             self.reported_idle = false;
             self.motion_seconds = 0.;
+            self.simulation_accumulator = 0.;
+            self.playback_millis_remainder = 0.;
             self.reported_motion = false;
             self.reported_pose_errors = 0;
             if let Some(renderer) = self.renderer.as_mut() {
@@ -2573,6 +2773,17 @@ impl Populator {
         let floor_source = floors.expect("checked above");
         let end = (self.live_world_cursor + LIVE_WORLD_BATCH).min(target_count);
         let before = population.spawns.len();
+        // Build the occupied-position snapshot once per batch, then extend it
+        // as each resident is admitted. Rebuilding this vector inside the loop
+        // copied the entire authored/generated population for every resident.
+        self.occupied_scratch.clear();
+        self.occupied_scratch.extend(
+            population
+                .spawns
+                .iter()
+                .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1])),
+        );
+        self.occupancy_grid.rebuild(&self.occupied_scratch);
         let started = std::time::Instant::now();
         while self.live_world_cursor < end {
             let generation = self.live_world_cursor;
@@ -2592,13 +2803,12 @@ impl Populator {
                     &self.live_world_name_tokens,
                     map,
                     floor_source,
-                    &population
-                        .spawns
-                        .iter()
-                        .map(|other| Vec3::new(other.anchor[0], 0., other.anchor[1]))
-                        .collect::<Vec<_>>(),
+                    &self.occupancy_grid,
                     zone,
                 ) {
+                    let position = Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]);
+                    self.occupied_scratch.push(position);
+                    self.occupancy_grid.push(position);
                     spawn.route = Some(population.routes.len());
                     population.spawns.push(spawn);
                     population.routes.push(route);
@@ -2610,6 +2820,7 @@ impl Populator {
                 break;
             }
         }
+        self.occupancy_dirty = true;
         let added = population.spawns.len() - before;
         self.live_world_since_stream_refresh += added;
         if self.live_world_since_stream_refresh >= LIVE_WORLD_STREAM_REFRESH
@@ -2744,14 +2955,22 @@ impl Populator {
                 distance,
                 limit,
                 nearest,
+                reconciled: false,
             });
         }
         let Some(cache) = self.stream_cache.as_ref() else {
             return;
         };
+        if cache.reconciled {
+            // The nearest set and actor order are stable until the search cache
+            // expires. Keep all rigs and vector allocations untouched rather
+            // than rebuilding a temporary HashMap and Vec on every render frame.
+            return;
+        }
         // The cache is borrowed from `self` while `self.live` is reconciled, so
         // copy the indices out first: the search result is at most `limit` long.
         let nearest: Vec<(usize, f32)> = cache.nearest.clone();
+        let selected_count = nearest.len();
         // Reconcile by spawn index rather than by scanning the old actor list
         // for every placement: a full 96-actor set used to be a quadratic scan
         // on every frame, before any rig work was done.
@@ -2783,7 +3002,12 @@ impl Populator {
                 next.push(live);
             }
         }
+        let reconciled = next.len() == selected_count;
         self.live = next;
+        self.occupancy_dirty = true;
+        if let Some(cache) = self.stream_cache.as_mut() {
+            cache.reconciled = reconciled;
+        }
     }
 
     fn spawn_instance(&mut self, index: usize, floors: Option<&dyn FloorSource>) -> Option<Live> {
@@ -2815,8 +3039,15 @@ impl Populator {
         Some(Live {
             spawn: index,
             position,
+            previous_position: position,
+            render_position: position,
             yaw,
+            previous_yaw: yaw,
+            render_yaw: yaw,
             asset,
+            pose_scratch: crate::skeleton_pose::Pose::default(),
+            local_pose_stamp: None,
+            mesh_scratch: Vec::new(),
             action,
             playback,
             clip,
@@ -2884,6 +3115,53 @@ impl Populator {
         if !self.time_advanced {
             return;
         }
+        // Keep animation clocks at render cadence so the fixed movement tick
+        // never reduces pose sampling on high-refresh displays.
+        let playback_millis = delta * 1000. + self.playback_millis_remainder;
+        let delta_ms = playback_millis.floor().clamp(0., u32::MAX as f32) as u32;
+        self.playback_millis_remainder = playback_millis - delta_ms as f32;
+        for live in &mut self.live {
+            live.clock += delta;
+            live.gait_clock += delta;
+            if live
+                .playback
+                .as_mut()
+                .is_some_and(|playback| playback.tick(delta_ms).is_err())
+            {
+                live.playback = None;
+            } else if let Some(playback) = live.playback.as_mut() {
+                if playback.stopped() {
+                    playback.restart();
+                }
+            }
+        }
+        // Bound catch-up after a stall, but simulate all of the accepted time
+        // at a stable 20 Hz. The fractional remainder drives render interpolation.
+        self.simulation_accumulator += delta.min(POPULATOR_MAX_FRAME_DELTA);
+        while self.simulation_accumulator >= POPULATOR_SIM_STEP {
+            self.advance_step(POPULATOR_SIM_STEP, floors);
+            self.simulation_accumulator -= POPULATOR_SIM_STEP;
+            self.time_advanced = true;
+        }
+    }
+
+    fn sync_occupancy_grid(&mut self) {
+        if !self.occupancy_dirty {
+            return;
+        }
+        self.occupied_scratch.clear();
+        self.occupied_scratch
+            .extend(self.live.iter().map(|live| live.position));
+        self.occupancy_grid.rebuild(&self.occupied_scratch);
+        self.occupancy_dirty = false;
+    }
+
+    fn advance_step(&mut self, delta: f32, floors: Option<&dyn FloorSource>) {
+        for live in &mut self.live {
+            live.previous_position = live.position;
+            live.previous_yaw = live.yaw;
+        }
+        self.sync_occupancy_grid();
         self.resolve_floors(floors);
         // A label's occlusion changes when the camera or the actor moves, not
         // every frame, and testing it is a hull raycast per actor.
@@ -2893,23 +3171,13 @@ impl Populator {
             self.update_name_visibility(floors);
         }
         self.motion_seconds += delta;
-        let delta_ms = (delta * 1000.).round().clamp(0., u32::MAX as f32) as u32;
-        let mut occupied: Vec<Vec3> = self.live.iter().map(|live| live.position).collect();
+        let occupancy_grid = &mut self.occupancy_grid;
         for (live_index, live) in self.live.iter_mut().enumerate() {
             if live.failure.is_some() || live.wedged {
                 continue;
             }
-            live.clock += delta;
-            live.gait_clock += delta;
             live.live_world_moving = false;
             live.live_world_running = false;
-            if let Some(playback) = live.playback.as_mut() {
-                if playback.tick(delta_ms).is_err() {
-                    live.playback = None;
-                } else if playback.stopped() {
-                    playback.restart();
-                }
-            }
             live.route_retry_seconds = (live.route_retry_seconds - delta).max(0.);
             if live.live_world && live.follow.is_none() && live.route_retry_seconds <= 0. {
                 if let (Some(map), Some(floors), Some(zone)) = (
@@ -2927,7 +3195,7 @@ impl Populator {
                         zone,
                         map,
                         floors,
-                        &occupied,
+                        occupancy_grid,
                         Some(live_index),
                     ) {
                         live.follow = Follow::new(&route).ok();
@@ -2954,7 +3222,7 @@ impl Populator {
                                 live.position,
                                 map,
                                 floors,
-                                &occupied,
+                                occupancy_grid,
                                 Some(live_index),
                             )
                         });
@@ -2962,7 +3230,7 @@ impl Populator {
                             live.position = before;
                             live.follow = None;
                             live.route_retry_seconds = 0.2;
-                            occupied[live_index] = live.position;
+                            occupancy_grid.update(live_index, live.position);
                             continue;
                         }
                     }
@@ -2979,7 +3247,7 @@ impl Populator {
                 }
                 Motion::Waiting => {}
             }
-            occupied[live_index] = live.position;
+            occupancy_grid.update(live_index, live.position);
         }
     }
 
@@ -3007,22 +3275,18 @@ impl Populator {
         };
         let eye = self.eye;
         let range = self.settings.name_distance;
-        let visible: Vec<bool> = self
-            .live
-            .iter()
-            .map(|live| {
-                let anchor = live.position + Vec3::Y * (live.head + NAME_LIFT);
-                if (anchor - eye).length() > range {
-                    return true;
-                }
-                if terrain_between(map, eye, anchor) {
-                    return false;
-                }
+        // `map` and `live` are disjoint fields, so update the
+        // visibility bit in place instead of allocating a temporary Vec<bool>
+        // and zipping it back over the same population every 250 ms.
+        for live in &mut self.live {
+            let anchor = live.position + Vec3::Y * (live.head + NAME_LIFT);
+            live.name_visible = if (anchor - eye).length() > range {
+                true
+            } else if terrain_between(map, eye, anchor) {
+                false
+            } else {
                 !floors.is_some_and(|floors| floors.sight_blocked(eye, anchor))
-            })
-            .collect();
-        for (live, visible) in self.live.iter_mut().zip(visible) {
-            live.name_visible = visible;
+            };
         }
     }
 
@@ -3034,46 +3298,58 @@ impl Populator {
             return;
         };
         let stamp = floors.floor_stamp();
+        // Hull batches are unchanged on almost every update. Do not build or
+        // walk a staging list when every actor already has this exact floor set.
+        if self.live.iter().all(|live| live.floor_stamp == stamp) {
+            return;
+        }
         let Some(map) = self.map.as_ref() else {
             return;
         };
         let Some(population) = self.population.as_ref() else {
             return;
         };
+        let stand_on_objects = self.settings.stand_on_objects;
         // Resolve first, apply second: the sweep reads the map and the hulls,
-        // so it cannot run while `self.live` is borrowed mutably.
-        let placements: Vec<Option<(usize, Placement)>> = self
+        // so it cannot run while `self.live` is borrowed mutably. Keep the
+        // staging vector's allocation across floor batches.
+        self.floor_scratch.clear();
+        self.floor_scratch.extend(self.live.iter().map(|live| {
+            if live.floor_stamp == stamp {
+                return None;
+            }
+            let spawn = population.spawns.get(live.spawn)?;
+            // Native placements always re-resolve to their authored point.
+            // A wandering resident instead re-resolves under its current
+            // feet so a newly streamed hull cannot teleport it back to its
+            // initial ambient spawn.
+            let placement = if live.live_world {
+                let mut current = spawn.clone();
+                current.anchor = [live.position.x, live.position.z];
+                current.height = None;
+                resolve_placement(&current, map, Some(floors), false)
+            } else {
+                // An authored height is the game's own answer and never
+                // moves, but the column can still be inside a wall.
+                resolve_placement(spawn, map, Some(floors), stand_on_objects)
+            };
+            Some((live.spawn, placement))
+        }));
+        for (index, (live, resolved)) in self
             .live
-            .iter()
-            .map(|live| {
-                if live.floor_stamp == stamp {
-                    return None;
-                }
-                let spawn = population.spawns.get(live.spawn)?;
-                // Native placements always re-resolve to their authored point.
-                // A wandering resident instead re-resolves under its current
-                // feet so a newly streamed hull cannot teleport it back to its
-                // initial ambient spawn.
-                let placement = if live.live_world {
-                    let mut current = spawn.clone();
-                    current.anchor = [live.position.x, live.position.z];
-                    current.height = None;
-                    resolve_placement(&current, map, Some(floors), false)
-                } else {
-                    // An authored height is the game's own answer and never
-                    // moves, but the column can still be inside a wall.
-                    resolve_placement(spawn, map, Some(floors), self.settings.stand_on_objects)
-                };
-                Some((live.spawn, placement))
-            })
-            .collect();
-        for (live, resolved) in self.live.iter_mut().zip(placements) {
+            .iter_mut()
+            .zip(self.floor_scratch.drain(..))
+            .enumerate()
+        {
             live.floor_stamp = stamp;
             let Some((spawn_index, placement)) = resolved else {
                 continue;
             };
             debug_assert_eq!(live.spawn, spawn_index);
             live.position = placement.position;
+            live.previous_position = placement.position;
+            live.render_position = placement.position;
+            self.occupancy_grid.update(index, placement.position);
             live.on_floor = placement.on_floor;
             live.nudged = placement.nudged;
             live.wedged = placement.wedged;
@@ -3113,19 +3389,25 @@ impl Populator {
         let frame_index = self.frame_index;
         let eye = self.eye;
         let time_advanced = self.time_advanced;
+        let interpolation = (self.simulation_accumulator / POPULATOR_SIM_STEP).clamp(0., 1.);
         // Evaluate every pose before touching GPU state, so one broken rig
         // cannot stop the rest of the population from appearing.
-        let mut posed: Vec<Option<Vec<PosedMesh>>> = (0..self.live.len()).map(|_| None).collect();
+        self.posed_scratch.resize_with(self.live.len(), || None);
+        for staged in &mut self.posed_scratch {
+            *staged = None;
+        }
         for index in 0..self.live.len() {
             let live = &mut self.live[index];
+            live.render_position = live.previous_position.lerp(live.position, interpolation);
+            live.render_yaw = interpolate_angle(live.previous_yaw, live.yaw, interpolation);
             if live.failure.is_some() || live.wedged {
                 live.visible = false;
                 continue;
             }
             // Nothing off screen is posed, uploaded or submitted: a crowd behind
             // the camera costs nothing.
-            live.visible = on_screen(view_projection, live.position, live.head);
-            let dist_sq = (live.position - eye).length_squared();
+            live.visible = on_screen(view_projection, live.render_position, live.head);
+            let dist_sq = (live.render_position - eye).length_squared();
             if dist_sq > (POPULATOR_RT_RADIUS + 8.0) * (POPULATOR_RT_RADIUS + 8.0)
                 && !live.rt_verts.is_empty()
             {
@@ -3139,12 +3421,16 @@ impl Populator {
                         || (time_advanced && pose_due(frame_index, live.spawn, 4)))
                 {
                     if let Ok(meshes) = live.pose() {
-                        extract_actor_rt_verts(
-                            &live.asset,
-                            &meshes,
-                            &mut live.rt_verts,
-                            POPULATOR_RT_TRIS_PER_ACTOR,
-                        );
+                        live.rt_verts.clear();
+                        if let Ok(rt_meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
+                            extract_actor_rt_verts(
+                                &live.asset,
+                                &rt_meshes,
+                                &mut live.rt_verts,
+                                POPULATOR_RT_TRIS_PER_ACTOR,
+                            );
+                        }
+                        live.mesh_scratch = meshes;
                     }
                 }
                 continue;
@@ -3164,19 +3450,23 @@ impl Populator {
             }
             match live.pose() {
                 Ok(meshes) => {
-                    let signature = pose_signature(&meshes);
+                    let signature = pose_signature_from_pose(&live.pose_scratch);
+                    live.local_pose_stamp = pose_signature_local_from_pose(&live.pose_scratch);
                     live.motion.observe(signature);
                     live.pose_stamp = Some(signature);
                     live.pose_index = Some(frame_index);
                     if dist_sq <= POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS {
-                        extract_actor_rt_verts(
-                            &live.asset,
-                            &meshes,
-                            &mut live.rt_verts,
-                            POPULATOR_RT_TRIS_PER_ACTOR,
-                        );
+                        live.rt_verts.clear();
+                        if let Ok(rt_meshes) = live.asset.meshes_from_pose(&live.pose_scratch) {
+                            extract_actor_rt_verts(
+                                &live.asset,
+                                &rt_meshes,
+                                &mut live.rt_verts,
+                                POPULATOR_RT_TRIS_PER_ACTOR,
+                            );
+                        }
                     }
-                    posed[index] = Some(meshes);
+                    self.posed_scratch[index] = Some(meshes);
                 }
                 Err(error) => live.failure = Some(error),
             }
@@ -3190,25 +3480,25 @@ impl Populator {
             // A pose identical to the one already on the GPU (scenery rigs, a
             // held pose, another pass of this frame) needs only the constants.
             let unchanged = live.uploaded_stamp.is_some() && live.uploaded_stamp == live.pose_stamp;
-            match (live.draw.take(), posed[index].take()) {
+            match (live.draw.take(), self.posed_scratch[index].take()) {
                 (Some(draw), Some(meshes)) if unchanged => {
-                    drop(meshes);
                     match draw.update_constants(queue, asset.as_ref(), frame) {
                         Ok(()) => live.draw = Some(draw),
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (Some(mut draw), Some(meshes)) => {
-                    // Topology is fixed for a retained rig, so this skips
-                    // `model_draw::prepare`'s per-frame re-validation and
-                    // converts the pose straight into the vertex buffer.
-                    match draw.update_posed(queue, asset.as_ref(), &meshes, frame) {
+                    // The retained source mesh and palette are updated by the
+                    // GPU skinning pass; CPU vertex deformation is not repeated.
+                    match draw.update_posed_gpu(queue, encoder, asset.as_ref(), &meshes, frame) {
                         Ok(()) => {
                             live.uploaded_stamp = live.pose_stamp;
                             live.draw = Some(draw);
                         }
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (Some(draw), None) => {
                     // Posed by an earlier pass of this frame: only this pass's
@@ -3228,16 +3518,29 @@ impl Populator {
                         frame,
                         |path| library.texture_candidates(path),
                     ) {
-                        Ok(draw) => {
-                            live.uploaded_stamp = live.pose_stamp;
-                            live.draw = Some(draw);
+                        Ok(mut draw) => {
+                            match draw.update_posed_gpu(
+                                queue,
+                                encoder,
+                                asset.as_ref(),
+                                &meshes,
+                                frame,
+                            ) {
+                                Ok(()) => {
+                                    live.uploaded_stamp = live.pose_stamp;
+                                    live.draw = Some(draw);
+                                }
+                                Err(error) => live.failure = Some(error),
+                            }
                         }
                         Err(error) => live.failure = Some(error),
                     }
+                    live.mesh_scratch = meshes;
                 }
                 (None, None) => {}
             }
         }
+        self.batch_visible_draws(device, queue);
         if !self
             .live
             .iter()
@@ -3266,15 +3569,107 @@ impl Populator {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        for live in &self.live {
+        for (index, live) in self.live.iter().enumerate() {
             // An actor this pass culled keeps its GPU buffers but is not
-            // submitted: that is the whole point of the test.
-            if !live.visible {
+            // submitted. Non-representative actors share their representative's
+            // instanced draw and therefore do not submit another mesh list.
+            if !live.visible || self.instanced_members.get(index).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(draw) = &live.draw {
-                draw.draw(&mut pass);
+                if draw.instance_count() > 1 {
+                    draw.draw_opaque_instanced(&mut pass);
+                } else {
+                    draw.draw(&mut pass);
+                }
             }
+        }
+    }
+
+    fn batch_visible_draws(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.instanced_members.resize(self.live.len(), false);
+        self.instanced_members.fill(false);
+        self.instance_candidates.clear();
+        for (index, live) in self.live.iter().enumerate() {
+            if !live.visible || live.failure.is_some() {
+                continue;
+            }
+            let Some(local_pose) = live.local_pose_stamp else {
+                continue;
+            };
+            let Some(draw) = &live.draw else {
+                continue;
+            };
+            draw.reset_instance_count();
+            if draw.supports_instancing() {
+                self.instance_candidates.push((
+                    Rc::as_ptr(&live.asset) as usize,
+                    local_pose,
+                    index,
+                ));
+            }
+        }
+        self.instance_candidates.sort_unstable();
+        let mut start = 0;
+        while start < self.instance_candidates.len() {
+            let key = (
+                self.instance_candidates[start].0,
+                self.instance_candidates[start].1,
+            );
+            let mut end = start + 1;
+            while end < self.instance_candidates.len()
+                && (
+                    self.instance_candidates[end].0,
+                    self.instance_candidates[end].1,
+                ) == key
+            {
+                end += 1;
+            }
+            for batch in self.instance_candidates[start..end]
+                .chunks(crate::model_receiver_gpu::InstanceData::CAPACITY)
+            {
+                if batch.len() < 2 {
+                    continue;
+                }
+                let representative = batch[0].2;
+                let base_transform = self.live[representative].pose_scratch.model;
+                let base_inverse = base_transform.inverse();
+                if !base_inverse.is_finite() {
+                    continue;
+                }
+                self.instance_transforms.clear();
+                let mut valid = true;
+                for &(_, _, index) in batch {
+                    let transform = self.live[index].pose_scratch.model;
+                    let relative = if index == representative {
+                        Mat4::IDENTITY
+                    } else {
+                        transform * base_inverse
+                    };
+                    match crate::model_receiver_gpu::InstanceData::from_model(relative) {
+                        Ok(instance) => self.instance_transforms.push(instance),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid || self.instance_transforms.len() != batch.len() {
+                    continue;
+                }
+                let Some(draw) = self.live[representative].draw.as_mut() else {
+                    continue;
+                };
+                if draw
+                    .set_instances(device, queue, &self.instance_transforms)
+                    .is_ok()
+                {
+                    for &(_, _, index) in &batch[1..] {
+                        self.instanced_members[index] = true;
+                    }
+                }
+            }
+            start = end;
         }
     }
 
@@ -3841,6 +4236,14 @@ mod tests {
         };
         let map = flat_map();
         let clear = OneFloor(None, 1, false);
+        let mut occupied = OccupancyGrid::default();
+        occupied.rebuild(
+            &population
+                .spawns
+                .iter()
+                .map(|spawn| Vec3::new(spawn.anchor[0], 0., spawn.anchor[1]))
+                .collect::<Vec<_>>(),
+        );
         let (resident, route) = build_live_world_spawn(
             &population,
             0,
@@ -3850,7 +4253,7 @@ mod tests {
             &live_world_name_tokens(),
             &map,
             &clear,
-            &[],
+            &occupied,
             &zone,
         )
         .expect("clear city route");
@@ -3893,7 +4296,7 @@ mod tests {
             &live_world_name_tokens(),
             &map,
             &SolidEverywhere,
-            &[],
+            &occupied,
             &zone
         )
         .is_none());
@@ -3924,7 +4327,15 @@ mod tests {
         };
         let start = Vec3::new(-10., 0., 0.);
         let route = (0..16).find_map(|seed| {
-            build_live_world_route(start, seed, &zone, &map, &EastBlocked, &[], None)
+            build_live_world_route(
+                start,
+                seed,
+                &zone,
+                &map,
+                &EastBlocked,
+                &OccupancyGrid::default(),
+                None,
+            )
         });
         let route = route.expect("a clear candidate should survive retries");
         assert!(route.waypoints.iter().all(|point| point.position[0] <= 0.));
@@ -4214,8 +4625,15 @@ mod tests {
         let mut live = Live {
             spawn: 0,
             position: Vec3::new(4., 0., 7.),
+            previous_position: Vec3::new(4., 0., 7.),
+            render_position: Vec3::new(4., 0., 7.),
             yaw: 0.,
+            previous_yaw: 0.,
+            render_yaw: 0.,
             asset: std::sync::Arc::new(asset),
+            pose_scratch: crate::skeleton_pose::Pose::default(),
+            local_pose_stamp: None,
+            mesh_scratch: Vec::new(),
             action: Some(0),
             playback: None,
             clip: Some(Clip {
@@ -4252,8 +4670,10 @@ mod tests {
         let bind = live.asset.pose_bind(world).unwrap();
         let animated = live.asset.pose_action_at_time(0, 0.5, world).unwrap();
         assert_ne!(walk_pose_signature(&bind), walk_pose_signature(&animated));
+        let _gpu_meshes = live.pose().unwrap();
+        let cpu_pose = live.asset.meshes_from_pose(&live.pose_scratch).unwrap();
         assert_eq!(
-            walk_pose_signature(&live.pose().unwrap()),
+            walk_pose_signature(&cpu_pose),
             walk_pose_signature(&bind),
             "a generated resident follows routes without evaluating a walk pose"
         );
@@ -4334,6 +4754,23 @@ mod tests {
     }
 
     #[test]
+    fn occupancy_grid_queries_local_cells_and_tracks_incremental_moves() {
+        let mut grid = OccupancyGrid::default();
+        grid.rebuild(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 40.0)]);
+        assert!(!grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
+        assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, Some(0)));
+        assert!(grid.is_clear(Vec3::new(20.0, 0.0, 20.0), 1.0, None));
+
+        grid.update(0, Vec3::new(24.0, 0.0, 24.0));
+        assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
+        assert!(!grid.is_clear(Vec3::new(24.5, 0.0, 24.0), 1.0, None));
+
+        let inserted = grid.push(Vec3::new(-16.0, 0.0, -16.0));
+        assert_eq!(inserted, 2);
+        assert!(!grid.is_clear(Vec3::new(-15.5, 0.0, -16.0), 1.0, None));
+    }
+
+    #[test]
     fn live_world_ground_and_projected_edges_reject_submerged_points() {
         let map = flat_map();
         let dry = WaterSurface(None);
@@ -4345,7 +4782,7 @@ mod tests {
             Vec3::new(2., 0., 0.),
             &map,
             &WaterSurface(Some(3.0)),
-            &[],
+            &OccupancyGrid::default(),
             None,
         ));
     }

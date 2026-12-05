@@ -38,8 +38,75 @@ struct Producer {
     /// EC_WorldFile.h:248). ECM model events carry no such record and stay at
     /// full alpha.
     attenuation: bool,
+    /// Last published visibility state; owner-index writes are needed only on edges.
+    active: bool,
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
+}
+/// Keep thread startup out of small pose batches. A scoped worker should
+/// receive enough models to amortize the OS thread/join cost; available
+/// parallelism is process-static, so query it only once.
+const POSE_MODELS_PER_WORKER: usize = 128;
+const MAX_POSE_WORKERS: usize = 16;
+
+fn pose_worker_count_for(models: usize, available: usize) -> usize {
+    available
+        .max(1)
+        .min(MAX_POSE_WORKERS)
+        .min((models / POSE_MODELS_PER_WORKER).max(1))
+}
+
+fn pose_worker_count(models: usize) -> usize {
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    });
+    pose_worker_count_for(models, available)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProducerActivationKey {
+    view: [u32; 3],
+    resident_bounds: Option<[u32; 4]>,
+    night: u32,
+    producers: usize,
+}
+
+impl ProducerActivationKey {
+    fn new(
+        view: Option<(f32, f32, f32)>,
+        resident_bounds: Option<[f32; 4]>,
+        night: f32,
+        producers: usize,
+    ) -> Self {
+        let (x, z, radius) = view.unwrap_or((0., 0., -1.));
+        Self {
+            view: [x.to_bits(), z.to_bits(), radius.to_bits()],
+            resident_bounds: resident_bounds.map(|bounds| bounds.map(f32::to_bits)),
+            night: night.to_bits(),
+            producers,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProducerAttenuationKey {
+    eye_xz: [u32; 2],
+    distance: u32,
+    producers: usize,
+}
+
+impl ProducerAttenuationKey {
+    fn new(eye: [f32; 3], distance: f32, producers: usize) -> Self {
+        Self {
+            // Retail distance fade is horizontal; altitude cannot affect it.
+            eye_xz: [eye[0].to_bits(), eye[2].to_bits()],
+            distance: distance.to_bits(),
+            producers,
+        }
+    }
 }
 
 /// `FadeGFX`'s transition length: `SetAlphaTransition(max_alpha * fAlpha, 3000)`
@@ -88,8 +155,228 @@ struct SlotPose {
     meshes: Vec<crate::model_asset::PosedMesh>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawVisibilityKey {
+    bounds: Option<[f32; 4]>,
+    frustum: Option<[[f32; 4]; 6]>,
+    keep_unbounded: bool,
+}
+
+/// Per-view model candidates. A stationary view keeps this small index list and
+/// its cull counts, rather than walking every loaded model in every water pass.
+struct DrawVisibilityCache {
+    key: DrawVisibilityKey,
+    candidates: Vec<usize>,
+    outside_bounds: usize,
+    frustum_culled: usize,
+    /// Slot::visible is consumed by main-view alpha ordering. A cache first
+    /// encountered by a secondary view has not populated that flag yet.
+    main_visibility_ready: bool,
+}
+
+const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
+
+fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
+    if slot.visible != visible {
+        slot.visible = visible;
+        *changed = true;
+    }
+}
+
+fn draw_visibility_cache_index(
+    caches: &[DrawVisibilityCache],
+    key: DrawVisibilityKey,
+) -> Option<usize> {
+    caches.iter().position(|cache| cache.key == key)
+}
+
+fn retain_current_main_visibility_cache(
+    caches: &mut Vec<DrawVisibilityCache>,
+    key: DrawVisibilityKey,
+) {
+    // Slot::visible is the advancing main view's alpha-order input. Once a
+    // different advancing view replaces it, an old main cache cannot restore
+    // those flags without a scan, so retain only that latest key.
+    caches.retain(|cache| cache.key == key || !cache.main_visibility_ready);
+}
+
+fn alpha_cache_is_current(
+    cached_eye: Option<[u32; 3]>,
+    cached_revision: u64,
+    cached_visibility_revision: u64,
+    eye: [f32; 3],
+    revision: u64,
+    visibility_revision: u64,
+) -> bool {
+    cached_eye == Some(eye.map(f32::to_bits))
+        && cached_revision == revision
+        && cached_visibility_revision == visibility_revision
+}
+
+#[cfg(test)]
+mod draw_visibility_cache_tests {
+    use super::*;
+
+    fn key(
+        bounds: Option<[f32; 4]>,
+        frustum: Option<[[f32; 4]; 6]>,
+        keep_unbounded: bool,
+    ) -> DrawVisibilityKey {
+        DrawVisibilityKey {
+            bounds,
+            frustum,
+            keep_unbounded,
+        }
+    }
+
+    #[test]
+    fn advancing_view_discards_only_old_alpha_visibility_cache_entries() {
+        let main = key(None, Some([[1.; 4]; 6]), false);
+        let next_main = key(None, Some([[2.; 4]; 6]), false);
+        let secondary = key(None, Some([[3.; 4]; 6]), false);
+        let mut caches = vec![
+            DrawVisibilityCache {
+                key: main,
+                candidates: Vec::new(),
+                outside_bounds: 0,
+                frustum_culled: 0,
+                main_visibility_ready: true,
+            },
+            DrawVisibilityCache {
+                key: secondary,
+                candidates: Vec::new(),
+                outside_bounds: 0,
+                frustum_culled: 0,
+                main_visibility_ready: false,
+            },
+        ];
+        retain_current_main_visibility_cache(&mut caches, next_main);
+        assert_eq!(caches.len(), 1);
+        assert_eq!(caches[0].key, secondary);
+    }
+
+    #[test]
+    fn pose_visibility_uses_the_union_of_active_views() {
+        let visible = [[0.0, 0.0, 0.0, 1.0]; 6];
+        let rejected = [[0.0, 0.0, 0.0, -1000.0]; 6];
+        let center = [12.0, 5.0, -8.0];
+
+        assert!(sphere_visible_in_any_frustum(
+            &[rejected, visible],
+            None,
+            center,
+            128.0
+        ));
+        assert!(!sphere_visible_in_any_frustum(
+            &[rejected],
+            None,
+            center,
+            128.0
+        ));
+        assert!(sphere_visible_in_any_frustum(&[], None, center, 128.0));
+        assert!(sphere_visible_in_any_frustum(
+            &[],
+            Some(visible),
+            center,
+            128.0
+        ));
+    }
+
+    #[test]
+    fn pose_workers_are_bounded_by_batch_size_and_cached_parallelism() {
+        assert_eq!(pose_worker_count_for(0, 16), 1);
+        assert_eq!(pose_worker_count_for(127, 16), 1);
+        assert_eq!(pose_worker_count_for(255, 16), 1);
+        assert_eq!(pose_worker_count_for(256, 16), 2);
+        assert_eq!(pose_worker_count_for(1024, 16), 8);
+        assert_eq!(pose_worker_count_for(4096, 64), MAX_POSE_WORKERS);
+        assert_eq!(pose_worker_count_for(4096, 0), 1);
+    }
+
+    #[test]
+    fn producer_activation_cache_key_tracks_all_activation_inputs() {
+        let view = Some((10.0, 20.0, 120.0));
+        let bounds = Some([-50.0, 50.0, -50.0, 50.0]);
+        let key = ProducerActivationKey::new(view, bounds, 0.25, 128);
+        assert_eq!(key, ProducerActivationKey::new(view, bounds, 0.25, 128));
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128)
+        );
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128)
+        );
+        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129));
+    }
+
+    #[test]
+    fn producer_attenuation_cache_key_tracks_eye_distance_and_producer_count() {
+        let eye = [1.0, 2.0, 3.0];
+        let key = ProducerAttenuationKey::new(eye, 60.0, 40);
+        assert_eq!(key, ProducerAttenuationKey::new(eye, 60.0, 40));
+        assert_eq!(
+            key,
+            ProducerAttenuationKey::new([1.0, 999.0, 3.0], 60.0, 40)
+        );
+        assert_ne!(key, ProducerAttenuationKey::new([1.0, 2.0, 4.0], 60.0, 40));
+        assert_ne!(key, ProducerAttenuationKey::new(eye, 120.0, 40));
+        assert_ne!(key, ProducerAttenuationKey::new(eye, 60.0, 41));
+    }
+
+    #[test]
+    fn alpha_order_cache_requires_matching_eye_and_slot_revision() {
+        let eye = [1.0, 2.0, 3.0];
+        let cached_eye = Some(eye.map(f32::to_bits));
+        assert!(alpha_cache_is_current(cached_eye, 7, 3, eye, 7, 3));
+        assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
+        assert!(!alpha_cache_is_current(
+            cached_eye,
+            7,
+            3,
+            [1.0, 2.0, 4.0],
+            7,
+            3
+        ));
+        assert!(!alpha_cache_is_current(cached_eye, 7, 2, eye, 7, 3));
+        assert!(!alpha_cache_is_current(None, 7, 3, eye, 7, 3));
+    }
+
+    #[test]
+    fn cached_model_candidates_are_scoped_to_exact_view_inputs() {
+        let main = key(Some([-10., 10., -10., 10.]), Some([[1.; 4]; 6]), false);
+        let reflection = key(Some([-10., 10., -10., 10.]), Some([[2.; 4]; 6]), false);
+        let unbounded = key(Some([-10., 10., -10., 10.]), Some([[1.; 4]; 6]), true);
+        let caches = vec![DrawVisibilityCache {
+            key: main,
+            candidates: vec![1, 4, 7],
+            outside_bounds: 2,
+            frustum_culled: 5,
+            main_visibility_ready: true,
+        }];
+
+        assert_eq!(draw_visibility_cache_index(&caches, main), Some(0));
+        assert_eq!(draw_visibility_cache_index(&caches, reflection), None);
+        assert_eq!(draw_visibility_cache_index(&caches, unbounded), None);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedPointLight {
+    ambient: [f32; 4],
+    diffuse: [f32; 4],
+    position: [f32; 3],
+    attenuation: [f32; 3],
+}
+
 struct Slot {
     draw: Option<Draw>,
+    /// Previous fixed-step playhead state, retained for display interpolation.
+    previous_playback_sample: Option<(usize, u64)>,
+    /// Changes when an alpha-bound-bearing Draw is installed or replaced.
+    draw_generation: u64,
     failed: bool,
     transform: Result<glam::Mat4, String>,
     /// Last evaluated pose, reused by every pass of the same frame.
@@ -100,6 +387,14 @@ struct Slot {
     pose_stale: bool,
     vertex_fog: Option<f32>,
     visible: bool,
+    /// Nearest point light only changes when the light grid, model location or
+    /// night factor changes. Static world models otherwise repeated the same
+    /// cell search on every frame.
+    light_cache_valid: bool,
+    light_cache_revision: u64,
+    light_cache_night: u32,
+    light_cache_position: [u32; 3],
+    light_cache: Option<CachedPointLight>,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -477,6 +772,16 @@ pub struct World {
     /// pass needs anyway.
     terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
     producers: Vec<Producer>,
+    /// Model-event hooks can move producer positions after every pose update.
+    /// Hook-free scene placements keep their activation result until the view,
+    /// resident window, day/night state or producer set changes.
+    has_hooked_producers: bool,
+    producer_activation_key: Option<ProducerActivationKey>,
+    /// Only scene effects currently carry attenuation; model-event producers
+    /// keep authored alpha. Indices avoid scanning every non-attenuating event.
+    attenuating_producers: Vec<usize>,
+    attenuation_key: Option<ProducerAttenuationKey>,
+    attenuation_settled: bool,
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
     effects: Option<gfx_effect_gpu::Draw>,
@@ -507,11 +812,42 @@ pub struct World {
     alpha: Vec<model_queue::AlphaCandidate>,
     reported: Vec<String>,
     frustum: Option<[[f32; 4]; 6]>,
+    /// Conservative union of views that consume this frame's pose: main plus
+    /// every visible reflected view. Refraction shares the main frustum.
+    pose_visibility_frusta: Vec<[[f32; 4]; 6]>,
+    /// Incremented once when the normalized main-view frustum changes.
+    frustum_revision: u64,
     scratch_candidates: Vec<model_queue::AlphaCandidate>,
     scratch_failures: Vec<(usize, String)>,
-    /// Pose culling is safe only when the main view is the only model view this
-    /// frame; mirrors/refraction may see objects outside its frustum.
+    /// A few exact main/reflection/refraction frusta retain compact candidate
+    /// lists. The cache is bounded because individual water planes add views.
+    draw_visibility: Vec<DrawVisibilityCache>,
+    /// Exact visible model indices for the render pass currently being encoded.
+    /// This is sourced from the per-view culling cache, not main-view flags.
+    current_draw_indices: Vec<usize>,
+    current_visibility_revision: u64,
+    /// Reused candidate/order/transform storage for opaque static-model batches.
+    instance_candidates: Vec<(usize, Option<(usize, u32)>, usize)>,
+    instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
+    /// Non-representative slots are skipped while their representative issues
+    /// one instanced draw for the complete same-asset batch.
+    instanced_members: Vec<bool>,
+    /// Exact inputs that determine alpha ordering; retained so a static view
+    /// does not repeat the insertion-sort walk across every alpha mesh.
+    alpha_cached_missing_bounds: usize,
+    /// Slot draw/visibility state only changes at explicit update points. A
+    /// revision avoids rebuilding a full per-model alpha key on static frames.
+    alpha_revision: u64,
+    alpha_cached_revision: u64,
+    alpha_cached_visibility_revision: u64,
+    alpha_cached_eye: Option<[u32; 3]>,
+    alpha_cached_invisible: usize,
+    alpha_cached_unready: usize,
+    /// Defer pose work only when the conservative sphere misses every supplied
+    /// main/reflection/refraction view. Hook parents remain exempt.
     pose_culling: bool,
+    /// Fixed 125-Hz model simulation; poses are sampled at display rate.
+    simulation_clock: crate::model_playback::FixedStepClock,
     counters: AtomicWorldCounters,
     archives_not_indexed: Vec<(String, String)>,
 }
@@ -615,6 +951,8 @@ impl World {
             .iter()
             .map(|i| Slot {
                 draw: None,
+                previous_playback_sample: None,
+                draw_generation: 0,
                 failed: false,
                 transform: crate::world_models::transform(&i.placement),
                 posed: None,
@@ -622,6 +960,11 @@ impl World {
                 pose_stale: false,
                 vertex_fog: None,
                 visible: true,
+                light_cache_valid: false,
+                light_cache_revision: 0,
+                light_cache_night: 0,
+                light_cache_position: [0; 3],
+                light_cache: None,
             })
             .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -648,6 +991,11 @@ impl World {
             owners: gfx_owner::Manager::new(),
             terrain: None,
             producers: Vec::new(),
+            has_hooked_producers: false,
+            producer_activation_key: None,
+            attenuating_producers: Vec::new(),
+            attenuation_key: None,
+            attenuation_settled: false,
             effects: None,
             effect_trace_printed: false,
             effect_quads: Vec::new(),
@@ -660,9 +1008,27 @@ impl World {
             alpha: Vec::new(),
             reported: Vec::new(),
             frustum: None,
+            pose_visibility_frusta: Vec::with_capacity(17),
+            frustum_revision: 0,
+            draw_visibility: Vec::with_capacity(DRAW_VISIBILITY_CACHE_LIMIT),
+            current_draw_indices: Vec::new(),
+            current_visibility_revision: 0,
+            instance_candidates: Vec::new(),
+            instance_transforms: Vec::with_capacity(
+                crate::model_receiver_gpu::InstanceData::CAPACITY,
+            ),
+            instanced_members: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
-            pose_culling: false,
+            alpha_cached_missing_bounds: 0,
+            alpha_revision: 0,
+            alpha_cached_revision: 0,
+            alpha_cached_visibility_revision: 0,
+            alpha_cached_eye: None,
+            alpha_cached_invisible: 0,
+            alpha_cached_unready: 0,
+            pose_culling: true,
+            simulation_clock: crate::model_playback::FixedStepClock::default(),
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -686,13 +1052,25 @@ impl World {
     }
 
     pub fn set_frustum(&mut self, frustum: Option<[[f32; 4]; 6]>) {
-        // Normalize once per view rather than taking six square roots for
-        // every retained model slot on every main/reflection/refraction pass.
-        self.frustum = frustum.map(normalize_frustum_planes);
+        // Normalize and compare once per view. Every resident slot can then
+        // validate its cached pose visibility with one integer comparison.
+        let frustum = frustum.map(normalize_frustum_planes);
+        if self.frustum != frustum {
+            self.frustum_revision = self.frustum_revision.wrapping_add(1).max(1);
+            self.frustum = frustum;
+        }
     }
 
-    /// Enable expensive-pose deferral only when no secondary model view will
-    /// consume objects outside the main camera frustum.
+    /// Supply the union of views that may consume this frame's pose. The caller
+    /// sends main + visible mirrors before the advancing main pass; refraction
+    /// shares the main projection. Retained capacity avoids steady-frame growth.
+    pub fn set_pose_visibility_frusta(&mut self, frusta: &[[[f32; 4]; 6]]) {
+        self.pose_visibility_frusta.clear();
+        self.pose_visibility_frusta
+            .extend(frusta.iter().copied().map(normalize_frustum_planes));
+    }
+
+    /// Defer pose work only when a model is outside every active view.
     pub fn set_pose_culling(&mut self, enabled: bool) {
         self.pose_culling = enabled;
     }
@@ -890,14 +1268,20 @@ impl World {
                 // A fresh root starts where `LoadGFXFromFile` + `FadeGFX(true)`
                 // leave it: at zero alpha, three seconds from full, or at full
                 // alpha when the record says it never attenuates.
+                let producer_index = self.producers.len();
                 self.producers.push(Producer {
                     identity,
                     valid_time: Some(effect.valid_time),
                     position: effect.position,
                     hook: None,
                     attenuation: effect.attenuation,
+                    active: false,
                     fade: if effect.attenuation { 0. } else { 1. },
                 });
+                if effect.attenuation {
+                    self.attenuating_producers.push(producer_index);
+                }
+                self.producer_activation_key = None;
                 installed += 1;
             }
         }
@@ -1006,11 +1390,13 @@ impl World {
                     self.reported.push(format!("{described}: {error}"));
                     continue;
                 }
+                self.has_hooked_producers |= record.is_some();
                 self.producers.push(Producer {
                     identity,
                     valid_time: None,
                     position: instance.placement.position,
                     attenuation: false,
+                    active: false,
                     fade: 1.,
                     hook: record.map(|record| HookBinding {
                         instance: index,
@@ -1018,6 +1404,7 @@ impl World {
                         local,
                     }),
                 });
+                self.producer_activation_key = None;
                 installed += 1;
             }
         }
@@ -1030,12 +1417,18 @@ impl World {
             return;
         }
         self.resident_bounds = bounds;
+        let mut alpha_changed = false;
         for (instance, slot) in self.assets.instances.iter().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                slot.draw = None;
+                if slot.draw.take().is_some() {
+                    alpha_changed = true;
+                }
                 slot.posed = None;
                 slot.geometry_dirty = true;
             }
+        }
+        if alpha_changed {
+            self.alpha_revision = self.alpha_revision.wrapping_add(1);
         }
         if bounds.is_some() {
             // A texture may have one strong reference in the device-scoped
@@ -1155,27 +1548,42 @@ impl World {
         if self.producers.is_empty() {
             return;
         }
-        let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
-        let mut census = [0usize; 4];
-        let updates: Vec<(u64, bool)> = self
-            .producers
-            .iter()
-            .map(|producer| {
+        let key = ProducerActivationKey::new(
+            self.view,
+            self.resident_bounds,
+            night,
+            self.producers.len(),
+        );
+        // Only hook-free producers have fixed world positions. A cache hit
+        // proves every activation gate and the census are unchanged; owners do
+        // not need another O(producer-count) distance/bounds walk this frame.
+        if self.has_hooked_producers || self.producer_activation_key != Some(key) {
+            let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
+            let bounds = self.resident_bounds;
+            let mut census = [0usize; 4];
+            let owners = &mut self.owners;
+            for producer in &mut self.producers {
                 let dx = producer.position[0] - x;
                 let dz = producer.position[2] - z;
                 let near = dx * dx + dz * dz <= radius * radius;
-                let resident = cutoff_residency::contains(self.resident_bounds, producer.position);
+                let resident = cutoff_residency::contains(bounds, producer.position);
                 let visible = match producer.valid_time {
                     Some(mode) => crate::scene::effect_visible(mode, night),
                     None => true,
                 };
                 crate::effect_census::record(&mut census, near, resident, visible);
-                (producer.identity, near && resident && visible)
-            })
-            .collect();
-        self.census = census;
-        for (identity, active) in updates {
-            self.owners.set_active(identity, active);
+                let active = near && resident && visible;
+                if producer.active != active {
+                    producer.active = active;
+                    owners.set_active(producer.identity, active);
+                }
+            }
+            self.census = census;
+            self.producer_activation_key = if self.has_hooked_producers {
+                None
+            } else {
+                Some(key)
+            };
         }
         self.apply_attenuation(delta_ms, eye);
     }
@@ -1202,26 +1610,43 @@ impl World {
     /// stored, and nothing else in the frame writes it back, so returning early
     /// here would hold that root invisible for the rest of the session.
     fn apply_attenuation(&mut self, delta_ms: u32, eye: [f32; 3]) {
-        let off = self.effect_distance <= 0.;
-        let mut updates: Vec<(u64, f32)> = Vec::new();
-        for producer in self.producers.iter_mut().filter(|p| p.attenuation) {
+        let distance = self.effect_distance;
+        let key = ProducerAttenuationKey::new(eye, distance, self.attenuating_producers.len());
+        let off = distance <= 0.;
+        if self.attenuation_settled && self.attenuation_key == Some(key) {
             if off {
-                if producer.fade != 1. {
-                    producer.fade = 1.;
-                    updates.push((producer.identity, 1.));
-                }
+                self.counters
+                    .producer_attenuation_off_skips
+                    .fetch_add(self.attenuating_producers.len(), Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let owners = &mut self.owners;
+        let mut settled = true;
+        for &index in &self.attenuating_producers {
+            let producer = &mut self.producers[index];
+            let target = if off {
+                1.
+            } else {
+                attenuation_target(distance, producer.position, eye)
+            };
+            let next = attenuation_step(producer.fade, target, delta_ms);
+            if producer.fade != next {
+                producer.fade = next;
+                owners.set_attenuation(producer.identity, next);
+            }
+            if producer.fade != target {
+                settled = false;
+            }
+            if off {
                 self.counters
                     .producer_attenuation_off_skips
                     .fetch_add(1, Ordering::Relaxed);
-                continue;
             }
-            let target = attenuation_target(self.effect_distance, producer.position, eye);
-            producer.fade = attenuation_step(producer.fade, target, delta_ms);
-            updates.push((producer.identity, producer.fade));
         }
-        for (identity, fade) in updates {
-            self.owners.set_attenuation(identity, fade);
-        }
+        self.attenuation_key = Some(key);
+        self.attenuation_settled = settled;
     }
     pub fn update(
         &mut self,
@@ -1250,13 +1675,60 @@ impl World {
         delta_ms: u32,
         advance: bool,
     ) {
+        self.update_pass_inner(
+            device, queue, frame, center, lights, night, delta_ms, advance, None,
+        );
+    }
+
+    /// Production renderer path: skin vertices in compute passes recorded before
+    /// the receiver draws in the same frame command encoder.
+    pub fn update_pass_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: Frame,
+        center: [f32; 3],
+        lights: &SceneLights,
+        night: f32,
+        delta_ms: u32,
+        advance: bool,
+    ) {
+        self.update_pass_inner(
+            device,
+            queue,
+            frame,
+            center,
+            lights,
+            night,
+            delta_ms,
+            advance,
+            Some(encoder),
+        );
+    }
+
+    fn update_pass_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: Frame,
+        center: [f32; 3],
+        lights: &SceneLights,
+        night: f32,
+        delta_ms: u32,
+        advance: bool,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) {
         if advance {
+            // Determine attachment work once; a hook-free world can skip both
+            // the extra pose-culling scan and the attachment-resolution walk.
+            let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms);
+            self.advance_poses(delta_ms, has_hooked_producers, encoder.is_some());
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
-            self.resolve_attachments();
+            self.resolve_attachments(has_hooked_producers);
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
             self.update_effects(device, queue, frame, delta_ms);
@@ -1267,10 +1739,10 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, frame, night);
-        if advance {
-            self.rebuild_alpha_order(center);
-        }
+        self.draw_models(device, queue, frame, night, advance, encoder);
+        // Alpha sorting is view-dependent too: reflection/refraction must use
+        // their own visible candidate set and eye, not the main-view queue.
+        self.rebuild_alpha_order(center);
     }
     /// Install the surface query the effect pass needs to drape a
     /// ground-matched decal over the terrain.
@@ -1570,27 +2042,22 @@ impl World {
         self.owners.effect_warnings().to_vec()
     }
 
-    /// Tick every resident playback clock once and evaluate poses needed by
-    /// the current view. Main-only frames can defer off-frustum skinning; hook
-    /// parents and secondary-view frames retain full pose evaluation.
-    fn advance_poses(&mut self, delta_ms: u32) {
+    /// Advance fixed-rate playback clocks and evaluate poses visible to any
+    /// active view. Hook parents remain evaluated even when no view sees them.
+    fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
+        let fixed_steps = self.simulation_clock.advance(delta_ms);
+        let interpolation = self.simulation_clock.alpha();
         let bounds = self.resident_bounds;
         let frustum = self.frustum;
+        let pose_frusta = &self.pose_visibility_frusta;
         // Hook-attached effects need their parent bone matrices even when the
         // parent is outside the camera view. In worlds without such attachments,
         // defer expensive skinning/mesh generation for off-frustum models while
         // still advancing their playback clocks.
-        let defer_offscreen_poses = self.pose_culling
-            && !self
-                .producers
-                .iter()
-                .any(|producer| producer.hook.is_some());
+        let defer_offscreen_poses = self.pose_culling && !has_hooked_producers;
         let len = self.slots.len();
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(16);
-        if len >= 64 && threads > 1 {
+        let threads = pose_worker_count(len);
+        if threads > 1 {
             let assets = &self.assets.assets;
             let counters = &self.counters;
             let chunk_size = (len + threads - 1) / threads;
@@ -1602,43 +2069,51 @@ impl World {
                     .zip(self.slots.chunks_mut(chunk_size))
                 {
                     s.spawn(move || {
+                        // Counters are observational only. Accumulate them locally
+                        // and publish once per worker rather than issuing several
+                        // contended atomics for every model on every frame.
+                        let mut outside_bounds_skips = 0usize;
+                        let mut failed_skips = 0usize;
+                        let mut playback_errors = 0usize;
+                        let mut unchanged_skips = 0usize;
                         for (instance, slot) in inst_chunk.iter_mut().zip(slot_chunk.iter_mut()) {
                             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                                counters
-                                    .pose_outside_bounds_skips
-                                    .fetch_add(1, Ordering::Relaxed);
+                                outside_bounds_skips += 1;
                                 continue;
                             }
                             if slot.failed {
-                                counters.pose_failed_skips.fetch_add(1, Ordering::Relaxed);
+                                failed_skips += 1;
                                 continue;
                             }
                             let asset = &assets[instance.asset];
                             let sample = match instance.playback.as_mut() {
-                                Ok(clock) => {
-                                    if delta_ms != 0 {
-                                        if let Err(e) = clock.tick(delta_ms) {
-                                            counters
-                                                .pose_playback_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            slot.posed = Some(Err(e));
-                                            continue;
-                                        }
+                                Ok(clock) => match clock.advance_fixed_interpolated(
+                                    &mut slot.previous_playback_sample,
+                                    fixed_steps,
+                                    interpolation,
+                                ) {
+                                    Ok(sample) => sample,
+                                    Err(e) => {
+                                        playback_errors += 1;
+                                        slot.pose_stale = false;
+                                        slot.posed = Some(Err(e));
+                                        continue;
                                     }
-                                    clock.sample()
-                                }
+                                },
                                 Err(e) => {
-                                    counters
-                                        .pose_playback_errors
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    playback_errors += 1;
+                                    slot.pose_stale = false;
                                     slot.posed = Some(Err(e.clone()));
                                     continue;
                                 }
                             };
                             if defer_offscreen_poses
-                                && frustum.is_some_and(|planes| {
-                                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                                })
+                                && !sphere_visible_in_any_frustum(
+                                    pose_frusta,
+                                    frustum,
+                                    instance.placement.position,
+                                    128.0,
+                                )
                             {
                                 slot.pose_stale = true;
                                 continue;
@@ -1646,22 +2121,27 @@ impl World {
                             if !slot.pose_stale {
                                 if let Some(Ok(previous)) = &slot.posed {
                                     if previous.sample == sample {
-                                        counters
-                                            .pose_unchanged_skips
-                                            .fetch_add(1, Ordering::Relaxed);
+                                        unchanged_skips += 1;
                                         continue;
                                     }
                                 }
                             }
+                            let (mut pose, mut meshes) = match slot.posed.take() {
+                                Some(Ok(previous)) => (previous.pose, previous.meshes),
+                                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+                            };
                             let result = (|| -> Result<SlotPose, String> {
                                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                                let pose = match sample {
-                                    Some((action, time)) => {
-                                        asset.action_pose(action, time, transform)?
-                                    }
-                                    None => asset.bind_pose(transform)?,
-                                };
-                                let meshes = asset.meshes_from_pose(&pose)?;
+                                match sample {
+                                    Some((action, time)) => asset
+                                        .action_pose_into(action, time, transform, &mut pose)?,
+                                    None => asset.bind_pose_into(transform, &mut pose)?,
+                                }
+                                if gpu_skinning {
+                                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
+                                } else {
+                                    meshes = asset.meshes_from_pose(&pose)?;
+                                }
                                 Ok(SlotPose {
                                     sample,
                                     pose,
@@ -1672,51 +2152,66 @@ impl World {
                             slot.pose_stale = false;
                             slot.posed = Some(result);
                         }
+                        counters
+                            .pose_outside_bounds_skips
+                            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
+                        counters
+                            .pose_failed_skips
+                            .fetch_add(failed_skips, Ordering::Relaxed);
+                        counters
+                            .pose_playback_errors
+                            .fetch_add(playback_errors, Ordering::Relaxed);
+                        counters
+                            .pose_unchanged_skips
+                            .fetch_add(unchanged_skips, Ordering::Relaxed);
                     });
                 }
             });
             return;
         }
 
+        let mut outside_bounds_skips = 0usize;
+        let mut failed_skips = 0usize;
+        let mut playback_errors = 0usize;
+        let mut unchanged_skips = 0usize;
         for (instance, slot) in self.assets.instances.iter_mut().zip(&mut self.slots) {
             if !cutoff_residency::contains(bounds, instance.placement.position) {
-                self.counters
-                    .pose_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                outside_bounds_skips += 1;
                 continue;
             }
             if slot.failed {
-                self.counters
-                    .pose_failed_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                failed_skips += 1;
                 continue;
             }
             let asset = &self.assets.assets[instance.asset];
             let sample = match instance.playback.as_mut() {
-                Ok(clock) => {
-                    if delta_ms != 0 {
-                        if let Err(e) = clock.tick(delta_ms) {
-                            self.counters
-                                .pose_playback_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            slot.posed = Some(Err(e));
-                            continue;
-                        }
+                Ok(clock) => match clock.advance_fixed_interpolated(
+                    &mut slot.previous_playback_sample,
+                    fixed_steps,
+                    interpolation,
+                ) {
+                    Ok(sample) => sample,
+                    Err(e) => {
+                        playback_errors += 1;
+                        slot.pose_stale = false;
+                        slot.posed = Some(Err(e));
+                        continue;
                     }
-                    clock.sample()
-                }
+                },
                 Err(e) => {
-                    self.counters
-                        .pose_playback_errors
-                        .fetch_add(1, Ordering::Relaxed);
+                    playback_errors += 1;
+                    slot.pose_stale = false;
                     slot.posed = Some(Err(e.clone()));
                     continue;
                 }
             };
             if defer_offscreen_poses
-                && frustum.is_some_and(|planes| {
-                    !sphere_in_frustum(&planes, instance.placement.position, 128.0)
-                })
+                && !sphere_visible_in_any_frustum(
+                    pose_frusta,
+                    frustum,
+                    instance.placement.position,
+                    128.0,
+                )
             {
                 slot.pose_stale = true;
                 continue;
@@ -1724,18 +2219,26 @@ impl World {
             if !slot.pose_stale
                 && matches!(&slot.posed, Some(Ok(previous)) if previous.sample == sample)
             {
-                self.counters
-                    .pose_unchanged_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                unchanged_skips += 1;
                 continue;
             }
+            let (mut pose, mut meshes) = match slot.posed.take() {
+                Some(Ok(previous)) => (previous.pose, previous.meshes),
+                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+            };
             let result = (|| -> Result<SlotPose, String> {
                 let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                let pose = match sample {
-                    Some((action, time)) => asset.action_pose(action, time, transform)?,
-                    None => asset.bind_pose(transform)?,
-                };
-                let meshes = asset.meshes_from_pose(&pose)?;
+                match sample {
+                    Some((action, time)) => {
+                        asset.action_pose_into(action, time, transform, &mut pose)?
+                    }
+                    None => asset.bind_pose_into(transform, &mut pose)?,
+                }
+                if gpu_skinning {
+                    asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
+                } else {
+                    meshes = asset.meshes_from_pose(&pose)?;
+                }
                 Ok(SlotPose {
                     sample,
                     pose,
@@ -1746,68 +2249,85 @@ impl World {
             slot.pose_stale = false;
             slot.posed = Some(result);
         }
+        self.counters
+            .pose_outside_bounds_skips
+            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
+        self.counters
+            .pose_failed_skips
+            .fetch_add(failed_skips, Ordering::Relaxed);
+        self.counters
+            .pose_playback_errors
+            .fetch_add(playback_errors, Ordering::Relaxed);
+        self.counters
+            .pose_unchanged_skips
+            .fetch_add(unchanged_skips, Ordering::Relaxed);
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
     /// A model that failed to pose, a model that does not own the named hook and
     /// a destroyed parent all surface as recorded failures instead of leaving a
     /// light attached to a stale or invented transform.
-    fn resolve_attachments(&mut self) {
-        let mut resolved: Vec<(u64, Result<Option<[f32; 16]>, String>)> = Vec::new();
-        for producer in &self.producers {
+    fn resolve_attachments(&mut self, has_hooked_producers: bool) {
+        if !has_hooked_producers {
+            self.counters
+                .producer_unhooked_skips
+                .fetch_add(self.producers.len(), Ordering::Relaxed);
+            return;
+        }
+        // The model/pose and owner stores are separate fields, so resolve and
+        // apply each attachment in one pass. The former two temporary vectors
+        // allocated and copied once per producer on every rendered frame.
+        let Self {
+            producers,
+            slots,
+            assets,
+            owners,
+            publications,
+            counters,
+            reported,
+            ..
+        } = self;
+        producers.retain_mut(|producer| {
             let Some(binding) = &producer.hook else {
-                self.counters
+                counters
                     .producer_unhooked_skips
                     .fetch_add(1, Ordering::Relaxed);
-                continue;
+                return true;
             };
-            let origin = format!("producer {}", producer.identity);
             let outcome = (|| -> Result<Option<[f32; 16]>, String> {
-                let slot = self
-                    .slots
+                let slot = slots
                     .get(binding.instance)
-                    .ok_or_else(|| format!("{origin}: parent slot is gone"))?;
-                let parent = self
-                    .assets
+                    .ok_or_else(|| "parent slot is gone".to_string())?;
+                let parent = assets
                     .instances
                     .get(binding.instance)
-                    .ok_or_else(|| format!("{origin}: parent instance is gone"))?;
+                    .ok_or_else(|| "parent instance is gone".to_string())?;
                 let posed = match &slot.posed {
                     Some(Ok(posed)) => posed,
-                    Some(Err(e)) => return Err(format!("{origin}: parent pose failed: {e}")),
-                    None => return Err(format!("{origin}: parent has no pose")),
+                    Some(Err(error)) => {
+                        return Err(format!("parent pose failed: {error}"));
+                    }
+                    None => return Err("parent has no pose".into()),
                 };
-                let asset = self
-                    .assets
+                let asset = assets
                     .assets
                     .get(parent.asset)
-                    .ok_or_else(|| format!("{origin}: parent asset is gone"))?;
+                    .ok_or_else(|| "parent asset is gone".to_string())?;
                 let hook = asset.hook_matrix(&posed.pose, &binding.record.hook)?;
                 let composed = model_attachment::world(hook, binding.local)?;
                 Ok(Some(composed.to_cols_array()))
             })();
-            resolved.push((producer.identity, outcome));
-        }
-        let mut detached = Vec::new();
-        for (identity, outcome) in resolved {
             match outcome {
-                Ok(parent) => {
-                    if !self.owners.set_attachment(identity, parent) {
-                        detached.push(identity);
-                    }
-                }
-                Err(e) => {
-                    self.counters
+                Ok(parent) => owners.set_attachment(producer.identity, parent),
+                Err(error) => {
+                    counters
                         .effect_runtime_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    self.reported.push(e);
-                    self.owners.remove(identity, &mut self.publications);
-                    detached.push(identity);
+                    reported.push(format!("producer {}: {error}", producer.identity));
+                    owners.remove(producer.identity, publications);
+                    false
                 }
             }
-        }
-        // A producer whose owner is gone or whose hook cannot be resolved is
-        // dropped instead of retrying against a stale parent every frame.
-        self.producers.retain(|p| !detached.contains(&p.identity));
+        });
     }
     /// Upload this frame's already-evaluated poses. Runs for every pass without
     /// touching playback, producer clocks or publications.
@@ -1817,10 +2337,14 @@ impl World {
         queue: &wgpu::Queue,
         frame: Frame,
         night: f32,
+        advance: bool,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
     ) {
-        let bounds = self.resident_bounds;
-        let frustum = self.frustum;
-        let keep_unbounded = self.keep_unbounded;
+        let visibility_key = DrawVisibilityKey {
+            bounds: self.resident_bounds,
+            frustum: self.frustum,
+            keep_unbounded: self.keep_unbounded,
+        };
         let Self {
             assets,
             slots,
@@ -1833,33 +2357,276 @@ impl World {
             grid,
             reported,
             counters,
+            draw_visibility,
+            current_draw_indices,
+            current_visibility_revision,
+            instance_candidates,
+            instance_transforms,
+            instanced_members,
+            alpha_revision,
             ..
         } = self;
-        for (instance, slot) in assets.instances.iter().zip(slots.iter_mut()) {
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                slot.visible = false;
-                if !keep_unbounded {
-                    slot.draw = None;
-                    slot.posed = None;
+        let mut alpha_changed = false;
+
+        // Retain the common main/reflection/refraction views. In a static world,
+        // the complete model census is built once per distinct frustum; later
+        // passes visit only models that can actually be drawn.
+        if advance {
+            retain_current_main_visibility_cache(draw_visibility, visibility_key);
+        }
+        if let Some(index) = draw_visibility_cache_index(draw_visibility, visibility_key) {
+            if index + 1 != draw_visibility.len() {
+                let cache = draw_visibility.remove(index);
+                draw_visibility.push(cache);
+            }
+        } else {
+            let mut candidates = Vec::with_capacity(assets.instances.len());
+            let mut outside_bounds = 0usize;
+            let mut frustum_culled = 0usize;
+            for (index, (instance, slot)) in
+                assets.instances.iter().zip(slots.iter_mut()).enumerate()
+            {
+                let in_resident_bounds =
+                    cutoff_residency::contains(visibility_key.bounds, instance.placement.position);
+                if !in_resident_bounds {
+                    if advance {
+                        set_slot_visible(slot, false, &mut alpha_changed);
+                    }
+                    if !visibility_key.keep_unbounded {
+                        if slot.draw.take().is_some() {
+                            alpha_changed = true;
+                        }
+                        slot.posed = None;
+                    }
+                    outside_bounds += 1;
+                    continue;
                 }
-                counters
-                    .draw_outside_bounds_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                // Preserve the original gate order: failed models are counted
+                // before the frustum test and checked in the candidate loop.
+                if slot.failed {
+                    if advance {
+                        set_slot_visible(slot, false, &mut alpha_changed);
+                    }
+                    candidates.push(index);
+                    continue;
+                }
+                let in_frustum = if let Some(planes) = visibility_key.frustum {
+                    sphere_in_frustum(&planes, instance.placement.position, 128.0)
+                } else {
+                    true
+                };
+                if !in_frustum {
+                    if advance {
+                        set_slot_visible(slot, false, &mut alpha_changed);
+                    }
+                    frustum_culled += 1;
+                    continue;
+                }
+                if advance {
+                    set_slot_visible(slot, true, &mut alpha_changed);
+                }
+                candidates.push(index);
+            }
+            if draw_visibility.len() == DRAW_VISIBILITY_CACHE_LIMIT {
+                draw_visibility.remove(0);
+            }
+            draw_visibility.push(DrawVisibilityCache {
+                key: visibility_key,
+                candidates,
+                outside_bounds,
+                frustum_culled,
+                main_visibility_ready: advance,
+            });
+        }
+
+        let cache = draw_visibility
+            .last_mut()
+            .expect("visibility cache was inserted");
+        if advance && !cache.main_visibility_ready {
+            // A cache can first be built by a secondary view. Restore the main
+            // view's alpha-order flags once when it becomes the advancing view.
+            for slot in slots.iter_mut() {
+                set_slot_visible(slot, false, &mut alpha_changed);
+            }
+            for &index in &cache.candidates {
+                if !slots[index].failed {
+                    set_slot_visible(&mut slots[index], true, &mut alpha_changed);
+                }
+            }
+            cache.main_visibility_ready = true;
+        }
+        counters
+            .draw_outside_bounds_skips
+            .fetch_add(cache.outside_bounds, Ordering::Relaxed);
+        counters
+            .draw_frustum_culls
+            .fetch_add(cache.frustum_culled, Ordering::Relaxed);
+        if current_draw_indices.as_slice() != cache.candidates.as_slice() {
+            current_draw_indices.clear();
+            current_draw_indices.extend_from_slice(&cache.candidates);
+            *current_visibility_revision = (*current_visibility_revision).wrapping_add(1).max(1);
+        }
+
+        // Resolve the pose and exact point-light key before batching. Every
+        // actor retains its own CPU pose for hook attachments, but shared opaque
+        // batches need only the representative's GPU skinning and vertex uploads.
+        for &index in current_draw_indices.iter() {
+            let instance = &assets.instances[index];
+            let slot = &mut slots[index];
+            if slot.failed {
                 continue;
             }
+            refresh_cached_point_light(slot, instance.placement.position, grid, night);
+            let asset = &assets.assets[instance.asset];
+            if slot.pose_stale {
+                // Main-view culling may defer a model that a mirror/refraction
+                // view can still see. Its playback clock has already advanced;
+                // evaluate the current sample only when this view submits it.
+                let sample = instance
+                    .playback
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::model_playback::Playback::sample);
+                let (mut pose, mut meshes) = match slot.posed.take() {
+                    Some(Ok(previous)) => (previous.pose, previous.meshes),
+                    _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+                };
+                let refreshed = (|| -> Result<SlotPose, String> {
+                    let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+                    match sample {
+                        Some((action, time)) => {
+                            asset.action_pose_into(action, time, transform, &mut pose)?
+                        }
+                        None => asset.bind_pose_into(transform, &mut pose)?,
+                    }
+                    if encoder.is_some() {
+                        asset.gpu_meshes_from_pose_into(&pose, &mut meshes)?;
+                    } else {
+                        meshes = asset.meshes_from_pose(&pose)?;
+                    }
+                    Ok(SlotPose {
+                        sample,
+                        pose,
+                        meshes,
+                    })
+                })();
+                slot.posed = Some(refreshed);
+                slot.pose_stale = false;
+                slot.geometry_dirty = true;
+            }
+        }
+        // Group opaque, unlit-by-point-light placements that share the exact
+        // same asset and animation sample. Their skinned/base vertices contain
+        // the representative's world transform; each instance uses the relative
+        // transform from that representative to recover its own world placement.
+        // This converts up to 16 per-placement mesh submissions into one instanced
+        // submission per mesh while preserving independent animation samples.
+        instanced_members.resize(slots.len(), false);
+        instanced_members.fill(false);
+        instance_candidates.clear();
+        for &index in current_draw_indices.iter() {
+            let instance = &assets.instances[index];
+            let slot = &slots[index];
+            if let Some(draw) = &slot.draw {
+                draw.reset_instance_count();
+            }
+            let sample = slot
+                .posed
+                .as_ref()
+                .and_then(|posed| posed.as_ref().ok())
+                .and_then(|pose| pose.sample.map(|(action, time)| (action, time.to_bits())));
+            let pose_ready = slot.posed.as_ref().is_some_and(|posed| posed.is_ok());
+            if !slot.failed
+                && pose_ready
+                && slot.light_cache_valid
+                && slot.light_cache.is_none()
+                && slot.transform.is_ok()
+                && slot
+                    .draw
+                    .as_ref()
+                    .is_some_and(|draw| draw.supports_instancing())
+            {
+                instance_candidates.push((instance.asset, sample, index));
+            }
+        }
+        instance_candidates.sort_unstable();
+        let mut start = 0;
+        while start < instance_candidates.len() {
+            let batch_key = (instance_candidates[start].0, instance_candidates[start].1);
+            let mut end = start + 1;
+            while end < instance_candidates.len()
+                && (instance_candidates[end].0, instance_candidates[end].1) == batch_key
+            {
+                end += 1;
+            }
+            for batch in instance_candidates[start..end]
+                .chunks(crate::model_receiver_gpu::InstanceData::CAPACITY)
+            {
+                if batch.len() < 2 {
+                    continue;
+                }
+                let representative = batch[0].2;
+                let Some(base_transform) = slots[representative].transform.as_ref().ok().copied()
+                else {
+                    continue;
+                };
+                let base_inverse = base_transform.inverse();
+                if !base_inverse.is_finite() {
+                    continue;
+                }
+                instance_transforms.clear();
+                let mut valid = true;
+                for &(_, _, index) in batch {
+                    let Some(transform) = slots[index].transform.as_ref().ok().copied() else {
+                        valid = false;
+                        break;
+                    };
+                    let relative = if index == representative {
+                        glam::Mat4::IDENTITY
+                    } else {
+                        transform * base_inverse
+                    };
+                    match crate::model_receiver_gpu::InstanceData::from_model(relative) {
+                        Ok(instance) => instance_transforms.push(instance),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid || instance_transforms.len() != batch.len() {
+                    continue;
+                }
+                let batched = slots[representative]
+                    .draw
+                    .as_mut()
+                    .is_some_and(|draw| {
+                        draw.set_instances(device, queue, instance_transforms).is_ok()
+                    });
+                if batched {
+                    for &(_, _, index) in &batch[1..] {
+                        instanced_members[index] = true;
+                        // Keep this draw dirty in case the actor leaves the batch.
+                        slots[index].geometry_dirty = true;
+                    }
+                }
+            }
+            start = end;
+        }
+        for &index in current_draw_indices.iter() {
+            if instanced_members.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let instance = &assets.instances[index];
+            let slot = &mut slots[index];
             if slot.failed {
-                slot.visible = false;
+                if advance {
+                    set_slot_visible(slot, false, &mut alpha_changed);
+                }
                 counters.draw_failed_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Some(planes) = frustum {
-                if !sphere_in_frustum(&planes, instance.placement.position, 128.0) {
-                    slot.visible = false;
-                    counters.draw_frustum_culls.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-            }
-            slot.visible = true;
+            let previous_generation = slot.draw_generation;
             let asset = &assets.assets[instance.asset];
             let outcome = draw_one(
                 device,
@@ -1876,7 +2643,11 @@ impl World {
                 textures,
                 content_textures.as_ref(),
                 receivers,
+                encoder.as_deref_mut(),
             );
+            if slot.draw_generation != previous_generation {
+                alpha_changed = true;
+            }
             if let Err(e) = outcome {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
                 reported.push(format!(
@@ -1884,8 +2655,16 @@ impl World {
                     instance.placement.export_id, instance.placement.path
                 ));
                 slot.failed = true;
-                slot.draw = None;
+                if slot.draw.take().is_some() {
+                    alpha_changed = true;
+                }
+                if advance {
+                    set_slot_visible(slot, false, &mut alpha_changed);
+                }
             }
+        }
+        if alpha_changed {
+            *alpha_revision = alpha_revision.wrapping_add(1);
         }
     }
     /// Retail alpha insertion walk over this frame's alpha meshes. Ordering uses
@@ -1893,32 +2672,47 @@ impl World {
     /// priority weights of the original insertion routine were not recovered, so
     /// they stay zero and the comparison falls through to distance.
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
+        let eye_key = eye.map(f32::to_bits);
+        if alpha_cache_is_current(
+            self.alpha_cached_eye,
+            self.alpha_cached_revision,
+            self.alpha_cached_visibility_revision,
+            eye,
+            self.alpha_revision,
+            self.current_visibility_revision,
+        ) {
+            self.counters
+                .alpha_invisible_skips
+                .fetch_add(self.alpha_cached_invisible, Ordering::Relaxed);
+            self.counters
+                .alpha_unready_skips
+                .fetch_add(self.alpha_cached_unready, Ordering::Relaxed);
+            self.counters
+                .alpha_missing_bounds_skips
+                .fetch_add(self.alpha_cached_missing_bounds, Ordering::Relaxed);
+            return;
+        }
         self.scratch_candidates.clear();
         self.scratch_failures.clear();
-        for (slot, entry) in self.slots.iter().enumerate() {
-            if !entry.visible {
-                self.counters
-                    .alpha_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+        let invisible = self
+            .slots
+            .len()
+            .saturating_sub(self.current_draw_indices.len());
+        let mut unready = 0usize;
+        let mut missing_bounds = 0usize;
+        for &slot in &self.current_draw_indices {
+            let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
-                self.counters
-                    .alpha_unready_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                unready += 1;
                 continue;
             };
             let Ok(transform) = &entry.transform else {
-                self.counters
-                    .alpha_unready_skips
-                    .fetch_add(1, Ordering::Relaxed);
+                unready += 1;
                 continue;
             };
             for &mesh in draw.alpha_meshes() {
                 let Some((min, max)) = draw.mesh_bounds(mesh) else {
-                    self.counters
-                        .alpha_missing_bounds_skips
-                        .fetch_add(1, Ordering::Relaxed);
+                    missing_bounds += 1;
                     continue;
                 };
                 match model_queue::alpha_corner_distance(
@@ -1945,6 +2739,14 @@ impl World {
                 }
             }
         }
+        self.counters
+            .alpha_invisible_skips
+            .fetch_add(invisible, Ordering::Relaxed);
+        self.counters
+            .alpha_unready_skips
+            .fetch_add(unready, Ordering::Relaxed);
+        self.alpha_cached_invisible = invisible;
+        self.alpha_cached_unready = unready;
         match model_queue::alpha_order(&self.scratch_candidates) {
             Ok(order) => self.alpha = order,
             Err(e) => {
@@ -1962,6 +2764,20 @@ impl World {
                 entry.draw = None;
             }
             self.alpha.retain(|candidate| candidate.slot != *slot);
+        }
+        self.alpha_cached_missing_bounds = missing_bounds;
+        self.counters
+            .alpha_missing_bounds_skips
+            .fetch_add(missing_bounds, Ordering::Relaxed);
+        if self.scratch_failures.is_empty() {
+            self.alpha_cached_eye = Some(eye_key);
+            self.alpha_cached_revision = self.alpha_revision;
+            self.alpha_cached_visibility_revision = self.current_visibility_revision;
+        } else {
+            // A failed slot was removed during this pass; rebuild against the
+            // updated slot state on the next call instead of caching stale input.
+            self.alpha_revision = self.alpha_revision.wrapping_add(1);
+            self.alpha_cached_eye = None;
         }
     }
     /// Include dependency failures in the UI; never count a skipped asset ready.
@@ -2060,15 +2876,22 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        for slot in &self.slots {
-            if !slot.visible {
-                self.counters
-                    .draw_invisible_skips
-                    .fetch_add(1, Ordering::Relaxed);
+        self.counters.draw_invisible_skips.fetch_add(
+            self.slots
+                .len()
+                .saturating_sub(self.current_draw_indices.len()),
+            Ordering::Relaxed,
+        );
+        for &index in &self.current_draw_indices {
+            if self.instanced_members.get(index).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(draw) = &slot.draw {
-                draw.draw_opaque(pass);
+            if let Some(draw) = &self.slots[index].draw {
+                if draw.instance_count() > 1 {
+                    draw.draw_opaque_instanced(pass);
+                } else {
+                    draw.draw_opaque(pass);
+                }
             }
         }
         for candidate in &self.alpha {
@@ -2176,6 +2999,32 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: [f32; 3], radius: f32) -> b
     true
 }
 
+/// A pose may be deferred only when every active view rejects its conservative
+/// sphere. An empty supplied union falls back to the current pass's frustum.
+fn sphere_visible_in_any_frustum(
+    frusta: &[[[f32; 4]; 6]],
+    fallback: Option<[[f32; 4]; 6]>,
+    center: [f32; 3],
+    radius: f32,
+) -> bool {
+    if frusta.is_empty() {
+        return fallback.map_or(true, |planes| sphere_in_frustum(&planes, center, radius));
+    }
+    frusta
+        .iter()
+        .any(|planes| sphere_in_frustum(planes, center, radius))
+}
+
+fn refresh_cached_point_light(
+    slot: &mut Slot,
+    position: [f32; 3],
+    grid: &StaticGrid,
+    night: f32,
+) -> Option<CachedPointLight> {
+    let point = refresh_cached_point_light(slot, position, grid, night);
+    point
+}
+
 /// Upload one slot's already-evaluated pose. Split out of `World::draw_models`
 /// so the alpha-order snapshot and the attachment parent are read from the same
 /// pose the pass draws.
@@ -2201,6 +3050,7 @@ fn draw_one(
     >,
     content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
+    mut encoder: Option<&mut wgpu::CommandEncoder>,
 ) -> Result<(), String> {
     let posed = match &slot.posed {
         Some(Ok(posed)) => posed,
@@ -2208,7 +3058,29 @@ fn draw_one(
         None => return Err("model has no pose for this pass".into()),
     };
     let mut f = frame;
-    let point = grid.query(position, night);
+    let point_position = position.map(f32::to_bits);
+    let grid_revision = grid.revision();
+    let night_bits = night.to_bits();
+    let point = if slot.light_cache_valid
+        && slot.light_cache_revision == grid_revision
+        && slot.light_cache_night == night_bits
+        && slot.light_cache_position == point_position
+    {
+        slot.light_cache
+    } else {
+        let point = grid.query(position, night).map(|point| CachedPointLight {
+            ambient: point.ambient,
+            diffuse: point.diffuse,
+            position: point.position,
+            attenuation: point.stored_attenuation,
+        });
+        slot.light_cache_valid = true;
+        slot.light_cache_revision = grid_revision;
+        slot.light_cache_night = night_bits;
+        slot.light_cache_position = point_position;
+        slot.light_cache = point;
+        point
+    };
     // Ordinary loaded ECMs enable the specular selector through
     // 0x6cfa64 -> 0x7924b0/0x7924c1; the point constants depend on whether the
     // scene query returned a candidate.
@@ -2223,11 +3095,15 @@ fn draw_one(
         f.lighting.point_ambient = point.ambient;
         f.lighting.point_diffuse = point.diffuse;
         f.point_position = point.position;
-        f.attenuation = point.stored_attenuation;
+        f.attenuation = point.attenuation;
     }
     if let Some(draw) = &mut slot.draw {
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            draw.update_posed(queue, asset, &posed.meshes, f)?;
+            if let Some(encoder) = encoder.as_deref_mut() {
+                draw.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+            } else {
+                draw.update_posed(queue, asset, &posed.meshes, f)?;
+            }
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else {
@@ -2235,7 +3111,7 @@ fn draw_one(
         }
         return Ok(());
     }
-    let created = Draw::with_textures(
+    let mut created = Draw::with_textures(
         device,
         queue,
         format,
@@ -2275,9 +3151,13 @@ fn draw_one(
             Ok((texture, alpha))
         },
     )?;
+    if let Some(encoder) = encoder {
+        created.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+    }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
+    slot.draw_generation = slot.draw_generation.wrapping_add(1);
     Ok(())
 }
 

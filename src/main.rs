@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
 use flate2::read::ZlibDecoder;
 use std::{
     env, fs,
