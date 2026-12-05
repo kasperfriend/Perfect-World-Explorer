@@ -241,6 +241,7 @@ struct TaaParams {
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
     render_size: vec2<f32>,
+    output_size: vec2<f32>,
     history_valid: u32,
     _pad: u32,
     jitter_delta: vec2<f32>,
@@ -274,10 +275,14 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
 }
 @fragment fn fs(i: VOut) -> TaaOut {
     let size = vec2<i32>(textureDimensions(frame));
-    let p = clamp_pixel(vec2<i32>(i.pos.xy), size);
+    let output_size = vec2<i32>(textureDimensions(history_color));
+    let output_pixel = clamp_pixel(vec2<i32>(i.pos.xy), output_size);
+    let output_extent = vec2<f32>(output_size);
     let render_size = vec2<f32>(size);
-    let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / render_size;
+    let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / output_extent;
+    let render_pixel = clamp_pixel(vec2<i32>(uv * render_size), size);
     let current = textureSampleLevel(frame, samp, uv, 0.0);
+    let p = render_pixel;
     let depth = textureLoad(scene_depth, p, 0);
     let covered = textureLoad(object_coverage, p, 0).r;
 
@@ -320,7 +325,7 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
         reprojection_valid = true;
     }
 
-    let half_texel = vec2<f32>(0.5) / render_size;
+    let half_texel = vec2<f32>(0.5) / output_extent;
     let inside = all(previous_uv >= half_texel) && all(previous_uv <= vec2<f32>(1.0) - half_texel);
     var history_weight = 0.0;
     if params.history_valid != 0u && reprojection_valid && inside {
@@ -329,7 +334,7 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
             // feedback weight because it does not carry a previous depth.
             history_weight = min(params.history_weight, 0.60);
         } else {
-            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * render_size), size);
+            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * output_extent), output_size);
             let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
             let depth_tolerance = max(0.001, abs(expected_previous_depth) * 0.025);
             if abs(stored_depth - expected_previous_depth) <= depth_tolerance {
@@ -470,6 +475,7 @@ struct TaaParams {
     inv_vp: [[f32; 4]; 4],
     prev_vp: [[f32; 4]; 4],
     render_size: [f32; 2],
+    output_size: [f32; 2],
     history_valid: u32,
     pad: u32,
     jitter_delta: [f32; 2],
@@ -919,8 +925,8 @@ impl RenderScale {
     }
 
     fn ensure_taa_targets(&mut self, device: &wgpu::Device) {
-        if self.taa_extent != self.input_extent || self.taa_history_color[0].is_none() {
-            let (w, h) = self.input_extent;
+        if self.taa_extent != self.output_extent || self.taa_history_color[0].is_none() {
+            let (w, h) = self.output_extent;
             self.taa_history_color = [
                 Some(target_texture(device, self.format, w, h)),
                 Some(target_texture(device, self.format, w, h)),
@@ -960,9 +966,9 @@ impl RenderScale {
         self.taa_current_jitter
     }
 
-    /// Reproject and accumulate the current frame using reversed-Z depth and
-    /// the same object-motion/coverage attachments consumed by the vendor
-    /// upscalers. History is clamped to a 3x3 current-frame color envelope.
+    /// Reproject and accumulate at display resolution. When input and output
+    /// extents differ this becomes temporal upscaling: current colour/depth and
+    /// motion are sampled at render resolution while history remains native.
     pub fn taa_present(
         &mut self,
         device: &wgpu::Device,
@@ -986,6 +992,7 @@ impl RenderScale {
             inv_vp: current_vp.inverse().to_cols_array_2d(),
             prev_vp: previous_vp.to_cols_array_2d(),
             render_size: [self.input_extent.0 as f32, self.input_extent.1 as f32],
+            output_size: [self.output_extent.0 as f32, self.output_extent.1 as f32],
             history_valid: u32::from(self.taa_history_valid),
             pad: 0,
             jitter_delta: [
