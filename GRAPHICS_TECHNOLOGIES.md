@@ -5,6 +5,18 @@ Unavailable entries stay visible with the exact reason. Nothing here is
 faked: the viewer never substitutes a different algorithm and presents it as
 the selected one.
 
+## Antialiasing and texture filtering
+
+| Graphics control | Status | Behaviour |
+|---|---|---|
+| Antialiasing: Off | **Works** | No additional spatial pass. Vendor temporal upscalers retain their own reconstruction/AA. |
+| Antialiasing: FXAA | **Implemented** | Single-pass FXAA-style luma edge detection and directional filtering in the final native/bilinear resolution-scale blit. Not stacked on successful DLSS, FSR 2/3/4 or XeSS reconstruction. |
+| Anisotropic filtering: 1x–16x | **Implemented** | Sets the anisotropy clamp on terrain colour and far-tree samplers. The selected level is persisted and applied when samplers are next created; restart after changing it. |
+
+Resolution scale up to 200% remains available as supersampling when Upscaling is
+Off. FXAA is an inexpensive alternative for native-resolution edges; it is
+generally unnecessary when rendering above native resolution.
+
 ## Upscaling
 
 | Entry (Graphics tab) | Status | Gate |
