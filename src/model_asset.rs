@@ -977,8 +977,14 @@ mod tests {
     fn indexed_hook_lookup_matches_name_lookup_and_rejects_invalid_indices() {
         let s = hook_file();
         let pose = hook_pose();
-        assert_eq!(hook_matrix(&s, &pose, "weapon").unwrap(), hook_matrix_at(&s, &pose, 0).unwrap());
-        assert_eq!(hook_matrix(&s, &pose, "root").unwrap(), hook_matrix_at(&s, &pose, 1).unwrap());
+        assert_eq!(
+            hook_matrix(&s, &pose, "weapon").unwrap(),
+            hook_matrix_at(&s, &pose, 0).unwrap()
+        );
+        assert_eq!(
+            hook_matrix(&s, &pose, "root").unwrap(),
+            hook_matrix_at(&s, &pose, 1).unwrap()
+        );
         let error = hook_matrix_at(&s, &pose, 8).unwrap_err();
         assert!(error.contains("index 8"), "{error}");
     }

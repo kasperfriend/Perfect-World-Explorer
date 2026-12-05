@@ -485,6 +485,8 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
+    /// Cached once per source-light revision/position and reused by every view pass.
+    light_cache_batch_hash: Option<u64>,
 }
 
 /// Per-frame alpha-pass diagnostics; see [`World::alpha_status`].
@@ -1059,6 +1061,7 @@ impl World {
                 light_cache_night: 0,
                 light_cache_position: [0; 3],
                 light_cache: None,
+                light_cache_batch_hash: None,
             })
             .collect();
         let hooked_pose_slots = vec![false; slots.len()];
@@ -2617,7 +2620,7 @@ impl World {
                 instance_candidates.push((
                     instance.asset,
                     sample_key,
-                    cached_point_light_batch_hash(slot.light_cache),
+                    slot.light_cache_batch_hash,
                     index,
                 ));
             }
@@ -3207,6 +3210,7 @@ fn refresh_cached_point_light(
         slot.light_cache_night = night_bits;
         slot.light_cache_position = point_position;
         slot.light_cache = point;
+        slot.light_cache_batch_hash = cached_point_light_batch_hash(point);
         point
     };
     point
