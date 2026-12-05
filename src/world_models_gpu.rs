@@ -2894,7 +2894,19 @@ impl World {
         (self.textures.len(), self.receivers.len())
     }
     pub fn status(&self) -> (usize, usize, usize) {
-        let ready = self.slots.iter().filter(|s| s.draw.is_some()).count();
+        let ready = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(index, slot)| {
+                slot.draw.is_some()
+                    || self
+                        .instanced_members
+                        .get(*index)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .count();
         let failed = self.slots.iter().filter(|s| s.failed).count() + self.assets.unloaded.len();
         (ready, failed, self.slots.len() + self.assets.unloaded.len())
     }
@@ -2904,7 +2916,16 @@ impl World {
         let drawn = self
             .slots
             .iter()
-            .filter(|s| s.visible && s.draw.is_some())
+            .enumerate()
+            .filter(|(index, slot)| {
+                slot.visible
+                    && (slot.draw.is_some()
+                        || self
+                            .instanced_members
+                            .get(*index)
+                            .copied()
+                            .unwrap_or(false))
+            })
             .count();
         WorldModelStatus {
             placements_in_map: self.slots.len() + self.assets.unloaded.len(),
