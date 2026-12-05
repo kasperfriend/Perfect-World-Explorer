@@ -2819,9 +2819,6 @@ impl World {
             }
         }
         for candidate in &self.alpha {
-            if self.current_draw_indices.binary_search(&candidate.slot).is_err() {
-                continue;
-            }
             if let Some(Some(draw)) = self.slots.get(candidate.slot).map(|s| &s.draw) {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
