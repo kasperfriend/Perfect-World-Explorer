@@ -1530,7 +1530,14 @@ impl RenderScale {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    pass.set_pipeline(&self.pipeline);
+                    let scaling_pipeline = if self.input_extent.0 > self.output_extent.0
+                        || self.input_extent.1 > self.output_extent.1
+                    {
+                        &self.lanczos_pipeline
+                    } else {
+                        &self.pipeline
+                    };
+                    pass.set_pipeline(scaling_pipeline);
                     pass.set_bind_group(0, &group, &[]);
                     pass.draw(0..3, 0..1);
                 }
