@@ -297,17 +297,23 @@ fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     let weights_y = catmull_rom_weights(fraction.y);
     let p = clamp_pixel(vec2<i32>(round(render_position)), size);
     var reconstructed = vec3<f32>(0.0);
+    var reconstruction_min = vec3<f32>(1e30);
+    var reconstruction_max = vec3<f32>(-1e30);
     var weight_sum = 0.0;
     for (var oy = -1; oy <= 2; oy = oy + 1) {
         for (var ox = -1; ox <= 2; ox = ox + 1) {
             let sample_weight = weights_x[u32(ox + 1)] * weights_y[u32(oy + 1)];
             let sample_pixel = clamp_pixel(base_pixel + vec2<i32>(ox, oy), size);
-            reconstructed += textureLoad(frame, sample_pixel, 0).rgb * sample_weight;
+            let sample_color = textureLoad(frame, sample_pixel, 0).rgb;
+            reconstructed += sample_color * sample_weight;
+            reconstruction_min = min(reconstruction_min, sample_color);
+            reconstruction_max = max(reconstruction_max, sample_color);
             weight_sum += sample_weight;
         }
     }
     let current_alpha = textureSampleLevel(frame, samp, uv, 0.0).a;
-    let current = vec4<f32>(reconstructed / max(weight_sum, 1e-5), current_alpha);
+    let current_rgb = clamp(reconstructed / max(weight_sum, 1e-5), reconstruction_min, reconstruction_max);
+    let current = vec4<f32>(current_rgb, current_alpha);
     let depth = textureLoad(scene_depth, p, 0);
     let covered = textureLoad(object_coverage, p, 0).r;
 
