@@ -487,7 +487,7 @@ mod tests {
                 naga::valid::Capabilities::all(),
             )
             .validate(&module)
-            .unwrap_or_else(|error| panic!("SMAA {name} WGSL validation failed: {error}"));
+            .unwrap_or_else(|error| panic!("SMAA {name} WGSL validation failed: {error:?}"));
         }
     }
 
