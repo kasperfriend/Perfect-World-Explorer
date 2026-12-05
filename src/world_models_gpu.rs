@@ -987,7 +987,7 @@ impl World {
             alpha_cached_eye: None,
             alpha_cached_invisible: 0,
             alpha_cached_unready: 0,
-            pose_culling: false,
+            pose_culling: true,
             counters: AtomicWorldCounters::default(),
             archives_not_indexed: Vec::new(),
         })
@@ -1020,8 +1020,8 @@ impl World {
         }
     }
 
-    /// Enable expensive-pose deferral only when no secondary model view will
-    /// consume objects outside the main camera frustum.
+    /// Defer off-frustum pose work. A secondary view evaluates a deferred pose
+    /// on demand when its own cached candidate list actually needs that model.
     pub fn set_pose_culling(&mut self, enabled: bool) {
         self.pose_culling = enabled;
     }
@@ -2431,6 +2431,38 @@ impl World {
             }
             let previous_generation = slot.draw_generation;
             let asset = &assets.assets[instance.asset];
+            if slot.pose_stale {
+                // Main-view culling may defer a model that a mirror/refraction
+                // view can still see. Its playback clock has already advanced;
+                // evaluate the current sample only when this view submits it.
+                let sample = instance.playback.as_ref().ok().and_then(Playback::sample);
+                let mut pose = match slot.posed.take() {
+                    Some(Ok(previous)) => previous.pose,
+                    _ => crate::skeleton_pose::Pose::default(),
+                };
+                let refreshed = (|| -> Result<SlotPose, String> {
+                    let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+                    match sample {
+                        Some((action, time)) => {
+                            asset.action_pose_into(action, time, transform, &mut pose)?
+                        }
+                        None => asset.bind_pose_into(transform, &mut pose)?,
+                    }
+                    let meshes = if encoder.is_some() {
+                        asset.gpu_meshes_from_pose(&pose)?
+                    } else {
+                        asset.meshes_from_pose(&pose)?
+                    };
+                    Ok(SlotPose {
+                        sample,
+                        pose,
+                        meshes,
+                    })
+                })();
+                slot.posed = Some(refreshed);
+                slot.pose_stale = false;
+                slot.geometry_dirty = true;
+            }
             let outcome = draw_one(
                 device,
                 queue,
