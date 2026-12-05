@@ -56,32 +56,23 @@ fn pose_worker_count_for(models: usize, available: usize) -> usize {
         .min((models / POSE_MODELS_PER_WORKER).max(1))
 }
 
-fn mark_hooked_pose_slots(
-    slots: &mut Vec<bool>,
-    slot_count: usize,
-    hooked_slots: impl Iterator<Item = usize>,
-) {
-    slots.resize(slot_count, false);
-    slots.fill(false);
-    for index in hooked_slots {
-        if let Some(required) = slots.get_mut(index) {
-            *required = true;
-        }
+fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
+    if let Some(required) = slots.get_mut(slot_index) {
+        *required = true;
     }
 }
 
 #[cfg(test)]
 mod hook_pose_culling_tests {
-    use super::mark_hooked_pose_slots;
+    use super::mark_hooked_pose_slot;
 
     #[test]
     fn only_hook_parents_are_kept_outside_the_visible_views() {
-        let mut required = vec![true; 6];
-        mark_hooked_pose_slots(&mut required, 6, [1, 4, 9].into_iter());
+        let mut required = vec![false; 6];
+        for index in [1, 4, 9] {
+            mark_hooked_pose_slot(&mut required, index);
+        }
         assert_eq!(required, vec![false, true, false, false, true, false]);
-
-        mark_hooked_pose_slots(&mut required, 4, [3].into_iter());
-        assert_eq!(required, vec![false, false, false, true]);
     }
 }
 
@@ -1507,7 +1498,10 @@ impl World {
                     self.reported.push(format!("{described}: {error}"));
                     continue;
                 }
-                self.has_hooked_producers |= record.is_some();
+                if hook_index.is_some() {
+                    self.has_hooked_producers = true;
+                    mark_hooked_pose_slot(&mut self.hooked_pose_slots, index);
+                }
                 self.producers.push(Producer {
                     identity,
                     valid_time: None,
@@ -2173,15 +2167,6 @@ impl World {
         // attachments consume their bone matrices earlier in the frame. Other
         // poses stay lazy so an instanced crowd can evaluate one representative.
         let len = self.slots.len();
-        if self.has_hooked_producers {
-            mark_hooked_pose_slots(
-                &mut self.hooked_pose_slots,
-                len,
-                self.producers
-                    .iter()
-                    .filter_map(|producer| producer.hook.as_ref().map(|hook| hook.instance)),
-            );
-        }
         let hooked_pose_slots = self.hooked_pose_slots.as_slice();
         let defer_non_hook_poses = self.pose_culling;
         let threads = pose_worker_count(len);
