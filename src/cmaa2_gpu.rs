@@ -110,6 +110,8 @@ impl Cmaa2Gpu {
         format: wgpu::TextureFormat,
         extent: (u32, u32),
     ) -> Result<Self, String> {
+        let buffers = Buffers::new(device, extent)?;
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("CMAA2 2.3 WGSL"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -155,7 +157,9 @@ impl Cmaa2Gpu {
             multisample: Default::default(),
             multiview: None,
         });
-        let buffers = Buffers::new(device, extent)?;
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("CMAA2 pipeline validation failed: {error}"));
+        }
         Ok(Self {
             edge_pipeline,
             args_pipeline,
