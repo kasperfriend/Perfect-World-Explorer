@@ -85,7 +85,11 @@ pub fn evaluate_into(
     }
     let count = s.bones.len();
     pose.local.clear();
-    pose.local.extend(s.bones.iter().map(|bone| Mat4::from_cols_array(&bone.relative)));
+    pose.local.extend(
+        s.bones
+            .iter()
+            .map(|bone| Mat4::from_cols_array(&bone.relative)),
+    );
     pose.assigned.resize(count, false);
     pose.assigned.fill(false);
     for track in tracks {
