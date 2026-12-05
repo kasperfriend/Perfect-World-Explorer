@@ -264,7 +264,13 @@ fn evaluate_into_mode(
                 .eq(tracks.iter().map(|track| track.id))
     });
     if pose.plan_key != Some(key) || !action_matches {
+        let skeleton_changed = pose.plan_key != Some(key);
         let compiled = compile_pose_plan(s, tracks)?;
+        if skeleton_changed {
+            pose.palette_cache.get_mut().clear();
+            pose.palette_indices_cache.get_mut().clear();
+            pose.gpu_palette_indices_cache.get_mut().clear();
+        }
         // Bind transforms are the default for joints without an animation
         // channel. Initialize them once per action change, not once per frame:
         // every channel below writes a complete local transform each sample.
