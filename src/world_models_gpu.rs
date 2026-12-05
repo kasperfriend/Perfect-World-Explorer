@@ -273,12 +273,12 @@ impl StaticBvh {
         } else {
             2
         };
-        self.indices[start..end].sort_unstable_by(|a, b| {
+        let middle = start + (end - start) / 2;
+        self.indices[start..end].select_nth_unstable_by(middle - start, |a, b| {
             let ca = bounds[*a].expect("BVH bound").0[axis];
             let cb = bounds[*b].expect("BVH bound").0[axis];
             ca.total_cmp(&cb)
         });
-        let middle = start + (end - start) / 2;
         let left = self.build_node(bounds, start, middle);
         let right = self.build_node(bounds, middle, end);
         self.nodes[node_index].left = Some(left);
@@ -290,18 +290,28 @@ impl StaticBvh {
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = Vec::with_capacity(32);
-        stack.push(0usize);
-        while let Some(index) = stack.pop() {
-            let node = &self.nodes[index];
+        // The tree is median-split and balanced, so a depth-first traversal
+        // needs at most one pending sibling per level. A fixed stack avoids a
+        // heap allocation every time the camera frustum changes.
+        let mut stack = [0usize; usize::BITS as usize];
+        let mut stack_len = 1usize;
+        while stack_len != 0 {
+            stack_len -= 1;
+            let node = &self.nodes[stack[stack_len]];
             if !aabb_in_frustum(planes, node.min, node.max) {
                 continue;
             }
             if node.count != 0 {
                 output.extend_from_slice(&self.indices[node.start..node.start + node.count]);
             } else {
-                if let Some(left) = node.left { stack.push(left); }
-                if let Some(right) = node.right { stack.push(right); }
+                if let Some(left) = node.left {
+                    stack[stack_len] = left;
+                    stack_len += 1;
+                }
+                if let Some(right) = node.right {
+                    stack[stack_len] = right;
+                    stack_len += 1;
+                }
             }
         }
     }
