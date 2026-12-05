@@ -2065,6 +2065,20 @@ fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
     hash
 }
 
+fn pose_signature_local_from_pose(pose: &crate::skeleton_pose::Pose) -> Option<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for matrix in pose.local_matrices() {
+        for value in matrix.to_cols_array() {
+            if !value.is_finite() {
+                return None;
+            }
+            hash ^= (value * 100.0) as i64 as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(hash)
+}
+
 /// Fingerprint every skin mesh so a short clip affecting only a small body
 /// part still proves that a retargeted gait changes the resident geometry.
 fn walk_pose_signature(meshes: &[PosedMesh]) -> u64 {
@@ -3486,6 +3500,7 @@ impl Populator {
                 (None, None) => {}
             }
         }
+        self.batch_visible_draws(device, queue);
         if !self
             .live
             .iter()
@@ -3514,15 +3529,98 @@ impl Populator {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        for live in &self.live {
+        for (index, live) in self.live.iter().enumerate() {
             // An actor this pass culled keeps its GPU buffers but is not
-            // submitted: that is the whole point of the test.
-            if !live.visible {
+            // submitted. Non-representative actors share their representative's
+            // instanced draw and therefore do not submit another mesh list.
+            if !live.visible || self.instanced_members.get(index).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(draw) = &live.draw {
-                draw.draw(&mut pass);
+                if draw.instance_count() > 1 {
+                    draw.draw_opaque_instanced(&mut pass);
+                } else {
+                    draw.draw(&mut pass);
+                }
             }
+        }
+    }
+
+    fn batch_visible_draws(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.instanced_members.resize(self.live.len(), false);
+        self.instanced_members.fill(false);
+        self.instance_candidates.clear();
+        for (index, live) in self.live.iter().enumerate() {
+            if !live.visible || live.failure.is_some() {
+                continue;
+            }
+            let Some(local_pose) = live.local_pose_stamp else {
+                continue;
+            };
+            let Some(draw) = &live.draw else {
+                continue;
+            };
+            draw.reset_instance_count();
+            if draw.supports_instancing() {
+                self.instance_candidates
+                    .push((Rc::as_ptr(&live.asset) as usize, local_pose, index));
+            }
+        }
+        self.instance_candidates.sort_unstable();
+        let mut start = 0;
+        while start < self.instance_candidates.len() {
+            let key = (
+                self.instance_candidates[start].0,
+                self.instance_candidates[start].1,
+            );
+            let mut end = start + 1;
+            while end < self.instance_candidates.len()
+                && (self.instance_candidates[end].0, self.instance_candidates[end].1) == key
+            {
+                end += 1;
+            }
+            for batch in self.instance_candidates[start..end]
+                .chunks(crate::model_receiver_gpu::InstanceData::CAPACITY)
+            {
+                if batch.len() < 2 {
+                    continue;
+                }
+                let representative = batch[0].2;
+                let base_transform = self.live[representative].pose_scratch.model;
+                let base_inverse = base_transform.inverse();
+                if !base_inverse.is_finite() {
+                    continue;
+                }
+                self.instance_transforms.clear();
+                let mut valid = true;
+                for &(_, _, index) in batch {
+                    let transform = self.live[index].pose_scratch.model;
+                    match crate::model_receiver_gpu::InstanceData::from_model(
+                        transform * base_inverse,
+                    ) {
+                        Ok(instance) => self.instance_transforms.push(instance),
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid || self.instance_transforms.len() != batch.len() {
+                    continue;
+                }
+                let Some(draw) = self.live[representative].draw.as_mut() else {
+                    continue;
+                };
+                if draw
+                    .set_instances(device, queue, &self.instance_transforms)
+                    .is_ok()
+                {
+                    for &(_, _, index) in &batch[1..] {
+                        self.instanced_members[index] = true;
+                    }
+                }
+            }
+            start = end;
         }
     }
 
