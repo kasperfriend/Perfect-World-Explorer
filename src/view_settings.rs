@@ -29,6 +29,7 @@ pub enum Antialiasing {
     Fxaa,
     Mlaa,
     Smaa,
+    SmaaTaa,
     Cmaa2,
     Dlaa,
     Fsr3NativeAa,
@@ -51,6 +52,7 @@ impl Antialiasing {
             Self::Fxaa => "FXAA",
             Self::Mlaa => "MLAA",
             Self::Smaa => "SMAA 1x",
+            Self::SmaaTaa => "SMAA + TAA (temporal hybrid)",
             Self::Cmaa2 => "CMAA2 (conservative)",
             Self::Dlaa => "DLAA (NVIDIA)",
             Self::Fsr3NativeAa => "FSR 3.1 Native AA",
@@ -73,6 +75,7 @@ impl Antialiasing {
             "fxaa" => Some(Self::Fxaa),
             "mlaa" => Some(Self::Mlaa),
             "smaa" => Some(Self::Smaa),
+            "smaa_taa" => Some(Self::SmaaTaa),
             "cmaa2" => Some(Self::Cmaa2),
             "dlaa" => Some(Self::Dlaa),
             "fsr3_native_aa" => Some(Self::Fsr3NativeAa),
@@ -96,6 +99,7 @@ impl Antialiasing {
             Self::Fxaa => "fxaa",
             Self::Mlaa => "mlaa",
             Self::Smaa => "smaa",
+            Self::SmaaTaa => "smaa_taa",
             Self::Cmaa2 => "cmaa2",
             Self::Dlaa => "dlaa",
             Self::Fsr3NativeAa => "fsr3_native_aa",
@@ -117,7 +121,7 @@ impl Antialiasing {
     /// fixed pixel-count ratios; all other modes retain the user slider.
     pub fn render_scale(self, slider: f32) -> f32 {
         match self {
-            Self::Taa => 100.0,
+            Self::Taa | Self::SmaaTaa => 100.0,
             Self::Ssaa1_1x => 104.9,
             Self::Ssaa1_2x => 109.5,
             Self::Ssaa1_25x => 111.8,
@@ -146,6 +150,7 @@ impl Antialiasing {
         matches!(
             self,
             Self::Taa
+                | Self::SmaaTaa
                 | Self::Ssaa1_1x
                 | Self::Ssaa1_2x
                 | Self::Ssaa1_25x
@@ -1767,6 +1772,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(!Antialiasing::TaaU.is_supersampling());
         for (token, mode) in [
             ("smaa", Antialiasing::Smaa),
+            ("smaa_taa", Antialiasing::SmaaTaa),
             ("cmaa2", Antialiasing::Cmaa2),
             ("dlaa", Antialiasing::Dlaa),
             ("fsr3_native_aa", Antialiasing::Fsr3NativeAa),
