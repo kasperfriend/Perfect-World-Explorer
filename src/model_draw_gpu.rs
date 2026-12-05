@@ -239,6 +239,12 @@ pub struct Draw {
     opaque_instanced_bundles: Option<Vec<wgpu::RenderBundle>>,
     opaque_instanced_count: u32,
     active_uniform_slot: AtomicU32,
+    /// Shared contiguous material/light records, laid out by view then submesh.
+    uniform: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    uniform_mesh_stride: u64,
+    uniform_slot_stride: u64,
+    /// Reused CPU bytes for one whole per-view upload.
+    uniform_upload_scratch: std::cell::RefCell<Vec<u8>>,
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
     instance_count: std::cell::Cell<u32>,
@@ -485,6 +491,40 @@ impl Draw {
             None => None,
         };
         let mut meshes = Vec::with_capacity(prepared.len());
+        let uniform_mesh_stride = raster::aligned_uniform_stride(
+            std::mem::size_of::<raster::Params>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
+        let uniform_slot_stride = uniform_mesh_stride
+            .checked_mul(prepared.len().max(1) as u64)
+            .ok_or("model uniform arena size overflow")?;
+        let uniform_bytes = uniform_slot_stride
+            .checked_mul(raster::VIEW_UNIFORM_SLOTS as u64)
+            .ok_or("model uniform arena size overflow")?;
+        if uniform_slot_stride > u32::MAX as u64
+            || uniform_slot_stride * (raster::VIEW_UNIFORM_SLOTS as u64 - 1) > u32::MAX as u64
+            || uniform_bytes > device.limits().max_buffer_size
+            || uniform_bytes > usize::MAX as u64
+        {
+            return Err("model uniform arena exceeds device limits".into());
+        }
+        let mut uniform_initial = vec![0u8; uniform_bytes as usize];
+        for view_slot in 0..raster::VIEW_UNIFORM_SLOTS {
+            for (mesh_index, params) in params.iter().enumerate() {
+                let start = (view_slot as u64 * uniform_slot_stride
+                    + mesh_index as u64 * uniform_mesh_stride) as usize;
+                let bytes = bytemuck::bytes_of(params);
+                uniform_initial[start..start + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        let uniform = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("draw-level per-view model uniform arena"),
+                contents: &uniform_initial,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
         let initial_instances =
             vec![raster::InstanceData::identity(); raster::InstanceData::CAPACITY];
         let instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
@@ -522,24 +562,15 @@ impl Draw {
                 let vertices = vertices(m, frame.vertex_fog);
                 raster::Mesh::new(device, &vertices, m.indices.as_ref())?
             };
+            let uniform_base_offset = index as u64 * uniform_mesh_stride;
             let binding = match &alpha_receiver {
-                Some(receiver) if alpha => receiver.binding(
-                    device,
-                    &view,
-                    &highlight,
-                    &gloss,
-                    sampler,
-                    &params[index],
-                    &instance_buffer,
+                Some(receiver) if alpha => receiver.binding_in_arena(
+                    device, &view, &highlight, &gloss, sampler, &params[index],
+                    &instance_buffer, &uniform, uniform_base_offset, uniform_slot_stride as u32,
                 ),
-                _ => receiver.binding(
-                    device,
-                    &view,
-                    &highlight,
-                    &gloss,
-                    sampler,
-                    &params[index],
-                    &instance_buffer,
+                _ => receiver.binding_in_arena(
+                    device, &view, &highlight, &gloss, sampler, &params[index],
+                    &instance_buffer, &uniform, uniform_base_offset, uniform_slot_stride as u32,
                 ),
             }?;
             if alpha {
@@ -585,6 +616,13 @@ impl Draw {
             opaque_instanced_bundles: None,
             opaque_instanced_count: 1,
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
+            uniform,
+            uniform_mesh_stride,
+            uniform_slot_stride,
+            uniform_upload_scratch: std::cell::RefCell::new(vec![
+                0;
+                uniform_slot_stride as usize
+            ]),
             instance_count: std::cell::Cell::new(1),
             instance_cache: std::cell::RefCell::new(Vec::new()),
             constant_scratch: std::cell::RefCell::new(Vec::new()),
@@ -593,6 +631,51 @@ impl Draw {
             textures,
         })
     }
+    fn fill_uniform_scratch(
+        &self,
+        scratch: &mut [u8],
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        if params.len() != self.meshes.len() || scratch.len() != self.uniform_slot_stride as usize {
+            return Err("model uniform payload does not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::Params>();
+        for (index, (mesh, params)) in self.meshes.iter().zip(params).enumerate() {
+            if mesh.is_none() {
+                continue;
+            }
+            let start = index * self.uniform_mesh_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(params));
+        }
+        Ok(())
+    }
+
+    fn write_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        slot: usize,
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        let slot = slot % raster::VIEW_UNIFORM_SLOTS;
+        let mut scratch = self.uniform_upload_scratch.borrow_mut();
+        self.fill_uniform_scratch(&mut scratch, params)?;
+        queue.write_buffer(&self.uniform, slot as u64 * self.uniform_slot_stride, &scratch);
+        Ok(())
+    }
+
+    fn write_uniforms_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        slot: usize,
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        let slot = slot % raster::VIEW_UNIFORM_SLOTS;
+        let mut scratch = self.uniform_upload_scratch.borrow_mut();
+        self.fill_uniform_scratch(&mut scratch, params)?;
+        upload.write_at(&self.uniform, slot as u64 * self.uniform_slot_stride, &scratch)
+    }
+
     /// All validation precedes queue writes: an invalid last mesh must not
     /// leave earlier meshes displaying half of a new animation frame.
     pub fn update(
@@ -651,9 +734,9 @@ impl Draw {
                     fog: frame.vertex_fog,
                 }));
                 gpu.mesh.update(queue, &scratch)?;
-                gpu.binding.update_slot(queue, &constants[index], slot)?;
             }
         }
+        self.write_uniforms(queue, slot, &constants)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -688,6 +771,7 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
                 continue;
             };
             let pose = self
@@ -728,7 +812,6 @@ impl Draw {
 
         // The reusable staging belt copies each converted mesh into the
         // view encoder; one vertex scratch Vec serves every submesh.
-        let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -750,12 +833,8 @@ impl Draw {
                     }),
             );
             gpu.mesh.update(queue, scratch)?;
-            let params = constants
-                .get(params_index)
-                .ok_or("missing validated model constants")?;
-            gpu.binding.update_slot(queue, params, slot)?;
-            params_index += 1;
         }
+        self.write_uniforms(queue, slot, &constants)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -779,7 +858,11 @@ impl Draw {
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
-        for mesh in self.meshes.iter().flatten() {
+        for mesh in &self.meshes {
+            let Some(mesh) = mesh else {
+                constant_scratch.push(raster::Params::zeroed());
+                continue;
+            };
             let skin = asset.skins.get(mesh.key.0).ok_or("missing retained skin")?;
             let source = skin
                 .data
@@ -804,9 +887,7 @@ impl Draw {
                 mesh.face_shader.as_ref(),
             )?);
         }
-        for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update_slot(queue, params, slot)?;
-        }
+        self.write_uniforms(queue, slot, &constant_scratch)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -832,6 +913,7 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
                 continue;
             };
             let pose = self
@@ -870,7 +952,6 @@ impl Draw {
 
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
-        let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -893,11 +974,6 @@ impl Draw {
                 ));
                 gpu.mesh.update_staged(upload, scratch)?;
             }
-            let params = constants
-                .get(params_index)
-                .ok_or("missing validated model constants")?;
-            gpu.binding.update_staged_slot(upload, params, slot)?;
-            params_index += 1;
         }
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
@@ -924,6 +1000,7 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
                 continue;
             };
             let pose = self
@@ -962,7 +1039,6 @@ impl Draw {
 
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
-        let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -985,12 +1061,9 @@ impl Draw {
                 ));
                 gpu.mesh.update(queue, scratch)?;
             }
-            let params = constants
-                .get(params_index)
-                .ok_or("missing validated model constants")?;
-            gpu.binding.update_slot(queue, params, slot)?;
-            params_index += 1;
         }
+        self.write_uniforms_staged(upload, slot, &constants)?;
+        self.write_uniforms(queue, slot, &constants)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
@@ -1012,7 +1085,11 @@ impl Draw {
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
-        for mesh in self.meshes.iter().flatten() {
+        for mesh in &self.meshes {
+            let Some(mesh) = mesh else {
+                constant_scratch.push(raster::Params::zeroed());
+                continue;
+            };
             let skin = asset.skins.get(mesh.key.0).ok_or("missing retained skin")?;
             let source = skin
                 .data
@@ -1037,9 +1114,7 @@ impl Draw {
                 mesh.face_shader.as_ref(),
             )?);
         }
-        for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update_staged_slot(upload, params, slot)?;
-        }
+        self.write_uniforms_staged(upload, slot, &constant_scratch)?;
         self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }

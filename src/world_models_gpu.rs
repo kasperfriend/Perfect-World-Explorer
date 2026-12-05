@@ -261,10 +261,25 @@ mod draw_visibility_cache_tests {
         let rejected = [[0.0, 0.0, 0.0, -1000.0]; 6];
         let center = [12.0, 5.0, -8.0];
 
-        assert!(sphere_visible_in_any_frustum(&[rejected, visible], None, center, 128.0));
-        assert!(!sphere_visible_in_any_frustum(&[rejected], None, center, 128.0));
+        assert!(sphere_visible_in_any_frustum(
+            &[rejected, visible],
+            None,
+            center,
+            128.0
+        ));
+        assert!(!sphere_visible_in_any_frustum(
+            &[rejected],
+            None,
+            center,
+            128.0
+        ));
         assert!(sphere_visible_in_any_frustum(&[], None, center, 128.0));
-        assert!(sphere_visible_in_any_frustum(&[], Some(visible), center, 128.0));
+        assert!(sphere_visible_in_any_frustum(
+            &[],
+            Some(visible),
+            center,
+            128.0
+        ));
     }
 
     #[test]
@@ -1051,12 +1066,8 @@ impl World {
     /// shares the main projection. Retained capacity avoids steady-frame growth.
     pub fn set_pose_visibility_frusta(&mut self, frusta: &[[[f32; 4]; 6]]) {
         self.pose_visibility_frusta.clear();
-        self.pose_visibility_frusta.extend(
-            frusta
-                .iter()
-                .copied()
-                .map(normalize_frustum_planes),
-        );
+        self.pose_visibility_frusta
+            .extend(frusta.iter().copied().map(normalize_frustum_planes));
     }
 
     /// Defer pose work only when a model is outside every active view.
@@ -2031,9 +2042,8 @@ impl World {
         self.owners.effect_warnings().to_vec()
     }
 
-    /// Tick every resident playback clock once and evaluate poses needed by
-    /// the current view. Main-only frames can defer off-frustum skinning; hook
-    /// parents and secondary-view frames retain full pose evaluation.
+    /// Advance fixed-rate playback clocks and evaluate poses visible to any
+    /// active view. Hook parents remain evaluated even when no view sees them.
     fn advance_poses(&mut self, delta_ms: u32, has_hooked_producers: bool, gpu_skinning: bool) {
         let fixed_steps = self.simulation_clock.advance(delta_ms);
         let interpolation = self.simulation_clock.alpha();

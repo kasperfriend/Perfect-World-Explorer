@@ -222,8 +222,7 @@ impl Playback {
             };
             previous_time + (end - previous_time) * alpha
         } else {
-            let elapsed =
-                previous_ms as f64 + (self.elapsed_ms - previous_ms) as f64 * alpha;
+            let elapsed = previous_ms as f64 + (self.elapsed_ms - previous_ms) as f64 * alpha;
             start + elapsed.rem_euclid(duration)
         };
         Some((action, time_ms as f32 * 0.001))

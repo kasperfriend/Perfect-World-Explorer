@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 /// still ordered in the same command encoder.
 pub const VIEW_UNIFORM_SLOTS: usize = 4;
 
-fn aligned_uniform_stride(size: u64, alignment: u64) -> u64 {
+pub fn aligned_uniform_stride(size: u64, alignment: u64) -> u64 {
     let alignment = alignment.max(1);
     size.div_ceil(alignment) * alignment
 }
@@ -402,15 +402,16 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
     Ok(())
 }
 pub struct Binding {
-    uniform: crate::mem_stats::TrackedGpuBuffer,
+    uniform: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
-    uniform_stride: u32,
+    uniform_base_offset: u64,
+    uniform_slot_stride: u32,
     last_params: Mutex<[Option<Params>; VIEW_UNIFORM_SLOTS]>,
 }
 impl Binding {
     fn dynamic_offset(&self, slot: usize) -> u32 {
-        self.uniform_stride * (slot % VIEW_UNIFORM_SLOTS) as u32
+        self.uniform_slot_stride * (slot % VIEW_UNIFORM_SLOTS) as u32
     }
     pub fn update(&self, queue: &wgpu::Queue, params: &Params) -> Result<(), String> {
         self.update_slot(queue, params, 0)
@@ -434,7 +435,7 @@ impl Binding {
         validate_params(params)?;
         queue.write_buffer(
             &self.uniform,
-            self.dynamic_offset(slot) as u64,
+            self.uniform_base_offset + self.dynamic_offset(slot) as u64,
             bytemuck::bytes_of(params),
         );
         previous[slot] = Some(*params);
@@ -503,7 +504,7 @@ impl Binding {
         validate_params(params)?;
         upload.write_at(
             &self.uniform,
-            self.dynamic_offset(slot) as u64,
+            self.uniform_base_offset + self.dynamic_offset(slot) as u64,
             bytemuck::bytes_of(params),
         )?;
         previous[slot] = Some(*params);
@@ -831,23 +832,60 @@ impl Receiver {
             let start = slot * stride as usize;
             ring_bytes[start..start + initial.len()].copy_from_slice(initial);
         }
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
+        let uniform = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("per-view model material/light uniform ring"),
                 contents: &ring_bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
-        );
+        ));
+        self.binding_in_arena(
+            device, texture, highlight, gloss, sampler, params, instances, &uniform, 0,
+            stride as u32,
+        )
+    }
+
+    /// Bind one submesh's aligned record in a draw-level arena. All meshes in
+    /// one Draw share a GPU allocation and one dynamic offset per view.
+    pub fn binding_in_arena(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::TextureView,
+        highlight: &wgpu::TextureView,
+        gloss: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        params: &Params,
+        instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        uniform: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        uniform_base_offset: u64,
+        uniform_slot_stride: u32,
+    ) -> Result<Binding, String> {
+        validate_params(params)?;
+        let params_size = std::mem::size_of::<Params>() as u64;
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let last_slot_offset = u64::from(uniform_slot_stride)
+            .checked_mul((VIEW_UNIFORM_SLOTS - 1) as u64)
+            .ok_or("model uniform ring offset overflow")?;
+        let required_end = uniform_base_offset
+            .checked_add(last_slot_offset)
+            .and_then(|offset| offset.checked_add(params_size))
+            .ok_or("model uniform ring size overflow")?;
+        if uniform_base_offset % alignment != 0
+            || u64::from(uniform_slot_stride) % alignment != 0
+            || required_end > uniform.size()
+        {
+            return Err("model uniform arena range/alignment is invalid".into());
+        }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
+            label: Some("model mesh binding in shared uniform arena"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform,
-                        offset: 0,
+                        buffer: uniform,
+                        offset: uniform_base_offset,
                         size: std::num::NonZeroU64::new(params_size),
                     }),
                 },
@@ -874,10 +912,11 @@ impl Receiver {
             ],
         });
         Ok(Binding {
-            uniform,
+            uniform: uniform.clone(),
             instances: instances.clone(),
             bind,
-            uniform_stride: stride as u32,
+            uniform_base_offset,
+            uniform_slot_stride,
             last_params: Mutex::new([Some(*params); VIEW_UNIFORM_SLOTS]),
         })
     }

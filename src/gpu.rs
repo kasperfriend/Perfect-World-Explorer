@@ -7322,11 +7322,10 @@ impl Renderer {
             for batch in visible.iter().filter(|batch| !batch.simple) {
                 let flip = Mat4::from_translation(Vec3::new(0., 2. * batch.height, 0.))
                     * Mat4::from_scale(Vec3::new(1., -1., 1.));
-                self.pose_visibility_frusta.push(
-                    crate::world_objects::frustum_planes_from_matrix(
+                self.pose_visibility_frusta
+                    .push(crate::world_objects::frustum_planes_from_matrix(
                         (matrix * flip).to_cols_array(),
-                    ),
-                );
+                    ));
             }
         }
         if let Some(models) = &mut self.models {
