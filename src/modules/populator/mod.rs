@@ -2074,6 +2074,26 @@ fn pose_signature_from_pose(pose: &crate::skeleton_pose::Pose) -> u64 {
     hash
 }
 
+#[cfg(test)]
+fn pose_signature(meshes: &[PosedMesh]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut sampled = 0;
+    for mesh in meshes {
+        let step = (mesh.vertices.len() / 8).max(1);
+        for vertex in mesh.vertices.iter().step_by(step).take(8) {
+            for axis in vertex.position {
+                hash ^= (axis * 100.0) as i64 as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            sampled += 1;
+        }
+        if sampled >= 16 {
+            break;
+        }
+    }
+    hash
+}
+
 fn pose_signature_local_from_pose(pose: &crate::skeleton_pose::Pose) -> Option<u64> {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for matrix in pose.local_matrices() {
