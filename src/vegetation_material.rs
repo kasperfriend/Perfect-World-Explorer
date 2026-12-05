@@ -25,7 +25,6 @@
 //!   was recovered. The opt-in experiment retains the viewer's existing 16x
 //!   clamp; that is not asserted to be the native value.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 pub fn set_anisotropy(level: u8) {
     crate::terrain_upload::set_anisotropy(level);
 }
