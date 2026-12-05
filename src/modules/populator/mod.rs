@@ -883,6 +883,8 @@ struct Live {
     render_position: Vec3,
     yaw: f32,
     asset: Rc<ModelAsset>,
+    /// Retained bone matrices and hierarchy scratch for this resident's poses.
+    pose_scratch: crate::skeleton_pose::Pose,
     /// Ordinary action index, used when `Playback` cannot schedule the
     /// template's combined action.
     action: Option<usize>,
@@ -972,12 +974,20 @@ impl Live {
                     }
                 });
                 if let Some(clip) = clip {
-                    match self.asset.pose_tracks_at_time(
+                    match self.asset.pose_tracks_at_time_into(
                         &clip.tracks,
                         clip.clip.seconds(self.gait_clock),
                         world,
+                        &mut self.pose_scratch,
                     ) {
-                        Ok(meshes) => return Ok(meshes),
+                        Ok(()) => match self.asset.meshes_from_pose(&self.pose_scratch) {
+                            Ok(meshes) => return Ok(meshes),
+                            Err(error) => {
+                                if self.pose_error.is_none() {
+                                    self.pose_error = Some(error);
+                                }
+                            }
+                        },
                         Err(error) => {
                             if self.pose_error.is_none() {
                                 self.pose_error = Some(error);
@@ -986,7 +996,9 @@ impl Live {
                     }
                 }
             }
-            return self.asset.pose_bind(world);
+            self.asset
+                .bind_pose_into(world, &mut self.pose_scratch)?;
+            return self.asset.meshes_from_pose(&self.pose_scratch);
         }
         let idle_sample = self.playback.as_ref().and_then(Playback::sample);
         let fallback = self.action.map(|action| {
@@ -998,19 +1010,33 @@ impl Live {
         });
         let samples = [idle_sample, fallback, None];
         for (action, seconds) in samples.into_iter().flatten() {
-            match self.asset.pose_action_at_time(action, seconds, world) {
-                Ok(meshes) => return Ok(meshes),
-                // A rig whose walk/idle tracks cannot be evaluated is drawn in
-                // its next supported pose, then its bind pose, rather than
-                // disappearing. Keep the first failure for session diagnostics.
+            match self.asset.action_pose_into(
+                action,
+                seconds,
+                world,
+                &mut self.pose_scratch,
+            ) {
+                Ok(()) => match self.asset.meshes_from_pose(&self.pose_scratch) {
+                    Ok(meshes) => return Ok(meshes),
+                    Err(error) => {
+                        if self.pose_error.is_none() {
+                            self.pose_error = Some(error);
+                        }
+                    }
+                },
                 Err(error) => {
+                    // A rig whose walk/idle tracks cannot be evaluated is drawn
+                    // in its next supported pose, then its bind pose, rather
+                    // than disappearing. Keep the first failure for diagnostics.
                     if self.pose_error.is_none() {
                         self.pose_error = Some(error);
                     }
                 }
             }
         }
-        self.asset.pose_bind(world)
+        self.asset
+            .bind_pose_into(world, &mut self.pose_scratch)?;
+        self.asset.meshes_from_pose(&self.pose_scratch)
     }
 }
 
@@ -2958,6 +2984,7 @@ impl Populator {
             render_position: position,
             yaw,
             asset,
+            pose_scratch: crate::skeleton_pose::Pose::default(),
             action,
             playback,
             clip,
@@ -4404,6 +4431,7 @@ mod tests {
             render_position: Vec3::new(4., 0., 7.),
             yaw: 0.,
             asset: std::sync::Arc::new(asset),
+            pose_scratch: crate::skeleton_pose::Pose::default(),
             action: Some(0),
             playback: None,
             clip: Some(Clip {
