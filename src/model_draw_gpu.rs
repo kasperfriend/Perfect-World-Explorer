@@ -6,6 +6,7 @@
 //! alpha meshes use the model's authored D3D8 blend factors and are submitted
 //! through the retail alpha insertion order by `world_models_gpu`. Hidden meshes
 //! are not submitted at all.
+use bytemuck::Zeroable;
 use std::sync::atomic::{AtomicU32, Ordering};
 use wgpu::util::DeviceExt;
 
@@ -624,10 +625,14 @@ impl Draw {
                 uniform_slot_stride as usize
             ]),
             instance_count: std::cell::Cell::new(1),
-            instance_cache: std::cell::RefCell::new(Vec::new()),
-            constant_scratch: std::cell::RefCell::new(Vec::new()),
+            instance_cache: std::cell::RefCell::new(Vec::with_capacity(
+                raster::InstanceData::CAPACITY,
+            )),
+            constant_scratch: std::cell::RefCell::new(Vec::with_capacity(prepared.len())),
             last_frames: std::cell::RefCell::new([None; raster::VIEW_UNIFORM_SLOTS]),
-            scratch_vertices: std::cell::RefCell::new(Vec::new()),
+            scratch_vertices: std::cell::RefCell::new(Vec::with_capacity(
+                prepared.iter().map(|mesh| mesh.vertex_count).max().unwrap_or(0),
+            )),
             textures,
         })
     }
