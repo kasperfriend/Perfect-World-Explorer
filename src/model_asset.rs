@@ -649,6 +649,39 @@ impl ModelAsset {
     /// The evaluated pose itself, for consumers that need bone/hook matrices
     /// (an attached effect resolves its hook from this pose, not from the
     /// deformed vertices).
+    /// Reuse a caller-owned pose's bone/hierarchy storage while sampling an
+    /// action. Long-lived actors should keep one Pose instead of allocating
+    /// multiple bone-sized vectors on every animation update.
+    pub fn action_pose_into(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        let set = self
+            .tracks
+            .get(action)
+            .ok_or("model action index out of range")?;
+        let tracks = match set {
+            Some(t) => &t.tracks,
+            None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
+            None => return Err("action has neither external nor embedded bone tracks".into()),
+        };
+        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+    }
+
+    /// Reuse caller-owned storage for a clip retargeted onto this skeleton.
+    pub fn pose_tracks_at_time_into(
+        &self,
+        tracks: &[animation::BoneTrack],
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+    }
+
     pub fn action_pose(
         &self,
         action: usize,
@@ -671,6 +704,13 @@ impl ModelAsset {
     pub fn pose_bind(&self, world: Mat4) -> Result<Vec<PosedMesh>, String> {
         let pose = self.bind_pose(world)?;
         self.meshes_from_pose(&pose)
+    }
+    pub fn bind_pose_into(
+        &self,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, &[], 0., world, pose)
     }
     pub fn bind_pose(&self, world: Mat4) -> Result<skeleton_pose::Pose, String> {
         skeleton_pose::evaluate(&self.skeleton, &[], 0., world)
