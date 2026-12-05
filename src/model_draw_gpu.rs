@@ -1137,7 +1137,7 @@ impl Draw {
                 .collect();
             let bundles = self
                 .receiver
-                .opaque_instanced_bundles_parallel(device, &opaque_meshes, count)?;
+                .opaque_instanced_bundles(device, &opaque_meshes, count)?;
             *self.opaque_instanced_bundles.borrow_mut() = Some(bundles);
             self.opaque_instanced_count.set(count);
         }
