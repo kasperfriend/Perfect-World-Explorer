@@ -117,7 +117,7 @@ DEFAULTS = {
 #                                   `LightType: 1` with the rest at zero
 NOT_VISUAL = {'MinDist', 'MaxDist', 'MaxExtent', 'NoDownSample', 'IsLoop', 'Force2D',
               'AlphaSeg', 'BetaSeg', 'EnableMat', 'EnableOrgPos1', 'EnableOrgPos2',
-              'Pos1Enable', 'Pos2Enable', 'PosEnabled',
+              'Pos1Enable', 'Pos2Enable', 'PosEnabled', 'RenderSide', 'Use3DCam',
               'Attenuation0', 'Attenuation1', 'Attenuation2', 'FallOff', 'Phi', 'Theta'}
 
 
