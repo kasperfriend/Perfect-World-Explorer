@@ -69,6 +69,7 @@ impl Antialiasing {
     /// fixed pixel-count ratios; all other modes retain the user slider.
     pub fn render_scale(self, slider: f32) -> f32 {
         match self {
+            Self::Taa => 100.0,
             Self::Ssaa2x => 141.4,
             Self::Ssaa4x => 200.0,
             _ => slider,
