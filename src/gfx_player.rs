@@ -8054,16 +8054,25 @@ fn grow_bolt(
     }
     let length = bolts.rng.range(bolt.step_min, bolt.step_max) * scale;
     let end = position + direction * length;
+    let max_steps = bolt.max_steps as f32;
+    let ratio_start = (step - 1) as f32 / max_steps;
+    let ratio_end = step as f32 / max_steps;
+    let width_start =
+        bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_start;
+    let width_end = bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_end;
+    let alpha_start =
+        bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_start;
+    let alpha_end = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_end;
     build_bolt_stroke(
         bolts,
         bolt,
         position,
         end,
         length / 3.,
-        bolt.width_start,
-        bolt.width_end,
-        bolt.alpha_start,
-        bolt.alpha_end,
+        width_start,
+        width_end,
+        alpha_start,
+        alpha_end,
     );
 
     let mut next_branch_count = branch_count;
@@ -14806,6 +14815,52 @@ mod tests {
         assert!((straight.last().unwrap().width_end - 0.03).abs() < 1e-6);
         assert!((straight.first().unwrap().alpha_start - 1.).abs() < 1e-6);
         assert!((straight.last().unwrap().alpha_end).abs() < 1e-6);
+    }
+
+    #[test]
+    fn outer_bolt_steps_ramp_width_and_alpha_across_max_steps() {
+        let bolt = Lightning {
+            deviation: 0.,
+            step_min: 2.,
+            step_max: 2.,
+            width_start: 0.2,
+            width_end: 0.,
+            alpha_start: 1.,
+            alpha_end: 0.2,
+            stroke_amplitude: 0.,
+            max_steps: 2,
+            max_branches: 0,
+            interval: 100,
+            bolts_per_interval: 1,
+            circles: 1,
+        };
+        let mut state = BoltState {
+            segments: Vec::new(),
+            timer: 0.,
+            rng: Rng::new(7),
+        };
+        grow_bolt(
+            &mut state,
+            &bolt,
+            Vec3::ZERO,
+            Vec3::Y,
+            1,
+            1,
+            1.,
+        );
+        assert_eq!(state.segments.len(), 16);
+        let first = &state.segments[0];
+        let middle = &state.segments[7];
+        let second = &state.segments[8];
+        let last = &state.segments[15];
+        assert!((first.width_start - 0.2).abs() < 1e-6);
+        assert!((middle.width_end - 0.1).abs() < 1e-6);
+        assert!((second.width_start - 0.1).abs() < 1e-6);
+        assert!(last.width_end.abs() < 1e-6);
+        assert!((first.alpha_start - 1.).abs() < 1e-6);
+        assert!((middle.alpha_end - 0.6).abs() < 1e-6);
+        assert!((second.alpha_start - 0.6).abs() < 1e-6);
+        assert!((last.alpha_end - 0.2).abs() < 1e-6);
     }
 
     #[test]
