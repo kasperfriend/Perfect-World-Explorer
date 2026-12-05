@@ -1,9 +1,9 @@
 // CMAA2 (Conservative Morphological Anti-Aliasing 2.3), single-sample path.
 //
-// THIS FILE WAS MODIFIED: it is a port of CMAA2.hlsl to WGSL, made by Real Disunity contributors.
-// It is not the original Intel work. The structure, constants and heuristics follow the original;
-// see crates/render-post/README.md for the list of deviations. The full license text is in
-// crates/render-post/LICENSE-APACHE-2.0-CMAA2.txt.
+// THIS FILE WAS MODIFIED: it is a WGSL port by the Real Disunity contributors.
+// It is not the original Intel HLSL work. The single-sample adaptations are documented in the
+// upstream port: https://github.com/acoliver/real-disunity/tree/main/crates/render-post.
+// The full Apache-2.0 license text is in src/shaders/CMAA2-LICENSE.txt.
 //
 // Original work: Conservative Morphological Anti-Aliasing, version 2.3
 // Author: Filip Strugar (filip.strugar@intel.com)
