@@ -32,10 +32,7 @@ fn candidate_buffer_bytes(pixels: u64, max_binding: u64) -> u64 {
 fn candidate_work_budget(candidate_capacity: u64, max_workgroups: u32) -> u32 {
     let workgroups = u64::from(max_workgroups.max(1));
     let dispatch_capacity = workgroups.saturating_mul(workgroups).saturating_mul(128);
-    candidate_capacity
-        .min(dispatch_capacity)
-        .min(8192)
-        .max(1) as u32
+    candidate_capacity.min(dispatch_capacity).min(8192).max(1) as u32
 }
 
 fn storage_buffer(
@@ -569,9 +566,18 @@ mod tests {
             bright += if value > 231 { 1 } else { 0 };
             blended += if (24..=231).contains(&value) { 1 } else { 0 };
         }
-        assert!(dark > 100, "filtered frame lost its dark half ({dark} pixels)");
-        assert!(bright > 100, "filtered frame lost its bright half ({bright} pixels)");
-        assert!(blended > 0, "edge pass produced no antialiased transition pixels");
+        assert!(
+            dark > 100,
+            "filtered frame lost its dark half ({dark} pixels)"
+        );
+        assert!(
+            bright > 100,
+            "filtered frame lost its bright half ({bright} pixels)"
+        );
+        assert!(
+            blended > 0,
+            "edge pass produced no antialiased transition pixels"
+        );
     }
 
     #[test]
@@ -582,7 +588,11 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let source = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMAA2 synthetic diagonal source"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -604,7 +614,11 @@ mod tests {
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMAA2 synthetic diagonal target"),
@@ -751,12 +765,9 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let overflow_cmaa2 = super::Cmaa2Gpu::new(
-            &overflow_device,
-            format,
-            (overflow_width, overflow_height),
-        )
-        .expect("CMAA2 initializes with a constrained storage binding");
+        let overflow_cmaa2 =
+            super::Cmaa2Gpu::new(&overflow_device, format, (overflow_width, overflow_height))
+                .expect("CMAA2 initializes with a constrained storage binding");
         overflow_cmaa2.present(
             &overflow_device,
             &overflow_queue,
