@@ -221,15 +221,16 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
     for levels in frames {
         for image in levels {
             for px in image.pixels() {
-                // `n.xz` is the decoded red and blue channels.
-                for channel in [0, 2] {
-                    let decoded = px.0[channel] as f32 / 255. * 2. - 1.;
-                    extent = extent.max(decoded.abs());
-                }
+                // The shader displaces in both axes at once. Bound the length
+                // of the decoded X/Z vector, not just its largest component.
+                let x = px.0[0] as f32 / 255. * 2. - 1.;
+                let z = px.0[2] as f32 / 255. * 2. - 1.;
+                extent = extent.max(x.hypot(z));
             }
         }
     }
-    extent.clamp(0., 1.)
+    // A pair of decoded channels can reach sqrt(2); do not clamp this to 1.
+    extent
 }
 
 /// Keep reflection targets at the same resolution as the main view until the
@@ -1401,9 +1402,8 @@ mod animation_tests {
     }
 
     /// The scissor that makes a reflection or refraction render cheap is sized
-    /// from this number, so it has to be the decoded-component maximum the shader
-    /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
-    /// every frame and every mip.
+    /// from the maximum decoded X/Z vector length the shader can actually sample,
+    /// over every frame and every mip.
     #[test]
     fn reflection_targets_match_the_view_extent_and_keep_odd_edges() {
         assert_eq!(super::reflection_extent(3440, 1440), (3440, 1440));
@@ -1412,18 +1412,22 @@ mod animation_tests {
     }
 
     #[test]
-    fn the_normal_extent_is_the_widest_component_the_shader_can_sample() {
+    fn the_normal_extent_bounds_the_combined_shader_displacement() {
         use image::RgbaImage;
         let flat = RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]));
-        // 64 decodes to -0.498, and 128 to +0.004: the widest is the 64.
+        // 64 decodes to -0.498, and 128 to +0.004.
         let mut tilted = flat.clone();
         tilted.put_pixel(1, 1, image::Rgba([128, 128, 64, 255]));
         assert!(super::normal_extent(&[vec![flat.clone()]]) < 0.01);
         let extent = super::normal_extent(&[vec![flat.clone()], vec![tilted]]);
         assert!((extent - 0.498).abs() < 1e-3, "got {extent}");
-        // A component at either end of the byte range is a full unit.
-        let extreme = RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
-        assert!((super::normal_extent(&[vec![extreme]]) - 1.).abs() < 1e-6);
+
+        // Both channels contribute at once: independent max-component bounds
+        // would return 1, but the actual sampled displacement is sqrt(2).
+        let diagonal = RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
+        assert!(
+            (super::normal_extent(&[vec![diagonal]]) - 2.0_f32.sqrt()).abs() < 1e-6
+        );
     }
 
     #[test]
