@@ -136,8 +136,7 @@ impl Designer {
                     let race = class_race_for_id(*id)
                         .map(|race| race.name())
                         .unwrap_or("unknown race");
-                    let gender = class_gender_label_for_id(*id)
-                        .unwrap_or("gender not recorded");
+                    let gender = class_gender_label_for_id(*id).unwrap_or("gender not recorded");
                     format!("{name} (ID {id}, {race}, {gender})")
                 })
                 .collect::<Vec<_>>()
@@ -173,12 +172,20 @@ impl Designer {
         let mut class = self.design.class;
         let mut gender = self.design.gender;
         if !available.contains(&(class, gender)) {
-            (class, gender) = available.iter().copied()
-                .find(|(candidate, _)| *candidate == class).unwrap_or(available[0]);
+            (class, gender) = available
+                .iter()
+                .copied()
+                .find(|(candidate, _)| *candidate == class)
+                .unwrap_or(available[0]);
         }
 
-        let available_races: Vec<_> = Race::ALL.into_iter()
-            .filter(|race| available.iter().any(|(candidate, _)| candidate.race() == *race))
+        let available_races: Vec<_> = Race::ALL
+            .into_iter()
+            .filter(|race| {
+                available
+                    .iter()
+                    .any(|(candidate, _)| candidate.race() == *race)
+            })
             .collect();
         let mut race = class.race();
         egui::ComboBox::from_label("Race")
@@ -189,9 +196,18 @@ impl Designer {
                 }
             });
         if race != class.race() {
-            if let Some((next_class, next_gender)) = available.iter().copied()
-                .find(|(candidate, candidate_gender)| candidate.race() == race && *candidate_gender == gender)
-                .or_else(|| available.iter().copied().find(|(candidate, _)| candidate.race() == race))
+            if let Some((next_class, next_gender)) = available
+                .iter()
+                .copied()
+                .find(|(candidate, candidate_gender)| {
+                    candidate.race() == race && *candidate_gender == gender
+                })
+                .or_else(|| {
+                    available
+                        .iter()
+                        .copied()
+                        .find(|(candidate, _)| candidate.race() == race)
+                })
             {
                 class = next_class;
                 gender = next_gender;
@@ -202,7 +218,9 @@ impl Designer {
             .selected_text(class.name())
             .show_ui(ui, |ui| {
                 for choice in Class::ALL {
-                    if choice.race() == race && available.iter().any(|(candidate, _)| *candidate == choice) {
+                    if choice.race() == race
+                        && available.iter().any(|(candidate, _)| *candidate == choice)
+                    {
                         ui.selectable_value(&mut class, choice, choice.name());
                     }
                 }
@@ -217,7 +235,9 @@ impl Designer {
                 }
             });
         if !available.contains(&(class, gender)) {
-            if let Some((_, available_gender)) = available.iter().copied()
+            if let Some((_, available_gender)) = available
+                .iter()
+                .copied()
                 .find(|(candidate, _)| *candidate == class)
             {
                 gender = available_gender;

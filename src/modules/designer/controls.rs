@@ -782,7 +782,12 @@ fn weapon_combo(
             catalog
                 .weapons
                 .iter()
-                .filter(|item| crate::modules::designer::catalog::class_mask_allows_id(item.class_mask, class.index() as u32))
+                .filter(|item| {
+                    crate::modules::designer::catalog::class_mask_allows_id(
+                        item.class_mask,
+                        class.index() as u32,
+                    )
+                })
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| (item.id, format!("{} — {}", item.id, item.name)))
                 .collect()

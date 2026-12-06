@@ -67,10 +67,22 @@ impl Gender {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Race {
-    Human, WingedElf, Untamed, Tideborn, Earthguard, Nightshade,
+    Human,
+    WingedElf,
+    Untamed,
+    Tideborn,
+    Earthguard,
+    Nightshade,
 }
 impl Race {
-    pub const ALL: [Self; 6] = [Self::Human, Self::WingedElf, Self::Untamed, Self::Tideborn, Self::Earthguard, Self::Nightshade];
+    pub const ALL: [Self; 6] = [
+        Self::Human,
+        Self::WingedElf,
+        Self::Untamed,
+        Self::Tideborn,
+        Self::Earthguard,
+        Self::Nightshade,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Self::Human => "Human",
@@ -319,11 +331,24 @@ impl Class {
 /// later IDs are catalogued so the UI can report what the selected client adds.
 pub fn class_name_for_id(id: u32) -> Option<&'static str> {
     Some(match id {
-        0 => "Blademaster", 1 => "Wizard", 2 => "Psychic", 3 => "Venomancer",
-        4 => "Barbarian", 5 => "Assassin", 6 => "Archer", 7 => "Cleric",
-        8 => "Seeker", 9 => "Mystic", 10 => "Duskblade", 11 => "Stormbringer",
-        12 => "Technician", 13 => "Edgerunner", 14 => "Wildwalker", 15 => "Bard",
-        16 => "Blood Spirit / Reaper", 17 => "Azure Dragon",
+        0 => "Blademaster",
+        1 => "Wizard",
+        2 => "Psychic",
+        3 => "Venomancer",
+        4 => "Barbarian",
+        5 => "Assassin",
+        6 => "Archer",
+        7 => "Cleric",
+        8 => "Seeker",
+        9 => "Mystic",
+        10 => "Duskblade",
+        11 => "Stormbringer",
+        12 => "Technician",
+        13 => "Edgerunner",
+        14 => "Wildwalker",
+        15 => "Bard",
+        16 => "Blood Spirit / Reaper",
+        17 => "Azure Dragon",
         _ => return None,
     })
 }
@@ -542,7 +567,8 @@ impl FlightItem {
         self.allows_class_id(class.index() as u32)
     }
     pub fn allows_class_id(&self, class_id: u32) -> bool {
-        self.class_mask.map_or(true, |mask| class_mask_allows_id(mask, class_id))
+        self.class_mask
+            .map_or(true, |mask| class_mask_allows_id(mask, class_id))
     }
 }
 
@@ -937,7 +963,9 @@ impl Catalog {
             };
             catalog.class_speeds_by_id.insert(class_id, speeds);
             if class_id < Class::ALL.len() as u32 {
-                catalog.class_speeds.insert(Class::ALL[class_id as usize], speeds);
+                catalog
+                    .class_speeds
+                    .insert(Class::ALL[class_id as usize], speeds);
             }
         }
         for record in tables.get("FASHION_SUB_TYPE") {
@@ -993,10 +1021,7 @@ impl Catalog {
 
     /// Compatible first-level weapons in deterministic ID order. Walker checks
     /// each candidate's model file and continues when a catalogue entry is stale.
-    pub fn starter_weapons_for_class(
-        &self,
-        class: Class,
-    ) -> impl Iterator<Item = &WeaponItem> {
+    pub fn starter_weapons_for_class(&self, class: Class) -> impl Iterator<Item = &WeaponItem> {
         self.weapons.iter().filter(move |item| {
             item.id != 0
                 && item.required_level == 1
@@ -1029,11 +1054,7 @@ impl Catalog {
         })
     }
 
-    pub fn starter_armor_for_class(
-        &self,
-        class: Class,
-        slot: ArmorSlot,
-    ) -> Option<&ArmorItem> {
+    pub fn starter_armor_for_class(&self, class: Class, slot: ArmorSlot) -> Option<&ArmorItem> {
         self.starter_armors_for_class(class, slot)
             .min_by_key(|item| item.id)
     }
@@ -1078,7 +1099,10 @@ impl Catalog {
         self.class_speeds_by_id.is_empty() || self.class_speeds_by_id.contains_key(&class_id)
     }
     pub fn additional_class_ids(&self) -> Vec<u32> {
-        self.class_ids().into_iter().filter(|id| *id >= Class::ALL.len() as u32).collect()
+        self.class_ids()
+            .into_iter()
+            .filter(|id| *id >= Class::ALL.len() as u32)
+            .collect()
     }
     pub fn speeds_for_id(&self, class_id: u32) -> Option<ClassSpeeds> {
         self.class_speeds_by_id.get(&class_id).copied()
@@ -1401,7 +1425,9 @@ fn parse_record(section: usize, record: &[u8], catalog: &mut Catalog) -> Result<
             };
             catalog.class_speeds_by_id.insert(class_id, speeds);
             if class_id < Class::ALL.len() as u32 {
-                catalog.class_speeds.insert(Class::ALL[class_id as usize], speeds);
+                catalog
+                    .class_speeds
+                    .insert(Class::ALL[class_id as usize], speeds);
             }
         }
         77 => catalog.faling.push(ExtraSkin {
@@ -2123,7 +2149,9 @@ mod tests {
     #[test]
     fn keeps_future_class_ids_from_schema_catalogues() {
         let class = elements_config::synthetic_record(
-            190, "PW_1.5.6_v190", "CHARRACTER_CLASS_CONFIG",
+            190,
+            "PW_1.5.6_v190",
+            "CHARRACTER_CLASS_CONFIG",
             &[
                 ("character_class_id", TestValue::Int(16)),
                 ("walk_speed", TestValue::Float(1.75)),
@@ -2131,10 +2159,14 @@ mod tests {
                 ("swim_speed", TestValue::Float(3.5)),
                 ("fly_speed", TestValue::Float(5.75)),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let bytes = elements_config::synthetic_file(
-            190, "PW_1.5.6_v190", &[("CHARRACTER_CLASS_CONFIG", vec![class])],
-        ).unwrap();
+            190,
+            "PW_1.5.6_v190",
+            &[("CHARRACTER_CLASS_CONFIG", vec![class])],
+        )
+        .unwrap();
         let catalog = Catalog::parse(&bytes).unwrap();
         assert_eq!(catalog.class_ids(), vec![16]);
         assert_eq!(catalog.additional_class_ids(), vec![16]);
@@ -2224,7 +2256,10 @@ mod tests {
             id_hair_texture: 0,
         });
 
-        assert_eq!(catalog.starter_weapon_for_class(Class::Seeker).unwrap().id, 900);
+        assert_eq!(
+            catalog.starter_weapon_for_class(Class::Seeker).unwrap().id,
+            900
+        );
         assert_eq!(
             catalog
                 .starter_armor_for_class(Class::Seeker, ArmorSlot::Upper)
