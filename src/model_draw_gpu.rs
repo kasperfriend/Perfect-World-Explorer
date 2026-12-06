@@ -225,6 +225,9 @@ pub struct Draw {
     blend_enabled: bool,
     receiver: std::sync::Arc<raster::Receiver>,
     alpha_receiver: Option<std::sync::Arc<raster::Receiver>>,
+    cluster_lighting: std::sync::Arc<raster::ClusterLightingBuffers>,
+    alpha_cluster_lighting: Option<std::sync::Arc<raster::ClusterLightingBuffers>>,
+    cluster_lighting_hash: std::cell::Cell<Option<u64>>,
     /// Indexed by prepared-mesh position; `None` is a hidden queue mesh.
     meshes: Vec<Option<Mesh>>,
     /// Pose index each retained mesh was built from, in the same order as
@@ -696,6 +699,11 @@ impl Draw {
             )?),
             None => None,
         };
+        let cluster_lighting = receiver.create_cluster_lighting(device)?;
+        let alpha_cluster_lighting = alpha_receiver
+            .as_ref()
+            .map(|alpha_receiver| alpha_receiver.create_cluster_lighting(device))
+            .transpose()?;
         let mut meshes = Vec::with_capacity(prepared.len());
         let record_count = u32::try_from(prepared.len().max(1))
             .map_err(|_| "too many model meshes for frame-global storage")?;
@@ -837,7 +845,7 @@ impl Draw {
             };
             let mesh_uniform_base_offset = uniform_base_offset + index as u64 * uniform_mesh_stride;
             let binding = match &alpha_receiver {
-                Some(receiver) if alpha => receiver.binding_in_arena(
+                Some(alpha_receiver) if alpha => alpha_receiver.binding_in_arena_with_clusters(
                     device,
                     &view,
                     &highlight,
@@ -849,8 +857,13 @@ impl Draw {
                     &uniform,
                     mesh_uniform_base_offset,
                     uniform_slot_stride as u32,
+                    std::sync::Arc::clone(
+                        alpha_cluster_lighting
+                            .as_ref()
+                            .ok_or("alpha model receiver has no clustered-light binding")?,
+                    ),
                 ),
-                _ => receiver.binding_in_arena(
+                _ => receiver.binding_in_arena_with_clusters(
                     device,
                     &view,
                     &highlight,
@@ -862,6 +875,7 @@ impl Draw {
                     &uniform,
                     mesh_uniform_base_offset,
                     uniform_slot_stride as u32,
+                    std::sync::Arc::clone(&cluster_lighting),
                 ),
             }?;
             if alpha {
@@ -942,6 +956,9 @@ impl Draw {
             blend_enabled: frame.blend_enabled,
             receiver,
             alpha_receiver,
+            cluster_lighting,
+            alpha_cluster_lighting,
+            cluster_lighting_hash: std::cell::Cell::new(None),
             meshes,
             pose_of,
             alpha_meshes,
@@ -987,6 +1004,46 @@ impl Draw {
             texture_count,
         })
     }
+    /// Update the single world-space light cluster for this retained model.
+    /// Candidate selection is supplied by the scene grid; the shared builder
+    /// performs bounds rejection, stable nearest-light ordering and overflow
+    /// capping before the fixed-capacity GPU buffers are updated.
+    pub fn update_clustered_lighting(
+        &self,
+        queue: &wgpu::Queue,
+        bounds: crate::model_frame_gpu::ClusterBounds,
+        candidates: &[crate::model_frame_gpu::ClusterLight],
+    ) -> Result<(), String> {
+        let (headers, indices) = crate::model_frame_gpu::ClusteredLightData::build(
+            &[bounds],
+            candidates,
+            crate::model_frame_gpu::MAX_CLUSTER_LIGHTS,
+        )?;
+        let selected: Vec<_> = indices
+            .iter()
+            .map(|&index| {
+                candidates
+                    .get(index as usize)
+                    .copied()
+                    .ok_or("cluster builder returned an invalid light index")
+            })
+            .collect::<Result<_, _>>()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hasher;
+        hasher.write(bytemuck::cast_slice(&headers));
+        hasher.write(bytemuck::cast_slice(&selected));
+        let hash = hasher.finish();
+        if self.cluster_lighting_hash.get() == Some(hash) {
+            return Ok(());
+        }
+        self.cluster_lighting.update(queue, &selected)?;
+        if let Some(alpha) = self.alpha_cluster_lighting.as_ref() {
+            alpha.update(queue, &selected)?;
+        }
+        self.cluster_lighting_hash.set(Some(hash));
+        Ok(())
+    }
+
     fn write_skin_params_batch_staged(
         &self,
         upload: &mut raster::UploadContext<'_>,
