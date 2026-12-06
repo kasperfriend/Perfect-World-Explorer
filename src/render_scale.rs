@@ -367,6 +367,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(frame));
     let history_size = vec2<i32>(textureDimensions(history_color));
     let history_extent = vec2<f32>(history_size);
+    let output_extent = params.output_size;
     let render_size = vec2<f32>(size);
     let output_pixel = clamp_pixel(vec2<i32>(i.pos.xy), history_size);
     let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / history_extent;
@@ -437,7 +438,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
         let object_motion = textureLoad(object_mv, p, 0).xy;
         previous_uv = uv
             + object_motion / render_size
-            + params.jitter_delta / history_extent;
+            + params.jitter_delta / output_extent;
         reprojection_valid = true;
     }
 
@@ -1131,7 +1132,8 @@ impl RenderScale {
         }
     }
 
-    /// Apply an 8-phase Halton jitter measured in temporal-history pixels.
+    /// Apply an 8-phase Halton jitter measured in display pixels. The history
+    /// storage resolution does not change the projection's jitter amplitude.
     /// The sequence advances only after the matching history resolve is submitted.
     pub fn taa_jittered_matrix(
         &mut self,
@@ -1149,8 +1151,8 @@ impl RenderScale {
         self.taa_current_jitter = jitter;
         let mut shear = glam::Mat4::IDENTITY;
         shear.w_axis = glam::Vec4::new(
-            2.0 * jitter.0 / history_extent.0 as f32,
-            -2.0 * jitter.1 / history_extent.1 as f32,
+            2.0 * jitter.0 / self.output_extent.0.max(1) as f32,
+            -2.0 * jitter.1 / self.output_extent.1.max(1) as f32,
             0.0,
             1.0,
         );
