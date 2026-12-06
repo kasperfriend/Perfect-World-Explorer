@@ -3099,7 +3099,11 @@ impl GpuPage {
                     let page = &pages[page_index];
                     pass.set_bind_group(
                         0,
-                        if reflected { &page.reflected } else { &page.normal },
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
                         &[],
                     );
                     pass.set_vertex_buffer(0, page.vertex.slice(..));
