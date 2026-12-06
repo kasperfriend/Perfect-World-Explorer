@@ -413,7 +413,7 @@ pub struct WorldDrawList {
     pub chunks: Vec<WorldDrawChunk>,
     /// Immutable commands are visibility-tested once per distinct view matrix.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: RefCell<Vec<WorldVisibleRuns>>,
+    visible_cache: Vec<WorldVisibleRuns>,
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1998,7 +1998,7 @@ pub struct GpuPage {
     rt_diag: RtPageDiag,
     /// Static placement bounds are re-tested only when this page's view changes.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: RefCell<Vec<PageVisibleRuns>>,
+    visible_cache: Vec<PageVisibleRuns>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2502,7 +2502,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-            visible_cache: RefCell::new(Vec::new()),
+            visible_cache: Vec::new(),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -2623,75 +2623,82 @@ impl GpuPage {
         world_culled_commands_from_meta(&metadata)
     }
 
-    pub fn draw_world_culled<'a>(
+    pub fn prepare_world_culled(
         device: &wgpu::Device,
-        pages: &'a [Self],
-        list: &WorldDrawList,
-        pass: &mut wgpu::RenderPass<'a>,
-        reflected: bool,
+        list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
+        if let Some(index) = list
+            .visible_cache
+            .iter()
+            .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         {
-            let mut cache = list.visible_cache.borrow_mut();
-            if let Some(index) = cache
-                .iter()
-                .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
-            {
-                let entry = cache.remove(index);
-                cache.push(entry);
-            } else {
-                let mut runs = Vec::new();
-                world_visible_runs_into(list, &frustum, sdr_only, &mut runs);
-                // Runs are already in source order. Group adjacent commands by
-                // page and let capable adapters submit each page's list with
-                // one multi-draw call; retain the CPU runs for the fallback.
-                let mut indirect = Vec::new();
-                if crate::indirect_args::multi_draw(device) {
-                    let mut cursor = 0usize;
-                    while cursor < runs.len() {
-                        let page = runs[cursor].0;
-                        let start = cursor;
-                        while cursor < runs.len() && runs[cursor].0 == page {
-                            cursor += 1;
-                        }
-                        let commands: Vec<_> = runs[start..cursor]
-                            .iter()
-                            .map(|(_, first, end)| crate::indirect_args::DrawIndexedArgs {
-                                index_count: end - first,
-                                instance_count: 1,
-                                first_index: *first,
-                                base_vertex: 0,
-                                first_instance: 0,
-                            })
-                            .collect();
-                        let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("whole-world scenery visible indirect draws"),
-                            contents: bytemuck::cast_slice(&commands),
-                            usage: wgpu::BufferUsages::INDIRECT,
-                        });
-                        indirect.push(WorldIndirectPage {
-                            page,
-                            args: std::sync::Arc::new(args),
-                            count: commands.len() as u32,
-                        });
-                    }
+            let entry = list.visible_cache.remove(index);
+            list.visible_cache.push(entry);
+            return;
+        }
+        let mut runs = Vec::new();
+        world_visible_runs_into(list, &frustum, sdr_only, &mut runs);
+        let mut indirect = Vec::new();
+        if crate::indirect_args::multi_draw(device) {
+            let mut cursor = 0usize;
+            while cursor < runs.len() {
+                let page = runs[cursor].0;
+                let start = cursor;
+                while cursor < runs.len() && runs[cursor].0 == page {
+                    cursor += 1;
                 }
-                if cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
-                    cache.remove(0);
-                }
-                cache.push(WorldVisibleRuns {
-                    frustum,
-                    sdr_only,
-                    runs,
-                    indirect,
+                let commands: Vec<_> = runs[start..cursor]
+                    .iter()
+                    .map(|(_, first, end)| crate::indirect_args::DrawIndexedArgs {
+                        index_count: end - first,
+                        instance_count: 1,
+                        first_index: *first,
+                        base_vertex: 0,
+                        first_instance: 0,
+                    })
+                    .collect();
+                let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("whole-world scenery visible indirect draws"),
+                    contents: bytemuck::cast_slice(&commands),
+                    usage: wgpu::BufferUsages::INDIRECT,
+                });
+                indirect.push(WorldIndirectPage {
+                    page,
+                    args: std::sync::Arc::new(args),
+                    count: commands.len() as u32,
                 });
             }
         }
-        let cache = list.visible_cache.borrow();
-        let Some(visible) = cache.last() else {
+        if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
+            list.visible_cache.remove(0);
+        }
+        list.visible_cache.push(WorldVisibleRuns {
+            frustum,
+            sdr_only,
+            runs,
+            indirect,
+        });
+    }
+
+    pub fn draw_world_culled<'a>(
+        pages: &'a [Self],
+        list: &'a WorldDrawList,
+        pass: &mut wgpu::RenderPass<'a>,
+        reflected: bool,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+    ) {
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(visible) = list
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+        else {
             return;
         };
         if !visible.indirect.is_empty() {
@@ -2699,11 +2706,7 @@ impl GpuPage {
                 let page = &pages[batch.page];
                 pass.set_bind_group(
                     0,
-                    if reflected {
-                        &page.reflected
-                    } else {
-                        &page.normal
-                    },
+                    if reflected { &page.reflected } else { &page.normal },
                     &[],
                 );
                 pass.set_vertex_buffer(0, page.vertex.slice(..));
@@ -2717,11 +2720,7 @@ impl GpuPage {
                     let page = &pages[page_index];
                     pass.set_bind_group(
                         0,
-                        if reflected {
-                            &page.reflected
-                        } else {
-                            &page.normal
-                        },
+                        if reflected { &page.reflected } else { &page.normal },
                         &[],
                     );
                     pass.set_vertex_buffer(0, page.vertex.slice(..));
@@ -2733,72 +2732,82 @@ impl GpuPage {
         }
     }
 
-    pub fn draw_selected_culled<'a>(
-        &'a self,
+    pub fn prepare_selected_culled(
+        &mut self,
         device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'a>,
-        reflected: bool,
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
-        {
-            let mut cache = self.visible_cache.borrow_mut();
-            if let Some(index) = cache.iter().position(|entry| {
-                entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
-            }) {
-                let entry = cache.remove(index);
-                cache.push(entry);
-            } else {
-                let mut runs = Vec::new();
-                selected_visible_runs_into(
-                    self.count,
-                    &self.placements,
-                    &self.bounds,
-                    self.page_min,
-                    self.page_max,
-                    self.page_has_sdr,
-                    view,
-                    &frustum,
-                    sdr_only,
-                    &mut runs,
-                );
-                let indirect = if crate::indirect_args::multi_draw(device) && runs.len() > 1 {
-                    let commands: Vec<_> = runs
-                        .iter()
-                        .map(|(start, end)| crate::indirect_args::DrawIndexedArgs {
-                            index_count: end - start,
-                            instance_count: 1,
-                            first_index: *start,
-                            base_vertex: 0,
-                            first_instance: 0,
-                        })
-                        .collect();
-                    let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("local scenery visible indirect draws"),
-                        contents: bytemuck::cast_slice(&commands),
-                        usage: wgpu::BufferUsages::INDIRECT,
-                    });
-                    Some(std::sync::Arc::new(args))
-                } else {
-                    None
-                };
-                if cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
-                    cache.remove(0);
-                }
-                cache.push(PageVisibleRuns {
-                    frustum,
-                    view,
-                    sdr_only,
-                    runs,
-                    indirect,
-                });
-            }
+        if let Some(index) = self.visible_cache.iter().position(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) {
+            let entry = self.visible_cache.remove(index);
+            self.visible_cache.push(entry);
+            return;
         }
-        let cache = self.visible_cache.borrow();
-        let Some(visible) = cache.last() else {
+        let mut runs = Vec::new();
+        selected_visible_runs_into(
+            self.count,
+            &self.placements,
+            &self.bounds,
+            self.page_min,
+            self.page_max,
+            self.page_has_sdr,
+            view,
+            &frustum,
+            sdr_only,
+            &mut runs,
+        );
+        let indirect = if crate::indirect_args::multi_draw(device) && runs.len() > 1 {
+            let commands: Vec<_> = runs
+                .iter()
+                .map(|(start, end)| crate::indirect_args::DrawIndexedArgs {
+                    index_count: end - start,
+                    instance_count: 1,
+                    first_index: *start,
+                    base_vertex: 0,
+                    first_instance: 0,
+                })
+                .collect();
+            let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("local scenery visible indirect draws"),
+                contents: bytemuck::cast_slice(&commands),
+                usage: wgpu::BufferUsages::INDIRECT,
+            });
+            Some(std::sync::Arc::new(args))
+        } else {
+            None
+        };
+        if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
+            self.visible_cache.remove(0);
+        }
+        self.visible_cache.push(PageVisibleRuns {
+            frustum,
+            view,
+            sdr_only,
+            runs,
+            indirect,
+        });
+    }
+
+    pub fn draw_selected_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        reflected: bool,
+        view: Pass,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+    ) {
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(visible) = self
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only)
+        else {
             return;
         };
         if visible.runs.is_empty() {
@@ -2806,11 +2815,7 @@ impl GpuPage {
         }
         pass.set_bind_group(
             0,
-            if reflected {
-                &self.reflected
-            } else {
-                &self.normal
-            },
+            if reflected { &self.reflected } else { &self.normal },
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
@@ -2948,7 +2953,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
         WorldDrawList {
             cmds: out,
             chunks,
-            visible_cache: RefCell::new(Vec::new()),
+            visible_cache: Vec::new(),
         }
     };
     [
@@ -3194,7 +3199,7 @@ mod page_tests {
                 start: 0,
                 end: 4,
             }],
-            visible_cache: RefCell::new(Vec::new()),
+            visible_cache: Vec::new(),
         };
         assert_eq!(
             world_visible_runs(&list, &frustum, false),
