@@ -761,6 +761,7 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
     }
     unsafe {
         let hwnd = handle as Hwnd;
+        restore_last_render_placement(hwnd);
         save_host_loading_placement(hwnd, handle);
         ShowWindow(hwnd, 9); // SW_RESTORE
 
@@ -2163,6 +2164,12 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             // WM_SIZE: re-centre the native-size loading child and resize
             // the renderer child to the host client area through every mode transition.
             resize_child_windows(hwnd);
+            save_last_render_placement(hwnd);
+            0
+        }
+        0x0003 => {
+            // WM_MOVE: remember the windowed render position as well as its size.
+            save_last_render_placement(hwnd);
             0
         }
         0x10 => {
@@ -2528,6 +2535,117 @@ const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
 
 fn host_loading_placement_path(handle: usize) -> PathBuf {
     std::env::temp_dir().join(format!("pwe-host-window-{handle}.loading-placement"))
+}
+
+fn last_render_placement_path() -> PathBuf {
+    crate::app_paths::settings_file("viewer-window-placement.txt")
+}
+
+fn save_last_render_placement(hwnd: Hwnd) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        // Fullscreen is a display mode, not the windowed size to remember.
+        // Keep the last windowed rectangle while the host is WS_POPUP.
+        if GetWindowLongW(hwnd, -16) as u32 & 0x8000_0000 != 0 {
+            return;
+        }
+        // The persistent host exists during client selection too. Only record
+        // dimensions after a renderer child has actually been created.
+        let renderer_class = wide("Window Class");
+        if FindWindowExW(
+            hwnd,
+            std::ptr::null_mut(),
+            renderer_class.as_ptr(),
+            std::ptr::null(),
+        )
+        .is_null()
+        {
+            return;
+        }
+
+        let mut placement = HostWindowPlacement {
+            length: std::mem::size_of::<HostWindowPlacement>() as u32,
+            flags: 0,
+            show_cmd: 0,
+            min_position: Point::default(),
+            max_position: Point::default(),
+            normal_position: WindowRect::default(),
+        };
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            eprintln!("[Window] could not capture the last render placement");
+            return;
+        }
+        // Do not persist a temporary minimize action as the next startup mode.
+        if matches!(placement.show_cmd, 2 | 6 | 7) {
+            return;
+        }
+        let snapshot = format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            placement.flags,
+            placement.show_cmd,
+            placement.min_position.x,
+            placement.min_position.y,
+            placement.max_position.x,
+            placement.max_position.y,
+            placement.normal_position.left,
+            placement.normal_position.top,
+            placement.normal_position.right,
+            placement.normal_position.bottom,
+            GetWindowLongW(hwnd, -16),
+            GetWindowLongW(hwnd, -20),
+            placement.length,
+        );
+        let path = last_render_placement_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                eprintln!(
+                    "[Window] could not create render-placement folder {}: {error}",
+                    parent.display()
+                );
+                return;
+            }
+        }
+        if let Err(error) = fs::write(&path, snapshot) {
+            eprintln!(
+                "[Window] could not save the last render placement {}: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn restore_last_render_placement(hwnd: Hwnd) {
+    if hwnd.is_null() {
+        return;
+    }
+    let path = last_render_placement_path();
+    let snapshot = fs::read_to_string(&path)
+        .ok()
+        .and_then(|value| parse_host_window_snapshot(&value));
+    if let Some((placement, saved_style, saved_ex_style)) = snapshot {
+        unsafe {
+            SetWindowLongW(hwnd, -16, saved_style);
+            SetWindowLongW(hwnd, -20, saved_ex_style);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                0x0001 | 0x0002 | 0x0004 | 0x0020,
+            );
+            if SetWindowPlacement(hwnd, &placement) == 0 {
+                eprintln!("[Window] could not restore the remembered render placement");
+                ShowWindow(hwnd, 3); // SW_MAXIMIZE fallback
+            }
+        }
+    } else {
+        // First run: the established default windowed render mode is maximized.
+        unsafe { ShowWindow(hwnd, 3) }; // SW_MAXIMIZE
+    }
 }
 
 fn save_host_loading_placement(hwnd: Hwnd, handle: usize) {
