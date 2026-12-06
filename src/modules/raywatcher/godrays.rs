@@ -404,7 +404,10 @@ fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f
  let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(1.0,0.0);}
+ // Outside the finite light-map footprint there is no visibility proof.
+ // Treat it as unlit instead of inventing an open path that can paint false
+ // shafts across distant terrain at the map boundary.
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
  var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;
@@ -417,7 +420,10 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  return vec2<f32>(select(1.0,v/max(wsum,1e-5),wsum>0.0),hi-lo);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(1.0,0.0);}
+ // Outside the finite light-map footprint there is no visibility proof.
+ // Treat it as unlit instead of inventing an open path that can paint false
+ // shafts across distant terrain at the map boundary.
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
  let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
