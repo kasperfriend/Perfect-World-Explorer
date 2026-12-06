@@ -627,7 +627,10 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
   // Atmospheric density decreases with altitude rather than increasing above
   // the horizon, avoiding an artificial bright high-altitude fog wash.
-  let density=p.medium.x*mix(1.0,0.32,height)*atmospheric_variation(world);
+  // A slow world-space wind advects the medium independently of the camera.
+  // The small per-frame displacement keeps motion subtle and temporally stable.
+  let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012);
+  let density=p.medium.x*mix(1.0,0.32,height)*atmospheric_variation(world-wind_offset);
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
@@ -797,7 +800,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
-        assert!(gpu::MARCH_SHADER.contains("*atmospheric_variation(world)"));
+        assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
+        assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
         assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.35)"));
         assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.30)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
