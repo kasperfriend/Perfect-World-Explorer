@@ -457,7 +457,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     }
 
     // Dynamic surfaces provide their own unjittered pixel-space motion.
-    // Convert it to the actual jittered history coordinates.
+    // Map the unjittered source-pixel motion into history UVs.
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
         previous_uv = uv + object_motion / render_size;
