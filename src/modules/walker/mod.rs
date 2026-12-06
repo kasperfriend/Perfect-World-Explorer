@@ -408,6 +408,10 @@ impl Walker {
         self.body.is_some() && self.character.is_some()
     }
 
+    pub fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        self.diagnostics.ui(ui);
+    }
+
     /// World-space foot position of the active Walker character plus whether it is flying.
     pub fn world_pos(&self) -> Option<(Vec3, bool)> {
         let body = self.body.as_ref()?;
