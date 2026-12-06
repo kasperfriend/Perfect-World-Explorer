@@ -7418,7 +7418,7 @@ impl Renderer {
         let hiz_safe_for_static_view = !reset_history
             && self.world_done
             && self.hiz_view_projection == Some(hiz_matrix)
-            && self.models.is_none()
+            && !self.models.as_ref().is_some_and(|world| world.has_dynamic_occluders())
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
             && visible.is_empty()
@@ -7533,8 +7533,12 @@ impl Renderer {
             && !self.modules.populator_active();
         if hiz_frame_is_static {
             if let Some(pyramid) = self.hiz.as_ref() {
-                pyramid.encode(&self.device, &mut e, &scene_depth);
-                self.hiz_view_projection = Some(hiz_matrix);
+                // Identical static views reuse their existing pyramid rather
+                // than rebuilding the same reduction every frame.
+                if self.hiz_view_projection != Some(hiz_matrix) {
+                    pyramid.encode(&self.device, &mut e, &scene_depth);
+                    self.hiz_view_projection = Some(hiz_matrix);
+                }
             } else {
                 self.hiz_view_projection = None;
             }
