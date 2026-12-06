@@ -267,7 +267,9 @@ impl Diagnostics {
             .name("walker-client-diagnostics".into())
             .spawn(move || {
                 let report = build_report(&folders);
-                let _ = tx.send(Ok(report));
+                if tx.send(Ok(report)).is_err() {
+                    eprintln!("Walker diagnostics result receiver closed before delivery");
+                }
             });
         if let Err(error) = spawn {
             self.scanning = false;
