@@ -146,7 +146,7 @@ mod gpu {
         moon_center: [f32; 4],
         config: [f32; 4], // map coverage, map depth range, max distance, intensity
         medium: [f32; 4], // extinction, vertical scale, base altitude, sun anisotropy
-        scattering: [f32; 4], // moon illumination, distance-dependent lobe softening, reserved, reserved
+        scattering: [f32; 4], // moon illumination, distance softening, sun angular radius, moon angular radius
         extents: [u32; 4], // full width/height, half width/height
         quality: [u32; 4], // frame, steps, sun enabled, moon enabled
     }
@@ -359,8 +359,8 @@ mod gpu {
                 scattering:[
                     lunar_illumination,
                     1.0,
-                    0.0,
-                    0.0,
+                    frame.sun.angular_radius.clamp(0.001,0.02),
+                    0.0045,
                 ],
                 extents:[frame.extent.0,frame.extent.1,hw,hh],
                 quality:[frame.frame,settings.godrays_quality.steps(),u32::from(sun_on),u32::from(moon_on)],
@@ -500,34 +500,39 @@ fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
  let texel_distance=edge*min(f32(dim.x),f32(dim.y));
  return smoothstep(0.0,2.0,texel_distance);
 }
-fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
+fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
  // Treat it as unlit instead of inventing an open path that can paint false
  // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
  let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
- var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;
+ var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;var penumbra=0.0;
  var nearest=0.0;var nearest_weight=-1.0;
  for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
   let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
   let d=textureLoad(map_tex,coord,0);let vis=select(clamp(d.x,0.0,1.0),0.0,depth<d.y&&d.y<p.config.y);
   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
   v+=vis*w;wsum+=w;lo=min(lo,vis);hi=max(hi,vis);
+  let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
+  let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
+  penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
   if(w>nearest_weight){nearest=vis;nearest_weight=w;}
  }}
  let average=select(1.0,v/max(wsum,1e-5),wsum>0.0);
  let edge=smoothstep(0.18,0.72,hi-lo);
- // Preserve thin opaque silhouettes where bilinear filtering washes blockers
- // into weak penumbrae; smooth regions retain the original bilinear result.
+ // Nearby blockers retain a crisp silhouette; distant blockers receive a
+ // wider, source-angular-radius penumbra through more bilinear reconstruction.
+ let penumbra_factor=select(0.0,penumbra/max(wsum,1e-5),wsum>0.0);
+ let nearest_mix=mix(0.55,0.12,penumbra_factor);
  let fade=footprint_fade(uv,dim);
- return vec2<f32>(mix(average,nearest,edge*0.35)*fade,(hi-lo)*fade);
+ return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra_factor*fade);
 }
-fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
+fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
  // Treat it as unlit instead of inventing an open path that can paint false
  // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
  let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
  let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
@@ -539,12 +544,22 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
  let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
  let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
+ let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
+ let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
+ let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
+ let gap_d=select(max(d*p.config.y-depth,0.0),0.0,d>=1.0);
+ let pen_a=smoothstep(0.5,3.0,gap_a*angular_radius*f32(dim.x)/p.config.x);
+ let pen_b=smoothstep(0.5,3.0,gap_b*angular_radius*f32(dim.x)/p.config.x);
+ let pen_c=smoothstep(0.5,3.0,gap_c*angular_radius*f32(dim.x)/p.config.x);
+ let pen_d=smoothstep(0.5,3.0,gap_d*angular_radius*f32(dim.x)/p.config.x);
+ let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
  let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
  let edge=smoothstep(0.18,0.72,hi-lo);
- // Preserve moving thin occluders without making every shadow nearest-neighbour.
+ // Moving blockers use the same angular-size penumbra as static geometry.
+ let nearest_mix=mix(0.45,0.10,penumbra);
  let fade=footprint_fade(uv,dim);
- return vec2<f32>(mix(average,nearest,edge*0.30)*fade,(hi-lo)*fade);
+ return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra*fade);
 }
 fn hash_cell(p:vec3<f32>)->f32{
  // Integer avalanche hash avoids a transcendental sin per lattice corner.
@@ -636,16 +651,18 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.z!=0u){
    let suv=map_uv(world,p.sun_center.xyz,p.sun_right.xyz,p.sun_up.xyz);
    let rel=world-p.sun_center.xyz;let d=dot(rel,p.sun_dir.xyz);
-   let static_data=static_visibility(sun_map,suv,d);
-   let dynamic_data=dynamic_visibility(dynamic_sun,suv,d);
+   let static_data=static_visibility(sun_map,suv,d,p.scattering.z);
+   let dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
+   let penumbra=max(static_data.z,dynamic_data.z);
    let sharp=vis*smoothstep(0.025,0.30,contrast);
    let mid=vis*smoothstep(0.01,0.46,contrast);
    let broad=vis*smoothstep(0.01,0.72,contrast);
-   let primary_weight=mix(0.70,0.42,distance_softening);
-   let mid_weight=mix(0.24,0.38,distance_softening);
-   let broad_weight=mix(0.06,0.20,distance_softening);
+   let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+   let primary_weight=mix(0.70,0.42,softening);
+   let mid_weight=mix(0.24,0.38,softening);
+   let broad_weight=mix(0.06,0.20,softening);
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
@@ -654,16 +671,18 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.w!=0u){
    let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
    let rel=world-p.moon_center.xyz;let d=dot(rel,p.moon_dir.xyz);
-   let static_data=static_visibility(moon_map,muv,d);
-   let dynamic_data=dynamic_visibility(dynamic_moon,muv,d);
+   let static_data=static_visibility(moon_map,muv,d,p.scattering.w);
+   let dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
+   let penumbra=max(static_data.z,dynamic_data.z);
    let sharp=vis*smoothstep(0.025,0.30,contrast);
    let mid=vis*smoothstep(0.01,0.46,contrast);
    let broad=vis*smoothstep(0.01,0.72,contrast);
-   let moon_primary_weight=mix(0.72,0.48,distance_softening);
-   let moon_mid_weight=mix(0.23,0.36,distance_softening);
-   let moon_broad_weight=mix(0.05,0.16,distance_softening);
+   let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+   let moon_primary_weight=mix(0.72,0.48,moon_softening);
+   let moon_mid_weight=mix(0.23,0.36,moon_softening);
+   let moon_broad_weight=mix(0.05,0.16,moon_softening);
    let moon_scattering=lunar_illumination*(
        moon_phase_primary*sharp*moon_primary_weight*0.16
        +moon_phase_mid*mid*moon_mid_weight*0.16
@@ -802,8 +821,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
         assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
-        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.35)"));
-        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.30)"));
+        assert!(gpu::MARCH_SHADER.contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
+        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.55,0.12,penumbra_factor)"));
+        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.45,0.10,penumbra)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
