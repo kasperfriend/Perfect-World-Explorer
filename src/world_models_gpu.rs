@@ -68,6 +68,24 @@ fn insert_pose_update_index(indices: &mut Vec<usize>, index: usize) {
     }
 }
 
+/// Advance per-pass slot markers without clearing arrays proportional to the
+/// complete world-model count. Zero remains the never-marked sentinel.
+fn next_draw_marker_generation(
+    generation: &mut u32,
+    instanced: &mut [u32],
+    preupdated: &mut [u32],
+) -> u32 {
+    let next = generation.wrapping_add(1);
+    if next == 0 {
+        instanced.fill(0);
+        preupdated.fill(0);
+        *generation = 1;
+    } else {
+        *generation = next;
+    }
+    *generation
+}
+
 #[cfg(test)]
 mod hook_pose_culling_tests {
     use super::mark_hooked_pose_slot;
@@ -542,6 +560,27 @@ mod draw_visibility_cache_tests {
             center,
             128.0
         ));
+    }
+
+    #[test]
+    fn draw_marker_generations_avoid_clearing_until_wraparound() {
+        let mut generation = 7;
+        let mut instanced = vec![7, 0, 7];
+        let mut preupdated = vec![0, 7, 0];
+        assert_eq!(
+            next_draw_marker_generation(&mut generation, &mut instanced, &mut preupdated),
+            8
+        );
+        assert_eq!(instanced, vec![7, 0, 7]);
+        assert_eq!(preupdated, vec![0, 7, 0]);
+
+        generation = u32::MAX;
+        assert_eq!(
+            next_draw_marker_generation(&mut generation, &mut instanced, &mut preupdated),
+            1
+        );
+        assert_eq!(instanced, vec![0, 0, 0]);
+        assert_eq!(preupdated, vec![0, 0, 0]);
     }
 
     #[test]
@@ -3144,19 +3183,13 @@ impl World {
         // exact uniform equality below is required before a batch is submitted.
         // Their base vertices contain the representative's world transform, and
         // each instance applies the relative transform to recover its own placement.
-        let marker_generation = draw_marker_generation.wrapping_add(1);
-        if marker_generation == 0 {
-            // A 32-bit wrap is practically unreachable, but keep zero reserved
-            // for slots that have never been marked.
-            instanced_members.fill(0);
-            preupdated_slots.fill(0);
-            *draw_marker_generation = 1;
-        } else {
-            *draw_marker_generation = marker_generation;
-        }
-        let marker_generation = (*draw_marker_generation).max(1);
         instanced_members.resize(slots.len(), 0);
         preupdated_slots.resize(slots.len(), 0);
+        let marker_generation = next_draw_marker_generation(
+            draw_marker_generation,
+            instanced_members,
+            preupdated_slots,
+        );
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
