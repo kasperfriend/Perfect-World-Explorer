@@ -1,11 +1,13 @@
 # Walker class and race compatibility
 
-Walker must not infer a playable character from a class name alone. The loaded
-client's `CHARRACTER_CLASS_CONFIG` entries provide the class IDs; Walker then
-checks that the selected client contains a complete, known body model, body and
-head skins, face BON/SKI assets, and a matching default customization INI.
-Only combinations that pass both checks appear in the Race, Profession and
-Gender selectors.
+Walker must not infer that a class exists just because this Explorer
+knows its name. The selected client's own model files are the source of truth:
+Walker looks for that class/gender's body ECM and body SKI and only offers a
+combination when those files are present. A readable `CHARRACTER_CLASS_CONFIG`
+table is useful for item speeds and masks, but it is not required to discover a
+body rig. Head SKI, face BON/SKI and per-character default INI files are
+optional capabilities; missing files must not make an otherwise loadable body
+unavailable.
 
 ## Known class IDs
 
@@ -41,53 +43,76 @@ numeric IDs and reported without inventing a name or race.
 
 ## What Walker can assemble today
 
-- **IDs 0-11:** these are the legacy rigs represented in the current assembly
-  code. A class/gender pair is offered only when the selected client declares
-  the class (when a readable class table exists) and all required model,
-  skin, face and customization assets are present. Preferred starter equipment
-  IDs are retained when valid; otherwise Walker selects a compatible level-1
-  weapon and armor per slot from this client's catalogue, after checking that
-  the referenced model and skin files actually exist.
-- **IDs 12-17:** the catalogue reader retains their class-speed records
-  and Walker lists classes detected in the selected client. They are not yet
-  selectable as spawned characters: their classic/HD player-model paths,
-  skin/skeleton relationships and class-specific equipment paths have not
-  been mapped and verified.
-- **Technician and Edgerunner HD mode:** these two classes introduced a
-  separate high-poly customization system under
-  `element/userdata/character/highpolycustomize`. The official patch notes
-  explicitly say HD and classic customization coexist: users can turn HD Mode
-  off and continue using the old model/customization workflow for these
-  classes. Supporting them does not necessarily require implementing the HD
-  renderer first; their classic rig paths should be recovered and validated
-  independently. HD customization itself remains a separate unsupported
-  format. Legacy equipment is not generally compatible with HD rigs and must
-  not be attached to them.
-- **Classes 16 and 17 item masks:** the 1.8.9 client uses a 16-bit item class
-  field and folds classes 16+ into low bits, rather than extending the legacy
-  one-bit-per-class mapping. Public reverse-engineering notes establish this
-  behavior but do not provide a sufficiently validated per-class remapping.
-  Walker must not infer that mapping from modulo arithmetic or item names;
-  the exact encoding still needs to be recovered from real 1.8.9 item records
-  and verified against the client.
+The 12 uploaded diagnostics cover clients labelled 1.3.1, 1.3.6, 1.3.9,
+1.4.4, 1.4.8, 1.5.2, 1.5.5, 1.6.6, 1.7.2, 1.7.8, 1.8.0 and 1.8.4. The
+executable fingerprints are mostly unverified, so these labels should be
+understood as the diagnostic folder/build labels and data revisions, not as
+independently authenticated executable versions.
 
-For the currently assembled legacy classes (IDs 0-11), the loaded catalogue's
-class-compatibility masks are applied when listing weapons, armor, flights,
-mounts, face options and presets. The shift helper is bounds-checked. This
-does **not** establish the encoding used by newer clients: reverse-engineering
-notes for the 1.8.9 client report a 16-bit item-class field where IDs
-16 and above are folded into low bits. Walker does not yet decode or claim compatibility for those
-new-class item masks, and it does not offer those classes as spawned characters.
+- **Class IDs 0-7:** the classic Blademaster, Wizard, Psychic, Venomancer,
+  Barbarian, Assassin, Archer and Cleric body-folder mappings are present in
+  the inspected clients in varying combinations. The oldest three clients
+  contain only the older body folders; combinations whose ECM/SKI files are
+  absent are not offered.
+- **Class IDs 8-11:** Seeker, Mystic, Duskblade and Stormbringer are not merely
+  future catalogue entries in this client set. The 1.4.x-and-later reports
+  show their actual body ECM/SKI assets. In the 1.5.2-1.8.4 group, those eight
+  male/female body rigs are parseable, but their separate head SKI and face
+  BON/SKI files are absent. Walker therefore assembles the body from that
+  character's own files, omits the separate face model, and disables facial
+  customization controls. It never substitutes a different class's head or
+  face.
+- **Optional default customization INIs:** many reported clients do not ship
+  `userdata/character/characterXY.ini` for the selected class/gender. When
+  present, Walker reads the client's INI as before. When absent, Walker starts
+  from neutral customization values and the first body variant actually
+  available in that client; this does not invent a preset or a catalogue.
+- **Head and face are independent capabilities:** a separate head SKI may be
+  missing while face BON/SKI are present, or the entire separate face rig may
+  be absent. Walker checks these assets independently. A missing separate head
+  does not prevent loading a body or a face BON/SKI that can still attach to
+  the body's head bone.
+- **Legacy animation:** the 1.3.x reports contain SMD v5/v6 rigs with embedded
+  tracks and no external STCK references. The later reports contain SMD v8/v9
+  rigs with external STCK dependencies. Missing or invalid external tracks are
+  handled per action: that action uses its bind pose while the remaining body
+  rig remains drawable. The 1.8.4 Blademaster Female report has 778 external
+  references and none loaded; that is an animation limitation, not a reason to
+  reject the whole body.
+- **Catalogue-dependent equipment:** none of these 12 reports yielded a
+  readable class table or Walker weapon/armor/fashion/flight/mount catalogue
+  from `elements.data`. Walker therefore cannot truthfully promise native
+  starter equipment, catalogue presets, class speeds or item-mask validation
+  for these clients. The body remains spawnable without that catalogue, but
+  catalogue-only equipment is omitted. This does not mean those game clients
+  themselves lack equipment; it means the current reader has not decoded the
+  supplied data revisions.
+- **Classes 12-17:** their names/races/gender restrictions remain metadata
+  only in this Explorer. None of the supplied diagnostic sections reports a
+  mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
+  characters and no rig mapping is inferred from their names.
+
+For any class/gender, Walker derives availability from the selected client's
+actual body ECM/SKI paths and existing gender restrictions. Numbered body
+families (Psychic, Venomancer, Barbarian and Assassin) are enumerated by the
+body IDs whose corresponding body SKI files actually exist. A missing optional
+head/face file or unreadable `elements.data` catalogue does not erase a
+valid body rig.
+
+The current code still uses the known class-folder mapping for IDs 0-11. This
+is not a general parser for arbitrary future race/class folder conventions.
+The newer 1.8.9 16-bit folded item-class mask remains unimplemented; item masks
+are not inferred by modulo arithmetic or guessed bit shifts.
 
 ## Client-data limits
 
-The bundled `elements.data` layouts cover selected revisions through v190.
-A client with an unbundled revision is reported as unsupported by the catalogue
-reader instead of being decoded with guessed offsets. In that case the module
-cannot reliably know which classes or item records that client declares.
-Expanding the schema list requires a matching layout and real-client validation;
-other public CFG collections were deliberately not copied because their
-record lengths disagreed with the layouts already validated in this branch.
+The uploaded clients report `elements.data` revisions from v10 through
+v585, with `tasks.data` revisions moving independently. Those files did not
+match the bundled catalogue layouts, so Walker reports the revision and stops
+instead of guessing record offsets. This no longer blocks body discovery:
+the body ECM/SKI inventory is checked directly. Catalogue-dependent equipment
+and class tables remain unavailable until each data revision has a validated
+reader.
 
 
 ## Walker diagnostics report
@@ -104,13 +129,14 @@ the portable root resolves back to the project root.
 
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
-available PCK inventory and version markers, plus the catalogue tables and
-class IDs the current parser could read. For each mapped legacy class/gender,
-it checks the default character INI, counts complete body/head/face variants,
-parses the selected body ECM/SMD/BON and face BON/SKI resources, and records
-the external STCK action-track references that loaded or failed. Missing or
-invalid action tracks are listed with the action name and resolved path (up to
-8 examples per rig), while total counts are retained.
+available PCK inventory and version markers, plus any catalogue tables and
+class IDs the current parser could read. For each mapped class/gender, it checks
+the default character INI when present, enumerates body IDs from actual body
+SKI files, and checks separate head SKI and face BON/SKI capabilities
+independently. It parses the body ECM/SMD/BON and available face resources, and
+records external STCK action-track references that loaded or failed. Missing
+or invalid action tracks are listed with the action name and resolved path (up
+to 8 examples per rig), while total counts are retained.
 
 The report is a compact text diagnostic, not a copy of game assets. It reads
 the selected installations without modifying them. The scan is bounded to 12
