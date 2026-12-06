@@ -14260,14 +14260,26 @@ mod handoff_exit_tests {
             windows.contains("preserve_window_placement_origin(placement, keep_origin)"),
             "the saved renderer dimensions must not overwrite the picker position"
         );
+        let loading_restore_start = windows
+            .find("fn restore_host_loading_placement(")
+            .expect("the loading host restoration function");
+        let loading_restore_end = windows[loading_restore_start..]
+            .find("#[cfg(test)]")
+            .map(|offset| loading_restore_start + offset)
+            .expect("the end of loading host restoration");
+        let loading_restore = &windows[loading_restore_start..loading_restore_end];
         assert!(
-            windows.contains("GetWindowPlacement(hwnd, &mut live_placement)"),
-            "use the live dragged host position in WINDOWPLACEMENT workspace coordinates"
+            loading_restore
+                .find("GetWindowPlacement(hwnd, &mut live_placement)")
+                .unwrap()
+                < loading_restore.find("SetWindowPlacement(hwnd, &placement)").unwrap(),
+            "capture the user's final dragged position before restoring the host"
         );
         assert!(
-            windows.contains("live_placement.normal_position.left")
-                && windows.contains("live_placement.normal_position.top"),
-            "restore the original screen position from the window's current placement, not the pre-load snapshot"
+            loading_restore.contains("loading_restore_origin(live_origin, saved_origin)")
+                && loading_restore.contains("live_placement.normal_position.left")
+                && loading_restore.contains("live_placement.normal_position.top"),
+            "prefer the live dragged WINDOWPLACEMENT over the pre-loading position"
         );
         assert!(
             block.contains("resize_child_windows(handle as Hwnd);"),
