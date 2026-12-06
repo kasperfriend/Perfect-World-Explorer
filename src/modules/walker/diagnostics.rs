@@ -50,7 +50,7 @@ impl Diagnostics {
         ui.heading("Walker diagnostics");
         ui.label(
             egui::RichText::new(
-                "Select multiple Perfect World client folders, then scan their actual files and model assets. One compact report is written to the Explorer root.",
+                "Select multiple Perfect World client folders, scan their actual files and model assets, review the compact results here, then export one organized text report.",
             )
             .small()
             .weak(),
@@ -81,6 +81,7 @@ impl Diagnostics {
                 .clicked()
             {
                 self.folders.clear();
+                self.report = None;
                 self.status.clear();
             }
         });
@@ -134,6 +135,7 @@ impl Diagnostics {
                 }
                 if let Some(index) = remove {
                     self.folders.remove(index);
+                    self.report = None;
                 }
             });
 
@@ -247,6 +249,7 @@ impl Diagnostics {
             return;
         }
         self.folders.push(path);
+        self.report = None;
         self.status.clear();
     }
 
