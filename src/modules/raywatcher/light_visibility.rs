@@ -39,6 +39,43 @@ pub fn should_refresh_map(frame: u32, last_refresh: Option<u32>, force_refresh: 
     }
 }
 
+
+/// Per-light cached projection and refresh cadence shared by every volumetric
+/// consumer. The owning GPU pass supplies the current eye/frame and updates
+/// this state only after recording a successful map dispatch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LightVisibilityState {
+    pub(crate) previous_eye: Option<Vec3>,
+    pub(crate) last_sun_refresh: Option<u32>,
+    pub(crate) last_moon_refresh: Option<u32>,
+    pub(crate) sun_transform: Option<LightMapTransform>,
+    pub(crate) moon_transform: Option<LightMapTransform>,
+}
+
+impl LightVisibilityState {
+    pub(crate) fn camera_requires_refresh(&self, eye: Vec3) -> bool {
+        self.previous_eye.is_none_or(|old| old.distance(eye) > 192.0)
+    }
+
+    pub(crate) fn sun_requires_refresh(&self, frame: u32, interval: u32, force: bool) -> bool {
+        self.sun_transform.is_none()
+            || should_refresh_map(frame, self.last_sun_refresh, force, interval)
+    }
+
+    pub(crate) fn moon_requires_refresh(&self, frame: u32, force: bool) -> bool {
+        self.moon_transform.is_none()
+            || should_refresh_map(frame, self.last_moon_refresh, force, 2)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn finish_frame(&mut self, eye: Vec3) {
+        self.previous_eye = Some(eye);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
